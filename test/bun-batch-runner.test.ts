@@ -35,7 +35,8 @@ describe('conservative Bun batch classification', () => {
     'test/guard-adequacy-224a.test.ts',
     'test/qoder-runner.test.ts',
     'test/atomcode-runner.test.ts',
-  ])('keeps real receiver lifecycle fixture out of shared batches: %s', file => {
+    'test/vitest-only-allowlist.test.ts',
+  ])('keeps explicitly isolated files out of shared batches: %s', file => {
     expect(classifyBunTestFile(file, 'it("owns its process", () => {});')).toMatchObject({
       batchable: false, reasons: ['BUN_ISOLATED_FILES'],
     });

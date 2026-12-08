@@ -36753,7 +36753,21 @@ button.dboard-add-image { min-height: 28px; padding: 0 10px; font-size: var(--fs
 }
 
 /* ── Bot 配置 · 管家 ─────────────────────────────────────────────── */
-.bd-steward-section .bd-steward-chat .connector-group-picker { max-width: 420px; }
+.bd-steward-section :is(.bd-steward-chat, .bd-steward-dispatch, .bd-steward-worker) .connector-group-picker { max-width: 420px; }
+.bd-steward-worker select.connector-group-picker-trigger {
+  display: block;
+  appearance: none;
+  padding-right: 32px;
+  color: var(--fg);
+}
+.bd-steward-worker .connector-group-picker-chevron {
+  position: absolute;
+  top: 50%;
+  right: var(--button-padding-x);
+  pointer-events: none;
+  color: var(--fg);
+  transform: translateY(-70%) rotate(45deg);
+}
 .bd-steward-preset { margin: 6px 0; font-size: var(--fs-13); }
 .bd-steward-preset > summary { color: var(--fg-2); cursor: pointer; }
 .bd-steward-guide-text {

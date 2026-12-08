@@ -40,7 +40,7 @@ import video_v4_multibot from '../../static/img/video-v4-multibot.mp4';
 
 做法：
 
-1. 先查群里有谁：在会话里运行 `botmux bots list`。它列出当前群里的机器人，每个都带 `openId`、能力标签（`capability`）和 `mentionable`（能不能可靠地 @ 到它）。另外，会话收到的消息里有一段 `<available_bots>`，也会提示哪些机器人能接力。
+1. 先查群里有谁：在会话里运行 `botmux bots list`。它列出当前群里的机器人，每个都带 `openId`、能力标签（`capability`）和 `mentionable`（能不能可靠地 @ 到它）。需要查当前 bot 所在的另一个群时，用 `botmux bots list --chat-id <oc_xxx>`，返回的仍是当前 app 视角的 open_id；两种写法都要求当前会话有飞书传输身份。另外，会话收到的消息里有一段 `<available_bots>`，也会提示哪些机器人能接力。
 2. 再 @ 对方：`botmux send --mention <对方 openId> "…"`，对方收到 @ 就会开始干活。
 
 如果 `mentionable` 是 `false`，说明还没拿到对方在这个群里的可靠 @ 身份。在群里发 `/introduce`，让本群机器人互相登记一下，之后就能精确 @ 到。

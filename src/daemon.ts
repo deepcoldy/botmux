@@ -37,7 +37,8 @@ import { buildSessionChatContext, handleSessionChatTool, SESSION_CHAT_TOOLS_ROUT
 import { sessionChatAuthority } from './core/session-chat-authority.js';
 import { createBotAdminUnionsPublisher, readBotAdminUnions } from './services/bot-admin-unions-store.js';
 import { DecisionBoardService } from './core/decision-board/service.js';
-import { peerSessions, type ChatSessionRef, type ChatTaskReaderDeps } from './core/decision-board/chat-task-reader.js';
+import { resolveStewardChat } from './core/decision-board/steward-chat.js';
+import { chatSessionRefFromSession, peerSessions, type ChatSessionRef, type ChatTaskReaderDeps } from './core/decision-board/chat-task-reader.js';
 import { stewardTaskBoardCardOn, stewardTaskHintsOn } from './core/decision-board/model.js';
 import { composeRowFromActive, composeRowFromPersistedActive } from './core/dashboard-rows.js';
 import { onSessionTaskEvent } from './core/session-task-events.js';
@@ -686,6 +687,7 @@ import {
   getDaemonStreamingCardUsageSnapshot,
   getDaemonSessionUsageSnapshot,
   sessionSupportsIdleAutoCompact,
+  sessionAcceptsDirectCommand,
   postTurnStartingCard,
   reconcileBotStreamingCardPins,
   reconcileRestoredStreamingCardPins,
@@ -29131,6 +29133,9 @@ async function runPassthroughCascade(args: {
   const remainingAfter = (i: number) => items.length - i;
   let delivered = 0;
   let timedOut = false;
+  // The compact-busy notice is emitted at most once per cascade even if
+  // several compact items are refused at their delivery points.
+  let compactBusyNoticeSent = false;
   try {
     for (let i = 0; i < items.length; i += 1) {
       const item = items[i]!;
@@ -29150,6 +29155,23 @@ async function runPassthroughCascade(args: {
         }
       }
       if (item.kind === 'passthrough') {
+        // Re-check the compact busy guard immediately before EVERY delivery.
+        // The executeThreadSlash pre-flight only sees the entry state: after
+        // an earlier compact item the session can stay working and the settle
+        // wait can time out, which sets timedOut and makes the loop skip the
+        // idle wait for later items. A non-idempotent qoder compact must not
+        // be submitted on that busy/timeout path (R3 P2). The item is skipped
+        // (not the whole cascade) so a following body item still goes through
+        // the normal reply path.
+        const cascadeCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
+        if (qoderChatCompactBusy(ds, cascadeCliId, item.cmd)) {
+          if (!compactBusyNoticeSent) {
+            compactBusyNoticeSent = true;
+            await notify(tr('card.action.compact_busy', undefined, loc));
+          }
+          logger.warn(`[${tag8}] cascade: compact item ${i + 1}/${items.length} refused while session busy`);
+          continue;
+        }
         const sentAt = ds.cliReadyGeneration ?? 0;
         deliverPassthroughToExistingSession(ds, item.cmd, item.content, anchor, larkAppId, {
           messageId: parsed.messageId,
@@ -29396,6 +29418,8 @@ function deliverPassthroughToExistingSession(
     // store error while persisting card state) cannot make the caller believe
     // the input never landed — the idle auto-compact sweep would otherwise
     // release its claim and compact the same idle stretch again.
+    const compactCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? passthroughBotCfg.cliId;
+    if (compactCliId === 'qodercli' && cmd === '/compact') ds.cliReady = false;
     turn.onDelivered?.();
     // A locally answered CLI command (/model, /cost, …) sends no request, so it
     // must not arm a warm idle-auto-compact stretch or cancel a pending retry.
@@ -32074,6 +32098,9 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
       }
       session.larkAppId = larkAppId;
       session.ownerOpenId = senderOpenId;
+      // 与普通建会话路径一致补上遗留 creator 字段：预建命令（首条 /status 等）
+      // 也会成为真实会话，缺 creatorOpenId 会让依赖双字段核验的管家私聊解析漏判。
+      session.creatorOpenId = senderOpenId;
       session.ownerUnionId = senderUnionId;
       session.lastCallerOpenId = senderOpenId;
       session.lastMessageAt = new Date(now).toISOString();
@@ -36245,6 +36272,28 @@ async function handleThreadReplyAdmittedInner(
  * 搬出，零行为变化）。比新话题入口多了三样：按 existingDs 推导相位、runtime 级联的派发与在飞
  * 推迟、透传送进已有会话。返回 true 表示已处理，入口应直接 return。
  */
+/**
+ * Chat `/compact` on the qoder framed runner mirrors the compact card button
+ * guard (card-handler `compact_session`): ACP compaction is a separate turn,
+ * not interactive steering. While a business turn is active or the session
+ * cannot accept a direct command, the chat path must reply `compact_busy` and
+ * deliver nothing — otherwise reply ownership and the cliReady fence are
+ * rotated for a non-idempotent compaction that would queue behind the active
+ * turn. Shared by the single-command passthrough branch and the runtime
+ * cascade pre-flight so a `/compact\n/compact` message cannot bypass the guard
+ * through the cascade's busy-delivery path. `cmd` is the router's normalized
+ * first token, so `/compact <instructions>` matches as well.
+ */
+function qoderChatCompactBusy(
+  ds: DaemonSession | undefined,
+  cliId: string | undefined,
+  cmd: string,
+): boolean {
+  if (cliId !== 'qodercli' || cmd !== '/compact' || !ds) return false;
+  if (!ds.worker || ds.worker.killed || isSessionTransferring(ds)) return false;
+  return !ds.cliReady || !sessionAcceptsDirectCommand(ds);
+}
+
 export interface ThreadSlashContext {
   getOpeningSnapshot?: () => Session['cliLaunchSnapshot'];
   trustedCaller?: TrustedCaller;
@@ -36448,6 +36497,15 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
         await cascadeDeps.sessionReply(anchor, argRequiredReply, 'text', larkAppId);
         return true;
       }
+    }
+    // The single-command compact busy guard must cover cascades too: a
+    // `/compact\n/compact` message would otherwise enter runPassthroughCascade
+    // and its busy/timeout delivery path could submit several non-idempotent
+    // compactions to a session that cannot accept a direct command.
+    if (slashDecision.items.some(item => item.kind === 'passthrough'
+      && qoderChatCompactBusy(cascadeDs, passthroughCliId, item.cmd))) {
+      await cascadeDeps.sessionReply(anchor, tr('card.action.compact_busy', undefined, localeForBot(larkAppId)), 'text', larkAppId);
+      return true;
     }
     // 消息已被 detached 的定序器接管：之后的失败由它自己在话题里提示，不再诱导重发。
     markIngressAdmitted(ctx);
@@ -36731,6 +36789,14 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
         // tasks). Other passthrough commands are unaffected.
         if (cmd === '/fast' && fastToggleUnsupportedBackend(ds)) {
           await invocationDeps.sessionReply(anchor, tr('daemon.fast_unsupported_backend', undefined, localeForBot(larkAppId)), 'text', larkAppId);
+          return true;
+        }
+        // Qoder CLI ACP compaction is a framed turn, not interactive steering:
+        // mirror the compact card action guard (same predicate as the cascade
+        // pre-flight) so chat `/compact` (including `/compact <instructions>`)
+        // does not rotate reply ownership while a business turn is active.
+        if (qoderChatCompactBusy(ds, passthroughCliId, cmd)) {
+          await invocationDeps.sessionReply(anchor, tr('card.action.compact_busy', undefined, localeForBot(larkAppId)), 'text', larkAppId);
           return true;
         }
         deliverPassthroughToExistingSession(ds, cmd, commandContent, anchor, larkAppId, {
@@ -42773,8 +42839,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         if (!s.chatId || !wanted.has(s.chatId)) return;
         const list = out.get(s.chatId) ?? [];
         out.set(s.chatId, list);
-        const closedAt = s.closedAt ? Date.parse(s.closedAt) : NaN;
-        list.push({ sessionId: s.sessionId, larkAppId: appId, status: s.status, ...(Number.isFinite(closedAt) ? { closedAt } : {}) });
+        list.push(chatSessionRefFromSession(s, appId));
       };
       for (const s of sessionStore.listSessionsStrict()) add(s, cfg.larkAppId);
       const now = Date.now();
@@ -42808,7 +42873,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   const decisionBoard = new DecisionBoardService({
     dataDir: config.session.dataDir,
     larkAppId: () => cfg.larkAppId,
-    steward: () => getBot(cfg.larkAppId).config.steward,
+    steward: () => resolveStewardChat(cfg.larkAppId, getBot(cfg.larkAppId).config.steward),
     locale: () => localeForBot(cfg.larkAppId),
     brand: () => getBotBrand(cfg.larkAppId),
     dashboardOrigin: () => resolveDashboardOrigin(),
@@ -42909,7 +42974,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // （本 bot 直接调用，其他 bot 走本机 IPC）。管家端防抖、重新核对、去重。
   onSessionTaskEvent(({ chatId, sessionId }) => {
     try {
-      const steward = getBot(cfg.larkAppId).config.steward;
+      const steward = resolveStewardChat(cfg.larkAppId, getBot(cfg.larkAppId).config.steward);
       if (stewardTaskBoardCardOn(steward) && steward.chatId === chatId) {
         const ds = findActiveBySessionId(sessionId);
         void decisionBoard.taskBoardCard?.bottom({
@@ -42924,7 +42989,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     let bots: readonly BotConfig[];
     try { bots = loadBotConfigsCached(); } catch { return; }
     for (const bot of bots) {
-      if (!stewardTaskHintsOn(bot.steward) || bot.steward.chatId === chatId) continue;
+      const steward = resolveStewardChat(bot.larkAppId, bot.steward);
+      // A daemon registers only its own bot, so a peer's owner may not be
+      // resolvable here. Forward this existing event to that peer and let its
+      // noteTaskEvent() resolve and validate the peer's own steward session.
+      const peerNeedsResolution = bot.larkAppId !== cfg.larkAppId && steward?.enabled === true
+        && !steward.chatId && steward.taskBoardCard === true && steward.taskHints === true;
+      if ((!stewardTaskHintsOn(steward) && !peerNeedsResolution) || steward?.chatId === chatId) continue;
       if (bot.larkAppId === cfg.larkAppId) {
         decisionBoard.noteTaskEvent(chatId);
         continue;

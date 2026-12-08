@@ -213,18 +213,25 @@ export async function handleDecisionBoardApi(
     const bots = deps.bots().filter(b => b.steward?.enabled === true);
     const boards = await Promise.all(bots.map(async b => {
       let counts: unknown;
+      let effectiveSteward: { enabled: boolean; ready: boolean; chatId?: string } | undefined;
       if (b.online) {
         try {
           const r = await deps.proxyToDaemon(b.larkAppId, `${PREFIX}/meta`, { method: 'GET' });
-          const body = await r.json().catch(() => undefined) as { ok?: boolean; counts?: unknown } | undefined;
-          if (r.ok && body?.ok) counts = body.counts;
+          const body = await r.json().catch(() => undefined) as { ok?: boolean; counts?: unknown; steward?: { enabled?: unknown; ready?: unknown; chatId?: unknown } } | undefined;
+          if (r.ok && body?.ok) {
+            counts = body.counts;
+            if (typeof body.steward?.enabled === 'boolean' && typeof body.steward.ready === 'boolean') {
+              effectiveSteward = { enabled: body.steward.enabled, ready: body.steward.ready,
+                ...(typeof body.steward.chatId === 'string' ? { chatId: body.steward.chatId } : {}) };
+            }
+          }
         } catch { /* 离线或慢：只是不显示计数 */ }
       }
       return {
         larkAppId: b.larkAppId,
         botName: b.botName,
         online: b.online,
-        steward: { enabled: true, ready: !!b.steward?.chatId, ...(b.steward?.chatId ? { chatId: b.steward.chatId } : {}) },
+        steward: effectiveSteward ?? { enabled: true, ready: !!b.steward?.chatId, ...(b.steward?.chatId ? { chatId: b.steward.chatId } : {}) },
         ...(counts ? { counts } : {}),
       };
     }));

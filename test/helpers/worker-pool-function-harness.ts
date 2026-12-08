@@ -173,6 +173,10 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // harnesses exercise contract/admission boundaries; the fan-out itself is
   // covered by test/background-wait-card.test.ts against the real handler.
   if (key === 'publishWaitingStateChange') return () => {};
+  // PR #4766 R4 narrowed the native_input_consumed site to the Dashboard-only
+  // waiting projection (publishWaitingPatch) instead of the full card repaint;
+  // the sliced handler closure now references this module-local directly.
+  if (key === 'publishWaitingPatch') return () => {};
   // Direct-submit recovery IDs are exercised against the full worker-pool
   // handler in rate-limit-notify. Unrelated source slices use a miss rather
   // than materializing a partial module-local recovery ledger.

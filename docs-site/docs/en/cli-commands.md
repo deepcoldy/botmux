@@ -316,6 +316,7 @@ When run inside a botmux session, these commands detect the current session and 
 | `botmux history --with-card-json` | Attach the raw structured JSON of each card |
 | `botmux quoted <message_id>` | Read the single quoted message; attachments are downloaded locally |
 | `botmux bots list` | List the bots in the current group (with open_id, for `--mention`) |
+| `botmux bots list --chat-id <oc_xxx>` | Query another group where the current bot is a member; requires the same Feishu transport identity, and open_id remains scoped to the calling app |
 | `botmux bots list --scope team` | Discover opted-in bots from the same team on other machines (by expertise), to create or fill a group |
 | `botmux bots invite --chat <chatId> --team <id> --agent <appId>...` | Add same-team bots, together with their owners, to an existing group; see `botmux bots invite --help` |
 

@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { afterAll, beforeAll } from 'vitest';
 import { isBunRuntime, spawnTsScript } from './ts-runner.js';
-import { useWorkerTestModulesCleanup, workerTestModules } from './worker-test-modules.js';
+import { useWorkerTestModulesCleanup, workerTestModules, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './worker-test-modules.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const DEFAULT_FIXTURE_PATH = fileURLToPath(new URL('../fixtures/send-reply-card-capture.ts', import.meta.url));
@@ -95,7 +95,7 @@ export function createCliCaptureRunner(options: {
   if (useCompiledNode) {
     beforeAll(() => {
       ensurePrepared();
-    }, 120_000);
+    }, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
   }
 
   afterAll(async () => {

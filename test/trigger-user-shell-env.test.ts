@@ -19,6 +19,8 @@ import {
   writeSessionIdentity,
 } from '../src/core/cli-identity.js';
 import { capabilityOn } from '../src/services/trigger-user-auth.js';
+import { buildSessionChildEnv } from '../src/core/env-policy.js';
+import { migrateLegacySandboxFields } from '../src/adapters/cli/fs-policy.js';
 import { applyOncallTraceDirEnv } from '../src/utils/child-env.js';
 
 // worker.ts is a process entrypoint: execute its actual environment-assembly
@@ -50,6 +52,13 @@ const assemble = new Function('cfg', 'process', 'sessionIdentityBinDir', 'join',
   // `let nativeResumeTarget = effectiveCliSessionId;` inside this slice; the
   // spawn-local native id is inert for these shell-env contract scenarios.
   'effectiveCliSessionId',
+  // PR #4757's --add-dir wiring hoisted the child-env builder and the legacy
+  // sandbox-path migration into the tail of this extracted slice (the
+  // `buildArgsBaseEnv` const and the `launchAdditionalDirs` IIFE). The
+  // shell-env scenarios run non-scratch with no sandboxPaths, so the IIFE
+  // returns right after the migration no-op; bind the two real helpers and
+  // the scratch flag the executed path references.
+  'buildSessionChildEnv', 'migrateLegacySandboxFields', 'scratchRequested',
   `${assembly}\nreturn identityShellEnv;`);
 
 function workerShellEnv(sessionDataDir: string | undefined, enabled = true, tools = ['bytedcli'], boundLark = false, path?: string, sandboxRequested = false, launch: { cliId?: string; wrapperCli?: string; path?: string; oncallTraceDir?: string } = {}): Record<string, string> {
@@ -67,6 +76,8 @@ function workerShellEnv(sessionDataDir: string | undefined, enabled = true, tool
     undefined, undefined,
     // Inert spawn-local native resume id for the PR #4287 slice line.
     undefined,
+    // PR #4757 slice-tail bindings (see the Function parameter list).
+    buildSessionChildEnv, migrateLegacySandboxFields, false,
   );
 }
 

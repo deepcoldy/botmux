@@ -414,6 +414,11 @@ export interface AntigravityTranscriptState {
   backgroundWorkSettledUuid?: string;
   provisionalFinal?: CodexBridgeEvent;
   sourceTurnId?: string;
+  /** Logical step of the current explicit USER_INPUT. A physically late planner
+   *  record below this floor belongs to an earlier input and must not become
+   *  user-facing progress for the new collecting turn. Step-less legacy records
+   *  retain their historical best-effort behavior. */
+  currentUserInputStep?: number;
   /** Legacy command wait, separate from subagent waits: foreground work can
    *  clear this even when an agy build omitted the command callback. */
   hasPendingTask?: boolean;
@@ -615,6 +620,7 @@ function cloneState(state: AntigravityTranscriptState | undefined): AntigravityT
     ...pendingState(state),
     ...daemonHintState(state),
     ...(state?.sourceTurnId ? { sourceTurnId: state.sourceTurnId } : {}),
+    ...(state?.currentUserInputStep !== undefined ? { currentUserInputStep: state.currentUserInputStep } : {}),
     ...(state?.endedWithError ? { endedWithError: true } : {}),
     ...(state?.endedWithError && !state.errorLatchMixed
       && typeof state.errorStep === 'number' && Number.isInteger(state.errorStep)
@@ -681,6 +687,15 @@ function latchErrorState(
         ? { errorStep: nextErrorStep }
         : {}),
   };
+}
+
+/** Tool-call narration and content-only candidates share the same recovery
+ *  boundary: an unrecovered error is cleared only by a strictly newer step,
+ *  apart from the established pure step-less legacy recovery fallback. */
+function plannerContentBlockedByError(state: AntigravityTranscriptState, step: number | undefined): boolean {
+  const legacySteplessRecovery = !state.errorLatchMixed
+    && state.errorStep === undefined && step === undefined;
+  return errorLatchState(state, step).endedWithError === true && !legacySteplessRecovery;
 }
 
 /** Shared by the worker's quiet latch and both drainer flush paths. */
@@ -1575,7 +1590,11 @@ function foldRecord(
 ): AntigravityTranscriptState {
   const type = obj?.type;
   const step = recordStepIndex(obj);
-  const turn = state.sourceTurnId ? { sourceTurnId: state.sourceTurnId } : {};
+  const eventTurn = state.sourceTurnId ? { sourceTurnId: state.sourceTurnId } : {};
+  const turn = {
+    ...eventTurn,
+    ...(state.currentUserInputStep !== undefined ? { currentUserInputStep: state.currentUserInputStep } : {}),
+  };
   if (type === 'USER_INPUT') {
     // Only agy's own explicit submits start bridge turns. Any other source is
     // ignored entirely (and neither confirms nor cancels a candidate).
@@ -1607,7 +1626,7 @@ function foldRecord(
         kind: 'turn_aborted',
         text: '',
         ...(state.endedWithError ? {} : { terminalErrorCode: ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE }),
-        ...turn,
+        ...eventTurn,
       });
     }
     const raw = typeof obj.content === 'string' ? obj.content : '';
@@ -1617,20 +1636,42 @@ function foldRecord(
     // anonymous ordinary wait.
     const carriedDaemonIds = ignoredDaemonTaskState(state);
     if (text) {
-      const next = adoptMode ? { sourceTurnId: uuid } : {};
-      events.push({ uuid, timestampMs, kind: 'user', text, ...next,
+      const nextEventTurn = adoptMode ? { sourceTurnId: uuid } : {};
+      const nextState = {
+        ...nextEventTurn,
+        ...(step !== undefined ? { currentUserInputStep: step } : {}),
+      };
+      events.push({ uuid, timestampMs, kind: 'user', text, ...nextEventTurn,
         ...(adoptMode ? { inputTextAliases: [] } : {}),
       });
-      return { ...next, ...carriedDaemonIds };
+      return { ...nextState, ...carriedDaemonIds };
     }
     return carriedDaemonIds;
   }
 
   if (type === 'PLANNER_RESPONSE') {
+    // Physical append order is not logical ownership. Once a newer explicit
+    // input has opened a turn, an older planner record is wholly foreign to it:
+    // do not emit its text OR let its tool/error state clear the new turn's
+    // candidate, background waits, or error latch.
+    const beforeCurrentInput = step !== undefined && state.currentUserInputStep !== undefined
+      && step < state.currentUserInputStep;
+    if (beforeCurrentInput) return state;
     if (obj.status === 'ERROR' || obj.status === 'FAILED') {
       return latchErrorState(state, step, turn);
     }
     if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
+      const progressText = typeof obj.content === 'string' ? obj.content.trim() : '';
+      if (progressText && (obj.status === undefined || obj.status === 'DONE')
+        && (!adoptMode || state.sourceTurnId)
+        && !plannerContentBlockedByError(state, step)) {
+        events.push({
+          uuid: `${path}:${lineStart}`, timestampMs, kind: 'cot', text: '', ...eventTurn,
+          assistantMessage: hasTruncatedContent(obj)
+            ? `${progressText}\n\n${ANTIGRAVITY_TRUNCATED_REPLY_NOTICE}` : progressText,
+          antigravityProgress: true,
+        });
+      }
       // Provenance decides whether the wait is over:
       //  - EVERY call is a task launch/poll tool → the background-wait
       //    mechanism is still operating; this neither confirms nor cancels.
@@ -1733,7 +1774,7 @@ function foldRecord(
     // candidate is created; mixed/indexed errors retain the strict newer-step
     // requirement, and an error still discards any older candidate outright.
     const acceptedErrorLatch = legacySteplessContent ? {} : nextErrorLatch;
-    if (nextErrorLatch.endedWithError && !legacySteplessContent) {
+    if (plannerContentBlockedByError(state, step)) {
       // An active error latch blocks content-only candidates unless logical
       // recovery is proven (`step > errorStep`) or both records are pure
       // legacy step-less entries (never mixed with an indexed error). Ignore
@@ -1749,7 +1790,7 @@ function foldRecord(
     return {
       ...turn,
       provisionalFinal: {
-        uuid: `${path}:${lineStart}`, timestampMs, kind: 'assistant_final', text: finalText, ...turn,
+        uuid: `${path}:${lineStart}`, timestampMs, kind: 'assistant_final', text: finalText, ...eventTurn,
         ...(model && !model.endsWith('-worker-agy') ? { replyModel: model } : {}),
       },
       ...pendingState(state),

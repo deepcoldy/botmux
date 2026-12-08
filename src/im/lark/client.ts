@@ -3792,7 +3792,7 @@ export type ChatBotMember = {
 
 type ChatBotListApiItem = { botId: string; botName: string };
 type ChatBotListApiResult =
-  | { ok: true; items: ChatBotListApiItem[] }
+  | { ok: true; items: ChatBotListApiItem[]; /** Raw rows dropped for missing/empty bot_id or bot_name. */ malformed: number }
   | { ok: false; reason: string; cacheable: boolean; timeoutMs?: number };
 
 /**
@@ -3846,13 +3846,18 @@ async function listChatBotsViaMembersBots(
     if (res?.code !== 0) return { ok: false, reason: `code=${res?.code ?? 'unknown'} msg=${res?.msg ?? ''}`, cacheable: false };
     const rawItems = res?.data?.items;
     if (!Array.isArray(rawItems)) return { ok: false, reason: 'invalid_items', cacheable: true };
-    const items = rawItems
-      .map((it: any) => ({
-        botId: String(it?.bot_id ?? '').trim(),
-        botName: String(it?.bot_name ?? '').trim(),
-      }))
-      .filter((it: ChatBotListApiItem) => it.botId && it.botName);
-    return { ok: true, items };
+    const items: ChatBotListApiItem[] = [];
+    let malformed = 0;
+    for (const it of rawItems as any[]) {
+      const botId = String(it?.bot_id ?? '').trim();
+      const botName = String(it?.bot_name ?? '').trim();
+      // A row missing either identity field cannot be bound or displayed; count
+      // it so callers can mark the snapshot incomplete instead of treating the
+      // filtered list as a complete absence proof.
+      if (!botId || !botName) { malformed++; continue; }
+      items.push({ botId, botName });
+    }
+    return { ok: true, items, malformed };
   } catch (err: any) {
     return {
       ok: false,
@@ -4150,11 +4155,25 @@ function buildChatBotsFromMembersBotsApi(
   }
 
   const out: ChatBotMember[] = [];
-  const seenOpenIds = new Set<string>();
+  // De-duplicate raw rows by observer-scoped bot_id first, then count live
+  // display names. open_id is app-scoped and two DISTINCT bots can share a
+  // display name in the observer's view; when a live name is not unique,
+  // name-based binding to a uniquely-named configured app would attach BOTH
+  // open_ids to that one app (a false identity). Such rows may only bind via
+  // the trusted open_id map below.
+  const liveRows = new Map<string, ChatBotListApiItem>();
   for (const item of items) {
-    if (seenOpenIds.has(item.botId)) continue;
+    if (!liveRows.has(item.botId)) liveRows.set(item.botId, item);
+  }
+  const liveNameCounts = new Map<string, number>();
+  for (const item of liveRows.values()) {
     const key = norm(item.botName);
-    const matches = configuredByName.get(key) ?? [];
+    liveNameCounts.set(key, (liveNameCounts.get(key) ?? 0) + 1);
+  }
+  for (const item of liveRows.values()) {
+    const key = norm(item.botName);
+    const liveNameUnique = (liveNameCounts.get(key) ?? 0) === 1;
+    const matches = liveNameUnique ? (configuredByName.get(key) ?? []) : [];
     const bound = (matches.length === 1 ? matches[0] : undefined) ?? configuredByOpenId.get(item.botId);
     const crossHit = crossRef.get(key);
     const isSelf = bound?.larkAppId === currentLarkAppId;
@@ -4173,12 +4192,32 @@ function buildChatBotsFromMembersBotsApi(
       mentionable: true,
       mentionSource,
     });
-    seenOpenIds.add(item.botId);
   }
   return out;
 }
 
-export async function listChatBotMembers(larkAppId: string, chatId: string): Promise<ChatBotMember[]> {
+/**
+ * Bot members of a chat with a reliability flag. `reliable` is true only when the
+ * dedicated `/members/bots` discovery succeeded AND every raw row carried a valid
+ * bot_id + bot_name (a malformed row means the snapshot may be incomplete, so it
+ * is reported unreliable even though the valid rows are returned); otherwise the
+ * result is the legacy merge of locally-configured bots plus event-observed bots,
+ * which is a PARTIAL list (pure remote/federation bots are absent). Callers that
+ * use membership absence or name presence as evidence (e.g. invite idempotency /
+ * post-invite read-back) must not treat `reliable:false` rows as a complete
+ * snapshot.
+ *
+ * `options.strict` (from the cross-chat identity resolver) keeps the lookup
+ * live-only: every row must come from this app's `/members/bots` response for
+ * this exact chat; a lookup failure throws instead of falling back to cached
+ * failures or observed history. The reliability flag still reflects malformed
+ * raw rows.
+ */
+export async function listChatBotMembersWithStatus(
+  larkAppId: string,
+  chatId: string,
+  options: { strict?: boolean } = {},
+): Promise<{ members: ChatBotMember[]; reliable: boolean }> {
   // Single name-key normalizer used for EVERY cross-source name match below
   // (cross-ref ⇄ bots-info ⇄ observed). Trim-only: strips incidental leading/
   // trailing whitespace but stays case-sensitive, so two genuinely distinct bots
@@ -4255,6 +4294,17 @@ export async function listChatBotMembers(larkAppId: string, chatId: string): Pro
   const configured: ChatBotMember[] = configuredResults.filter((r): r is ChatBotMember => r !== null);
 
   const discovery = config.chatBotDiscovery;
+  if (options.strict) {
+    // Explicit cross-chat identity lookups are live-only: every returned openId
+    // must come from this app's /members/bots response for this exact chat. Never
+    // fall back to shared self-scoped registry identities or observed history.
+    const apiResult = await listChatBotsViaMembersBots(larkAppId, chatId, discovery?.listBotsApiTimeoutMs ?? 3_000);
+    if (!apiResult.ok) throw new Error(`live members/bots lookup failed for ${larkAppId} in ${chatId}: ${apiResult.reason}`);
+    return {
+      members: buildChatBotsFromMembersBotsApi(apiResult.items, larkAppId, configured, crossRef, norm),
+      reliable: apiResult.malformed === 0,
+    };
+  }
   if (discovery?.listBotsApiEnabled) {
     const failureKey = larkAppId;
     const cachedFailure = listBotsApiFailures.get(failureKey);
@@ -4266,7 +4316,11 @@ export async function listChatBotMembers(larkAppId: string, chatId: string): Pro
       const apiResult = await listChatBotsViaMembersBots(larkAppId, chatId, discovery.listBotsApiTimeoutMs);
       if (apiResult.ok) {
         listBotsApiFailures.delete(failureKey);
-        return buildChatBotsFromMembersBotsApi(apiResult.items, larkAppId, configured, crossRef, norm);
+        return {
+          members: buildChatBotsFromMembersBotsApi(apiResult.items, larkAppId, configured, crossRef, norm),
+          // Malformed raw rows were dropped: the list is not a complete snapshot.
+          reliable: apiResult.malformed === 0,
+        };
       }
       if (apiResult.cacheable) {
         listBotsApiFailures.set(failureKey, { reason: apiResult.reason, expiresAt: now + LIST_BOTS_API_FAILURE_TTL_MS });
@@ -4333,7 +4387,18 @@ export async function listChatBotMembers(larkAppId: string, chatId: string): Pro
     logger.debug(`Failed to load observed bots for ${chatId}: ${err}`);
   }
 
-  return configured;
+  return { members: configured, reliable: false };
+}
+
+/** Bot members of a chat (legacy entries-only shape). Use
+ *  {@link listChatBotMembersWithStatus} when absence is used as evidence.
+ *  Forwards `options.strict` (live-only lookup) to the status-aware implementation. */
+export async function listChatBotMembers(
+  larkAppId: string,
+  chatId: string,
+  options: { strict?: boolean } = {},
+): Promise<ChatBotMember[]> {
+  return (await listChatBotMembersWithStatus(larkAppId, chatId, options)).members;
 }
 
 /** Current application only. Throws on missing scope/unknown membership. */

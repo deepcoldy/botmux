@@ -196,7 +196,7 @@ import {
 } from './traex-auto-model-preferences.js';
 import { AGENT_SECTIONS, parseStartupCommands, type AgentStartupConfig } from '../agent-profiles-model.js';
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
-import { fetchStewardGuide } from './decision-board-api.js';
+import { fetchBoards, fetchStewardGuide } from './decision-board-api.js';
 import {
   DECISION_BOARD_CHANGED_EVENT,
   boardSummaryHash,
@@ -2086,7 +2086,7 @@ export function BotDefaultsCard(props: {
         <LazyTabPanel id="sessions" active={activeTab === 'sessions'}>
           <BdTabGrid filter={filterForTab('sessions')}>
             <section className="bd-tile" id={botDefaultsSectionDomId('session-mode')}><SessionModeSection bot={bot} patchBot={patchBot} putCardPref={putCardPref} /></section>
-            <section className="bd-tile" id={botDefaultsSectionDomId('steward')}><StewardSection bot={bot} patchBot={patchBot} active={props.activeTab === 'sessions'} /></section>
+            <section className="bd-tile" id={botDefaultsSectionDomId('steward')}><StewardSection bot={bot} bots={props.bots} patchBot={patchBot} active={props.activeTab === 'sessions'} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('task-routing')}><TaskRoutingSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('substitute')}><SubstituteModeSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('substitute-routes')}>
@@ -11344,12 +11344,15 @@ export function TaskRoutingSection(props: { bot: BotDefaultsRow; patchBot: Patch
  * `steward` 一个字段里，所以每次保存都发完整对象：开关和选群立刻保存（带上已保存的提示词，
  * 不顺手把没点保存的文本框内容写进去）；提示词点「保存提示词」才写。
  */
-export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot; active: boolean }) {
+export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow[]; patchBot: PatchBot; active: boolean }) {
   const tr = useT();
   const appId = props.bot.larkAppId;
   const savedForm = useMemo(() => stewardFormFrom(props.bot.steward), [props.bot.steward]);
   const [enabled, setEnabled] = useState(savedForm.enabled);
   const [chatId, setChatId] = useState(savedForm.chatId);
+  const [dispatchChatId, setDispatchChatId] = useState(savedForm.dispatchChatId ?? '');
+  const [workerBot, setWorkerBot] = useState(savedForm.workerBot ?? '');
+  const [effectiveChatId, setEffectiveChatId] = useState<string | undefined>();
   const [autoJoin, setAutoJoin] = useState(savedForm.autoJoinNewGroups);
   const [autoJoinSolo, setAutoJoinSolo] = useState(savedForm.autoJoinSoloGroups);
   const [decisionCards, setDecisionCards] = useState(savedForm.decisionCards);
@@ -11369,11 +11372,15 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
   const chatsGateRef = useRef(createOncePerKeyGate());
   const guideGateRef = useRef(createOncePerKeyGate());
   const pickerId = useId();
+  const dispatchPickerId = useId();
+  const workerPickerId = useId();
   const guideTextId = useId();
 
   // 各自只在自己那部分的已保存值变化时同步：保存开关后不能把没保存的提示词冲掉。
   useEffect(() => { setEnabled(savedForm.enabled); }, [appId, savedForm.enabled]);
   useEffect(() => { setChatId(savedForm.chatId); }, [appId, savedForm.chatId]);
+  useEffect(() => { setDispatchChatId(savedForm.dispatchChatId ?? ''); }, [appId, savedForm.dispatchChatId]);
+  useEffect(() => { setWorkerBot(savedForm.workerBot ?? ''); }, [appId, savedForm.workerBot]);
   useEffect(() => { setAutoJoin(savedForm.autoJoinNewGroups); }, [appId, savedForm.autoJoinNewGroups]);
   useEffect(() => { setAutoJoinSolo(savedForm.autoJoinSoloGroups); }, [appId, savedForm.autoJoinSoloGroups]);
   useEffect(() => { setDecisionCards(savedForm.decisionCards); }, [appId, savedForm.decisionCards]);
@@ -11406,12 +11413,19 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
     }).catch(() => {
       if (guideGateRef.current.claimed(appId)) setGuide('offline');
     });
+    void fetchBoards().then(boards => {
+      if (guideGateRef.current.claimed(appId)) {
+        const board = boards.find(item => item.larkAppId === appId && item.online);
+        setEffectiveChatId(board?.steward.chatId);
+      }
+    }).catch(() => { if (guideGateRef.current.claimed(appId)) setEffectiveChatId(undefined); });
   }, [appId]);
 
   useEffect(() => {
     if (!props.active || !enabled) return;
     if (!guideGateRef.current.claim(appId)) return;
     setGuide(null);
+    setEffectiveChatId(undefined);
     loadGuide();
   }, [appId, props.active, enabled, loadGuide]);
 
@@ -11480,6 +11494,18 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
     void save({ ...savedForm, chatId: next }, setStatus, () => setChatId(previous));
   }
 
+  function changeDispatchChat(next: string): void {
+    const previous = dispatchChatId;
+    setDispatchChatId(next);
+    void save({ ...savedForm, dispatchChatId: next }, setStatus, () => setDispatchChatId(previous));
+  }
+
+  function changeWorkerBot(next: string): void {
+    const previous = workerBot;
+    setWorkerBot(next);
+    void save({ ...savedForm, workerBot: next }, setStatus, () => setWorkerBot(previous));
+  }
+
   function saveGuide(): void {
     if (new Set(varRows.map(([key]) => key)).size !== varRows.length) {
       setGuideStatus({ text: `✗ ${tr('botDefaults.stewardVarsDuplicate')}` });
@@ -11499,7 +11525,10 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
     ? [...chats, ...(chatId && !chats.some(chat => chat.chatId === chatId) ? [{ chatId }] : [])]
     : (chatId ? [{ chatId }] : []);
   const selectedChat = chats?.find(chat => chat.chatId === chatId);
-  const missingChat: StatusMessage = enabled && !chatId ? { text: tr('botDefaults.stewardChatMissing') } : null;
+  const defaultChat = '__steward_default__';
+  const noDispatch = '__steward_no_dispatch__';
+  const missingChat: StatusMessage = enabled && !chatId && !taskBoardCard ? { text: tr('botDefaults.stewardChatMissing') } : null;
+  const workerOptions = (props.bots ?? []).filter(item => item.larkAppId !== appId && item.larkAppId.startsWith('cli_'));
 
   return (
     <section className="bd-section bd-steward-section" aria-busy={busy} data-steward-section>
@@ -11522,17 +11551,44 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
               <SearchableGroupPicker
                 id={pickerId}
                 label={tr('botDefaults.stewardChat')}
-                groups={chatOptions}
-                value={chatId}
-                selectedContent={chatId && chats !== null && !selectedChat ? tr('botDefaults.stewardChatCurrent', { chatId }) : undefined}
+                groups={taskBoardCard ? [{ chatId: defaultChat, name: tr('botDefaults.stewardDefaultChat') }, ...chatOptions] : chatOptions}
+                value={chatId || (taskBoardCard ? defaultChat : '')}
+                selectedContent={!chatId && taskBoardCard ? `${tr('botDefaults.stewardDefaultChat')}${effectiveChatId ? ` (${effectiveChatId})` : ''}` : chatId && chats !== null && !selectedChat ? tr('botDefaults.stewardChatCurrent', { chatId }) : undefined}
                 disabled={busy || chats === null}
                 placeholder={chats === null ? tr('botDefaults.stewardChatLoading') : tr('botDefaults.stewardChatPlaceholder')}
                 searchPlaceholder={tr('botDefaults.stewardChatSearch')}
                 emptyLabel={tr('botDefaults.stewardChatEmpty')}
                 selectedCountLabel={count => String(count)}
-                onChange={value => changeChat(String(value))}
+                onChange={value => changeChat(value === defaultChat ? '' : String(value))}
               />
+              {!chatId && taskBoardCard && !effectiveChatId ? <p className="bd-section-note">{tr('botDefaults.stewardDefaultChatPending')}</p> : null}
               {selectedChat?.chatMode === 'topic' ? <p className="bd-section-note">{tr('botDefaults.stewardChatTopic')}</p> : null}
+            </div>
+          </div>
+          <div className="bd-row bd-steward-dispatch">
+            <div className="bd-field">
+              <FieldTitle help={tr('botDefaults.stewardDispatchChatHelp')}>{tr('botDefaults.stewardDispatchChat')}</FieldTitle>
+              <SearchableGroupPicker id={dispatchPickerId} label={tr('botDefaults.stewardDispatchChat')}
+                groups={[{ chatId: noDispatch, name: tr('botDefaults.stewardNoSelection') }, ...(chats ?? []),
+                  ...(dispatchChatId && !chats?.some(chat => chat.chatId === dispatchChatId) ? [{ chatId: dispatchChatId }] : [])]}
+                value={dispatchChatId || noDispatch} disabled={busy || chats === null}
+                placeholder={tr('botDefaults.stewardNoSelection')} searchPlaceholder={tr('botDefaults.stewardChatSearch')}
+                emptyLabel={tr('botDefaults.stewardChatEmpty')} selectedCountLabel={count => String(count)}
+                onChange={value => changeDispatchChat(value === noDispatch ? '' : String(value))} />
+            </div>
+          </div>
+          <div className="bd-row bd-steward-worker">
+            <div className="bd-field">
+              <FieldTitle help={tr('botDefaults.stewardWorkerHelp')}>{tr('botDefaults.stewardWorker')}</FieldTitle>
+              <div className="connector-group-picker">
+                <select id={workerPickerId} className="connector-group-picker-trigger" aria-label={tr('botDefaults.stewardWorker')} value={workerBot} disabled={busy}
+                  onChange={event => changeWorkerBot(event.currentTarget.value)}>
+                  <option value="">{tr('botDefaults.stewardNoSelection')}</option>
+                  {workerBot && !workerOptions.some(item => item.larkAppId === workerBot) ? <option value={workerBot} disabled>{workerBot}</option> : null}
+                  {workerOptions.map(item => <option key={item.larkAppId} value={item.larkAppId}>{item.botName || item.larkAppId}</option>)}
+                </select>
+                <span className="connector-group-picker-chevron" aria-hidden="true" />
+              </div>
             </div>
           </div>
           <ToggleRow
@@ -11619,6 +11675,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
               />
               <div className="bd-steward-vars" data-steward-vars>
                 <FieldTitle>{tr('botDefaults.stewardVars')}</FieldTitle>
+                <p className="bd-section-note">{tr('botDefaults.stewardVarsAutoHelp')}</p>
                 {varRows.map(([key, value], index) => (
                   <div className="bd-steward-var-row" key={index}>
                     <input aria-label={tr('botDefaults.stewardVarKey')} value={key} disabled={busy}

@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { createQueuedActivationReceiptObserver } from '../src/services/queued-activation-receipts.js';
+import { isAuthoritativeStructuredTranscriptTurn } from '../src/services/submit-confirmation.js';
 import {
   readSessionTurns,
   recordSessionTurnInput,
@@ -22,6 +23,53 @@ type Notify = (
   turn: { turnId: string; userUuid?: string; isLocal?: boolean; isScheduled?: boolean },
   evidence: { fullContentMatch: boolean; sourceJsonlPath?: string },
 ) => void;
+
+describe('Antigravity transcript turn consumption receipt', () => {
+  function harness(overrides: Record<string, unknown> = {}) {
+    const scope: Record<string, any> = {
+      startupNativeInputSeen: false, sessionId: 'session', cliSpawnGeneration: 1,
+      lastInitConfig: { cliId: 'antigravity', adoptMode: false },
+      inputDeliveryObservedCliSessionId: 'native-current',
+      codexBridgeRolloutPath: 'transcript',
+      antigravityBridgeReceiptBindingIsAuthoritative: () => true,
+      inflightInputs: { onTurnStarted: vi.fn() }, queuedActivationReceipts: {},
+      isAuthoritativeStructuredTranscriptTurn,
+      inputDeliveryEvidence: { observeAuthoritativeReceipt: vi.fn() },
+      acknowledgeNativeInputConsumed: vi.fn(), ...overrides,
+    };
+    return { scope, observe: loadWorkerFunction<(turn: any, evidence: any) => void>('observeAuthoritativeStructuredTurnStart', scope) };
+  }
+
+  it('acknowledges a fully matched live native user record even while the previous turn owns capture', () => {
+    const h = harness();
+    h.observe({ turnId: 'om_next', dispatchAttempt: 2, userUuid: 'transcript:100', started: true,
+      exactUserInputMatch: true }, { exactUserInputMatch: true });
+    expect(h.scope.acknowledgeNativeInputConsumed).toHaveBeenCalledExactlyOnceWith(
+      'om_next', 'antigravity_transcript_user_input', 'native-current', 'transcript:100', 2,
+    );
+  });
+
+  it('withholds consumption while the attached path lacks authoritative identity', () => {
+    const h = harness({ antigravityBridgeReceiptBindingIsAuthoritative: () => false });
+    h.observe({ turnId: 'om_next', dispatchAttempt: 2, userUuid: 'transcript:100', started: true,
+      exactUserInputMatch: true }, { exactUserInputMatch: true });
+    expect(h.scope.acknowledgeNativeInputConsumed).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ started: true, exactUserInputMatch: false }, {}],
+    [{ started: true, exactUserInputMatch: true, sourceSessionId: 'foreign' }, {}],
+    [{ started: true, exactUserInputMatch: true, isLocal: true }, {}],
+    [{ started: true, exactUserInputMatch: true, restoredFromJournal: true }, {}],
+    [{ started: true, exactUserInputMatch: true, userUuid: 'retired:100' }, {}],
+    [{ started: true, exactUserInputMatch: true }, { lastInitConfig: { cliId: 'antigravity', adoptMode: true } }],
+    [{ started: true, exactUserInputMatch: true }, { lastInitConfig: { cliId: 'codex' } }],
+  ])('does not acknowledge unowned, historical or other-CLI evidence (%j)', (turn, overrides) => {
+    const h = harness(overrides);
+    h.observe({ turnId: 'om_next', ...turn }, { exactUserInputMatch: turn.exactUserInputMatch });
+    expect(h.scope.acknowledgeNativeInputConsumed).not.toHaveBeenCalled();
+  });
+});
 
 function claudeTranscriptHarness(overrides: Record<string, unknown> = {}) {
   const acknowledgeNativeInputConsumed = vi.fn();

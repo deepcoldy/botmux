@@ -219,6 +219,34 @@ describe('a prompt-ready edge that is not the turn boundary keeps the turn autho
     expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
   });
 
+  it.each([
+    ['background command', { hasPendingTask: true }],
+    ['subagent', { pendingSubagentIds: ['conv-sub-1'] }],
+  ])('keeps the old owner while a serial successor waits for its %s', (_name, antigravityState) => {
+    const next = { turnId: 'turn-b', content: 'next', queueAfterActiveTurn: true };
+    const h = harness({ cliId: 'antigravity', antigravityState, pendingMessages: [next] });
+    const ready = loadWorkerFunction('markPromptReady', h);
+
+    ready();
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+    expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('turn-a');
+    expect(h.pendingMessages).toEqual([next]);
+
+    // A second idle probe must not turn the same background wait into a
+    // successor's execution context either.
+    h.isPromptReady = false;
+    ready();
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+
+    // The real completion clears the hold, allowing the ordinary queue drain.
+    Object.assign(h.antigravityBridgeState(), { hasPendingTask: false, pendingSubagentIds: [] });
+    h.isPromptReady = false;
+    ready();
+    expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+    expect(h.activeTurnAuthority.snapshot()).toBeUndefined();
+    expect(h.flushPending).toHaveBeenCalled();
+  });
+
   it('does not publish a predecessor idle frame after disk sync promotes a successor', () => {
     const h = harness();
     h.currentBotmuxTurnId = 'turn-a';

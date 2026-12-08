@@ -31,22 +31,57 @@ It helps when:
 
 ## How it works
 
-- Machines usually sit on networks the platform can't reach, so botmux **dials out** to the platform and keeps a WebSocket control tunnel open. When you open a machine on the website, the platform asks it to dial a data connection back and relays the machine's Dashboard over it. Your browser only ever talks to the platform's HTTPS domain.
-- Each machine has two subdomains: the Dashboard at `https://m-<machineId>.<platform-domain>/` and session terminals at `https://t-<machineId>.<platform-domain>/s/<session ID>`. A sign-in is valid for that one machine only.
+- Machines usually sit on networks the platform can't reach, so botmux **dials out**. Every bound platform gets its own independent WebSocket control tunnel, so multiple platforms can stay connected at once. When you open a machine on a platform, that platform asks it to dial a data connection back and relays the machine's Dashboard over it. Your browser only ever talks to the platform's HTTPS domain.
+- On each platform, a machine has two subdomains: the Dashboard at `https://m-<machineId>.<platform-domain>/` and session terminals at `https://t-<machineId>.<platform-domain>/s/<session ID>`. A sign-in is valid for that one machine only, and each platform has an independent machineId.
 - Sessions, CLIs, and code stay on your machines. The platform only stores data such as machines, users, teams, issues, and credentials (in MongoDB).
 
 ## Connect a machine
 
-1. Open the platform website, sign in with Lark, click 「绑定新机器」 (Bind new machine), and copy the `botmux bind <credential>` command it shows.
-2. Run it in **that machine's terminal**. The credential already contains the platform address, so there's nothing else to configure.
-3. Binding completes on the spot. If botmux is running, it connects to the platform right away, no restart needed. The command prints this machine's Dashboard link on the platform, and from then on `botmux dashboard` gives the platform link too.
+### URL login (recommended)
 
-For a machine without botmux yet, copy the command from 「一键安装 Botmux」 (one-click install) on the platform: it installs botmux and common dependencies (Node.js, tmux, Codex, lark-cli, and so on), then reminds you to bind.
+Run the platform's root URL in **that machine's terminal**:
+
+```bash
+botmux bind https://platform.example.com
+```
+
+The terminal prints a confirmation code and the full login URL. On macOS or a Linux desktop, botmux makes a best-effort attempt to open your browser. Over SSH, on a headless host, or with `--no-open`, copy the URL into your own browser instead. After you check the code and approve, binding completes automatically and the running botmux process reconnects without a restart.
+
+```bash
+# Headless host: print the URL without trying to open a browser
+botmux bind https://platform.example.com --no-open
+
+# Set a display name and make this the primary platform after binding
+botmux bind https://staging.example.com --name dev-box --primary
+```
+
+If the platform does not expose `/api/bind-sessions` yet, the command explains the fallback. You can still use the legacy one-time command from the platform's Bind new machine page; its format is unchanged:
+
+```bash
+botmux bind <credential>
+```
+
+For a machine without botmux yet, use the one-click install command on the platform; it installs botmux and common dependencies, then reminds you to bind.
+
+### Multiple platforms and the primary platform
+
+You can bind several platforms at once, with an independent tunnel for each. The first binding becomes primary; adding another does not change it unless you pass `--primary` (or the equivalent `--default`). Default remote links for the Dashboard, session terminals, and webhooks follow the primary platform.
+
+```bash
+botmux bind list                         # Show every platform and mark [主平台]
+botmux bind list --json                  # Machine-readable output (no machineToken)
+botmux bind default https://staging.example.com
+
+botmux unbind https://platform.example.com  # Remove only this platform
+botmux unbind --all                         # Remove every platform
+```
+
+With multiple bindings, bare `botmux unbind` refuses to guess and lists the current bindings; specify a platform URL or `--all`. With exactly one binding, bare `botmux unbind` still removes it as before. Removing the primary promotes the first remaining platform.
 
 A few notes:
 
-- `botmux bind` only runs in a host terminal. Inside an AI CLI session it's refused, so an AI can't get hold of the bind credential.
-- Binding again is safe and keeps the machine identity (machineId). The binding is stored in `~/.botmux/platform.json`.
+- `botmux bind` and `botmux unbind` only run in a host terminal. Inside an AI CLI session they're refused, so an AI can't consume a bind credential or change machine ownership.
+- Rebinding the same platform is safe and keeps that platform's machine identity (machineId). Different platforms have independent machine IDs. The binding is stored in `~/.botmux/platform.json`, which also retains the legacy top-level fields for the primary platform.
 - If you've never set "Remote terminal access" (`remoteAccess`), binding turns it on: session terminals, the terminal button on cards, and webhook addresses switch to platform links. To go back to local links, turn it off in the Dashboard under General → Access; see [Global Settings](/en/global-settings).
 
 ## Self-hosting

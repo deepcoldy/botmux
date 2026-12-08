@@ -20,6 +20,7 @@ function rig() {
     antigravityPendingRebind: false,
     antigravityBridgeState: () => scope.state,
     state: {},
+    WORKER_STARTED_AT_MS: 0,
     hasAntigravityPendingTasks,
     antigravityBackgroundReplyPreview: new AntigravityBackgroundReplyPreview(),
     codexBridgeFallbackActive: () => true,
@@ -85,6 +86,81 @@ const answer = (content: string) => ({ type: 'PLANNER_RESPONSE', content });
 const running = { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: native/task-watcher' };
 
 describe('Antigravity replies while background work is still running', () => {
+  it('does not attribute a pre-input planner record to the successor and still posts current progress', () => {
+    const h = rig();
+    try {
+      h.queue.mark('om_A', 'request A', Date.now());
+      h.append({ ...user('request A'), step_index: 0 });
+      h.queue.mark('om_B', 'request B', Date.now());
+      h.append({ ...user('request B'), step_index: 5 });
+      h.append({
+        step_index: 4, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'LATE_A_NARRATION',
+        tool_calls: [{ name: 'read_file', args: { path: 'a.ts' } }],
+      });
+      h.append({
+        step_index: 6, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'CURRENT_B_NARRATION',
+        tool_calls: [{ name: 'read_file', args: { path: 'b.ts' } }],
+      });
+      const progress = h.scope.send.mock.calls.map(([msg]: any[]) => msg)
+        .filter((msg: any) => msg.type === 'absorbed_reply');
+      expect(progress).toEqual([expect.objectContaining({
+        turnId: 'om_B', answer: 'CURRENT_B_NARRATION', antigravityProgress: true,
+      })]);
+    } finally { h.close(); }
+  });
+
+  it('suppresses tool narration at or before an error step and permits newer recovery progress', () => {
+    const h = rig();
+    try {
+      h.queue.mark('om_error', 'request error', Date.now());
+      h.append(user('request error'));
+      h.append({ step_index: 5, type: 'PLANNER_RESPONSE', status: 'ERROR', content: 'model failed' });
+      h.append({
+        step_index: 4, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'STALE_BEFORE_ERROR',
+        tool_calls: [{ name: 'read_file', args: { path: 'stale.ts' } }],
+      });
+      h.append({
+        step_index: 5, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'STALE_AT_ERROR',
+        tool_calls: [{ name: 'read_file', args: { path: 'equal.ts' } }],
+      });
+      h.append({
+        step_index: 6, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'RECOVERY_PROGRESS',
+        tool_calls: [{ name: 'read_file', args: { path: 'recovery.ts' } }],
+      });
+      const progress = h.scope.send.mock.calls.map(([msg]: any[]) => msg)
+        .filter((msg: any) => msg.type === 'absorbed_reply');
+      expect(progress).toEqual([expect.objectContaining({
+        turnId: 'om_error', answer: 'RECOVERY_PROGRESS', antigravityProgress: true,
+      })]);
+    } finally { h.close(); }
+  });
+
+  it('posts planner text alongside foreground tools once and keeps the final independent', () => {
+    const h = rig();
+    try {
+      h.queue.mark('om_foreground', 'Evaluate this issue', Date.now());
+      h.append(user('Evaluate this issue'), {
+        type: 'PLANNER_RESPONSE', status: 'DONE', content: 'I am checking the implementation.',
+        tool_calls: [{ name: 'read_file', args: { path: 'worker.ts' } }],
+      });
+      const progress = h.scope.send.mock.calls.map(([msg]: any[]) => msg);
+      expect(progress).toEqual([expect.objectContaining({
+        type: 'absorbed_reply', turnId: 'om_foreground',
+        answer: 'I am checking the implementation.', progress: true, antigravityProgress: true,
+      })]);
+      expect(progress[0].backgroundProgress).toBeUndefined();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      h.tick(); h.tick();
+      expect(h.scope.send).toHaveBeenCalledTimes(1);
+      h.append(answer('Here is the completed evaluation.'));
+      h.scope.newTask = false;
+      h.tick(); h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_foreground', finalText: 'Here is the completed evaluation.' },
+      ]);
+    } finally { h.close(); }
+  });
+
   it('publishes the ready answer without settling work and lets a new turn finish over the old footer count', () => {
     vi.useFakeTimers();
     const h = rig();

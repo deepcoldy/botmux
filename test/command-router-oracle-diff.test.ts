@@ -57,6 +57,12 @@ const PASSTHROUGH_CONFIGS: Array<{ name: string; cliId?: string; passthrough: Re
   // PR #4358 起 /effort 对 qodercli 登记为 existingOnly daemon 命令；该轴先暴露
   // 冻结 oracle 的 forward/unknown 行为，再由下方 INTENTIONAL 精确登记新决策。
   { name: 'qodercli 无 raw 面', cliId: 'qodercli', passthrough: new Set(), coldStart: new Set() },
+  // PR #4796 起 qodercli 的生效透传集从空集改为窄放行 /compact
+  // （resolvePassthroughCommands 的 NARROW_FRAMED_PASSTHROUGH_COMMANDS）。
+  // classifySlash 本身未改：该轴把新配置集同时喂给冻结 oracle 与新路由器做穷举
+  // 差分，覆盖 /compact 及其参数/多行形状在窄放行配置下的判定；qoder /effort 的
+  // 既有有意差异仍由下方 INTENTIONAL 的 #4358 规则按 cliId 吸收。
+  { name: 'qodercli 窄放行 /compact（#4796）', cliId: 'qodercli', passthrough: new Set(['/compact']), coldStart: new Set() },
 ];
 const SENDERS: Array<{ name: string; senderIsBot: boolean; acceptSlashFromBots: boolean }> = [
   { name: '真人', senderIsBot: false, acceptSlashFromBots: true },

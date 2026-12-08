@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
-import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
+import { useWorkerTestModulesCleanup, workerTestModules, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
 import { antigravityTerminalStateDir } from '../src/services/antigravity-acp-state.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { extractAntigravityErrorComposerKey } from '../src/adapters/cli/antigravity.js';
@@ -13,7 +13,7 @@ import { detectCliUsageLimit } from '../src/utils/cli-usage-limit.js';
 
 beforeAll(() => {
   workerTestModules();
-}, 120_000);
+}, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
 useWorkerTestModulesCleanup();
 
 const children = new Set<ChildProcess>();

@@ -19,6 +19,8 @@ export interface ImprovementSkillCandidate {
 export interface ImprovementSkillCandidateOptions {
   cliId?: CliId;
   includeUserSkills?: boolean;
+  /** Trace snapshots record oversized entries without making them editable. */
+  includeOversizedEntrypoints?: boolean;
   /** Revalidate saved selections across later CLI changes; not needed for the current-CLI picker. */
   includeAllCliSkills?: boolean;
 }
@@ -60,6 +62,7 @@ function scanCanonicalSkillRoot(
   sourceLabel: string,
   seenRoots: Set<string>,
   seenPaths: Set<string>,
+  includeOversizedEntrypoints = false,
 ): ImprovementSkillCandidate[] {
   let canonicalRoot: string;
   try {
@@ -87,10 +90,11 @@ function scanCanonicalSkillRoot(
     try {
       if (dirname(dirname(path)) !== canonicalRoot) continue;
       assertSkillPath(path);
-      if (lstatSync(path).size > maximumFileBytes) continue;
+      const oversized = lstatSync(path).size > maximumFileBytes;
+      if (oversized && !includeOversizedEntrypoints) continue;
       let name = entry.name;
       try {
-        const parsed = readSkillFrontmatter(readFileSync(path, 'utf8')).name?.trim();
+        const parsed = oversized ? undefined : readSkillFrontmatter(readFileSync(path, 'utf8')).name?.trim();
         if (parsed) name = parsed;
       } catch { /* Fall back to directory name. */ }
       seenPaths.add(path);
@@ -120,7 +124,7 @@ export function improvementSkillCandidates(
           { dir: join(canonical, '.codex', 'skills'), label: '.codex/skills' },
         ];
         for (const root of projectRoots) {
-          projectCandidates.push(...scanCanonicalSkillRoot(root.dir, 'project', root.label, seenRoots, seenPaths));
+          projectCandidates.push(...scanCanonicalSkillRoot(root.dir, 'project', root.label, seenRoots, seenPaths, options?.includeOversizedEntrypoints));
         }
       }
     }
@@ -142,7 +146,7 @@ export function improvementSkillCandidates(
     }
     userRootPaths.push(join(home, '.codex', 'skills'), join(home, '.claude', 'skills'));
     for (const rootPath of userRootPaths) {
-      userCandidates.push(...scanCanonicalSkillRoot(rootPath, 'user', compactHomeLabel(rootPath), seenRoots, seenPaths));
+      userCandidates.push(...scanCanonicalSkillRoot(rootPath, 'user', compactHomeLabel(rootPath), seenRoots, seenPaths, options.includeOversizedEntrypoints));
     }
   }
   const byName = (a: ImprovementSkillCandidate, b: ImprovementSkillCandidate) =>

@@ -10,6 +10,7 @@ import {
   resolvePluginPath,
 } from './paths.js';
 import type { BotmuxPluginManifest, InstalledPluginRecord, PluginRuntime } from './types.js';
+import { externalEnvInheritance, type ExternalEnvInheritance } from '../external-member-env.js';
 
 export interface PluginApplyContext {
   runtime: PluginRuntime;
@@ -30,6 +31,7 @@ export interface PluginServiceDefinition {
     cwd?: string;
     args?: string[];
     env?: Record<string, string>;
+    envInheritance?: ExternalEnvInheritance;
     autorestart?: boolean;
     killTimeoutMs?: number;
     watchDelayMs?: number;
@@ -154,6 +156,7 @@ export async function loadPluginServiceDefinition(record: InstalledPluginRecord)
   const service = definition as PluginServiceDefinition;
   if (!service.pm2 || typeof service.pm2 !== 'object') throw new Error(`plugin_service_pm2_missing:${record.id}`);
   if (typeof service.pm2.script !== 'string' || !service.pm2.script.trim()) throw new Error(`plugin_service_pm2_script_missing:${record.id}`);
+  externalEnvInheritance(service.pm2.envInheritance);
   if (service.mode && service.mode !== record.manifest.service.mode) throw new Error(`plugin_service_mode_mismatch:${record.id}`);
   return service;
 }
