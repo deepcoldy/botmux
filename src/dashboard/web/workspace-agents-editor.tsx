@@ -558,10 +558,13 @@ export function WorkspaceAgentsDialog(props: { appId: string; autoWorktree?: boo
       // While an IME composition is active (Chinese/Japanese input), Escape
       // cancels the candidate window and belongs to the input method: skip the
       // restore/close action without touching the key's default processing.
-      // Arm the one-shot guard first, because the key's default action can
-      // still fire the native <dialog> cancel, which ModalDialog forwards to
+      // keyCode 229 (PROCESS) is the legacy composition marker some platforms
+      // report on the composition-cancel Escape with isComposing still false;
+      // command-palette's Escape guard excludes the same shape. Arm the
+      // one-shot guard first, because the key's default action can still fire
+      // the native <dialog> cancel, which ModalDialog forwards to
       // requestClose() on a separate path.
-      if (event.nativeEvent.isComposing) {
+      if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
         imeEscapeGuard.current = true;
         window.setTimeout(() => { imeEscapeGuard.current = false; }, 0);
         return;

@@ -925,6 +925,51 @@ describe('workspace AGENTS.md editor', () => {
     }
   });
 
+  it('keeps fullscreen when an Escape carries the legacy IME keyCode 229 shape', async () => {
+    const page = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+    try {
+      await setup(page, { content: Array.from({ length: 60 }, (_, i) => `- rule ${i}`).join('\n') });
+      await page.locator('[data-action="open-workspace-agents"]').click();
+      await page.getByRole('button', { name: '编辑源码', exact: true }).click();
+      const source = page.locator('[data-workspace-agents-source]');
+      await source.waitFor();
+      await source.fill('draft before 229');
+      await page.getByRole('button', { name: '全屏', exact: true }).click();
+      const dialog = page.locator('dialog.workspace-agents-dialog');
+      await source.focus();
+      // Positive control: dispatch the legacy IME Escape shape and record the
+      // exact event the editor handler receives (some platforms report the
+      // composition-cancel Escape as keyCode 229 with isComposing=false).
+      const shape = await source.evaluate(el => new Promise<{ key: string; keyCode: number; isComposing: boolean } | null>(resolve => {
+        const onKey = (event: KeyboardEvent) => {
+          if (event.key === 'Escape') {
+            resolve({ key: event.key, keyCode: event.keyCode, isComposing: event.isComposing });
+            el.removeEventListener('keydown', onKey, true);
+          }
+        };
+        el.addEventListener('keydown', onKey, true);
+        const event = new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true });
+        Object.defineProperty(event, 'keyCode', { get: () => 229 });
+        Object.defineProperty(event, 'which', { get: () => 229 });
+        el.dispatchEvent(event);
+        setTimeout(() => resolve(null), 1000);
+      }));
+      expect(shape).toEqual({ key: 'Escape', keyCode: 229, isComposing: false });
+      // The legacy IME process-code Escape must not restore fullscreen or open the guard.
+      expect(await page.getByRole('button', { name: '还原', exact: true }).isVisible()).toBe(true);
+      expect(await dialog.boundingBox()).toMatchObject({ x: 0, y: 0, width: 1100, height: 800 });
+      expect(await page.locator('#confirm-modal-message').count()).toBe(0);
+      // The guard is specific to IME shapes: a normal Escape still restores.
+      await page.waitForTimeout(50);
+      await source.evaluate(el => el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true })));
+      expect(await page.getByRole('button', { name: '全屏', exact: true }).isVisible()).toBe(true);
+      expect(await page.locator('#confirm-modal-message').count()).toBe(0);
+      expect(await source.inputValue()).toBe('draft before 229');
+    } finally {
+      await page.close();
+    }
+  });
+
   it.each(['source', 'preview'] as const)('invalidates the old %s bookmark when reloading file contents', async view => {
     const page = await browser.newPage({ viewport: { width: 1100, height: 1400 } });
     try {
