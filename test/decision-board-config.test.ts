@@ -65,8 +65,16 @@ describe('bots.json steward', () => {
     expect(readFileSync(configPath, 'utf8')).toBe(before);
   });
 
-  it.each([true, [[]], { layout: 'future' }, { layout: 'table', foreign: true }, { columns: [] }])(
-    'ignores unreadable nested or sibling card settings %j without disabling the steward', async boardCard => {
+  // 对象行：数组行在 Bun（展开为参数）与 Vitest（混合表按行值传递）下对嵌套空数组的
+  // 展开语义不一致（[[]] 在 Bun 收到 []、在 Vitest 收到 [[]]）；统一用 { boardCard }
+  // 对象行，两个引擎都把整行作为第一个参数，且保留 boardCard: [] 的空数组覆盖。
+  it.each([
+    { boardCard: true },
+    { boardCard: [] },
+    { boardCard: { layout: 'future' } },
+    { boardCard: { layout: 'table', foreign: true } },
+    { boardCard: { columns: [] } },
+  ])('ignores unreadable nested or sibling card settings %j without disabling the steward', async ({ boardCard }) => {
       writeBots([
         { larkAppId: 'app_nested', steward: { ...classicSteward, boardCard } },
         { larkAppId: 'app_sibling', steward: classicSteward, stewardBoardCard: boardCard },
