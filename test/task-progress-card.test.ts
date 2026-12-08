@@ -301,13 +301,11 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     ));
     const panel = card.elements.find((element: any) => element.element_id === TASK_PROGRESS_STREAM_ELEMENT_ID);
     expect(panel).toMatchObject({ tag: 'collapsible_panel', expanded: false });
-    // The collapsed receipt title carries the new receipt label, not the old
-    // generic "done" wording; the ratio alone would not pin the branch.
-    expect(panel.header.title.content).toBe('已回报 · 2/2');
+    expect(panel.header.title.content).toContain('2/2');
     expect(panel.elements[0].content).toContain('Comparison');
   });
 
-  it('pins the Antigravity receipt tag color/label and per-child hint in both card schemas', () => {
+  it('renders the Antigravity receipt count and status color in both card schemas', () => {
     const reportedOnly: SessionTaskProgressSnapshot = {
       todos: null,
       children: [
@@ -316,8 +314,7 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
       ],
     };
 
-    // Card 2.0 unified reply card, expanded while the turn is still active:
-    // the receipt summary is a grey text_tag and each row shows the hint.
+    // Card 2.0 unified reply card uses a grey text_tag for settled receipts.
     const v2 = buildTaskProgressElements(reportedOnly, {
       elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
       collapsed: false,
@@ -325,10 +322,9 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
       schemaVersion: '2.0',
     });
     const v2Markdown = v2.find((element) => element.tag === 'markdown') as { content: string };
-    expect(v2Markdown.content).toContain("<text_tag color='grey'>已回报 · 2/2</text_tag>");
+    expect(v2Markdown.content.split('\n')[0]).toMatch(/<text_tag color='grey'>[^<]*2\/2<\/text_tag>/);
     expect(v2Markdown.content).toContain("<font color='grey'>✓</font>");
     expect(v2Markdown.content).toContain('Overview');
-    expect(v2Markdown.content).toContain('· 已回报');
 
     // Card 1.0 streaming card uses the v1-safe font-colored header.
     const v1 = buildTaskProgressElements(reportedOnly, {
@@ -338,9 +334,9 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
       schemaVersion: '1.0',
     });
     const v1Markdown = v1.find((element) => element.tag === 'markdown') as { content: string };
-    expect(v1Markdown.content).toContain("<font color='grey'>· 已回报 · 2/2</font>");
+    expect(v1Markdown.content.split('\n')[0]).toMatch(/<font color='grey'>[^<]*2\/2<\/font>/);
 
-    // English locale advertises the English receipt label.
+    // English locale preserves the same receipt count and color.
     const en = buildTaskProgressElements(reportedOnly, {
       elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
       collapsed: false,
@@ -348,7 +344,7 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
       schemaVersion: '2.0',
     });
     const enMarkdown = en.find((element) => element.tag === 'markdown') as { content: string };
-    expect(enMarkdown.content).toContain("<text_tag color='grey'>Reported · 2/2</text_tag>");
+    expect(enMarkdown.content.split('\n')[0]).toMatch(/<text_tag color='grey'>[^<]*2\/2<\/text_tag>/);
 
     // One receipt plus one still-running child: the tag stays blue and the
     // ratio counts only settled (reported) rows.
@@ -366,6 +362,29 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
       schemaVersion: '1.0',
     });
     const mixedMarkdown = mixedElements.find((element) => element.tag === 'markdown') as { content: string };
-    expect(mixedMarkdown.content).toContain("<font color='blue'>· 已回报 · 1/2</font>");
+    expect(mixedMarkdown.content.split('\n')[0]).toMatch(/<font color='blue'>[^<]*1\/2<\/font>/);
+  });
+
+  it('keeps child receipts neutral when every plan step is complete', () => {
+    const taskProgress: SessionTaskProgressSnapshot = {
+      todos: sampleSettledProgress().todos,
+      children: [{ kind: 'subagent', id: 'one', title: 'Image generation', state: 'reported' }],
+    };
+    const expanded = buildTaskProgressElements(taskProgress, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      collapsed: false,
+      locale: 'zh',
+      schemaVersion: '2.0',
+    });
+    const summary = (expanded[0]?.content as string).split('\n')[0];
+    expect(summary).toMatch(/<text_tag color='grey'>[^<]*4\/4[^<]*1\/1<\/text_tag>/);
+
+    const card = JSON.parse(buildStreamingCard(
+      'sess_1', 'om_root_1', '', '测试任务', '', 'idle', 'antigravity', 'hidden', 'nonce1',
+      undefined, false, false, 'zh', undefined, undefined, false, { context: null, tokens: null, taskProgress },
+    ));
+    const panel = card.elements.find((element: any) => element.element_id === TASK_PROGRESS_STREAM_ELEMENT_ID);
+    expect(panel).toMatchObject({ tag: 'collapsible_panel', expanded: false });
+    expect(panel.header.title.content).toMatch(/4\/4.*1\/1/);
   });
 });

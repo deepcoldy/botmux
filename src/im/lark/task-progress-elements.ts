@@ -138,6 +138,18 @@ function summaryMeta(
   const settled = isTaskProgressSettled(progress);
 
   const settledChildren = children.filter(isTaskProgressChildSettled).length;
+  const childRatio = `${settledChildren}/${children.length}`;
+  const reportedChildren = children.filter(c => c.state === 'reported').length;
+  if (reportedChildren > 0 && !hasFailure) {
+    const label = reportedChildren === settledChildren
+      ? (en ? 'Reported' : '已回报')
+      : (en ? 'Finished' : '已结束');
+    const childSummary = `${label} · ${childRatio}`;
+    const tagText = todos && todos.total > 0
+      ? `${en ? 'Steps' : '步骤'} ${todos.done}/${todos.total} · ${childSummary}`
+      : childSummary;
+    return { tagColor: settled ? 'grey' : 'blue', tagText, collapsedTitle: tagText };
+  }
 
   if (todos && todos.total > 0) {
     const ratio = `${todos.done}/${todos.total}`;
@@ -156,15 +168,6 @@ function summaryMeta(
     return { tagColor, tagText, collapsedTitle };
   }
 
-  const childRatio = `${settledChildren}/${children.length}`;
-  const reportedChildren = children.filter(c => c.state === 'reported').length;
-  if (reportedChildren > 0 && !hasFailure) {
-    const label = reportedChildren === settledChildren
-      ? (en ? 'Reported' : '已回报')
-      : (en ? 'Finished' : '已结束');
-    const tagText = `${label} · ${childRatio}`;
-    return { tagColor: settled ? 'grey' : 'blue', tagText, collapsedTitle: tagText };
-  }
   const tagColor: 'blue' | 'green' | 'red' = hasFailure ? 'red' : settled ? 'green' : 'blue';
   const tagText = hasFailure
     ? (en ? `Subtasks · ${childRatio}` : `子任务异常 · ${childRatio}`)
