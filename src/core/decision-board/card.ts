@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import type { Locale } from '../../i18n/types.js';
 import { threadAppLink, type Brand } from '../../im/lark/lark-hosts.js';
 import { turnReplyCardRequestBytes } from '../../im/lark/turn-reply-card-size.js';
+import type { ThreadPositionRefresh } from '../../im/lark/thread-position-cache.js';
 import { countCardElements } from '../../im/lark/ask-card-look.js';
 import type { BoardCardRecord, DecisionBoardStore } from '../../services/decision-board-store.js';
 import {
@@ -799,7 +800,7 @@ export interface TaskBoardCardDeps extends DecisionCardDeps {
   brand(): Brand;
   timeZone?(): string | undefined;
   threadPosition?(threadId: string): number | undefined;
-  refreshThreadPositions?(threadIds: readonly string[]): Promise<void> | undefined;
+  refreshThreadPositions?(threadIds: readonly string[]): ThreadPositionRefresh | undefined;
 }
 
 /** seq=0 is reserved for the single task board card. */
@@ -808,6 +809,7 @@ export class TaskBoardCard {
   private retry?: { attempt: number; timer: ReturnType<typeof setTimeout> };
   /** stop() 之后不再安排新的重试（关停 / 测试收尾）；已排队的显式同步仍可执行。 */
   private stopped = false;
+  private generation = 0;
 
   constructor(private readonly deps: TaskBoardCardDeps) {}
 
@@ -865,6 +867,9 @@ export class TaskBoardCard {
   }
 
   private async syncOnce(mode: 'refresh' | 'bottom', activity?: { lastMessageAt?: number; lastTurnAt?: number }): Promise<void> {
+    const generation = ++this.generation;
+    const app = this.deps.appId();
+    let late: ThreadPositionRefresh | undefined;
     let planned: ReturnType<TaskBoardCard['render']> | undefined;
     if (stewardTaskBoardCardOn(this.deps.steward())
       && resolveBoardCardConfig(this.deps.steward()?.boardCard).threadJumpMode === 'latest'
@@ -872,8 +877,45 @@ export class TaskBoardCard {
       && (this.deps.hasOwner() || this.deps.store().getCard(this.deps.appId(), 0)?.messageId)) {
       planned = this.render();
       const refreshing = this.deps.refreshThreadPositions(taskBoardThreadIds(planned.card));
-      if (refreshing) { await refreshing; planned = undefined; }
+      if (refreshing) {
+        if (!await refreshing.wait) late = refreshing;
+        planned = undefined;
+      }
     }
+    await this.syncCardOnce(mode, activity, planned);
+    if (!late || this.stopped || this.deps.appId() !== app) return;
+    const rec = this.deps.store().getCard(app, 0);
+    if (rec?.messageId) this.patchAfterPositions(late.settled, app, rec, generation);
+  }
+
+  private patchAfterPositions(settled: Promise<boolean>, app: string, expected: BoardCardRecord, generation: number): void {
+    void settled.then(changed => {
+      if (!changed || this.stopped) return;
+      this.chain = this.chain.then(async () => {
+        const steward = this.deps.steward();
+        const current = () => this.deps.store().getCard(app, 0);
+        const matches = (rec: BoardCardRecord | undefined) => rec?.messageId === expected.messageId
+          && rec.chatId === expected.chatId && rec.createdAt === expected.createdAt;
+        if (this.stopped || this.generation !== generation || this.deps.appId() !== app
+          || !stewardTaskBoardCardOn(steward) || steward.chatId !== expected.chatId
+          || resolveBoardCardConfig(steward.boardCard).threadJumpMode !== 'latest') return;
+        const rec = current();
+        // Lark's edit window is 14 days; a late lookup cannot replace an expired card.
+        if (!rec || !matches(rec) || Date.now() - rec.createdAt >= 14 * 24 * 60 * 60_000) return;
+        const rendered = this.render();
+        if (rendered.hash === rec.hash) return;
+        // Late lookup completion may only patch this card; failures never repost or retry.
+        await this.deps.updateCard(expected.messageId, JSON.stringify(rendered.card));
+        if (!this.stopped && this.deps.appId() === app && matches(current())) {
+          this.deps.store().putCard(app, { ...rec, hash: rendered.hash });
+        }
+      }).catch(error => {
+        this.deps.log('warn', `[decision-board] late task board position patch failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    });
+  }
+
+  private async syncCardOnce(mode: 'refresh' | 'bottom', activity?: { lastMessageAt?: number; lastTurnAt?: number }, planned?: ReturnType<TaskBoardCard['render']>): Promise<void> {
     // Read the live store and settings after lookup: owner/config/item state may have changed.
     const store = this.deps.store();
     const app = this.deps.appId();

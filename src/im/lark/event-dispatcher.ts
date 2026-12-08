@@ -9708,6 +9708,7 @@ export function createLarkEventDispatcherRuntime(
     'im.message.reaction.deleted_v1': () => {},
     'im.message.receive_v1': function receiveMessage(rawData: any, privateReceiptSettled = false): any {
       threadPositionCache.markDirty(larkAppId, rawData?.message?.thread_id);
+      threadPositionCache.observeMessage(larkAppId, rawData?.message?.thread_id, rawData?.message?.message_id);
       // Redact and unwrap `<p>…</p>` rich-text wrappers at the earliest synchronous
       // boundary, before pre-ACK capture, slash-command routing, or durable Inbox
       // persistence can observe an alternate raw representation. The settled-receipt
@@ -9840,6 +9841,7 @@ export function createLarkEventDispatcherRuntime(
         }));
         return;
       }
+      threadPositionCache.markMessageRecalled(larkAppId, messageId);
       ingestGroupContextRecall(larkAppId, { chatId, messageId, recallTime });
     },
     'im.message.updated_v1': async (data: any) => {
@@ -10242,6 +10244,7 @@ export function createLarkEventDispatcherRuntime(
                 || typeof messageId !== 'string' || !messageId) {
               throw new Error('durable primary recall is missing chat/message identity');
             }
+            threadPositionCache.markMessageRecalled(larkAppId, messageId);
             if (isGroupContextEnabled(larkAppId, chatId)) {
               if (!runtimeOptions.persistPrimaryGroupContextRecall) {
                 throw new Error('durable primary recall persistence is not configured');
@@ -10264,6 +10267,11 @@ export function createLarkEventDispatcherRuntime(
           // inside the claimed partition lane. InputCaptureRuntime is
           // message-id idempotent; a claim retry after an uncertain process
           // outcome therefore cannot duplicate the accepted answer.
+          if (message.eventType === 'lark.im.message.receive_v1') {
+            const received = (message.data as any)?.message;
+            // SDK ingress already dirtied the topic. Replay only restores the recall index.
+            threadPositionCache.observeMessage(larkAppId, received?.thread_id, received?.message_id);
+          }
           if (message.eventType === 'lark.im.message.receive_v1' && !hasPrivateOncallIngress(larkAppId, message.data)) {
             try {
               if (handlers.captureHumanInput?.(message.data)) {

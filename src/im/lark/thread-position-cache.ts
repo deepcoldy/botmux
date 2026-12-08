@@ -10,6 +10,12 @@ export function parseThreadMessagePosition(value: unknown): number | undefined {
 }
 
 export type ThreadPositionLoader = (appId: string, threadId: string, options: LarkRequestOptions) => Promise<number | undefined>;
+export interface ThreadPositionRefresh {
+  /** True if all work settled within the render deadline. */
+  wait: Promise<boolean>;
+  /** True if any lookup wrote a valid position different from its cached value. */
+  settled: Promise<boolean>;
+}
 interface Entry { position?: number; dirty: boolean; fetchedAt: number; revision: number; retryAfter: number }
 const TTL_MS = 60_000;
 const REQUEST_MS = 1_500;
@@ -19,7 +25,8 @@ const UNAVAILABLE_RETRY_MS = 10 * 60_000;
 /** Only board-linked topics are tracked; message observation never does I/O. */
 export class ThreadPositionCache {
   private readonly apps = new BoundedMap<string, Map<string, Entry>>(256);
-  private readonly inFlight = new Map<Entry, Promise<void>>();
+  private readonly messages = new BoundedMap<string, BoundedMap<string, { threadId: string; entry: Entry }>>(256);
+  private readonly inFlight = new Map<Entry, Promise<boolean>>();
   private readonly pending: Array<() => void> = [];
   private active = 0;
 
@@ -33,6 +40,23 @@ export class ThreadPositionCache {
     if (entry) { entry.dirty = true; entry.retryAfter = 0; entry.revision++; }
   }
 
+  observeMessage(appId: string, threadId: unknown, messageId: unknown): void {
+    if (typeof threadId !== 'string' || typeof messageId !== 'string' || !messageId) return;
+    const entry = this.apps.get(appId)?.get(threadId);
+    if (!entry) return;
+    let messages = this.messages.get(appId);
+    if (!messages) this.messages.set(appId, messages = new BoundedMap(16_384));
+    messages.set(messageId, { threadId, entry });
+  }
+
+  markMessageRecalled(appId: string, messageId: unknown): void {
+    if (typeof messageId !== 'string') return;
+    const observed = this.messages.get(appId)?.get(messageId);
+    if (observed && this.apps.get(appId)?.get(observed.threadId) === observed.entry) {
+      this.markDirty(appId, observed.threadId);
+    }
+  }
+
   private track(appId: string, threadId: string): Entry | undefined {
     if (!/^omt_[\w-]+$/.test(threadId)) return undefined;
     let topics = this.apps.get(appId);
@@ -42,8 +66,8 @@ export class ThreadPositionCache {
     return entry;
   }
 
-  refresh(appId: string, threadIds: readonly string[], load: ThreadPositionLoader): Promise<void> | undefined {
-    const jobs: Promise<void>[] = [];
+  refresh(appId: string, threadIds: readonly string[], load: ThreadPositionLoader): ThreadPositionRefresh | undefined {
+    const jobs: Promise<boolean>[] = [];
     for (const threadId of new Set(threadIds)) {
       const entry = this.track(appId, threadId);
       if (!entry) continue;
@@ -51,18 +75,21 @@ export class ThreadPositionCache {
       const existing = this.inFlight.get(entry);
       if (existing) { jobs.push(existing); continue; }
       if (!entry.dirty && Date.now() - entry.fetchedAt < TTL_MS) continue;
-      const job = new Promise<void>(resolve => {
+      const job = new Promise<boolean>(resolve => {
         this.pending.push(() => {
           const revision = entry.revision;
+          let changed = false;
           const controller = new AbortController();
           void withLarkCallTimeout(Promise.resolve().then(() => load(appId, threadId, {
             timeoutMs: REQUEST_MS, signal: controller.signal,
           })), REQUEST_MS, 'latest thread position').then(position => {
             const valid = parseThreadMessagePosition(position);
             if (valid === undefined) throw new Error('Latest thread position unavailable');
+            if (this.apps.get(appId)?.get(threadId) !== entry || entry.revision !== revision) return;
+            changed = entry.position !== valid;
             entry.position = valid;
             entry.fetchedAt = Date.now();
-            entry.dirty = entry.revision !== revision;
+            entry.dirty = false;
             entry.retryAfter = 0;
           }).catch(error => {
             // A newer observation must still trigger a fresh read after this request.
@@ -75,7 +102,7 @@ export class ThreadPositionCache {
             controller.abort();
             this.inFlight.delete(entry);
             this.active--;
-            resolve();
+            resolve(changed);
             this.drain();
           });
         });
@@ -87,8 +114,10 @@ export class ThreadPositionCache {
     this.drain();
     // Queued lookups continue under the same cap so later visible topics get a turn.
     let timer: ReturnType<typeof setTimeout> | undefined;
-    return Promise.race([Promise.all(jobs), new Promise<void>(resolve => { timer = setTimeout(resolve, REQUEST_MS); })])
-      .then(() => { if (timer) clearTimeout(timer); });
+    const settled = Promise.all(jobs).then(changes => changes.some(Boolean));
+    const wait = Promise.race([settled.then(() => true), new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), REQUEST_MS); })])
+      .then(completed => { if (timer) clearTimeout(timer); return completed; });
+    return { wait, settled };
   }
 
   private drain(): void {

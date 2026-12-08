@@ -59,8 +59,39 @@ afterEach(() => { setDecisionCardService(undefined); service.close(); vi.useReal
 
 function add(title = '任务', now = Date.now() - 3_600_000) { return service.store().addItem(APP, { title }, 's', now).item; }
 function cardText(card: any) { return JSON.stringify(card); }
+function cardThreadPosition(card: any, thread: string) {
+  const urls = cardText(card).match(/https:\/\/applink\.feishu\.cn\/client\/thread\/open\?[^)]+/g) ?? [];
+  return urls.map(url => new URL(url)).find(url => url.searchParams.get('open_thread_id') === thread)?.searchParams.get('thread_position');
+}
 function click(seq: number, messageId: string, operatorOpenId = 'ou_owner') {
   return service.cardClick({ operatorOpenId, messageId, value: { action: TASK_BOARD_ACTION_DONE, app: APP, kind: 'task_done', card: 'task_board', seq } });
+}
+
+async function startLatePosition(expired = false, initialPosition?: number) {
+  vi.useFakeTimers();
+  vi.setSystemTime(1_800_000_000_000);
+  steward.boardCard = { layout: 'table', columns: ['task', 'threads'] };
+  const item = add('Late topic');
+  service.store().updateItem(APP, item.seq, { links: Array.from({ length: 5 }, (_, i) => ({ kind: 'thread', ref: `oc_dispatch/omt_late_${i}` })) });
+  if (initialPosition !== undefined) {
+    await positions.refresh(APP, ['omt_late_4'], async () => initialPosition)?.wait;
+    positions.markDirty(APP, 'omt_late_4');
+  }
+  if (expired) service.store().putCard(APP, { seq: 0, chatId: 'oc_dm', messageId: 'om_expired', hash: service.taskBoardCard!.render().hash }, Date.now() - 15 * 24 * 60 * 60_000);
+  let release!: (position: number | undefined) => void;
+  loadPosition.mockImplementation((_app, thread) => thread === 'omt_late_4'
+    ? new Promise(resolve => { release = resolve; }) : new Promise(() => {}));
+  const refresh = vi.spyOn(positions, 'refresh');
+  const pending = service.taskBoardCard!.refresh();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(loadPosition).toHaveBeenCalledTimes(4);
+  await vi.advanceTimersByTimeAsync(1_600);
+  await pending;
+  expect(loadPosition).toHaveBeenCalledTimes(5);
+  expect(sent).toHaveLength(expired ? 0 : 1);
+  expect(updated).toHaveLength(0);
+  if (!expired) expect(cardThreadPosition(sent[0]!.card, 'omt_late_4')).toBe(String(initialPosition ?? -1));
+  return { release, item, settled: refresh.mock.results[0]!.value!.settled };
 }
 
 describe('task board synchronization', () => {
@@ -90,7 +121,7 @@ describe('task board synchronization', () => {
     expect(latest.searchParams.get('open_chat_id')).toBe('oc_dispatch');
     expect(latest.searchParams.get('open_thread_id')).toBe('omt_topic');
     expect(loadPosition).not.toHaveBeenCalled();
-    await positions.refresh(APP, ['omt_topic'], loadPosition);
+    await positions.refresh(APP, ['omt_topic'], loadPosition)?.wait;
     expect(position().searchParams.get('thread_position')).toBe('73');
     steward.boardCard.threadJumpMode = 'top';
     expect(position().searchParams.get('thread_position')).toBe('-1');
@@ -182,6 +213,114 @@ describe('task board synchronization', () => {
     expect(cardText(sent[0]!.card)).toContain('thread_position=-1');
     await vi.advanceTimersByTimeAsync(1_600);
     expect(loadPosition).toHaveBeenCalledTimes(8);
+  });
+  it('patches the initial card from late queued positions before TTL without another query or ledger edit', async () => {
+    const { release, item, settled } = await startLatePosition();
+    const before = service.store().detail(APP, item.seq);
+    release(88);
+    await settled;
+    await service.cardsIdle();
+    expect(updated).toHaveLength(1);
+    expect(updated[0]!.id).toBe('om_1');
+    expect(cardThreadPosition(updated[0]!.card, 'omt_late_4')).toBe('88');
+    expect(service.store().detail(APP, item.seq)).toEqual(before);
+    expect(service.store().listBatches(APP)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(50_000);
+    expect(loadPosition).toHaveBeenCalledTimes(5);
+    expect(sent).toHaveLength(1);
+    expect(updated).toHaveLength(1);
+  });
+  it('discards a queued lookup invalidated by receive and recall without publishing the recalled position', async () => {
+    const { release, settled } = await startLatePosition(false, 73);
+    const render = vi.spyOn(service.taskBoardCard!, 'render');
+    positions.markDirty(APP, 'omt_late_4');
+    positions.observeMessage(APP, 'omt_late_4', 'om_recalled_during_lookup');
+    positions.markMessageRecalled(APP, 'om_recalled_during_lookup');
+    release(74);
+    expect(await settled).toBe(false);
+    await service.cardsIdle();
+    await vi.advanceTimersByTimeAsync(50_000);
+    expect(positions.get(APP, 'omt_late_4')).toBe(73);
+    expect(render).not.toHaveBeenCalled();
+    expect(updated).toHaveLength(0);
+    expect(sent).toHaveLength(1);
+    expect(loadPosition).toHaveBeenCalledTimes(5);
+    const retry = vi.fn(async () => 73);
+    await positions.refresh(APP, ['omt_late_4'], retry)?.wait;
+    expect(retry).toHaveBeenCalledOnce();
+  });
+  it.each(['stopped', 'disabled', 'moved', 'top', 'app', 'record', 'generation', 'expired'] as const)('skips a late position patch for a %s card', async kind => {
+    const { release, settled } = await startLatePosition(kind === 'expired');
+    if (kind === 'stopped') service.taskBoardCard!.stop();
+    if (kind === 'disabled') steward.taskBoardCard = false;
+    if (kind === 'moved') steward.chatId = 'oc_moved';
+    if (kind === 'top') steward.boardCard!.threadJumpMode = 'top';
+    if (kind === 'app') (service.taskBoardCard as any).deps.appId = () => 'other_app';
+    if (kind === 'record') service.store().putCard(APP, { seq: 0, chatId: 'oc_dm', messageId: 'om_replacement', hash: 'replacement' });
+    if (kind === 'generation') {
+      steward.boardCard!.threadJumpMode = 'top';
+      await service.taskBoardCard!.refresh();
+      steward.boardCard!.threadJumpMode = 'latest';
+    }
+    const patches = updated.length;
+    release(88);
+    expect(await settled).toBe(true);
+    await service.cardsIdle();
+    await vi.advanceTimersByTimeAsync(50_000);
+    expect(updated).toHaveLength(patches);
+    expect(loadPosition).toHaveBeenCalledTimes(5);
+    expect(sent).toHaveLength(kind === 'expired' ? 0 : 1);
+  });
+  it('skips a late patch when a callback already recorded the identical rendered hash', async () => {
+    const { release, settled } = await startLatePosition();
+    void settled.then(() => service.taskBoardCard!.noteRendered('om_1', service.taskBoardCard!.render().hash));
+    release(88);
+    expect(await settled).toBe(true);
+    await service.cardsIdle();
+    expect(updated).toHaveLength(0);
+    expect(loadPosition).toHaveBeenCalledTimes(5);
+  });
+  it('does not patch when queued work never writes a valid changed position', async () => {
+    const { release, settled } = await startLatePosition();
+    const render = vi.spyOn(service.taskBoardCard!, 'render');
+    release(undefined);
+    expect(await settled).toBe(false);
+    await service.cardsIdle();
+    expect(updated).toHaveLength(0);
+    expect(render).not.toHaveBeenCalled();
+    expect(loadPosition).toHaveBeenCalledTimes(5);
+  });
+  it('does not repost or retry when the late patch reports a gone card', async () => {
+    const { release, settled } = await startLatePosition();
+    const patch = vi.spyOn((service.taskBoardCard as any).deps, 'updateCard');
+    failPatch = new Gone();
+    release(88);
+    await settled;
+    await service.cardsIdle();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(patch).toHaveBeenCalledOnce();
+    expect(sent).toHaveLength(1);
+    expect(loadPosition).toHaveBeenCalledTimes(5);
+  });
+  it.each(['app', 'record', 'stopped'] as const)('does not overwrite a changed %s after the late patch is sent', async kind => {
+    const { release, settled } = await startLatePosition();
+    const original = service.store().getCard(APP, 0)!;
+    let finish!: () => void;
+    const patch = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+    (service.taskBoardCard as any).deps.updateCard = patch;
+    release(88);
+    await settled;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(patch).toHaveBeenCalledOnce();
+    const app = kind === 'app' ? 'other_app' : APP;
+    if (kind === 'stopped') service.taskBoardCard!.stop();
+    else service.store().putCard(app, { seq: 0, chatId: 'oc_dm', messageId: 'om_replacement', hash: 'replacement' });
+    if (kind === 'app') (service.taskBoardCard as any).deps.appId = () => app;
+    finish();
+    await service.cardsIdle();
+    if (kind === 'stopped') expect(service.store().getCard(APP, 0)).toEqual(original);
+    else expect(service.store().getCard(app, 0)).toMatchObject({ messageId: 'om_replacement', hash: 'replacement' });
+    if (kind === 'app') expect(service.store().getCard(APP, 0)).toEqual(original);
   });
   it('waits for a verified owner DM and then sends the task card there', async () => {
     steward = { enabled: true, taskBoardCard: true, decisionCards: false };

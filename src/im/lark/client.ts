@@ -80,6 +80,7 @@ export async function getLatestThreadPosition(larkAppId: string, threadId: strin
     container_id_type: 'thread', container_id: threadId, sort_type: 'ByCreateTimeDesc', page_size: 1,
   }, options);
   if (res?.code !== 0) throw larkApiError('get latest thread position', res);
+  threadPositionCache.observeMessage(larkAppId, threadId, res.data?.items?.[0]?.message_id);
   return parseThreadMessagePosition(res.data?.items?.[0]?.thread_message_position);
 }
 
@@ -460,6 +461,7 @@ export async function sendMessage(
     const messageId = res.data?.message_id;
     if (!messageId) throw new Error('No message_id in response');
     threadPositionCache.markDirty(larkAppId, res.data?.thread_id);
+    threadPositionCache.observeMessage(larkAppId, res.data?.thread_id, messageId);
     if (msgType === 'interactive') recordCardSnapshot(messageId, body, { larkAppId, chatId });
     logger.info(`Sent message ${messageId} to chat ${chatId}`);
     await recordPublishedGroupContext(larkAppId, res.data, body, msgType, chatId, options?.groupContextAuthorOrigin, { conversationScope: 'main' });
@@ -613,6 +615,7 @@ export async function replyMessage(
     const replyId = res.data?.message_id;
     if (!replyId) throw new Error('No message_id in reply response');
     threadPositionCache.markDirty(larkAppId, res.data?.thread_id);
+    threadPositionCache.observeMessage(larkAppId, res.data?.thread_id, replyId);
     if (replyInThread) {
       const threadRoot = typeof res.data?.root_id === 'string' && res.data.root_id ? res.data.root_id : messageId;
       rememberVisibleThreadMessage(larkAppId, threadRoot, replyId);
@@ -1111,6 +1114,7 @@ export async function sendUserMessageReceipt(
       const messageId = res.data?.message_id;
       if (!messageId) throw new Error('No message_id in response');
       threadPositionCache.markDirty(larkAppId, res.data?.thread_id);
+      threadPositionCache.observeMessage(larkAppId, res.data?.thread_id, messageId);
       logger.info(`Sent DM ${messageId} to user ${openId}`);
       return { messageId, chatId: res.data?.chat_id };
     },
