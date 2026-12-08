@@ -16993,6 +16993,9 @@ function publishAntigravityBackgroundReply(turn: CodexPendingTurn, candidate: Co
 function observeCodexMidTurnReply(ev: CodexBridgeEvent, turn: CodexPendingTurn): void {
   if (structuredBridgeIs('antigravity')
     && (ev.antigravityBackgroundProgress || ev.antigravityProgress) && ev.assistantMessage) {
+    // Ordinary tool-call narration follows the bot's live followUpReply switch
+    // (off by default); background waiting replies remain automatic.
+    if (ev.antigravityProgress && !foldReplyEnabled()) return;
     // A restored pending turn may replay its earlier planner records. Only
     // new ordinary progress is useful; background replies retain their own
     // recovery and final-send suppression contract.

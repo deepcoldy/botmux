@@ -2,7 +2,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { appendFileSync, existsSync, readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AntigravityBackgroundReplyPreview, antigravityPreviewSuppressedByFinalSend, isAntigravityBackgroundReply } from '../src/services/antigravity-background-reply.js';
+import {
+  AntigravityBackgroundReplyPreview,
+  antigravityPreviewSuppressedByFinalSend,
+  isAntigravityBackgroundReply,
+  isAntigravityOrdinaryProgress,
+} from '../src/services/antigravity-background-reply.js';
 import { drainAntigravityTranscript, hasAntigravityPendingTasks } from '../src/services/antigravity-transcript.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { createAntigravityAdapter, isAntigravityInterruptedScreen, parseAntigravityFooterCounts, parseAntigravityFooterEvidence, parseAntigravityFooterSubagents } from '../src/adapters/cli/antigravity.js';
@@ -50,6 +55,8 @@ function rig() {
     shouldFireIdleAfterAntigravityQuietFlush: () => false,
     STALE_PROGRAM_STATUS_QUIET_MS: 1000,
     lastInitConfig: { cliId: 'antigravity', chatId: 'oc_test', rootMessageId: 'om_root', promptInjection: 'default' },
+    followUpReplyLive: undefined,
+    foldReplyEnabled: () => scope.followUpReplyLive ?? scope.lastInitConfig?.followUpReply === true,
     send: vi.fn(),
     log: vi.fn(),
     codexBridgeIngest: vi.fn((options: any) => {
@@ -89,6 +96,7 @@ describe('Antigravity replies while background work is still running', () => {
   it('does not attribute a pre-input planner record to the successor and still posts current progress', () => {
     const h = rig();
     try {
+      h.scope.lastInitConfig.followUpReply = true;
       h.queue.mark('om_A', 'request A', Date.now());
       h.append({ ...user('request A'), step_index: 0 });
       h.queue.mark('om_B', 'request B', Date.now());
@@ -112,6 +120,7 @@ describe('Antigravity replies while background work is still running', () => {
   it('suppresses tool narration at or before an error step and permits newer recovery progress', () => {
     const h = rig();
     try {
+      h.scope.lastInitConfig.followUpReply = true;
       h.queue.mark('om_error', 'request error', Date.now());
       h.append(user('request error'));
       h.append({ step_index: 5, type: 'PLANNER_RESPONSE', status: 'ERROR', content: 'model failed' });
@@ -138,6 +147,7 @@ describe('Antigravity replies while background work is still running', () => {
   it('posts planner text alongside foreground tools once and keeps the final independent', () => {
     const h = rig();
     try {
+      h.scope.lastInitConfig.followUpReply = true;
       h.queue.mark('om_foreground', 'Evaluate this issue', Date.now());
       h.append(user('Evaluate this issue'), {
         type: 'PLANNER_RESPONSE', status: 'DONE', content: 'I am checking the implementation.',
@@ -158,6 +168,40 @@ describe('Antigravity replies while background work is still running', () => {
       expect(h.queue.drainEmittable()).toMatchObject([
         { turnId: 'om_foreground', finalText: 'Here is the completed evaluation.' },
       ]);
+    } finally { h.close(); }
+  });
+
+  it('gates ordinary Antigravity tool narration on live followUpReply while keeping background replies automatic', () => {
+    const h = rig();
+    try {
+      h.queue.mark('om_gate', 'Investigate', Date.now());
+      h.append(user('Investigate'), {
+        type: 'PLANNER_RESPONSE', status: 'DONE', content: 'HIDDEN_WHEN_OFF',
+        tool_calls: [{ name: 'read_file', args: { path: 'a.ts' } }],
+      });
+      expect(h.scope.send).not.toHaveBeenCalled();
+
+      // Turning followUpReply on live enables subsequent tool narration immediately.
+      h.scope.followUpReplyLive = true;
+      h.append({
+        type: 'PLANNER_RESPONSE', status: 'DONE', content: 'SHOWN_WHEN_ON',
+        tool_calls: [{ name: 'read_file', args: { path: 'b.ts' } }],
+      });
+      const ordinary = h.scope.send.mock.calls.at(-1)?.[0];
+      expect(ordinary).toEqual(expect.objectContaining({
+        type: 'absorbed_reply', turnId: 'om_gate', answer: 'SHOWN_WHEN_ON', progress: true, antigravityProgress: true,
+      }));
+      expect(isAntigravityOrdinaryProgress('antigravity', ordinary)).toBe(true);
+      expect(isAntigravityBackgroundReply('antigravity', ordinary)).toBe(false);
+      expect(isAntigravityOrdinaryProgress('codex', ordinary)).toBe(false);
+
+      // Turning it back off live suppresses further tool narration.
+      h.scope.followUpReplyLive = false;
+      h.append({
+        type: 'PLANNER_RESPONSE', status: 'DONE', content: 'HIDDEN_AGAIN',
+        tool_calls: [{ name: 'read_file', args: { path: 'c.ts' } }],
+      });
+      expect(h.scope.send).toHaveBeenCalledTimes(1);
     } finally { h.close(); }
   });
 
