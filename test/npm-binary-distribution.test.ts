@@ -693,6 +693,32 @@ describe('postinstall-bin — writes the launcher ONLY for a real global install
     expect(readFileSync(r.launcher, 'utf-8')).toBe(healthy);
   });
 
+  it('Volta self-heal keeps an exact-format launcher whose Volta staging target still exists (#4833)', () => {
+    // Safety positive control for the destructive half of the self-heal: the
+    // stale launcher is only removed when the target is already gone. A live
+    // target (a staging tree that still exists during this very install) must
+    // leave the launcher byte-for-byte untouched.
+    const liveDir = tmp();
+    const liveTarget = join(
+      liveDir, '.volta', 'tmp', 'image', 'packages', '.tmpLIVE1',
+      'lib', 'node_modules', 'botmux', 'node_modules', `botmux-${process.platform}-${process.arch}`, 'botmux',
+    );
+    mkdirSync(dirname(liveTarget), { recursive: true });
+    writeFileSync(liveTarget, '#!/bin/sh\nprintf "LIVE-TARGET:%s\\n" "$@"\n', { mode: 0o755 });
+    chmodSync(liveTarget, 0o755);
+    const liveLauncher = `#!/bin/sh\nexec "${liveTarget}" "$@"\n`;
+
+    const r = runPostinstall({
+      global: 'true',
+      pkgRelPath: join('home', '.volta', 'tmp', 'image', 'packages', '.tmpKEEP2', 'lib', 'node_modules', 'botmux'),
+      existingLauncher: liveLauncher,
+    });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.wrote).toBe(true);
+    expect(readFileSync(r.launcher, 'utf-8')).toBe(liveLauncher);
+    expect(existsSync(liveTarget)).toBe(true);
+  });
+
   it('Volta staging install still fails loudly if the platform binary fails the host compatibility probe (#4833)', () => {
     const r = runPostinstall({
       global: 'true',

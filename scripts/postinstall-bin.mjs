@@ -366,7 +366,11 @@ if (isVoltaStagingPath(pkgRoot) || isVoltaStagingPath(binary)) {
     try {
       unlinkSync(launcher);
       console.log(`[botmux] removed stale Volta staging launcher at ${launcher} (was → ${staleTarget})`);
-    } catch { /* best effort; never fail a working Volta install */ }
+    } catch (err) {
+      // Best effort: an unlink failure must not fail the Volta install, but it
+      // must stay visible — otherwise the dead launcher keeps shadowing the shim.
+      console.warn(`[botmux] could not remove stale Volta launcher at ${launcher}: ${err && err.message ? err.message : String(err)}`);
+    }
   }
   console.log(
     '[botmux] Volta staging install detected; skipping ~/.botmux/bin/botmux and PATH edits '
