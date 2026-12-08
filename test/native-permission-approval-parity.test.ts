@@ -17,7 +17,7 @@ import {
   submitAsk,
 } from '../src/core/ask-broker.js';
 import { PERMISSION_ALLOW_ALWAYS_KEY, PERMISSION_ALLOW_KEY, PERMISSION_DENY_KEY } from '../src/core/ask-hook/types.js';
-import type { CreateAskInput } from '../src/core/ask-types.js';
+import type { AskResult, CreateAskInput } from '../src/core/ask-types.js';
 import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-events.js';
 import { composeRowFromActive } from '../src/core/dashboard-rows.js';
 import { RELAY_ORIGIN_CAPABILITY_BASENAME } from '../src/core/managed-origin-capability.js';
@@ -26,7 +26,7 @@ import type { DaemonSession } from '../src/core/types.js';
 import { Store } from '../src/dashboard/web/store.js';
 import { t } from '../src/i18n/index.js';
 import { bridgeAtomcodePermission } from '../src/services/atomcode-user-input.js';
-import { bridgeCodexUserInput, parseCodexUserInputQuestions } from '../src/services/codex-user-input.js';
+import { bridgeCodexUserInput, codexUserInputAnswer, parseCodexUserInputQuestions } from '../src/services/codex-user-input.js';
 import { QoderAcpSession } from '../src/services/qoder-acp.js';
 import { bridgeQoderPermission } from '../src/services/qoder-user-input.js';
 import { killProcessTree } from './helpers/process-tree.js';
@@ -470,8 +470,90 @@ describe('1. Native permission approval parity (Qoder + AtomCode + Codex bridge)
         );
         expect(res).toEqual({ outcome: { outcome: 'cancelled' } });
       }
+
+      // R2 P2-2: shapes that fail codexUserInputAnswer's EARLIER batch/option
+      // validation through the REAL default bridge (HTTP -> parse -> convert)
+      // must still resolve to cancelled instead of rejecting and tearing down
+      // the resident ACP connection.
+      const invalidShapeReplies: Array<[string, AskResult]> = [
+        ['unknown option label', { kind: 'answered', by: 'ou_approver', answers: [['Unknown free text']], comment: null, timedOut: false }],
+        ['duplicate selection', { kind: 'answered', by: 'ou_approver', answers: [['Allow once', 'Allow once']], comment: null, timedOut: false }],
+        ['single-select multi-value', { kind: 'answered', by: 'ou_approver', answers: [['Allow once', 'Reject']], comment: null, timedOut: false }],
+        ['empty batch', { kind: 'answered', by: 'ou_approver', answers: [], comment: null, timedOut: false }],
+      ];
+      for (const [caseName, reply] of invalidShapeReplies) {
+        nextResponse = reply;
+        const res = await bridgePermission(
+          context,
+          permissionParams,
+          new AbortController().signal,
+          bridgeCodexUserInput,
+        );
+        expect(res, caseName).toEqual({ outcome: { outcome: 'cancelled' } });
+      }
+
+      // Negative control: card delivery failure is not an answer-shape defect
+      // and must keep propagating (delivery/broker path stays visible).
+      nextResponse = { kind: 'invalidated', failureCode: 'card_delivery_failed', reason: 'recipient unavailable' } as AskResult;
+      await expect(bridgePermission(
+        context,
+        permissionParams,
+        new AbortController().signal,
+        bridgeCodexUserInput,
+      )).rejects.toThrow(/Confirmation card could not be delivered/);
     },
   );
+
+  it('R2 P2-1: an allowCustom:false question only rejects its own custom/note; a sibling ordinary question keeps its custom answer', () => {
+    const questions = parseCodexUserInputQuestions({
+      questions: [
+        {
+          id: 'permission',
+          question: 'Allow command?',
+          allowCustom: false,
+          options: [{ label: 'Allow once' }, { label: 'Reject' }],
+        },
+        {
+          id: 'environment',
+          question: 'Choose environment',
+          options: [{ label: 'Staging' }, { label: 'Prod' }],
+        },
+      ],
+    });
+
+    // Exact broker result shape from the R2 real-broker probe: strict
+    // question button-selected; sibling ordinary question has custom text.
+    const mixed = codexUserInputAnswer(questions, {
+      kind: 'answered',
+      by: 'ou_owner',
+      answers: [['Allow once'], []],
+      customAnswers: [null, 'staging-only'],
+      notes: [null, null],
+      comment: null,
+      timedOut: false,
+    });
+    expect(mixed.answers.permission).toEqual({ answers: ['Allow once'] });
+    expect(mixed.answers.environment).toEqual({ answers: ['staging-only'] });
+
+    // Custom text on the STRICT question itself is still rejected (per-index).
+    expect(() => codexUserInputAnswer(questions, {
+      kind: 'answered',
+      by: 'ou_owner',
+      answers: [['Allow once'], []],
+      customAnswers: ['typed-note', 'staging-only'],
+      comment: null,
+      timedOut: false,
+    })).toThrow(/custom input disallowed/);
+
+    // A top-level topic comment on the card still rejects the strict question.
+    expect(() => codexUserInputAnswer(questions, {
+      kind: 'answered',
+      by: 'ou_owner',
+      answers: [['Allow once'], ['Staging']],
+      comment: 'wait',
+      timedOut: false,
+    })).toThrow(/custom input disallowed/);
+  });
 
   it('threads originDispatchAttempt through both qoder-runner and atomcode-runner on live permission requests', async () => {
     const dir = makeTempDir();

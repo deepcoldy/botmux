@@ -1,4 +1,4 @@
-import { bridgeCodexUserInput, type CodexUserInputContext } from './codex-user-input.js';
+import { bridgeCodexUserInput, CodexAskAnswerInvalidError, type CodexUserInputContext } from './codex-user-input.js';
 
 export interface AtomcodeOptionChoice {
   value: string;
@@ -489,7 +489,7 @@ export async function bridgeAtomcodePermission(
       questions: [{ id: 'permission', question, allowCustom: false, options: labels.map(label => ({ label })) }],
     }, signal);
   } catch (error) {
-    if (!signal.aborted && isAskCancellationError(error)) {
+    if (!signal.aborted && (isAskCancellationError(error) || error instanceof CodexAskAnswerInvalidError)) {
       return { outcome: { outcome: 'cancelled' } };
     }
     throw error;

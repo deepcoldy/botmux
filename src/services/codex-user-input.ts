@@ -9,6 +9,22 @@ import { findOnlineDaemon, resolveDaemonIpcPort } from '../utils/daemon-discover
 import { CODEX_ASYNC_ASK_ORIGIN, CODEX_ASYNC_RESTORE_ASK_ORIGIN } from './codex-async-user-input.js';
 
 export type CodexUserInputAnswer = { answers: Record<string, { answers: string[] }> };
+
+/**
+ * The broker returned an answered batch that cannot be mapped onto the parsed
+ * questions (wrong batch length, an option key that does not exist, duplicate
+ * selections, or a multi-value answer for a single-select question).
+ *
+ * Permission RPC bridges map this to a protocol-level `cancelled` outcome
+ * (fail-closed) instead of letting the error tear down the resident ACP
+ * connection; delivery/transport failures stay plain errors and propagate.
+ */
+export class CodexAskAnswerInvalidError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CodexAskAnswerInvalidError';
+  }
+}
 export interface CodexUserInputContext {
   sessionId: string;
   larkAppId: string;
@@ -86,29 +102,28 @@ export function codexUserInputAnswer(
     throw new Error(`ask not answered (${result.kind}${result.kind === 'invalidated' ? `: ${result.reason}` : ''})`);
   }
   if (!Array.isArray(result.answers) || result.answers.length !== questions.length) {
-    throw new Error('ask returned an incomplete answer batch');
+    throw new CodexAskAnswerInvalidError('ask returned an incomplete answer batch');
   }
   const comment = result.comment?.trim() ?? '';
   return { answers: Object.fromEntries(questions.map((entry, index) => {
     const selected = result.answers[index];
     if (!Array.isArray(selected) || selected.some(value => !entry.question.options.some(o => o.key === value))
       || new Set(selected).size !== selected.length || (!entry.question.multiSelect && selected.length > 1)) {
-      throw new Error(`ask returned invalid answers for question ${index + 1}`);
+      throw new CodexAskAnswerInvalidError(`ask returned invalid answers for question ${index + 1}`);
     }
     const custom = result.customAnswers?.[index]?.trim();
     // Codex's own picker sends a note typed next to an option as one more entry, `user_note: …`.
     const note = result.notes?.[index]?.trim();
     if (entry.question.allowCustom === false) {
-      const hasAnyCustom = result.customAnswers?.some(value => value?.trim()) ?? false;
-      const hasAnyNote = result.notes?.some(value => value?.trim()) ?? false;
+      // allowCustom is a per-question field: only THIS question's own free-text
+      // slots invalidate a strict permission answer. A sibling question in the
+      // same batch may legitimately carry customAnswers/notes (R2 P2-1).
       if (
         typeof result.by !== 'string'
         || !result.by.trim()
         || comment
         || custom
         || note
-        || hasAnyCustom
-        || hasAnyNote
         || (!selected.length && !entry.question.multiSelect)
       ) {
         throw new Error('ask not answered (cancelled: custom input disallowed)');
