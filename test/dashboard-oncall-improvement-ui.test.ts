@@ -679,7 +679,7 @@ it('shows latest superseded run status even when historical proposals exist', as
   expect(mounted!.root.findAllByProps({ className: 'oncall-v2-proposals' })).toHaveLength(1);
 });
 
-it.each([true, false])('keeps the latest run result accurate on older proposal pages (has proposal: %s)', async runHasProposal => {
+it.each([true, false, undefined])('keeps the latest run result accurate on older proposal pages (has proposal: %s)', async runHasProposal => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const config = {
     enabled: true, time: '22:00', timezone: 'Asia/Shanghai', teamRole: true,
@@ -694,7 +694,7 @@ it.each([true, false])('keeps the latest run result accurate on older proposal p
     const older = url.includes('?before=page-2');
     return { ok: true, body: {
       config, available: true, candidates: [], readiness: { state: 'ready', checkedAt: 1796731800000 },
-      run: { id: 'latest-run', state: 'done' }, runHasProposal,
+      run: { id: runHasProposal === undefined ? undefined : 'latest-run', state: 'done' }, runHasProposal,
       proposals: [{ ...proposal, id: older || !runHasProposal ? 'old-run' : 'latest-run' }],
       nextCursor: older ? undefined : 'page-2',
     } };
@@ -705,9 +705,9 @@ it.each([true, false])('keeps the latest run result accurate on older proposal p
   });
   const root = mounted!.root;
   const doneCards = () => root.findAllByProps({ 'data-oncall-run-status': 'done' });
-  expect(doneCards()).toHaveLength(runHasProposal ? 0 : 1);
+  expect(doneCards()).toHaveLength(runHasProposal === false ? 1 : 0);
   const older = root.findAllByType('button').find(button => button.children.includes(t('botDefaults.oncallImproveOlder')))!;
   await act(async () => { older.props.onClick(); });
   expect(request).toHaveBeenCalledWith('GET', expect.stringContaining('?before=page-2'), undefined, expect.anything());
-  expect(doneCards()).toHaveLength(runHasProposal ? 0 : 1);
+  expect(doneCards()).toHaveLength(runHasProposal === false ? 1 : 0);
 });

@@ -828,7 +828,7 @@ function skillSnapshotFile(files: Map<string, Buffer>): string | undefined {
  * Skill contents and manifests are stored under their own hash, so an
  * unchanged version is written once per session and later turns only point to it.
  */
-type TraceVersionsRef = { versionsFile: string; repos?: Array<Pick<TraceRepoVersion, 'root' | 'head' | 'branch' | 'dirty'>> };
+type TraceVersionsRef = { versionsFile: string; repos?: Array<Pick<TraceRepoVersion, 'root' | 'head' | 'branch' | 'dirty' | 'incomplete'>> };
 
 function publishVersions(
   files: TraceFiles, repos: TraceRepoVersion[], snapshot: ReturnType<typeof snapshotSkills> | undefined,
@@ -856,7 +856,7 @@ function publishVersions(
     return 'versions/' + leaf;
   });
   return { versionsFile, ...(repos.length ? {
-    repos: repos.slice(0, 8).map(({ root, head, branch, dirty }) => ({ root, head, branch, dirty })) } : {}) };
+    repos: repos.slice(0, 8).map(({ root, head, branch, dirty, incomplete }) => ({ root, head, branch, dirty, incomplete })) } : {}) };
 }
 
 function turnWithSkills(

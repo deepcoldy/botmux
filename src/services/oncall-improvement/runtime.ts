@@ -500,6 +500,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
 
   function status(owner: string, before?: string) {
     const ctx = reconcile();
+    const run = ctx.state.run;
     const owned = ctx.state.proposals.filter(p => p.owner === owner).reverse();
     const offset = before ? owned.findIndex(p => p.id === before) + 1 : 0;
     const page = owned.slice(offset, offset + 6);
@@ -508,8 +509,8 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       config: ctx.config ?? null, available: ctx.available, readiness: readiness ?? null,
       nextAt: ctx.config?.enabled && ctx.available ? improvementWindow(ctx.config, deps.now()).nextAt : null,
       pendingCount: owned.filter(entry => entry.state === 'pending').length,
-      candidates: candidates(), run: ctx.state.run ?? null,
-      runHasProposal: owned.some(entry => entry.id === ctx.state.run?.id),
+      candidates: candidates(), run: run ?? null,
+      ...(run?.id ? { runHasProposal: owned.some(entry => entry.id === run.id) } : {}),
       cursorExpired: !!before && offset === 0,
       nextCursor: owned.length > offset + page.length ? page.at(-1)?.id : undefined,
       proposals: visible.map(p => ({

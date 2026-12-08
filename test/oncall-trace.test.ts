@@ -768,6 +768,20 @@ describe('Oncall session trace files', () => {
     expect(existsSync(join(path, 'events.jsonl'))).toBe(false);
   });
 
+  it('carries a failed Git status check into the startup repository summary', async () => {
+    const repo = await traceRepos.traceRepoVersion(session.workingDir, async (cwd, args) => {
+      if (args[0] === 'rev-parse') return args[1] === 'HEAD' ? 'a'.repeat(40) : cwd;
+      if (args[0] === 'symbolic-ref') return 'main';
+      if (args[0] === 'submodule') return '';
+      return undefined;
+    });
+    vi.spyOn(traceRepos, 'traceRepoVersions').mockResolvedValue([repo!]);
+    const path = prepare();
+    await vi.waitFor(() => expect(readMeta(path).startVersions?.repos).toEqual([
+      { root: session.workingDir, head: 'a'.repeat(40), branch: 'main', dirty: false, incomplete: true },
+    ]));
+  });
+
   it('captures startup Skill contents before a slow Git scan finishes', async () => {
     const skill = join(session.workingDir!, '.agents', 'skills', 'playbook');
     mkdirSync(skill, { recursive: true });

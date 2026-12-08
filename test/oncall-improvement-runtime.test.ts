@@ -483,6 +483,22 @@ it('skips a manual start notice when the run finishes before the card is written
   } finally { f.dispose(); }
 });
 
+it('reports proposal presence as unknown for a legacy run without an ID', async () => {
+  const f = fixture();
+  try {
+    await claimRun(f.runtime, 'legacy-status');
+    await waitForRunToSettle(f.runtime);
+    f.store.transaction(state => {
+      Reflect.deleteProperty(state.run!, 'id');
+      return { value: undefined };
+    });
+    const status = f.runtime.status(owner);
+    expect(status.run?.state).toBe('done');
+    expect(status.proposals).toHaveLength(1);
+    expect(status).not.toHaveProperty('runHasProposal');
+  } finally { f.dispose(); }
+});
+
 it('skips a delayed failure notice when a newer run has finished', async () => {
   const f = fixture();
   try {

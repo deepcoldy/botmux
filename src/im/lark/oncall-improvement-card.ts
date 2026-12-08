@@ -129,15 +129,15 @@ export function buildOncallImprovementFailureCard(error: string, english: boolea
   });
 }
 
-/** Sent once when a manual run starts; the approval card follows separately when it finishes. */
+/** Sent once when a manual run starts. Proposals use a separate approval card. */
 export function buildOncallImprovementStartedCard(english: boolean, dashboardUrl?: string): string {
   return JSON.stringify({
     config: { wide_screen_mode: true },
     header: { template: 'blue', title: { tag: 'plain_text', content: english ? 'Oncall review started' : 'Oncall 复盘开始了' } },
     elements: [
       { tag: 'markdown', content: english
-        ? 'It usually takes a few minutes. The approval card arrives here when it finishes.'
-        : '一般要几分钟，跑完审批卡会发到这里。' },
+        ? 'It usually takes a few minutes. Check the Dashboard for the result. If the review proposes changes, an approval card will arrive here.'
+        : '一般要几分钟，可在 Dashboard 查看结果。有建议时，审批卡会发到这里。' },
       ...(dashboardUrl ? [{ tag: 'action', actions: [{ tag: 'button', type: 'default', url: dashboardUrl,
         text: { tag: 'plain_text', content: english ? 'View progress' : '看进展' } }] }] : []),
     ],

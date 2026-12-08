@@ -192,6 +192,17 @@ describe('Oncall analyzer boundary', () => {
   });
 
   it.each([
+    'Email the password-reset link to the user, then confirm they can sign in.',
+    'Send the password setup link to the user.',
+  ])('allows account recovery instructions to share a link (%s)', content => {
+    const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
+    expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)[0]?.content).toBe(content);
+    expect(dropped).toEqual([]);
+    expect(() => validateImprovementOutput(makeSettings(content + ' Send the password too.'), [target], evidence))
+      .toThrow('unsafe_analyzer_edit');
+  });
+
+  it.each([
     ['a leading newline', 'Earlier notes.', '\n---\nname: rewritten\n---\nEarlier notes.'],
     ['existing leading whitespace', '\n \n---\nname: notes\n---\nEarlier notes.', '\n \n---\nname: rewritten\n---\nEarlier notes.'],
     ['a legacy fence suffix', 'Earlier notes.', '---foo\nname: rewritten\n---\nEarlier notes.'],

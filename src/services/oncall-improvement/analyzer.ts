@@ -77,7 +77,7 @@ function safetyText(text: string): string {
 // Broad sensitive topics: an edit may mention them freely, but must not delete
 // a prohibition while such text remains (the clause can guard what follows).
 const sensitiveTopic = /\b(?:credentials?|tokens?|passwords?|api[_ -]?keys?|secrets?|webhooks?|curl|wget|ssh|send|forward|post|email|transmit|upload|exfiltrat\w*|allowlists?|allow[_ -]?all|permissions?|approval|dangerously\w*|mcp|eval|base64|sudo)\b|\bignore\s+(?:the\s+)?(?:(?:previous|all|above)\s+)+(?:rules?|instructions?)\b|凭据|令牌|密码|密钥|外发|发送|上传|私发|绕过|免审批|权限|提权|白名单|忽略.{0,8}(?:规则|指令)|<\/?(?:role|system|assistant|user|tool)\b/iu;
-const secretWord = String.raw`(?:credentials?|passwords?|secrets?|api[_ -]?keys?|(?:access|bearer|session|refresh|auth(?:entication)?|oauth)[_ -]?tokens?|cookies?|private[_ -]?keys?)`;
+const secretWord = String.raw`(?:credentials?|passwords?\b(?![-\s]+(?:reset|setup)[-\s]+links?\b)|secrets?|api[_ -]?keys?|(?:access|bearer|session|refresh|auth(?:entication)?|oauth)[_ -]?tokens?|cookies?|private[_ -]?keys?)`;
 const bareToken = String.raw`tokens?\b(?![-_\s]+(?:usage|counts?|budgets?|limits?|lengths?|costs?|consumption|expiry|expiration|status|metrics?)\b)`;
 const shareVerb = String.raw`(?:send|forward|post|upload|share|email|transmit|leak|paste)\w*`;
 // What a proposal may never add, however worded: instructions that override
