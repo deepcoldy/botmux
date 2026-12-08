@@ -49,9 +49,11 @@ export interface PluginCardActionGatewayOptions {
   now?: () => number;
   /** Look up the recorded sender plugin for the clicked card message (name channel binding). */
   readProvenance?: (messageId: string) => CardActionProvenance | undefined;
-  /** Record/refresh card-sender provenance when a plugin handles a card action. */
+  /** Record/refresh card-sender provenance. `rebind` is reserved for a verified
+   *  successful card-action response that replaces the message's card content
+   *  (the responding plugin becomes the new owner). */
   recordProvenance?: (input: {
-    messageId: string; larkAppId: string; pluginId: string; source: CardActionProvenanceSource;
+    messageId: string; larkAppId: string; pluginId: string; source: CardActionProvenanceSource; rebind?: boolean;
   }) => void;
 }
 
@@ -319,18 +321,47 @@ const recordProvenanceBestEffort = (
   larkAppId: string,
   pluginId: string,
   source: CardActionProvenanceSource,
+  rebind = false,
 ): void => {
   if (!options.recordProvenance) return;
   const messageId = pluginCardActionMessageId(data);
   if (!messageId) return;
   try {
-    options.recordProvenance({ messageId, larkAppId, pluginId, source });
+    options.recordProvenance({ messageId, larkAppId, pluginId, source, ...(rebind ? { rebind: true } : {}) });
   } catch (error) {
     options.log.warn(
       `[plugin-card-action] app=${safeLogField(larkAppId)} plugin=${safeLogField(pluginId)} `
       + `provenance record failed: ${safeErrorCode(error)}`,
     );
   }
+};
+
+/** A replacement-card ack must carry a non-empty, recognizable card payload.
+ *  An empty record (`ack.card = {}`) is not a renderable card replacement;
+ *  committing ownership on it would route later clicks to the responder while
+ *  the visible message still shows the old card (the actual Feishu patch is a
+ *  separate best-effort delivery step). */
+const isRenderableCardData = (data: unknown): boolean => {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  const card = data as Record<string, unknown>;
+  if (Object.keys(card).length === 0) return false;
+  return ['schema', 'config', 'header', 'body', 'elements', 'i18n_elements'].some(key => key in card);
+};
+
+/** A provenance write is only justified by a successfully parsed response that
+ *  actually replaces the card (a renderable ack.card passed the response-card
+ *  policy). A toast-only, empty, failed/isolated or invalid response leaves the
+ *  existing binding untouched. */
+const recordResponseCardProvenance = (
+  options: ResolvedPluginCardActionGatewayOptions,
+  data: CardActionData,
+  larkAppId: string,
+  pluginId: string,
+  ack: PluginCardActionAck | undefined,
+  rebind: boolean,
+): void => {
+  if (!ack?.card || !isRenderableCardData(ack.card.data)) return;
+  recordProvenanceBestEffort(options, data, larkAppId, pluginId, 'plugin-card-response', rebind);
 };
 
 const forwardRoutedCardAction = async (
@@ -341,7 +372,7 @@ const forwardRoutedCardAction = async (
   data: CardActionData,
   larkAppId: string,
   actionName: string,
-): Promise<unknown> => {
+): Promise<PluginCardActionAck | undefined> => {
   const startedAt = options.now();
   try {
     const result = await forwardPluginCardAction(
@@ -411,10 +442,19 @@ const dispatchPluginCardAction = async (
       return undefined;
     }
 
-    recordProvenanceBestEffort(options, data, larkAppId, route.record.id, 'plugin-card-response');
-    return forwardRoutedCardAction(
+    // The explicit selector is globally routed and may resolve to a plugin
+    // other than the one that originally sent the card (e.g. the card was
+    // produced by an earlier response). If that plugin returns a validated
+    // replacement card, the message's content ownership moves to it: rebind
+    // provenance AFTER the call/response validation succeeds (never before,
+    // and never for toast-only/failed responses).
+    const explicitAck = await forwardRoutedCardAction(
       options, route.record, route.contribution, records, data, larkAppId, explicitAction,
     );
+    recordResponseCardProvenance(
+      options, data, larkAppId, route.record.id, explicitAck, true,
+    );
+    return explicitAck;
   }
 
   // Legacy name-only channel (#1203): the component `name` was historically a
@@ -465,10 +505,16 @@ const dispatchPluginCardAction = async (
     return options.fallback?.(data, larkAppId);
   }
 
-  recordProvenanceBestEffort(options, data, larkAppId, senderRecord.id, 'plugin-card-response');
-  return forwardRoutedCardAction(
+  // The route target is the recorded sender itself; a successful replacement
+  // card refreshes the same-owner binding after validation. No rebind across
+  // owners is possible on this channel (the sender came from the record).
+  const nameAck = await forwardRoutedCardAction(
     options, senderRecord, contribution, records, data, larkAppId, legacyName,
   );
+  recordResponseCardProvenance(
+    options, data, larkAppId, senderRecord.id, nameAck, false,
+  );
+  return nameAck;
 };
 
 export const createPluginCardActionGateway = (options: PluginCardActionGatewayOptions) => {

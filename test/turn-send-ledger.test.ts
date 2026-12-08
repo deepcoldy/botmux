@@ -648,3 +648,78 @@ describe('TurnSendLedger per-session layout', () => {
     });
   });
 });
+
+describe('TurnSendLedger legacy identity fingerprint bridge', () => {
+  it('accepts a pre-plugin-dimension fingerprint for replay and flags matchedLegacy', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ledger-legacy-fp-'));
+    try {
+      const ledger = new TurnSendLedger(root);
+      const legacyIdentity = JSON.stringify({ version: 1, content: 'same card', plugin: undefined });
+      const newIdentityA = JSON.stringify({ version: 1, content: 'same card', pluginCardActionId: 'plugin-a' });
+      const newIdentityB = JSON.stringify({ version: 1, content: 'same card', pluginCardActionId: 'plugin-b' });
+
+      // A final written by the old build carries only the legacy fingerprint.
+      await ledger.execute(key, 'final', legacyIdentity, async () => 'om_upgrade');
+
+      // Without the legacy serialization the new identity is a different request.
+      await expect(ledger.replayOrThrow(key, 'final', newIdentityA)).rejects.toThrow(/与已投递请求不同/);
+      const mustNotDispatch = vi.fn(async () => 'om_dup');
+      await expect(
+        ledger.execute(key, 'final', newIdentityA, mustNotDispatch, {}),
+      ).rejects.toThrow(/与已投递请求不同/);
+      expect(mustNotDispatch).not.toHaveBeenCalled();
+
+      // With the legacy identity supplied, the same-plugin upgrade retry reuses
+      // the old message and is flagged as a legacy match.
+      const replay = await ledger.replayOrThrow(key, 'final', newIdentityA, legacyIdentity);
+      expect(replay).toEqual({ messageId: 'om_upgrade', replayed: true, matchedLegacy: true });
+
+      const execReplay = await ledger.execute(
+        key, 'final', newIdentityA, vi.fn(async () => 'om_dup'),
+        { legacyRenderedContent: legacyIdentity },
+      );
+      expect(execReplay).toMatchObject({ messageId: 'om_upgrade', replayed: true, matchedLegacy: true });
+
+      // The bridge is identity-shape specific: a different plugin's NEW identity
+      // still cannot collide through the current fingerprint, and the legacy
+      // string is the same for both (the bridge only restores dedupe; callers
+      // gate provenance writes on matchedLegacy).
+      const cross = await ledger.replayOrThrow(key, 'final', newIdentityB, legacyIdentity);
+      expect(cross?.matchedLegacy).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps current-identity collision rejection for records written by the new build', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ledger-new-fp-'));
+    try {
+      const ledger = new TurnSendLedger(root);
+      // New-build identities carry the plugin dimension; the legacy variant a
+      // retry derives is the stripped base (no plugin key), identical for all
+      // plugins.
+      const legacyBase = JSON.stringify({ version: 1, content: 'card' });
+      const identityA = JSON.stringify({ version: 1, content: 'card', pluginCardActionId: 'plugin-a' });
+      const identityB = JSON.stringify({ version: 1, content: 'card', pluginCardActionId: 'plugin-b' });
+      await ledger.execute(key, 'final', identityA, async () => 'om_a');
+
+      // B's retry offers current identity B plus the stripped legacy base;
+      // neither equals the stored A-new fingerprint, so the R10 A/B separation
+      // holds even with the legacy bridge wired.
+      await expect(ledger.replayOrThrow(key, 'final', identityB, legacyBase))
+        .rejects.toThrow(/与已投递请求不同/);
+      const dispatch = vi.fn(async () => 'om_b');
+      await expect(
+        ledger.execute(key, 'final', identityB, dispatch, { legacyRenderedContent: legacyBase }),
+      ).rejects.toThrow(/与已投递请求不同/);
+      expect(dispatch).not.toHaveBeenCalled();
+
+      // Same-plugin A retry matches the current fingerprint without legacy flag.
+      const replay = await ledger.replayOrThrow(key, 'final', identityA, legacyBase);
+      expect(replay).toEqual({ messageId: 'om_a', replayed: true });
+      expect(replay?.matchedLegacy).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

@@ -44,6 +44,24 @@ describe('card action provenance store (memory)', () => {
     expect(store.get('om_replay')).toMatchObject({ larkAppId: 'cli_a', pluginId: 'plugin-a' });
   });
 
+  it('allows an explicit rebind only for a verified replacement-card response', () => {
+    const store = new MemoryCardActionProvenanceStore();
+    store.record({ messageId: 'om_card', larkAppId: 'cli_a', pluginId: 'plugin-a', source: 'cli-send' });
+
+    // An ordinary cross-plugin write (e.g. a premature response write) stays refused.
+    const premature = store.record({ messageId: 'om_card', larkAppId: 'cli_a', pluginId: 'plugin-b', source: 'plugin-card-response' });
+    expect(premature?.conflict).toBe(true);
+    expect(store.get('om_card')?.pluginId).toBe('plugin-a');
+
+    // The gateway passes rebind:true only after a valid card response succeeded.
+    const rebound = store.record({
+      messageId: 'om_card', larkAppId: 'cli_a', pluginId: 'plugin-b',
+      source: 'plugin-card-response', rebind: true,
+    });
+    expect(rebound).toMatchObject({ conflict: false, refreshed: true });
+    expect(store.get('om_card')).toMatchObject({ pluginId: 'plugin-b', source: 'plugin-card-response' });
+  });
+
   it('prunes by TTL and hides expired records on read even before pruning', () => {
     const store = new MemoryCardActionProvenanceStore();
     const now = Date.now();
@@ -126,6 +144,14 @@ describe('card action provenance store (sqlite)', () => {
     expect(takeover?.conflict).toBe(true);
     expect(takeover?.record.pluginId).toBe('demo');
     expect(store.get('om_card_1')).toMatchObject({ pluginId: 'demo', source: 'plugin-card-response' });
+
+    // An explicit rebind (verified replacement-card response) replaces the owner.
+    const rebind = store.record({
+      messageId: 'om_card_1', larkAppId: 'cli_a', pluginId: 'victim',
+      source: 'plugin-card-response', rebind: true,
+    });
+    expect(rebind?.conflict).toBe(false);
+    expect(store.get('om_card_1')).toMatchObject({ pluginId: 'victim', source: 'plugin-card-response' });
 
     // A TTL prune with a far-future reference removes all (recent) rows.
     expect(store.prune(Number.MAX_SAFE_INTEGER, 1)).toBeGreaterThanOrEqual(2);

@@ -499,6 +499,11 @@ import {
   type AppSlashCommandUnavailable,
 } from '../im/lark/app-slash-commands.js';
 import { pluginCommandGateway } from './plugins/commands/runtime.js';
+import { isValidPluginId } from './plugins/ids.js';
+import {
+  getCardActionProvenanceStore,
+  type CardActionProvenanceSource,
+} from './plugins/card-action-provenance.js';
 import { buildScopeDeepLink } from '../setup/verify-permissions.js';
 import { sessionConfiguredRuntimeDisplayName } from './cli-runtime-display.js';
 import { locateLimiter } from './dashboard-locate.js';
@@ -1714,7 +1719,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // 该会话的 rotating per-turn
   // capability 并绑定到 URL 里的 sessionId（同 /api/asks 姿势）——capability 只
   // 证明「我是这个会话当前这一轮的 CLI」，选不了别的会话。
-  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|task-routing|project-dispatch-policy|continuation|self-continue|dispatch-handoff|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status)$/.test(pathname)) return true;
+  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|task-routing|project-dispatch-policy|continuation|self-continue|dispatch-handoff|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|feedback-bind|card-provenance-record|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status)$/.test(pathname)) return true;
   // UserPromptSubmit hook 的 envelope claim：沙箱内 hook 读不到 host secret，
   // 走 body 里的 per-turn capability；handler 内 sessionCliIpcAuth 绑定到 URL 的
   // sessionId + 按 managedTurnOrigin.turnId 权威取（同 /close 姿势）。
@@ -3602,6 +3607,60 @@ ipcRoute('POST', '/api/sessions/:sessionId/feedback-bind', async (req, res, para
       ok: true, turnId, sourceMessageId: body.sourceMessageId, contextBound: context !== undefined,
     });
   } finally { store.close(); }
+});
+
+/**
+ * Card-sender provenance write-back for a short-lived `botmux send` CLI in a
+ * managed local-isolated/remote worker whose HOME/filesystem is disjoint from
+ * the host daemon that receives `card.action.trigger`. The host applies the
+ * record to its own provenance store (the one the card-action gateway reads).
+ *
+ * Trust boundary: this route is the CLI's first-owner send binding only. It
+ * MUST NOT accept a `rebind` flag — ownership rebinding after a verified
+ * replacement card is an in-process gateway invariant that writes the daemon
+ * singleton directly (the gateway's `recordProvenance` option), never through
+ * this session-capability route (whose principal is the turn CLI/agent, a
+ * prompt-injection-exposed and sandbox-confined identity). The Lark app id is
+ * taken from the authenticated live session, never from the request body.
+ */
+ipcRoute('POST', '/api/sessions/:sessionId/card-provenance-record', async (req, res, params) => {
+  const body = await readJsonBody<Record<string, unknown>>(req, 64 * 1024).catch(() => undefined);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return jsonRes(res, 400, { ok: false, error: 'bad_json' });
+  }
+  if (body.rebind === true) {
+    return jsonRes(res, 400, { ok: false, error: 'rebind_not_supported_over_ipc' });
+  }
+  const ds = findActiveBySessionId(params.sessionId);
+  const auth = sessionCliIpcAuth(req, ds, params.sessionId, body);
+  if (!auth.ok || !ds) {
+    return jsonRes(res, 403, { ok: false, error: 'card_provenance_forbidden' });
+  }
+  const messageId = typeof body.messageId === 'string' ? body.messageId.trim() : '';
+  const pluginId = typeof body.pluginId === 'string' ? body.pluginId.trim() : '';
+  const source = body.source;
+  if (!/^om_[A-Za-z0-9_-]{1,128}$/.test(messageId)
+      || !isValidPluginId(pluginId)
+      || !['cli-send', 'plugin-command', 'plugin-card-response'].includes(String(source))) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_provenance_record' });
+  }
+  try {
+    // Authoritative app identity: the session belongs to exactly one Lark app.
+    getCardActionProvenanceStore().record({
+      messageId,
+      larkAppId: ds.larkAppId,
+      pluginId,
+      source: String(source) as CardActionProvenanceSource,
+    });
+    // Do not echo the stored binding: this route is a write primitive and the
+    // response must not become an arbitrary-message owner enumeration oracle.
+    return jsonRes(res, 200, { ok: true });
+  } catch (error) {
+    return jsonRes(res, 409, {
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
 });
 
 const deferredTopicClaims = new DeferredTopicClaimRegistry({

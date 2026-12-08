@@ -21,6 +21,7 @@ import {
   serializePluginCardActionCapabilitiesSnapshot,
 } from '../src/core/plugins/card-actions/capabilities.js';
 import { pluginCardActionTokenPath, pluginPrivateDir } from '../src/core/plugins/paths.js';
+import { MemoryCardActionProvenanceStore } from '../src/core/plugins/card-action-provenance.js';
 import type {
   InstalledPluginRecord,
   PluginCardActionsContribution,
@@ -329,6 +330,144 @@ describe('plugin card action gateway', () => {
     expect(forwarded.actionName).toBe('demo.pick');
     // The forwarded plugin request context also carries the third-tier id.
     expect(forwarded.context.open_message_id).toBe('om_message_id_only');
+  });
+
+  it('rebinds provenance to the responding plugin after a validated cross-plugin replacement card', async () => {
+    // R12 P2-2: card om_response was sent by A (provenance A). An explicit
+    // action shared.next now routes uniquely to B; B returns a replacement card
+    // containing a name-only control b.next. The verified card response must
+    // rebind the message to B so the subsequent name event reaches B.
+    const a = makeRecord('plugin-a', { actions: ['a.old'] });
+    const b = makeRecord('plugin-b', { actions: ['shared.next', 'b.next'] });
+    const provenance = new MemoryCardActionProvenanceStore();
+    provenance.record({ messageId: 'om_response', larkAppId: 'cli_a', pluginId: 'plugin-a', source: 'cli-send' });
+
+    const replacementCard = {
+      schema: '2.0',
+      body: { elements: [{ tag: 'button', behaviors: [{ type: 'callback', value: { action: 'b.next' } }] }] },
+    };
+    const request = vi.fn(async () => new Response(JSON.stringify({
+      schemaVersion: 1, ack: { card: replacementCard },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    const fallback = vi.fn(async () => ({ fallback: true }));
+    const gateway = createPluginCardActionGateway({
+      resolvePluginIds: () => ['plugin-a', 'plugin-b'],
+      readRegistry: () => registryOf(a, b),
+      readServiceState: pluginId => onlineState(pluginId, pluginId === 'plugin-b' ? 43211 : 43210),
+      readToken: () => 'secret',
+      request,
+      fallback,
+      readProvenance: messageId => provenance.get(messageId),
+      recordProvenance: input => provenance.record(input),
+    });
+
+    const ack = await gateway.dispatch(
+      { action: { value: { action: 'shared.next' } }, open_message_id: 'om_response' } as any,
+      'cli_a',
+    );
+    expect(ack).toMatchObject({ card: { type: 'raw' } });
+    expect(provenance.get('om_response')).toMatchObject({ pluginId: 'plugin-b', source: 'plugin-card-response' });
+
+    // The replacement card's name-only control now routes to B (port 43211).
+    request.mockClear();
+    await gateway.dispatch(
+      { action: { tag: 'button', name: 'b.next' }, open_message_id: 'om_response' } as any,
+      'cli_a',
+    );
+    expect(fallback).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledOnce();
+    expect(String(request.mock.calls[0]![0])).toBe('http://127.0.0.1:43211/botmux/card-actions/v1');
+    expect(JSON.parse(String(request.mock.calls[0]![1].body)).actionName).toBe('b.next');
+  });
+
+  it('does not rebind provenance when the cross-plugin response fails or carries an invalid card', async () => {
+    const a = makeRecord('plugin-a', { actions: ['a.old'] });
+    const b = makeRecord('plugin-b', { actions: ['shared.next'] });
+    const provenance = new MemoryCardActionProvenanceStore();
+    provenance.record({ messageId: 'om_fail', larkAppId: 'cli_a', pluginId: 'plugin-a', source: 'cli-send' });
+    const fallback = vi.fn(async () => ({ fallback: true }));
+    const baseOptions = {
+      resolvePluginIds: () => ['plugin-a', 'plugin-b'],
+      readRegistry: () => registryOf(a, b),
+      readServiceState: (pluginId: string) => onlineState(pluginId, pluginId === 'plugin-b' ? 43211 : 43210),
+      readToken: () => 'secret',
+      fallback,
+      readProvenance: (messageId: string) => provenance.get(messageId),
+      recordProvenance: (input: any) => provenance.record(input),
+      log: testLog(),
+    };
+    const event = { action: { value: { action: 'shared.next' } }, open_message_id: 'om_fail' } as any;
+
+    // Case 1: B's HTTP call fails (isolated) — no write.
+    const failingRequest = vi.fn(async () => { throw new Error('ECONNREFUSED'); });
+    await createPluginCardActionGateway({ ...baseOptions, request: failingRequest }).dispatch(event, 'cli_a');
+    expect(failingRequest).toHaveBeenCalledOnce();
+    expect(provenance.get('om_fail')?.pluginId).toBe('plugin-a');
+
+    // Case 2: B returns a replacement card whose callback violates the response policy.
+    const invalidCardRequest = vi.fn(async () => new Response(JSON.stringify({
+      schemaVersion: 1,
+      ack: { card: { schema: '2.0', body: { elements: [
+        { tag: 'button', behaviors: [{ type: 'callback', value: { action: 'close' } }] },
+      ] } } },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    await createPluginCardActionGateway({ ...baseOptions, request: invalidCardRequest }).dispatch(event, 'cli_a');
+    expect(invalidCardRequest).toHaveBeenCalledOnce();
+    expect(provenance.get('om_fail')?.pluginId).toBe('plugin-a');
+  });
+
+  it('does not rebind when the routed plugin returns only a toast (card content unchanged)', async () => {
+    const a = makeRecord('plugin-a', { actions: ['a.old'] });
+    const b = makeRecord('plugin-b', { actions: ['shared.next'] });
+    const provenance = new MemoryCardActionProvenanceStore();
+    provenance.record({ messageId: 'om_toast', larkAppId: 'cli_a', pluginId: 'plugin-a', source: 'cli-send' });
+    const request = vi.fn(async () => successResponse());
+    const gateway = createPluginCardActionGateway({
+      resolvePluginIds: () => ['plugin-a', 'plugin-b'],
+      readRegistry: () => registryOf(a, b),
+      readServiceState: pluginId => onlineState(pluginId, pluginId === 'plugin-b' ? 43211 : 43210),
+      readToken: () => 'secret',
+      request,
+      fallback: vi.fn(async () => ({ fallback: true })),
+      readProvenance: messageId => provenance.get(messageId),
+      recordProvenance: input => provenance.record(input),
+    });
+
+    const ack = await gateway.dispatch(
+      { action: { value: { action: 'shared.next' } }, open_message_id: 'om_toast' } as any,
+      'cli_a',
+    );
+    expect(ack).toMatchObject({ toast: { type: 'success' } });
+    expect(provenance.get('om_toast')?.pluginId).toBe('plugin-a');
+  });
+
+  it('does not rebind on an empty card ack that is not a renderable replacement', async () => {
+    // Adversarial R12 Finding 2 (cheap half): `ack.card = {}` parses as a card
+    // but cannot replace the visible message; ownership must not move yet.
+    const a = makeRecord('plugin-a', { actions: ['a.old'] });
+    const b = makeRecord('plugin-b', { actions: ['shared.next'] });
+    const provenance = new MemoryCardActionProvenanceStore();
+    provenance.record({ messageId: 'om_empty_card', larkAppId: 'cli_a', pluginId: 'plugin-a', source: 'cli-send' });
+    const request = vi.fn(async () => new Response(JSON.stringify({
+      schemaVersion: 1, ack: { card: {} },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    const gateway = createPluginCardActionGateway({
+      resolvePluginIds: () => ['plugin-a', 'plugin-b'],
+      readRegistry: () => registryOf(a, b),
+      readServiceState: pluginId => onlineState(pluginId, pluginId === 'plugin-b' ? 43211 : 43210),
+      readToken: () => 'secret',
+      request,
+      fallback: vi.fn(async () => ({ fallback: true })),
+      readProvenance: messageId => provenance.get(messageId),
+      recordProvenance: input => provenance.record(input),
+    });
+
+    const ack = await gateway.dispatch(
+      { action: { value: { action: 'shared.next' } }, open_message_id: 'om_empty_card' } as any,
+      'cli_a',
+    );
+    expect(ack).toMatchObject({ card: { type: 'raw' } });
+    expect(provenance.get('om_empty_card')?.pluginId).toBe('plugin-a');
   });
 
   it('does not route form-control name events through the action.name fallback', async () => {

@@ -67,6 +67,11 @@ export interface CardActionProvenanceStore {
     pluginId: string;
     source: CardActionProvenanceSource;
     createdAt?: number;
+    /** Allow replacing the first owner. Used ONLY after a verified successful
+     *  plugin card-action response returned a replacement card (the message's
+     *  content is now the responding plugin's). Send/replay writes omit this
+     *  and stay first-owner-immutable. */
+    rebind?: boolean;
   }): CardActionProvenanceRecordResult | undefined;
   get(messageId: string): CardActionProvenance | undefined;
   /** Delete records older than maxAgeMs; returns the number deleted. */
@@ -118,6 +123,17 @@ const UPSERT_SQL = `
     created_at = CASE WHEN lark_app_id = excluded.lark_app_id
                        AND plugin_id = excluded.plugin_id
                       THEN excluded.created_at ELSE created_at END
+`;
+
+/** Unconditional overwrite for a verified card-replacement rebind. */
+const UPSERT_REBIND_SQL = `
+  INSERT INTO card_action_provenance (message_id, lark_app_id, plugin_id, source, created_at)
+  VALUES (?, ?, ?, ?, ?)
+  ON CONFLICT(message_id) DO UPDATE SET
+    lark_app_id = excluded.lark_app_id,
+    plugin_id = excluded.plugin_id,
+    source = excluded.source,
+    created_at = excluded.created_at
 `;
 
 export class SqliteCardActionProvenanceStore implements CardActionProvenanceStore {
@@ -173,7 +189,7 @@ export class SqliteCardActionProvenanceStore implements CardActionProvenanceStor
 
   record(input: {
     messageId: string; larkAppId: string; pluginId: string;
-    source: CardActionProvenanceSource; createdAt?: number;
+    source: CardActionProvenanceSource; createdAt?: number; rebind?: boolean;
   }): CardActionProvenanceRecordResult | undefined {
     const messageId = input.messageId?.trim();
     const pluginId = input.pluginId?.trim();
@@ -181,10 +197,16 @@ export class SqliteCardActionProvenanceStore implements CardActionProvenanceStor
     const larkAppId = input.larkAppId ?? '';
     const createdAt = input.createdAt ?? Date.now();
     const before = this.readRow(messageId);
-    // The conditional conflict update keeps the first owner immutable; the
-    // write lock serializes concurrent processes so the read-back below is the
-    // authoritative binding even under a racing first-writer.
-    this.stmt('upsert', UPSERT_SQL).run(messageId, larkAppId, pluginId, input.source, createdAt);
+    if (input.rebind === true) {
+      // Verified card-replacement response: the responding plugin now owns the
+      // message's card content, so the binding is explicitly replaced.
+      this.stmt('upsert-rebind', UPSERT_REBIND_SQL).run(messageId, larkAppId, pluginId, input.source, createdAt);
+    } else {
+      // The conditional conflict update keeps the first owner immutable; the
+      // write lock serializes concurrent processes so the read-back below is
+      // the authoritative binding even under a racing first-writer.
+      this.stmt('upsert', UPSERT_SQL).run(messageId, larkAppId, pluginId, input.source, createdAt);
+    }
     const current = this.readRow(messageId);
     if (!current) throw new Error('card_action_provenance_write_missing_row');
     const owns = current.pluginId === pluginId && current.larkAppId === larkAppId;
@@ -194,8 +216,8 @@ export class SqliteCardActionProvenanceStore implements CardActionProvenanceStor
     }
     return {
       record: current,
-      refreshed: owns && before !== undefined,
-      conflict: !owns,
+      refreshed: before !== undefined && (input.rebind === true || owns),
+      conflict: input.rebind !== true && !owns,
     };
   }
 
@@ -227,7 +249,7 @@ export class MemoryCardActionProvenanceStore implements CardActionProvenanceStor
 
   record(input: {
     messageId: string; larkAppId: string; pluginId: string;
-    source: CardActionProvenanceSource; createdAt?: number;
+    source: CardActionProvenanceSource; createdAt?: number; rebind?: boolean;
   }): CardActionProvenanceRecordResult | undefined {
     const messageId = input.messageId?.trim();
     const pluginId = input.pluginId?.trim();
@@ -235,8 +257,9 @@ export class MemoryCardActionProvenanceStore implements CardActionProvenanceStor
     const larkAppId = input.larkAppId ?? '';
     const createdAt = input.createdAt ?? Date.now();
     const before = this.records.get(messageId);
-    if (before && (before.pluginId !== pluginId || before.larkAppId !== larkAppId)) {
-      // First owner is immutable; refuse the takeover write.
+    if (before && input.rebind !== true
+        && (before.pluginId !== pluginId || before.larkAppId !== larkAppId)) {
+      // First owner is immutable for send/replay writes; refuse the takeover.
       return { record: before, refreshed: false, conflict: true };
     }
     const record: CardActionProvenance = {

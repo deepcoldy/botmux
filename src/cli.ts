@@ -277,7 +277,8 @@ import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './service
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
-import { buildTurnRequestIdentity } from './core/turn-request-identity.js';
+import { buildTurnRequestIdentity, buildLegacyTurnRequestIdentity, type TurnRequestIdentityInput } from './core/turn-request-identity.js';
+import { deliverCardActionProvenance } from './core/plugins/card-provenance-delivery.js';
 import { buildTurnReplyCard, replyCardPresentation } from './im/lark/turn-reply-card.js';
 import { readRenderableSessionTaskProgress } from './core/task-progress-display.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
@@ -7643,7 +7644,7 @@ async function noteTurnFinalOutsideReplyCard(
 async function postSessionCliIpc(
   ipcPort: number,
   sessionId: string,
-  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
+  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | 'card-provenance-record' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
   payload: Record<string, unknown>,
   signal?: AbortSignal,
   opts?: { originClaim?: RelayedTurnReplyClientClaim | null; relayHeaders?: Record<string, string> },
@@ -15187,7 +15188,7 @@ async function cmdSend(
     sourceChatId: (originSession ?? s).chatId,
     noFollowThread,
   });
-  const turnRequestIdentity = buildTurnRequestIdentity({
+  const turnRequestIdentityInput: TurnRequestIdentityInput = {
     content: expectedLinkRenderedContent,
     destination: isOriginDocCommentTurn
       ? {
@@ -15251,7 +15252,11 @@ async function cmdSend(
     // same card bytes are distinct ledger requests, so a replay can never hand
     // A's delivered message id to B's provenance binding (R9 P2 replay takeover).
     pluginCardActionId,
-  });
+  };
+  const turnRequestIdentity = buildTurnRequestIdentity(turnRequestIdentityInput);
+  // Fingerprint shape for ledger finals written before the plugin dimension
+  // existed; the ledger's legacy replay bridge accepts it for upgrade retries.
+  const legacyTurnRequestIdentity = buildLegacyTurnRequestIdentity(turnRequestIdentityInput);
   if (turnSendKey && effectiveResponseKind === 'final'
     && (sendTopLevel || overrideChatId || sendInto || explicitQuote !== undefined
       || !frozenTurnReplyTarget || turnSendKey.larkAppId !== appId || turnSendKey.sessionId !== sid)
@@ -15508,11 +15513,13 @@ async function cmdSend(
     dispatch: (providerUuid?: string) => Promise<string>,
     sentAtMs?: number,
     marker?: import('./services/turn-send-ledger.js').TurnSendLedgerMarkerSource,
-  ): Promise<{ messageId: string; replayed: boolean; sentAtMs?: number }> => {
+    legacyRenderedContent?: string,
+  ): Promise<{ messageId: string; replayed: boolean; sentAtMs?: number; matchedLegacy?: boolean }> => {
     return turnSendKey
       ? turnSendLedger.execute(turnSendKey, effectiveResponseKind, renderedContent, dispatch, {
           ...(sentAtMs !== undefined ? { sentAtMs } : {}),
           ...(marker ? { marker } : {}),
+          ...(legacyRenderedContent !== undefined ? { legacyRenderedContent } : {}),
           beforeDispatch: persistOffBeforeProvider,
           resolveSettledAbsorbedTurnIds: resolveSettledAbsorbedTurnIdsForLedger,
           absorbedSettlementIneligible: explicitReplyTo !== undefined
@@ -15613,20 +15620,36 @@ async function cmdSend(
   };
 
   // Best-effort card-sender provenance write shared by the early ledger-replay
-  // return and the normal post-delivery path. The store binds a message id to
-  // its FIRST plugin/app owner immutably; a conflicting attribution (a
-  // different plugin reusing a ledger-replayed message id) is rejected and
-  // logged instead of upserting the original sender (R9 P2 replay takeover).
-  const recordCliCardProvenance = async (messageId: string): Promise<void> => {
+  // return and the normal post-delivery path. Prefer the host daemon IPC so
+  // managed local-isolated/remote workers with a disjoint HOME still bind the
+  // store the click-handling daemon reads; the delivery module falls back to
+  // the local SQLite store for same-HOME/standalone runs. The store keeps the
+  // first owner immutable; a conflicting attribution is reported, never
+  // overwritten. A legacy-ledger replay (final fingerprint from before the
+  // plugin-identity dimension) only restores dedupe and must not claim a fresh
+  // owner from the retry argument (those pre-feature cards keep fallback).
+  const recordCliCardProvenance = async (
+    messageId: string,
+    opts: { legacyBridge?: boolean } = {},
+  ): Promise<void> => {
     if (!pluginCardActionId || !messageId.startsWith('om_')) return;
     try {
-      const { getCardActionProvenanceStore } = await import('./core/plugins/card-action-provenance.js');
-      const result = getCardActionProvenanceStore().record({
-        messageId,
-        larkAppId: appId ?? s.larkAppId ?? '',
-        pluginId: pluginCardActionId,
-        source: 'cli-send',
-      });
+      const envPort = resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);
+      const outcome = await deliverCardActionProvenance(
+        {
+          messageId,
+          larkAppId: appId ?? s.larkAppId ?? '',
+          pluginId: pluginCardActionId,
+          source: 'cli-send',
+        },
+        {
+          ...(envPort ? { ipcPort: envPort } : {}),
+          sessionId: sid,
+          postIpc: postSessionCliIpc,
+          legacyBridge: opts.legacyBridge === true,
+        },
+      );
+      const result = outcome.via === 'skipped' ? undefined : outcome.result;
       if (result?.conflict) {
         console.error(
           `⚠️ 卡片消息 ${messageId} 的发卡归属已绑定插件 ${result.record.pluginId}`
@@ -15636,7 +15659,7 @@ async function cmdSend(
     } catch { /* best-effort; absence fails closed at click */ }
   };
 
-  let existingTurnPrimary: { messageId: string; replayed: boolean; sentAtMs?: number } | undefined;
+  let existingTurnPrimary: { messageId: string; replayed: boolean; sentAtMs?: number; matchedLegacy?: boolean } | undefined;
   try {
     // Catch-up may have moved the active turn before request identity was
     // computed. Try the original host first so an exact replay can never turn
@@ -15693,7 +15716,9 @@ async function cmdSend(
     }
     if (!existingTurnPrimary) {
       existingTurnPrimary = turnSendKey
-        ? await turnSendLedger.replayOrThrow(turnSendKey, effectiveResponseKind, turnRequestIdentity)
+        ? await turnSendLedger.replayOrThrow(
+            turnSendKey, effectiveResponseKind, turnRequestIdentity, legacyTurnRequestIdentity,
+          )
         : undefined;
     }
   } catch (error) {
@@ -15751,8 +15776,11 @@ async function cmdSend(
     // The reused primary was the card delivery of this plugin-card send;
     // record provenance here too, since this early return bypasses the normal
     // post-delivery write inside dispatchPrimary. The store refuses to rebind
-    // a message already owned by another plugin.
-    await recordCliCardProvenance(existingTurnPrimary.messageId);
+    // a message already owned by another plugin. A legacy-fingerprint replay
+    // (pre-plugin-identity ledger record) is dedupe-only and writes no owner.
+    await recordCliCardProvenance(existingTurnPrimary.messageId, {
+      legacyBridge: existingTurnPrimary.matchedLegacy === true,
+    });
     console.error(`✓ 已复用本轮最终回答 ${existingTurnPrimary.messageId}`);
     console.log(JSON.stringify({
       success: true,
@@ -17119,6 +17147,7 @@ async function cmdSend(
         },
         primarySentAtMs,
         () => primaryMarkerMetadata(markerContent, terminalCarrier),
+        legacyTurnRequestIdentity,
       );
     } catch (error) {
       await bindMentionHandoff(handoffDeliveryId, undefined);
@@ -17135,7 +17164,10 @@ async function cmdSend(
     // so the legacy action.name channel can be bound back to this plugin at click.
     // Also covers ledger replays returned by executeTurnPrimary; the store keeps
     // the first owner and reports a conflict if a different plugin reuses the id.
-    await recordCliCardProvenance(result.messageId);
+    // A legacy-fingerprint replay writes no owner (pre-provenance record).
+    await recordCliCardProvenance(result.messageId, {
+      legacyBridge: result.matchedLegacy === true,
+    });
     return result.messageId;
   };
 

@@ -36,3 +36,17 @@ export interface TurnRequestIdentityInput {
 export function buildTurnRequestIdentity(input: TurnRequestIdentityInput): string {
   return canonicalJson({ version: 1, ...input });
 }
+
+/**
+ * Build the PRE-plugin-attribution identity shape: the same canonical object
+ * with the `pluginCardActionId` dimension removed. Ledger finals written by
+ * builds before that dimension existed carry fingerprints over exactly this
+ * serialization; the ledger's legacy-fingerprint replay bridge accepts them
+ * for read-only reuse after an upgrade (see `TurnSendLedger.replayOrThrow`).
+ * The bridge never establishes a new provenance owner from the retry's plugin
+ * claim — callers skip the provenance write when the replay matched legacy.
+ */
+export function buildLegacyTurnRequestIdentity(input: TurnRequestIdentityInput): string {
+  const { pluginCardActionId: _pluginCardActionId, ...legacy } = input;
+  return canonicalJson({ version: 1, ...legacy });
+}

@@ -77,6 +77,11 @@ export interface TurnSendLedgerResult {
   messageId: string;
   replayed: boolean;
   sentAtMs?: number;
+  /** True when the replay matched a pre-identity-extension fingerprint
+   *  (`legacyRenderedContent`) rather than the current request identity. Such
+   *  records predate the plugin-attribution identity dimension and carry no
+   *  provenance binding; callers must not claim a new owner from the retry. */
+  matchedLegacy?: boolean;
 }
 
 export interface NonIdempotentStepEffects {
@@ -487,11 +492,20 @@ export class TurnSendLedger {
    * call external providers (TTS/uploads/lookups). `execute` repeats the same
    * decision under the publication lock, so this is an early fail-closed gate,
    * not the concurrency authority.
+   *
+   * `legacyRenderedContent` is an alternative identity serialization whose
+   * fingerprint older ledger finals may carry (e.g. before the
+   * `pluginCardActionId` identity dimension was added). A final matching only
+   * the legacy fingerprint is returned as a replay with `matchedLegacy: true`
+   * so callers can avoid writing a fresh ownership binding for a record that
+   * predates provenance. The legacy bridge is read-only reuse: it never mints
+   * a new final or weakens the current-identity collision check for new records.
    */
   async replayOrThrow(
     key: TurnSendLedgerKey,
     kind: TurnSendKind,
     renderedContent: string,
+    legacyRenderedContent?: string,
   ): Promise<TurnSendLedgerResult | undefined> {
     this.ensureSessionDirectory(key);
     return withFileLock(this.recordPath(key), async () => {
@@ -507,13 +521,22 @@ export class TurnSendLedger {
       if (kind === 'progress') {
         throw new Error('本轮 final 已完成，不能再发送 progress；如需补充消息，请使用 --response-kind auxiliary');
       }
-      if (final.fingerprint !== this.fingerprint(renderedContent)) {
+      const requestFingerprint = this.fingerprint(renderedContent);
+      const currentMatch = final.fingerprint === requestFingerprint;
+      const legacyFingerprint = legacyRenderedContent !== undefined
+        ? this.fingerprint(legacyRenderedContent)
+        : undefined;
+      const legacyMatch = !currentMatch
+        && legacyFingerprint !== undefined
+        && final.fingerprint === legacyFingerprint;
+      if (!currentMatch && !legacyMatch) {
         throw new Error('本轮 final 已投递，但本次请求的目标、提及或附件与已投递请求不同；如需补充消息，请使用 --response-kind auxiliary');
       }
       return {
         messageId: final.messageId,
         replayed: true,
         ...(final.sentAtMs !== undefined && final.sentAtMsDerived !== true ? { sentAtMs: final.sentAtMs } : {}),
+        ...(legacyMatch ? { matchedLegacy: true as const } : {}),
       };
     }, { maxWaitMs: 60_000 });
   }
@@ -523,7 +546,7 @@ export class TurnSendLedger {
     kind: TurnSendKind,
     renderedContent: string,
     dispatch: (providerUuid?: string) => Promise<string>,
-    options: { fenced?: boolean; providerUuid?: string; reuseExistingFinal?: boolean; sentAtMs?: number; marker?: TurnSendLedgerMarkerSource; beforeDispatch?: () => void; noSideEffect?: (error: unknown) => boolean; resolveSettledAbsorbedTurnIds?: () => string[] | undefined; absorbedSettlementIneligible?: boolean } = {},
+    options: { fenced?: boolean; providerUuid?: string; reuseExistingFinal?: boolean; sentAtMs?: number; marker?: TurnSendLedgerMarkerSource; beforeDispatch?: () => void; noSideEffect?: (error: unknown) => boolean; resolveSettledAbsorbedTurnIds?: () => string[] | undefined; absorbedSettlementIneligible?: boolean; legacyRenderedContent?: string } = {},
   ): Promise<TurnSendLedgerResult> {
     this.ensureSessionDirectory(key);
     return withFileLock(this.recordPath(key), async () => {
@@ -545,13 +568,22 @@ export class TurnSendLedger {
         if (kind === 'progress') {
           throw new Error('本轮 final 已完成，不能再发送 progress；如需补充消息，请使用 --response-kind auxiliary');
         }
-        if (!options.reuseExistingFinal && record.final.fingerprint !== this.fingerprint(renderedContent)) {
+        const requestFingerprint = this.fingerprint(renderedContent);
+        const currentMatch = record.final.fingerprint === requestFingerprint;
+        const legacyFingerprint = options.legacyRenderedContent !== undefined
+          ? this.fingerprint(options.legacyRenderedContent)
+          : undefined;
+        const legacyMatch = !currentMatch
+          && legacyFingerprint !== undefined
+          && record.final.fingerprint === legacyFingerprint;
+        if (!options.reuseExistingFinal && !currentMatch && !legacyMatch) {
           throw new Error('本轮 final 已投递，但本次请求的目标、提及或附件与已投递请求不同；如需补充消息，请使用 --response-kind auxiliary');
         }
         return {
           messageId: record.final.messageId,
           replayed: true,
           ...(record.final.sentAtMs !== undefined && record.final.sentAtMsDerived !== true ? { sentAtMs: record.final.sentAtMs } : {}),
+          ...(legacyMatch ? { matchedLegacy: true as const } : {}),
         };
       }
 

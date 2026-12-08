@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { buildTurnRequestIdentity } from '../src/core/turn-request-identity.js';
+import { buildTurnRequestIdentity, buildLegacyTurnRequestIdentity } from '../src/core/turn-request-identity.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import { SqliteCardActionProvenanceStore } from '../src/core/plugins/card-action-provenance.js';
 import { createPluginCardActionGateway } from '../src/core/plugins/card-actions/gateway.js';
@@ -47,6 +47,18 @@ describe('buildTurnRequestIdentity plugin attribution dimension', () => {
     expect(identityA).not.toBe(identityB);
     expect(identityA).toContain('"pluginCardActionId":"plugin-a"');
     expect(identityB).toContain('"pluginCardActionId":"plugin-b"');
+  });
+
+  it('builds the pre-dimension legacy identity by stripping the plugin field', () => {
+    const withPlugin = { ...base, pluginCardActionId: 'plugin-a' };
+    const current = buildTurnRequestIdentity(withPlugin);
+    const legacy = buildLegacyTurnRequestIdentity(withPlugin);
+    const plain = buildTurnRequestIdentity(base);
+    // The legacy serialization is byte-identical to a send that never carried
+    // the attribution dimension (the fingerprint old ledger finals store).
+    expect(legacy).toBe(plain);
+    expect(legacy).not.toContain('pluginCardActionId');
+    expect(current).not.toBe(legacy);
   });
 });
 
