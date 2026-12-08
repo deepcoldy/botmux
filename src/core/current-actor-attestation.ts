@@ -12,6 +12,8 @@ import { larkToolIdentityEnabled } from './lark-tool-binding.js';
 import { isWebhookCredentialTurn } from './workflow-event-turn.js';
 import type { CliExecutionMode } from './cli-execution-mode.js';
 import { parseScheduledTurnId } from './scheduled-turn-provenance.js';
+import { resolveConfiguredBotOwnerActor } from './bot-actor-owner-actor.js';
+import type { TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import {
   darwinReadLiveProcessBsdInfo,
   darwinReadProcessArgsAndEnv,
@@ -283,6 +285,7 @@ export interface CurrentTurnPeerAttestation {
   workerPid: number;
   workerProcStart: string;
   expectedScheduledTurnId?: string;
+  botActorOwnerEmail?: string;
   processIdentities: string[];
 }
 
@@ -303,6 +306,11 @@ export interface CurrentTurnPeerAttestationInput {
   allowScheduledToolActor?: boolean;
   /** 仅 Actor 查询提供当前模式解析；只有 native 才可读取控制人，工具凭据证明保持独立。 */
   scheduledControlActorMode?: (ds: DaemonSession) => CliExecutionMode;
+  /** Current-actor only: opt-in policy reader allowing a bot turn whose caller
+   * matched canonical `botActorOwnerBindings` to act as its verified human owner. */
+  botActorOwnerPolicy?: (ds: DaemonSession) => Pick<TriggerUserAuthConfig, 'enabled' | 'allowBotActorOwner'> | null | undefined;
+  /** Optional live blocked open_ids for the target bot; blocks owner promotion. */
+  blockedOpenIds?: (ds: DaemonSession) => readonly string[] | undefined;
 }
 
 /**
@@ -348,7 +356,20 @@ export function attestCurrentExecutionLoopbackPeer(
     ? ds?.scheduledControlActors?.get(turnId) : undefined;
   const expectedScheduledControlActor = scheduledControlActorMode === 'native' && input.expectedScheduledTurnId
     ? ds?.scheduledControlActors?.get(input.expectedScheduledTurnId) : undefined;
-  const attestedCallerOpenId = callerOpenId ?? scheduledToolActor?.openId ?? scheduledControlActor?.openId;
+  const botActorOwner = (() => {
+    if (!ds || !input.botActorOwnerPolicy) return undefined;
+    try {
+      return resolveConfiguredBotOwnerActor({
+        policy: input.botActorOwnerPolicy(ds),
+        trustedCaller: ds.managedTurnOrigin?.trustedCaller,
+        callerOpenId,
+        speakers: ds.managedTurnOrigin?.speakers,
+        provenanceIncomplete: ds.managedTurnOrigin?.provenanceIncomplete,
+        blockedOpenIds: input.blockedOpenIds?.(ds),
+      });
+    } catch { return undefined; }
+  })();
+  const attestedCallerOpenId = botActorOwner?.openId ?? callerOpenId ?? scheduledToolActor?.openId ?? scheduledControlActor?.openId;
   const expectedScheduledCallerOpenId = scheduledCaller?.requestUserOpenId
     ?? expectedScheduledToolActor?.openId ?? expectedScheduledControlActor?.openId;
   const refuse = (reason: string): null => { input.onRefusal?.(reason); return null; };
@@ -415,6 +436,7 @@ export function attestCurrentExecutionLoopbackPeer(
     ...(input.expectedScheduledTurnId
       ? { expectedScheduledTurnId: input.expectedScheduledTurnId }
       : {}),
+    ...(botActorOwner ? { botActorOwnerEmail: botActorOwner.email } : {}),
     processIdentities: [...processIdentities],
   };
 }
@@ -457,6 +479,7 @@ export function currentTurnPeerAttestationStable(
     && again.enginePid === frozen.enginePid
     && again.engineProcStart === frozen.engineProcStart
     && again.expectedScheduledTurnId === frozen.expectedScheduledTurnId
+    && again.botActorOwnerEmail === frozen.botActorOwnerEmail
     && JSON.stringify(again.processIdentities) === JSON.stringify(frozen.processIdentities);
 }
 
@@ -469,6 +492,8 @@ export async function resolveDaemonCurrentActor(input: {
   procRoot?: string;
   expectedScheduledTurnId?: string;
   scheduledControlActorMode?: CurrentTurnPeerAttestationInput['scheduledControlActorMode'];
+  botActorOwnerPolicy?: CurrentTurnPeerAttestationInput['botActorOwnerPolicy'];
+  blockedOpenIds?: CurrentTurnPeerAttestationInput['blockedOpenIds'];
 }): Promise<CurrentActorDaemonResult> {
   const procRoot = input.procRoot ?? '/proc';
   const attestInput = {
@@ -477,6 +502,12 @@ export async function resolveDaemonCurrentActor(input: {
     allowScheduledToolActor: true,
     ...(input.scheduledControlActorMode
       ? { scheduledControlActorMode: input.scheduledControlActorMode }
+      : {}),
+    ...(input.botActorOwnerPolicy
+      ? { botActorOwnerPolicy: input.botActorOwnerPolicy }
+      : {}),
+    ...(input.blockedOpenIds
+      ? { blockedOpenIds: input.blockedOpenIds }
       : {}),
     ...(input.expectedScheduledTurnId
       ? { expectedScheduledTurnId: input.expectedScheduledTurnId }
@@ -492,6 +523,9 @@ export async function resolveDaemonCurrentActor(input: {
   let email: string;
   try { email = normalizeActorEmail(identity.email); }
   catch { return { ok: false, error: 'current_actor_unverified' }; }
+  if (frozen.botActorOwnerEmail && email !== frozen.botActorOwnerEmail) {
+    return { ok: false, error: 'current_actor_unverified' };
+  }
 
   if (!currentTurnPeerAttestationStable(frozen, attestInput)) {
     return { ok: false, error: 'current_actor_unverified' };

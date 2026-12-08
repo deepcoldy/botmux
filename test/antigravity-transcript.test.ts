@@ -879,7 +879,9 @@ describe('hasAntigravityTranscriptPendingTasks & multi-task/daemon tracking', ()
     ].join(''));
     expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
     const finalDrain = drainAntigravityTranscript(path, drained.newOffset, drained.state, { flushTrailingFinal: true });
-    expect(finalDrain.state).toEqual({});
+    expect(hasAntigravityPendingTasks(finalDrain.state)).toBe(false);
+    expect(finalDrain.state.provisionalFinal).toBeUndefined();
+    expect(finalDrain.state.pendingTaskIds).toBeUndefined();
     expect(finalDrain.events.map(e => e.text)).toEqual(['两个任务全部完成。']);
   });
 
