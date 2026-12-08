@@ -3,16 +3,22 @@
  * for a `botmux send` CLI in a managed local-isolated/remote worker whose
  * HOME/filesystem is disjoint from the daemon that receives card clicks.
  *
- * Trust boundary (Kimi R12 blocker + independent adversarial review):
- *  - session capability auth is scoped to the URL session;
- *  - the route writes ONLY first-owner cli-send bindings; client `rebind` is
- *    rejected (rebind is an in-process gateway-only invariant);
- *  - larkAppId is authoritative from the live session;
- *  - the om_ must verify via the HOST Lark credentials as a real message in
- *    the session's own chat/topic (delivery receipt) — a fabricated or
- *    foreign-chat id is rejected before any write, so a confined CLI cannot
- *    first-write a hijack binding for an unrelated card;
- *  - the response does not echo the stored binding.
+ * Authorization model (Kimi R12/R13 blockers + independent adversarial
+ * review): the session capability alone is NOT enough to bind an arbitrary
+ * om_. The route requires a ledger receipt proof verified against the
+ * host-readable turn-send ledger in the shared SESSION_DATA_DIR:
+ *   - the ledger final for (ds.larkAppId, URL sessionId, body.turnId) must
+ *     carry body.messageId as its delivered message;
+ *   - SHA-256(body.identity) must equal the final fingerprint (the exact
+ *     canonical request identity the sending CLI fingerprinted);
+ *   - the identity's pluginCardActionId must equal body.pluginId.
+ * This binds current turn + plugin + request identity → om_ unforgeably;
+ * chat/topic metadata alone was rejected as insufficient (same-topic other
+ * plugin cards are visible to the session CLI).
+ *
+ * Other boundaries: client `rebind` is rejected (rebind is an in-process
+ * gateway invariant); larkAppId is authoritative from the live session;
+ * the response does not echo the stored binding.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -24,23 +30,32 @@ import {
   type IpcServerHandle,
 } from '../src/core/dashboard-ipc-server.js';
 import * as workerPool from '../src/core/worker-pool.js';
-import * as larkClient from '../src/im/lark/client.js';
 import { config } from '../src/config.js';
 import {
   MemoryCardActionProvenanceStore,
   setCardActionProvenanceStoreForTest,
 } from '../src/core/plugins/card-action-provenance.js';
 import { createPluginCardActionGateway } from '../src/core/plugins/card-actions/gateway.js';
+import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
+import { buildTurnRequestIdentity } from '../src/core/turn-request-identity.js';
 
 const SECRET = 'card-provenance-route-secret';
 const CAP_A = 'ab12cd34'.repeat(8);
 const CAP_B = 'ef56ab78'.repeat(8);
 
+const identityBase = {
+  content: 'plugin card',
+  destination: { mode: 'lark-im', larkAppId: 'cli_app', sessionId: 'sess-a', chatId: 'oc_sess-a' },
+  addressing: { mentions: [] },
+  presentation: { customCard: true },
+  controls: {},
+  attachments: { images: [], files: [], videos: [] },
+};
+
 let handle: IpcServerHandle | null = null;
 let dataDir: string | null = null;
 let prevDataDir: string | null = null;
 let store: MemoryCardActionProvenanceStore | null = null;
-let detailSpy: ReturnType<typeof vi.spyOn> | null = null;
 
 afterEach(async () => {
   if (handle) await handle.close();
@@ -48,7 +63,6 @@ afterEach(async () => {
   setIpcAuthSecret(null);
   setCardActionProvenanceStoreForTest(undefined);
   store = null;
-  detailSpy = null;
   if (prevDataDir !== null) config.session.dataDir = prevDataDir;
   prevDataDir = null;
   if (dataDir) rmSync(dataDir, { recursive: true, force: true });
@@ -67,20 +81,16 @@ function liveSession(sessionId: string, capability: string, appId = 'cli_app'): 
   };
 }
 
-async function setup(sessions: Record<string, any> = { 'sess-a': liveSession('sess-a', CAP_A) }): Promise<void> {
+async function setup(sessions: Record<string, any> = { 'sess-a': liveSession('sess-a', CAP_A) }): Promise<TurnSendLedger> {
   dataDir = mkdtempSync(join(tmpdir(), 'ipc-card-provenance-'));
   prevDataDir = config.session.dataDir;
   config.session.dataDir = dataDir;
   store = new MemoryCardActionProvenanceStore();
   setCardActionProvenanceStoreForTest(store);
   vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation((id: string) => sessions[id]);
-  // Host-side delivery receipt: by default every id resolves to a message in
-  // the calling session's chat; individual tests override this.
-  detailSpy = vi.spyOn(larkClient, 'getMessageDetail').mockImplementation(
-    async (_appId: string, messageId: string) => ({ items: [{ message_id: messageId, chat_id: 'oc_sess-a' }] }),
-  );
   setIpcAuthSecret(SECRET);
   handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+  return new TurnSendLedger(dataDir);
 }
 
 async function post(sessionId: string, body: unknown): Promise<{ status: number; json: any }> {
@@ -92,88 +102,106 @@ async function post(sessionId: string, body: unknown): Promise<{ status: number;
   return { status: res.status, json: await res.json().catch(() => undefined) };
 }
 
-const validRecord = (overrides: Record<string, unknown> = {}) => ({
-  originCapability: CAP_A,
-  messageId: 'om_remote_card',
-  larkAppId: 'cli_app',
-  pluginId: 'demo',
-  source: 'cli-send',
-  ...overrides,
-});
+function proofBody(overrides: Record<string, unknown> = {}) {
+  const identity = buildTurnRequestIdentity({ ...identityBase, pluginCardActionId: 'demo' });
+  return {
+    originCapability: CAP_A,
+    messageId: 'om_card_1',
+    pluginId: 'demo',
+    source: 'cli-send',
+    turnId: 'turn-1',
+    identity,
+    ...overrides,
+  };
+}
 
-describe('POST /api/sessions/:sessionId/card-provenance-record', () => {
-  it('writes the first-owner record after host-verifying the message in the session chat', async () => {
-    await setup();
-    const res = await post('sess-a', validRecord());
+describe('POST /api/sessions/:sessionId/card-provenance-record (ledger receipt proof)', () => {
+  it('writes the binding when the ledger final proves turn+plugin+identity→om_', async () => {
+    const ledger = await setup();
+    const identity = buildTurnRequestIdentity({ ...identityBase, pluginCardActionId: 'demo' });
+    await ledger.execute(
+      { larkAppId: 'cli_app', sessionId: 'sess-a', turnId: 'turn-1' },
+      'final', identity, async () => 'om_card_1',
+    );
+
+    const res = await post('sess-a', proofBody());
     expect(res).toMatchObject({ status: 200, json: { ok: true } });
     expect(res.json.result).toBeUndefined(); // no binding echo
-    expect(detailSpy).toHaveBeenCalledWith('cli_app', 'om_remote_card', expect.objectContaining({ userCardContent: false }));
-    expect(store!.get('om_remote_card')).toMatchObject({
-      messageId: 'om_remote_card', larkAppId: 'cli_app', pluginId: 'demo', source: 'cli-send',
+    expect(store!.get('om_card_1')).toMatchObject({
+      messageId: 'om_card_1', larkAppId: 'cli_app', pluginId: 'demo', source: 'cli-send',
     });
   });
 
-  it('authoritative-ly uses the live session app id and ignores a body app id', async () => {
-    await setup({ 'sess-a': liveSession('sess-a', CAP_A, 'cli_host_app') });
-    const res = await post('sess-a', validRecord({ larkAppId: 'cli_attacker_app' }));
-    expect(res.status).toBe(200);
-    expect(detailSpy).toHaveBeenCalledWith('cli_host_app', 'om_remote_card', expect.anything());
-    expect(store!.get('om_remote_card')?.larkAppId).toBe('cli_host_app');
+  it('rejects an identity hash that does not match the ledger final', async () => {
+    const ledger = await setup();
+    const identity = buildTurnRequestIdentity({ ...identityBase, pluginCardActionId: 'demo' });
+    await ledger.execute(
+      { larkAppId: 'cli_app', sessionId: 'sess-a', turnId: 'turn-1' },
+      'final', identity, async () => 'om_card_1',
+    );
+    const tampered = identity.replace('plugin card', 'plugin card TAMPERED');
+    const res = await post('sess-a', proofBody({ identity: tampered }));
+    expect(res).toMatchObject({ status: 403, json: { error: 'provenance_identity_mismatch' } });
+    expect(store!.get('om_card_1')).toBeUndefined();
   });
 
-  it('rejects a client-supplied rebind and keeps an existing owner immutable', async () => {
-    await setup();
-    store!.record({ messageId: 'om_victim', larkAppId: 'cli_app', pluginId: 'legit', source: 'cli-send' });
-    const rebind = await post('sess-a', validRecord({
-      messageId: 'om_victim', pluginId: 'evil', source: 'plugin-card-response', rebind: true,
+  it('rejects a pluginId that disagrees with the identity bound to the ledger', async () => {
+    const ledger = await setup();
+    const otherIdentity = buildTurnRequestIdentity({ ...identityBase, pluginCardActionId: 'other-plugin' });
+    await ledger.execute(
+      { larkAppId: 'cli_app', sessionId: 'sess-a', turnId: 'turn-2' },
+      'final', otherIdentity, async () => 'om_other_card',
+    );
+    const res = await post('sess-a', proofBody({
+      messageId: 'om_other_card', pluginId: 'demo', turnId: 'turn-2', identity: otherIdentity,
     }));
-    expect(rebind).toMatchObject({ status: 400, json: { ok: false, error: 'rebind_not_supported_over_ipc' } });
-    expect(store!.get('om_victim')).toMatchObject({ pluginId: 'legit' });
-
-    // A non-rebind conflicting write is first-owner-immutable (200, no overwrite).
-    const conflict = await post('sess-a', validRecord({ messageId: 'om_victim', pluginId: 'evil' }));
-    expect(conflict.status).toBe(200);
-    expect(store!.get('om_victim')?.pluginId).toBe('legit');
+    expect(res).toMatchObject({ status: 400, json: { error: 'provenance_plugin_mismatch' } });
+    expect(store!.get('om_other_card')).toBeUndefined();
   });
 
-  it('403s without a capability or with another session\'s capability', async () => {
+  it('rejects a messageId/turn with no matching ledger delivery', async () => {
+    const ledger = await setup();
+    const identity = buildTurnRequestIdentity({ ...identityBase, pluginCardActionId: 'demo' });
+    await ledger.execute(
+      { larkAppId: 'cli_app', sessionId: 'sess-a', turnId: 'turn-1' },
+      'final', identity, async () => 'om_card_1',
+    );
+    // Unknown turn.
+    const noTurn = await post('sess-a', proofBody({ turnId: 'turn-nope' }));
+    expect(noTurn).toMatchObject({ status: 403, json: { error: 'provenance_delivery_not_found' } });
+    // Known turn but wrong message id.
+    const wrongMsg = await post('sess-a', proofBody({ messageId: 'om_wrong_message' }));
+    expect(wrongMsg).toMatchObject({ status: 403, json: { error: 'provenance_delivery_not_found' } });
+    expect(store!.get('om_wrong_message')).toBeUndefined();
+  });
+
+  it('keeps the rebind rejection and session capability auth boundaries', async () => {
     await setup({
       'sess-a': liveSession('sess-a', CAP_A),
       'sess-b': liveSession('sess-b', CAP_B),
     });
-    expect((await post('sess-a', {
-      messageId: 'om_card', pluginId: 'demo', source: 'cli-send',
-    })).status).toBe(403);
-    const cross = await post('sess-b', validRecord({ originCapability: CAP_A, messageId: 'om_cross' }));
+    const rebind = await post('sess-a', proofBody({ rebind: true }));
+    expect(rebind).toMatchObject({ status: 400, json: { error: 'rebind_not_supported_over_ipc' } });
+
+    const noCred = await post('sess-a', { messageId: 'om_card_1', pluginId: 'demo', source: 'cli-send', turnId: 'turn-1', identity: 'x' });
+    expect(noCred.status).toBe(403);
+
+    const cross = await post('sess-b', proofBody({ originCapability: CAP_A }));
     expect(cross.status).toBe(403);
-    expect(store!.get('om_cross')).toBeUndefined();
   });
 
-  it('400s malformed message id, plugin id or source', async () => {
+  it('400s malformed record/proof fields', async () => {
     await setup();
-    expect((await post('sess-a', validRecord({ messageId: 'not-an-om-id' }))).status).toBe(400);
-    expect((await post('sess-a', validRecord({ messageId: `om_${'a'.repeat(200)}` }))).status).toBe(400);
-    expect((await post('sess-a', validRecord({ pluginId: 'bad id!' }))).status).toBe(400);
-    expect((await post('sess-a', validRecord({ source: 'plugin-card-response' }))).status).toBe(400);
+    expect((await post('sess-a', proofBody({ messageId: 'bad-id' }))).status).toBe(400);
+    expect((await post('sess-a', proofBody({ pluginId: 'bad id!' }))).status).toBe(400);
+    expect((await post('sess-a', proofBody({ source: 'plugin-card-response' }))).status).toBe(400);
+    expect((await post('sess-a', proofBody({ turnId: '' }))).status).toBe(400);
+    expect((await post('sess-a', proofBody({ identity: '' }))).status).toBe(400);
     expect((await post('sess-a', '{not json')).status).toBe(400);
-    expect(store!.get('om_remote_card')).toBeUndefined();
   });
 
-  it('rejects an unrelated/foreign-chat or unverifiable om_ before any write (Kimi R12 negative)', async () => {
+  it('a rejected/unproven om_ does not drive the real gateway to the claimed plugin', async () => {
     await setup();
-    // Real message but in another chat/app conversation.
-    detailSpy!.mockResolvedValueOnce({ items: [{ message_id: 'om_foreign', chat_id: 'oc_other_chat' }] });
-    const foreign = await post('sess-a', validRecord({ messageId: 'om_foreign', pluginId: 'victim' }));
-    expect(foreign).toMatchObject({ status: 403, json: { error: 'provenance_message_wrong_chat' } });
-    expect(store!.get('om_foreign')).toBeUndefined();
-
-    // Fabricated id: host read finds nothing / throws.
-    detailSpy!.mockRejectedValueOnce(new Error('message not found'));
-    const ghost = await post('sess-a', validRecord({ messageId: 'om_ghost', pluginId: 'victim' }));
-    expect(ghost.status).toBe(404);
-    expect(store!.get('om_ghost')).toBeUndefined();
-
-    // The rejected first-write must not drive the real gateway to the claimed plugin.
     const requestSpy = vi.fn(async (url: string) => new Response('{}', { status: 200 }));
     const fallbackSpy = vi.fn(async () => ({ fallback: true }));
     const gateway = createPluginCardActionGateway({
@@ -191,10 +219,10 @@ describe('POST /api/sessions/:sessionId/card-provenance-record', () => {
       log: { info() {}, warn() {}, error() {} },
     });
     await gateway.dispatch(
-      { action: { name: 'demo.pick' }, open_message_id: 'om_ghost' } as any,
+      { action: { name: 'demo.pick' }, open_message_id: 'om_unproven' } as any,
       'cli_app',
     );
-    expect(store!.get('om_ghost')).toBeUndefined();
+    expect(store!.get('om_unproven')).toBeUndefined();
     expect(fallbackSpy).toHaveBeenCalledOnce();
     expect(requestSpy).not.toHaveBeenCalled();
   });

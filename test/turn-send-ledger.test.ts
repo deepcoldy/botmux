@@ -722,4 +722,39 @@ describe('TurnSendLedger legacy identity fingerprint bridge', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('accepts a legacy fingerprint for an upgrade-era in-flight publication and reuses its provider UUID', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ledger-legacy-publication-'));
+    try {
+      const ledger = new TurnSendLedger(root);
+      const legacyIdentity = JSON.stringify({ version: 1, content: 'in-flight card' });
+      const newIdentity = JSON.stringify({ version: 2, content: 'in-flight card', pluginCardActionId: 'plugin-a' });
+
+      // A fenced dispatch that fails after the publication checkpoint is written.
+      await expect(ledger.execute(key, 'final', legacyIdentity, async () => {
+        throw new Error('response lost');
+      }, { fenced: true })).rejects.toThrow('response lost');
+      const providerUuid = ledger.read(key)?.publication?.providerUuid;
+      expect(providerUuid).toBeTruthy();
+
+      // The early gate with the new identity + legacy base must not reject on
+      // the publication fingerprint (R13 publication gap); publication-only
+      // records replay as undefined so execute performs the recovery dispatch.
+      await expect(ledger.replayOrThrow(key, 'final', newIdentity, legacyIdentity))
+        .resolves.toBeUndefined();
+
+      const dispatch = vi.fn(async () => 'om_recovered');
+      const result = await ledger.execute(key, 'final', newIdentity, dispatch, {
+        fenced: true,
+        legacyRenderedContent: legacyIdentity,
+      });
+      expect(result).toMatchObject({ messageId: 'om_recovered', replayed: false });
+      expect(dispatch).toHaveBeenCalledOnce();
+      // The persisted provider UUID (idempotency key) is reused, not minted anew.
+      expect(dispatch.mock.calls[0]?.[0]).toBe(providerUuid);
+      expect(ledger.read(key)?.final?.messageId).toBe('om_recovered');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

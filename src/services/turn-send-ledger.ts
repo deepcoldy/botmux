@@ -511,8 +511,15 @@ export class TurnSendLedger {
     return withFileLock(this.recordPath(key), async () => {
       const record = this.read(key);
       const final = record?.final;
+      const requestFingerprint = this.fingerprint(renderedContent);
+      const legacyFingerprint = legacyRenderedContent !== undefined
+        ? this.fingerprint(legacyRenderedContent)
+        : undefined;
+      const fingerprintMatchesRequest = (stored: string): boolean =>
+        stored === requestFingerprint
+        || (legacyFingerprint !== undefined && stored === legacyFingerprint);
       if (!final && record?.publication && kind !== 'auxiliary') {
-        if (kind === 'progress' || record.publication.fingerprint !== this.fingerprint(renderedContent)) {
+        if (kind === 'progress' || !fingerprintMatchesRequest(record.publication.fingerprint)) {
           throw new Error('本轮 final 投递结果未知，不能发布另一份正文或 progress；请先核对 turn-send-ledger');
         }
         this.assertPublicationRetry(record.publication);
@@ -521,11 +528,7 @@ export class TurnSendLedger {
       if (kind === 'progress') {
         throw new Error('本轮 final 已完成，不能再发送 progress；如需补充消息，请使用 --response-kind auxiliary');
       }
-      const requestFingerprint = this.fingerprint(renderedContent);
       const currentMatch = final.fingerprint === requestFingerprint;
-      const legacyFingerprint = legacyRenderedContent !== undefined
-        ? this.fingerprint(legacyRenderedContent)
-        : undefined;
       const legacyMatch = !currentMatch
         && legacyFingerprint !== undefined
         && final.fingerprint === legacyFingerprint;
@@ -588,11 +591,20 @@ export class TurnSendLedger {
       }
 
       const fingerprint = this.fingerprint(renderedContent);
+      const legacyFingerprint = options.legacyRenderedContent !== undefined
+        ? this.fingerprint(options.legacyRenderedContent)
+        : undefined;
+      const fingerprintMatchesRequest = (stored: string): boolean =>
+        stored === fingerprint
+        || (legacyFingerprint !== undefined && stored === legacyFingerprint);
       const publication = record.publication;
       if (publication && kind !== 'auxiliary') {
-        if (kind !== 'final' || publication.fingerprint !== fingerprint) {
+        if (kind !== 'final' || !fingerprintMatchesRequest(publication.fingerprint)) {
           throw new Error('本轮 final 投递结果未知，不能发布另一份正文或 progress；请先核对 turn-send-ledger');
         }
+        // The persisted publication.providerUuid is reused below, so an
+        // upgrade-era in-flight send retried with the new identity shape keeps
+        // its idempotency key instead of minting a second provider effect.
         this.assertPublicationRetry(publication);
       }
       const providerUuid = kind === 'final'

@@ -39,6 +39,18 @@ describe('deliverCardActionProvenance', () => {
     expect(localStore.get('om_card_1')).toBeUndefined();
   });
 
+  it('forwards the ledger receipt proof (turnId + identity) in the IPC payload', async () => {
+    const postIpc = vi.fn(async () => jsonResponse({ ok: true }));
+    const identity = JSON.stringify({ version: 2, pluginCardActionId: 'demo' });
+    await deliverCardActionProvenance(input, {
+      ipcPort: 12345,
+      sessionId: 'sess-1',
+      postIpc,
+      proof: { turnId: 'turn-9', identity },
+    });
+    expect(postIpc.mock.calls[0]![3]).toMatchObject({ turnId: 'turn-9', identity });
+  });
+
   it('sends only the first-owner binding fields over IPC (no rebind primitive)', async () => {
     const postIpc = vi.fn(async () => jsonResponse({ ok: true }));
     await deliverCardActionProvenance(

@@ -49,16 +49,28 @@ describe('buildTurnRequestIdentity plugin attribution dimension', () => {
     expect(identityB).toContain('"pluginCardActionId":"plugin-b"');
   });
 
-  it('builds the pre-dimension legacy identity by stripping the plugin field', () => {
+  it('pins the identity schema version split: current v2 with plugin dim, legacy v1 stripped', () => {
     const withPlugin = { ...base, pluginCardActionId: 'plugin-a' };
     const current = buildTurnRequestIdentity(withPlugin);
+    const currentPlain = buildTurnRequestIdentity(base);
     const legacy = buildLegacyTurnRequestIdentity(withPlugin);
-    const plain = buildTurnRequestIdentity(base);
-    // The legacy serialization is byte-identical to a send that never carried
-    // the attribution dimension (the fingerprint old ledger finals store).
-    expect(legacy).toBe(plain);
+    // R14+: every current identity carries schema version 2 (with or without
+    // the plugin dimension); the upgrade bridge only matches version-1
+    // fingerprints, so a new-build plain send can never be misread as a
+    // pre-upgrade legacy record (R13 plain→plugin collision gap).
+    expect(current).toContain('"version":2');
+    expect(currentPlain).toContain('"version":2');
+    expect(legacy).toContain('"version":1');
     expect(legacy).not.toContain('pluginCardActionId');
     expect(current).not.toBe(legacy);
+    expect(currentPlain).not.toBe(legacy);
+    // The legacy string is canonical JSON over the v1 sections with the
+    // plugin dimension stripped (key order is canonicalized internally).
+    const parsedLegacy = JSON.parse(legacy) as Record<string, unknown>;
+    expect(parsedLegacy.version).toBe(1);
+    expect(parsedLegacy).not.toHaveProperty('pluginCardActionId');
+    expect(parsedLegacy.content).toBe(base.content);
+    expect(parsedLegacy.destination).toEqual(base.destination);
   });
 });
 

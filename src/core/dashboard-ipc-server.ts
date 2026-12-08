@@ -501,6 +501,7 @@ import {
 import { pluginCommandGateway } from './plugins/commands/runtime.js';
 import { isValidPluginId } from './plugins/ids.js';
 import { getCardActionProvenanceStore } from './plugins/card-action-provenance.js';
+import { TurnSendLedger } from '../services/turn-send-ledger.js';
 import { buildScopeDeepLink } from '../setup/verify-permissions.js';
 import { sessionConfiguredRuntimeDisplayName } from './cli-runtime-display.js';
 import { locateLimiter } from './dashboard-locate.js';
@@ -3641,39 +3642,45 @@ ipcRoute('POST', '/api/sessions/:sessionId/card-provenance-record', async (req, 
       || source !== 'cli-send') {
     return jsonRes(res, 400, { ok: false, error: 'invalid_provenance_record' });
   }
-  // Object-level authorization: the session capability alone must not turn
-  // this route into a generic arbitrary-messageId binding primitive. Verify
-  // with the HOST's bot credentials that the om_ is a real message the
-  // session's own bot delivered into this session's chat/topic (the delivery
-  // receipt). A fabricated/foreign/other-topic id is rejected before any write,
-  // so a confined CLI/agent cannot first-write a hijack binding for a card it
-  // did not send. This mirrors the feedback-bind route's chat/topic checks.
-  let message: { chat_id?: string } | undefined;
+  // Object-level authorization via the HOST-readable turn-send ledger receipt.
+  // Chat/topic metadata alone only proves the om_ is a real message in the
+  // conversation — any other plugin's card in the same topic is visible to the
+  // session CLI and could be first-bound. The ledger final is the delivery
+  // receipt the sending CLI wrote under the shared SESSION_DATA_DIR: it binds
+  // this session+turn to the exact delivered messageId and to the canonical
+  // request identity (whose SHA-256 is the final fingerprint and whose
+  // pluginCardActionId must equal the claimed plugin). A fabricated,
+  // foreign-turn or identity-mismatched id is rejected before any write, so a
+  // confined CLI/agent cannot first-write a hijack binding for a card it did
+  // not deliver.
+  const turnId = typeof body.turnId === 'string' ? body.turnId.trim() : '';
+  const identity = typeof body.identity === 'string' ? body.identity : '';
+  if (!/^[A-Za-z0-9:_-]{1,128}$/.test(turnId) || identity.length === 0 || identity.length > 64 * 1024) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_provenance_proof' });
+  }
+  let ledgerFinal: { messageId: string; fingerprint: string } | undefined;
   try {
-    const detail = await getMessageDetail(ds.larkAppId, messageId, { userCardContent: false });
-    message = (detail as { items?: Array<{ chat_id?: string }> })?.items?.[0]
-      ?? (detail as { chat_id?: string } | undefined);
-  } catch (error) {
-    return jsonRes(res, 404, {
-      ok: false,
-      error: 'provenance_message_unverifiable',
-      ...(error instanceof Error ? { detail: error.message } : {}),
-    });
+    const ledger = new TurnSendLedger(config.session.dataDir);
+    const record = ledger.read({ larkAppId: ds.larkAppId, sessionId: params.sessionId, turnId });
+    ledgerFinal = record?.final;
+  } catch {
+    return jsonRes(res, 403, { ok: false, error: 'provenance_ledger_unreadable' });
   }
-  if (!message?.chat_id || message.chat_id !== ds.chatId) {
-    return jsonRes(res, 403, { ok: false, error: 'provenance_message_wrong_chat' });
+  if (!ledgerFinal || ledgerFinal.messageId !== messageId) {
+    return jsonRes(res, 403, { ok: false, error: 'provenance_delivery_not_found' });
   }
-  if (ds.session.rootMessageId && ds.session.rootMessageId !== ds.chatId
-      && messageId !== ds.session.rootMessageId) {
-    try {
-      const sourceThread = await getMessageThreadId(ds.larkAppId, messageId);
-      const rootThread = await getMessageThreadId(ds.larkAppId, ds.session.rootMessageId);
-      if (!sourceThread || sourceThread !== rootThread) {
-        return jsonRes(res, 403, { ok: false, error: 'provenance_message_wrong_topic' });
-      }
-    } catch {
-      return jsonRes(res, 403, { ok: false, error: 'provenance_topic_unverifiable' });
-    }
+  const identityFingerprint = createHash('sha256').update(identity, 'utf8').digest('hex');
+  if (ledgerFinal.fingerprint !== identityFingerprint) {
+    return jsonRes(res, 403, { ok: false, error: 'provenance_identity_mismatch' });
+  }
+  let identityPluginId: unknown;
+  try {
+    identityPluginId = (JSON.parse(identity) as { pluginCardActionId?: unknown })?.pluginCardActionId;
+  } catch {
+    identityPluginId = undefined;
+  }
+  if (typeof identityPluginId !== 'string' || identityPluginId !== pluginId) {
+    return jsonRes(res, 400, { ok: false, error: 'provenance_plugin_mismatch' });
   }
   try {
     // Authoritative app identity: the session belongs to exactly one Lark app.

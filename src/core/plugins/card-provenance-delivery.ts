@@ -60,6 +60,11 @@ export interface DeliverCardProvenanceDeps {
    *  Such records predate provenance; the bridge restores dedupe only and must
    *  not claim a fresh owner from the retry's plugin argument. */
   legacyBridge?: boolean;
+  /** Host-verifiable delivery receipt proof: the turn id and the exact
+   *  canonical identity string whose SHA-256 is the turn-ledger final
+   *  fingerprint for `messageId`. The IPC route verifies this against the
+   *  shared host-readable ledger before writing the binding. */
+  proof?: { turnId: string; identity: string };
 }
 
 export type DeliverCardProvenanceOutcome =
@@ -81,6 +86,9 @@ export async function deliverCardActionProvenance(
     larkAppId: input.larkAppId ?? '',
     pluginId,
     source: input.source,
+    ...(deps.proof?.turnId && deps.proof.identity
+      ? { turnId: deps.proof.turnId, identity: deps.proof.identity }
+      : {}),
   };
 
   if (deps.ipcPort && deps.sessionId && deps.postIpc) {

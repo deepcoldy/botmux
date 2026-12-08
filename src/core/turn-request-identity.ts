@@ -32,19 +32,31 @@ export interface TurnRequestIdentityInput {
   pluginCardActionId?: string;
 }
 
-/** Build the canonical identity string used as the ledger fingerprint input. */
+/**
+ * Build the canonical identity string used as the ledger fingerprint input.
+ *
+ * The leading `version` is the IDENTITY SCHEMA version, not the ledger record
+ * version. v2 adds the `pluginCardActionId` attribution dimension (and is the
+ * shape every R14+ send writes). The pre-feature production identity was v1
+ * without the plugin dimension; `buildLegacyTurnRequestIdentity` reproduces
+ * exactly that serialization so the ledger's legacy bridge can accept only
+ * genuinely pre-upgrade finals — a new-build plain send also lacks the plugin
+ * field but carries `version: 2`, so it can never be mistaken for a legacy
+ * record (R13 legacy-bridge plain→plugin collision gap).
+ */
 export function buildTurnRequestIdentity(input: TurnRequestIdentityInput): string {
-  return canonicalJson({ version: 1, ...input });
+  return canonicalJson({ version: 2, ...input });
 }
 
 /**
- * Build the PRE-plugin-attribution identity shape: the same canonical object
- * with the `pluginCardActionId` dimension removed. Ledger finals written by
- * builds before that dimension existed carry fingerprints over exactly this
- * serialization; the ledger's legacy-fingerprint replay bridge accepts them
- * for read-only reuse after an upgrade (see `TurnSendLedger.replayOrThrow`).
- * The bridge never establishes a new provenance owner from the retry's plugin
- * claim — callers skip the provenance write when the replay matched legacy.
+ * Build the PRE-plugin-attribution identity shape (identity schema v1): the
+ * same canonical object with the `pluginCardActionId` dimension removed and
+ * the schema version pinned to 1. Ledger finals written by pre-R14 builds
+ * (including the shipped pre-PR production code) carry fingerprints over
+ * exactly this serialization; the ledger's legacy-fingerprint replay bridge
+ * accepts them for read-only reuse after an upgrade. The bridge never
+ * establishes a new provenance owner from the retry's plugin claim: callers
+ * skip the provenance write when the replay matched legacy.
  */
 export function buildLegacyTurnRequestIdentity(input: TurnRequestIdentityInput): string {
   const { pluginCardActionId: _pluginCardActionId, ...legacy } = input;

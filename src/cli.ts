@@ -15540,7 +15540,7 @@ async function cmdSend(
           };
         })();
   };
-  const turnRequestIdentityForReplayHost = (hostTurnId: string): string => {
+  const turnRequestIdentityForReplayHost = (hostTurnId: string, legacy = false): string => {
     const crossOrigin = crossChatOriginForSend({
       replyContext: s.turnReplyContexts?.[hostTurnId],
       replyTarget: s.replyTargets?.[hostTurnId],
@@ -15556,7 +15556,9 @@ async function cmdSend(
       originLastCaller: s.lastCallerOpenId,
       originOwner: s.ownerOpenId,
     });
-    const identity = JSON.parse(turnRequestIdentity) as any;
+    // Legacy host replays must derive from the v1 (pre-plugin-dimension)
+    // serialization so upgrade-era catch-up/promoted finals match the bridge.
+    const identity = JSON.parse(legacy ? legacyTurnRequestIdentity : turnRequestIdentity) as any;
     return canonicalJson({
       ...identity,
       addressing: { ...identity.addressing, replyTargetSenderOpenId: sender },
@@ -15630,11 +15632,17 @@ async function cmdSend(
   // owner from the retry argument (those pre-feature cards keep fallback).
   const recordCliCardProvenance = async (
     messageId: string,
-    opts: { legacyBridge?: boolean } = {},
+    opts: {
+      legacyBridge?: boolean;
+      proof?: { turnId?: string; identity?: string };
+    } = {},
   ): Promise<void> => {
     if (!pluginCardActionId || !messageId.startsWith('om_')) return;
     try {
       const envPort = resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);
+      const proof = opts.proof?.turnId && opts.proof.identity
+        ? { turnId: opts.proof.turnId, identity: opts.proof.identity }
+        : undefined;
       const outcome = await deliverCardActionProvenance(
         {
           messageId,
@@ -15647,6 +15655,7 @@ async function cmdSend(
           sessionId: sid,
           postIpc: postSessionCliIpc,
           legacyBridge: opts.legacyBridge === true,
+          ...(proof ? { proof } : {}),
         },
       );
       const result = outcome.via === 'skipped' ? undefined : outcome.result;
@@ -15668,6 +15677,7 @@ async function cmdSend(
       try {
         const originalReplay = await turnSendLedger.replayOrThrow(
           preCatchupKey, effectiveResponseKind, turnRequestIdentityForReplayHost(preCatchupTurnId!),
+          turnRequestIdentityForReplayHost(preCatchupTurnId!, true),
         );
         if (originalReplay) {
           existingTurnPrimary = originalReplay;
@@ -15698,6 +15708,7 @@ async function cmdSend(
       try {
         const previousReplay = await turnSendLedger.replayOrThrow(
           previousKey, effectiveResponseKind, turnRequestIdentityForReplayHost(previousTurnId),
+          turnRequestIdentityForReplayHost(previousTurnId, true),
         );
         if (previousReplay) {
           existingTurnPrimary = previousReplay;
@@ -15778,8 +15789,14 @@ async function cmdSend(
     // post-delivery write inside dispatchPrimary. The store refuses to rebind
     // a message already owned by another plugin. A legacy-fingerprint replay
     // (pre-plugin-identity ledger record) is dedupe-only and writes no owner.
+    // On the main turn key, attach the ledger receipt proof so the host IPC
+    // route can bind the om_ to this turn+identity; cross-turn catch-up/
+    // promoted replays omit the proof and rely on the same-HOME local write.
     await recordCliCardProvenance(existingTurnPrimary.messageId, {
       legacyBridge: existingTurnPrimary.matchedLegacy === true,
+      ...(replayTurnKey === turnSendKey && turnSendKey?.turnId
+        ? { proof: { turnId: turnSendKey.turnId, identity: turnRequestIdentity } }
+        : {}),
     });
     console.error(`✓ 已复用本轮最终回答 ${existingTurnPrimary.messageId}`);
     console.log(JSON.stringify({
@@ -17164,9 +17181,14 @@ async function cmdSend(
     // so the legacy action.name channel can be bound back to this plugin at click.
     // Also covers ledger replays returned by executeTurnPrimary; the store keeps
     // the first owner and reports a conflict if a different plugin reuses the id.
-    // A legacy-fingerprint replay writes no owner (pre-provenance record).
+    // A legacy-fingerprint replay writes no owner (pre-provenance record). The
+    // ledger receipt proof lets the host IPC route authorize the write in
+    // disjoint-HOME managed workers.
     await recordCliCardProvenance(result.messageId, {
       legacyBridge: result.matchedLegacy === true,
+      ...(turnSendKey?.turnId
+        ? { proof: { turnId: turnSendKey.turnId, identity: turnRequestIdentity } }
+        : {}),
     });
     return result.messageId;
   };
@@ -17903,7 +17925,7 @@ async function cmdSend(
             undeliveredProgressHint = '进度已记录到本轮：执行过程由原生思考区展示，进度会随最终答复卡一并归档。中间进度继续按默认方式发送即可；完成后再用 botmux send --response-kind final 发送完整答复。';
           }
           return delivered.messageId ?? '';
-        }, sentAtMs, () => primaryMarkerMetadata(text, 'standard_reply_card', true));
+        }, sentAtMs, () => primaryMarkerMetadata(text, 'standard_reply_card', true), legacyTurnRequestIdentity);
         if (replyDelivery.replayed) {
           turnPrimaryReplayed = true;
           turnPrimaryReplayedSentAtMs ??= replyDelivery.sentAtMs;
@@ -17915,6 +17937,17 @@ async function cmdSend(
           return;
         }
         messageId = replyDelivery.messageId;
+        // The unified reply-card lifecycle (create OR PATCH of the turn card)
+        // delivers through replyStore.update's send/patch callbacks and bypasses
+        // dispatchPrimary's provenance write. Record the card-sender binding
+        // here for plugin-card sends so legacy action.name clicks route back to
+        // this plugin after a create or an existing-card content replacement.
+        await recordCliCardProvenance(messageId, {
+          legacyBridge: replyDelivery.matchedLegacy === true,
+          ...(turnSendKey?.turnId ?? currentTurnId
+            ? { proof: { turnId: turnSendKey?.turnId ?? currentTurnId!, identity: turnRequestIdentity } }
+            : {}),
+        });
       } else {
         const standaloneCard = responseKind === undefined ? replyCardJson
           : markGroupContextCardPurpose(replyCardJson, responseKind === 'progress' ? 'runtime' : 'message');
