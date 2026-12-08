@@ -8,7 +8,9 @@ export { qoderConfigDir };
 import {
   BUILTIN_BY_ID_LOWER,
   QODER_BUILTIN_MODELS,
+  QODER_STATIC_FALLBACK_MARKER,
   extractCustomProviderModels,
+  formatQoderModelDisplayName,
   isRecord,
   nonEmptyString,
   normalizeEffortList,
@@ -146,9 +148,10 @@ export function buildQoderModelCapabilities(
     }
   }
 
-  return orderedSlugs.map((slug): DebugModelCapabilities => {
+  const capabilities = orderedSlugs.map((slug): DebugModelCapabilities => {
     const key = slug.toLowerCase();
     const builtin = BUILTIN_BY_ID_LOWER.get(key);
+    const displayName = formatQoderModelDisplayName(slug, knownModels);
 
     let reasoningEfforts: string[] | undefined;
     if (dynamicEfforts.has(key)) {
@@ -173,9 +176,19 @@ export function buildQoderModelCapabilities(
 
     return {
       slug,
+      ...(displayName && displayName !== slug ? { displayName } : {}),
       serviceTiers: [],
       ...(reasoningEfforts ? { reasoningEfforts } : {}),
       ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
     };
   });
+
+  if (dynamic.length === 0) {
+    Object.defineProperty(capabilities, QODER_STATIC_FALLBACK_MARKER, {
+      value: true,
+      enumerable: false,
+    });
+  }
+
+  return capabilities;
 }

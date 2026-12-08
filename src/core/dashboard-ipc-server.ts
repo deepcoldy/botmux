@@ -200,6 +200,7 @@ import {
 import { GROUP_SEND_BODY_MAX_BYTES, parseGroupSendBody, readRequestBoundGroupMessage, sendRequestBoundGroupMessage, sendRequestBoundMessage, type GroupSendInput } from '../services/request-bound-group-send.js';
 import { createGroupWithBots, transferGroupOwner } from '../services/group-creator.js';
 import * as oncallStore from '../services/oncall-store.js';
+import { validateOncallTraceDir } from '../services/oncall-trace.js';
 import * as brandStore from '../services/brand-store.js';
 import * as sandboxStore from '../services/sandbox-store.js';
 import { findForbiddenReadWritePaths, findReadOnlyLauncherMountCovers } from '../services/sandbox-path-guard.js';
@@ -233,7 +234,7 @@ import * as substituteModeStore from '../services/substitute-mode-store.js';
 import { claimPromptContextAmongTurns } from '../services/prompt-context-store.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import { normalizeCliRuntimeConfig, type CliRuntimeConfig } from '../adapters/cli/runtime.js';
-import { evaluateReadIsolationGate } from '../adapters/cli/read-isolation.js';
+import { evaluateReadIsolationGate, qoderReadIsolationRedirectSupported } from '../adapters/cli/read-isolation.js';
 import {
   CURRENT_ACTOR_ROUTE,
 } from '../cli/current-actor.js';
@@ -268,16 +269,21 @@ import {
  *  The dashboard uses it to disable the toggle and to reject persisting an
  *  unenforceable flag, so flipping it on can never brick the bot's next session
  *  (the worker would otherwise refuse to start). Turning it OFF is always allowed. */
-function readIsolationEnforceableFor(cfg: { cliId?: string; cliPathOverride?: string; wrapperCli?: string; cliLaunchMode?: string }): boolean {
+export function readIsolationEnforceableFor(
+  cfg: { cliId?: string; cliPathOverride?: string; wrapperCli?: string; cliLaunchMode?: string },
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   let adapterSupports = false;
   try {
-    adapterSupports = createCliAdapterSync(cfg.cliId as never, cfg.cliPathOverride).supportsReadIsolation === true;
+    const adapter = createCliAdapterSync(cfg.cliId as never, cfg.cliPathOverride);
+    adapterSupports = adapter.supportsReadIsolation === true
+      && qoderReadIsolationRedirectSupported(adapter.id, platform);
   } catch { /* CLI missing / unknown adapter → treat as unenforceable */ }
   return evaluateReadIsolationGate({
     configured: true,
     adapterSupports,
     wrapperCliSet: !!cfg.wrapperCli || !!cfg.cliLaunchMode,
-    platform: process.platform,
+    platform,
     sessionDataDirSet: true,
   }).enabled;
 }
@@ -563,6 +569,7 @@ import {
 } from '../dashboard/session-history-structured.js';
 import {
   handleImUserBridgeStatusRequest,
+  handleImUserBridgeMembersRequest,
   handleReactAsUserRequest,
   handleSendAsUserRequest,
 } from '../dashboard/im-user-bridge-api.js';
@@ -9247,6 +9254,14 @@ ipcRoute('GET', '/api/im-user-bridge/status', async (req, res) => {
   });
 });
 
+ipcRoute('POST', '/api/im-user-bridge/members', async (req, res) => {
+  await handleImUserBridgeMembersRequest(req, res, {
+    findSessionRecord: findOwnedSessionRecord,
+    defaultLarkAppId: () => cachedLarkAppId,
+    forbiddenPorts: () => daemonImUserBridgeForbiddenPorts(req),
+  });
+});
+
 ipcRoute('POST', '/api/sessions/:sessionId/send-as-user', async (req, res, params) => {
   await handleSendAsUserRequest(req, res, params.sessionId, {
     findSessionRecord: findOwnedSessionRecord,
@@ -17039,7 +17054,10 @@ ipcRoute('POST', '/api/bot-config/reload', requireBoundBot(async (_req, res) => 
 // effectiveDefaultWorkingDir 优先用 defaultWorkingDir → UI 与实际目录背离；PR #311 Codex 评审）。
 // next-session 生效（运行中会话需 /restart）。
 ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) => {
-  const body = await readJsonBodyOrBadJson<{ mode?: unknown; workingDir?: unknown; autoWorktree?: unknown; autoWorktreeNotify?: unknown }>(req, res);
+  const body = await readJsonBodyOrBadJson<{
+    mode?: unknown; workingDir?: unknown; autoWorktree?: unknown; autoWorktreeNotify?: unknown;
+    traceDir?: unknown; createTraceDir?: unknown;
+  }>(req, res);
   if (body === BAD_JSON) return;
 
   const mode = body.mode;
@@ -17052,6 +17070,12 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
   if (body.autoWorktreeNotify !== undefined && typeof body.autoWorktreeNotify !== 'boolean') {
     return jsonRes(res, 400, { ok: false, error: 'invalid_auto_worktree_notify' });
   }
+  if (body.traceDir !== undefined && typeof body.traceDir !== 'string') {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_trace_dir' });
+  }
+  if (body.createTraceDir !== undefined && typeof body.createTraceDir !== 'boolean') {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_create_trace_dir' });
+  }
 
   // 非「关闭」模式必须给一个真实存在的目录。
   let resolvedPath = '';
@@ -17062,7 +17086,14 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
     resolvedPath = v.resolvedPath;
   }
 
-  const r = await oncallStore.setWorkingDirMode(cachedLarkAppId, mode, workingDir, autoWorktree, body.autoWorktreeNotify);
+  const traceDir = body.traceDir?.trim();
+  let resolvedTraceDir: string | undefined;
+  if (mode === 'oncall' && traceDir) {
+    const v = validateOncallTraceDir(traceDir, { createIfMissing: body.createTraceDir === true });
+    if (!v.ok) return jsonRes(res, 400, { ok: false, error: v.error });
+    resolvedTraceDir = v.resolvedPath;
+  }
+  const r = await oncallStore.setWorkingDirMode(cachedLarkAppId, mode, workingDir, autoWorktree, body.autoWorktreeNotify, traceDir);
   if (!r.ok) return jsonRes(res, 400, r);
   return jsonRes(res, 200, {
     ok: true, mode,
@@ -17071,6 +17102,7 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
     defaultWorkingDirAutoWorktreeNotify: r.defaultWorkingDirAutoWorktreeNotify,
     defaultOncall: r.defaultOncall,
     resolvedPath: resolvedPath || undefined,
+    resolvedTraceDir,
   });
 }));
 

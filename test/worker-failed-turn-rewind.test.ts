@@ -192,6 +192,12 @@ describe('matchRecordedInput soft-newline residue', () => {
     const different = 'echo foo\nbar with enough content to identify the turn';
     expect(matchRecordedInput(different, input)).toBeUndefined();
   });
+
+  it('preserves the raw residue candidate for literal pasted_content-shaped input', () => {
+    const logical = '<pasted_content id="literal">\nline one\nline two\n</pasted_content id="literal">';
+    const recorded = '<pasted_content id="literal">\\\nline one\nline two\n</pasted_content id="literal">';
+    expect(matchRecordedInput(recorded, logical)).toEqual({ suffix: '' });
+  });
 });
 
 describe('startFailedTurnRewind', () => {

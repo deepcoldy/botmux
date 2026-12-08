@@ -175,7 +175,20 @@ export { stripCodeSpans, codeSpanRanges } from './markdown-code.js';
  * addressing (owner / oncall last-caller) is unchanged.
  */
 export function buildFooterAddressing(
-  s: { ownerOpenId?: string; lastCallerOpenId?: string; lastCallerIsBot?: boolean },
+  s: {
+    ownerOpenId?: string;
+    lastCallerOpenId?: string;
+    lastCallerIsBot?: boolean;
+    /**
+     * Session-recorded identity of the quoted message's sender. The online
+     * daemon detail projection carries `quoteTargetSenderIsBot` even when the
+     * local bot roster / cross-ref has not learned that open_id yet; when that
+     * sender is the same id as the footer caller, the recorded bot bit is
+     * authoritative and must keep the implicit footer from waking a bot.
+     */
+    quoteTargetSenderOpenId?: string;
+    quoteTargetSenderIsBot?: boolean;
+  },
   opts: {
     isOncall: boolean;
     isSubstitute?: boolean;
@@ -199,7 +212,12 @@ export function buildFooterAddressing(
   if (!opts.isOncall && !opts.isSubstitute) return { sendTo: ownerHuman, cc: [] };
 
   const caller = s.lastCallerOpenId ?? owner;
-  const callerIsBot = !!caller && (s.lastCallerIsBot === true || botIds.has(caller));
+  const quoteSenderMatchesCaller = !!caller && s.quoteTargetSenderOpenId === caller;
+  const callerIsBot = !!caller && (
+    s.lastCallerIsBot === true
+    || botIds.has(caller)
+    || (quoteSenderMatchesCaller && s.quoteTargetSenderIsBot === true)
+  );
 
   // Oncall + last caller is a bot (but this reply itself has no explicit bot
   // target) → fall back to the human owner rather than pinging the bot caller.

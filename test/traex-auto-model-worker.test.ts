@@ -23,6 +23,7 @@ import { restartInterruptionNote, restartInterruptionNotice, restartNoteMayPrefi
 import { codexRpcEligible } from '../src/codex-rpc-lifecycle.js';
 import { sandboxEnabled } from '../src/adapters/backend/sandbox.js';
 import { decideSessionRenameSettlement } from '../src/core/session-rename-settlement.js';
+import { resolveSessionLaunchModelChoice } from '../src/core/session-model.js';
 
 function wireAutoModelSettings(scope: Record<string, any>): Record<string, any> {
   Object.assign(scope, {
@@ -74,7 +75,7 @@ function harness(extra: Record<string, unknown> = {}) {
   scope.enqueueTraexAutoModelRecovery = loadWorkerFunction('enqueueTraexAutoModelRecovery', scope);
   return { scope, controller, tracker, switchModel: loadWorkerFunction<(action: any, options: any) => boolean>('executeTraexAutoModelSwitch', scope) };
 }
-const action = { kind: 'switch', reason: 'lowest_load', turnId: 'turn', fromModel: 'core', toModel: 'backup', toIndex: 1, loadPercent: 120 };
+const action = { kind: 'switch', reason: 'capacity_timeout', turnId: 'turn', fromModel: 'core', toModel: 'backup', toIndex: 1, loadPercent: 120 };
 
 function admissionHarness(extra: Record<string, unknown> = {}) {
   const item = { content: 'follow-up', turnId: 'next', trustedCaller: { requestUserOpenId: 'original-caller' } };
@@ -1266,6 +1267,10 @@ describe('same-worker Auto restart model continuity', () => {
       { reasoningEffort: 'low', modelBackendVariant: 'standard' });
     controller.beginTurn('turn');
     expect(controller.commitSwitch(action)).toBe(true);
+    // Final model also queues and exhausts the pool into a real final wait.
+    controller.observeCapacityQueue({ turnId: 'turn', queued: true, nowMs: 0 });
+    expect(controller.observeCapacityQueue({ turnId: 'turn', queued: true, nowMs: 1_000 }).kind).toBe('load_check');
+    expect(controller.resolveModelLoads('turn', new Map([['core', 114], ['backup', 180]])).kind).toBe('exhausted');
     return controller;
   }
 
@@ -1309,6 +1314,24 @@ describe('same-worker Auto restart model continuity', () => {
     expect(cfg.model).toBe('core');
     expect(scope.traexAutoModelController.runtimeState('native').waitingOnFinalModel).toBe(false);
     expect(scope.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
+  });
+
+  it('clears a legacy premature waitingOnFinalModel state during worker init recovery while keeping the current model', () => {
+    const threeModelPool = { enabled: true as const, models: ['6.1-sol', '5.6-sol', '5.6-luna'], queueTimeoutMs: 5_000 };
+    const legacyRuntime = {
+      ...new TraexAutoModelController(threeModelPool).runtimeState('native'),
+      model: '6.1-sol',
+      waitingOnFinalModel: true,
+    };
+    const cfg = { cliId: 'traex', cliSessionId: 'native', resume: true, model: 'auto', prompt: '',
+      traexAutoModel: threeModelPool, traexAutoModelRuntime: legacyRuntime };
+    const scope: Record<string, any> = { lastInitConfig: { ...cfg }, traexAutoModelController: null,
+      TraexAutoModelController, resolveTraexAutoModelSettings, validTraexAutoModelRuntime };
+    configureAutoModel(scope, cfg);
+    expect(cfg.model).toBe('6.1-sol');
+    expect(scope.traexAutoModelController.runtimeState('native')).toMatchObject({
+      model: '6.1-sol', waitingOnFinalModel: false,
+    });
   });
 
   it('retains the selected model when fresh init did not set resume=true', () => {
@@ -1369,4 +1392,200 @@ it('holds static capacity text while an otherwise ready composer stays rendered'
   expect(await h.admit()).toBe(false);
   expect(h.scope.pendingMessages).toEqual([h.item]);
   expect(h.scope.retryTraexAutoModelAdmission).toHaveBeenCalledOnce();
+});
+
+describe('sequential capacity queue notices and user intervention', () => {
+  it('announces display-only load percentages for initial, backup, and final-exhausted capacity steps while preserving per-model settings', async () => {
+    const pool = {
+      enabled: true as const,
+      models: ['6.1-sol', '5.6-sol', '5.6-luna'],
+      queueTimeoutMs: 5_000,
+      modelSettings: {
+        '6.1-sol': { reasoningEffort: 'max' as const, modelBackendVariant: 'max' as const },
+        '5.6-sol': { reasoningEffort: 'high' as const, modelBackendVariant: 'standard' as const },
+        '5.6-luna': { reasoningEffort: 'xhigh' as const, modelBackendVariant: 'max' as const },
+      },
+    };
+    const controller = new TraexAutoModelController(pool);
+    controller.beginTurn('turn');
+    const authority = new ActiveTurnAuthority();
+    authority.reserve({ turnId: 'turn' });
+    authority.markStarted({ turnId: 'turn' });
+    const tracker = new InflightInputTracker();
+    tracker.onWrite({ content: 'original', turnId: 'turn' });
+    const highLoads = new Map([['6.1-sol', 114], ['5.6-sol', 140], ['5.6-luna', 180]]);
+    const notices: Array<{ key: string; vars: Record<string, unknown> }> = [];
+    const scope: Record<string, any> = {
+      traexAutoModelController: controller,
+      traexAutoModelRuntimeEligible: () => true,
+      traexAutoModelSwitching: false,
+      cliRestartInProgress: false,
+      isFlushing: false,
+      isPromptReady: false,
+      traexAutoModelTurnReplayForbidden: false,
+      commandLineWritesPending: 0,
+      currentInputDeliveryQuarantine: () => null,
+      lastInitConfig: { cliId: 'traex', cliSessionId: 'native', model: '6.1-sol', traexAutoModel: pool },
+      activeTurnAuthority: authority,
+      currentBotmuxTurnId: 'turn',
+      currentBotmuxCallerOpenId: 'caller',
+      inflightInputs: tracker,
+      pendingMessages: [],
+      backend: {},
+      cliSpawnGeneration: 1,
+      traexCapacityQueueVisible: () => true,
+      traexCapacityQueuePosition: () => 1629,
+      traexModelProgressVisible: () => false,
+      traexQueuedTypeAheadVisible: () => false,
+      currentTraexLoadSnapshot: vi.fn(async () => ({ loads: highLoads, reasoningEfforts: new Map() })),
+      rememberTraexModelLoadSnapshot: vi.fn(),
+      reconcileTraexModelCatalog: vi.fn(async () => true),
+      publishActiveRuntime: vi.fn(),
+      restartCliProcess: vi.fn(async () => {}),
+      send: vi.fn(),
+      log: vi.fn(),
+      t: (key: string, vars: Record<string, unknown> = {}) => {
+        notices.push({ key, vars });
+        return key;
+      },
+      resolveTraexAutoModelSettings,
+      validTraexAutoModelRuntime,
+      readTraexCatalogWithRetry: async ({ read }: { read: () => Promise<any> }) => read(),
+    };
+    wireAutoModelSettings(scope);
+    scope.enqueueTraexAutoModelRecovery = loadWorkerFunction('enqueueTraexAutoModelRecovery', scope);
+    scope.executeTraexAutoModelSwitch = loadWorkerFunction('executeTraexAutoModelSwitch', scope);
+    const observe = loadWorkerFunction<(screen: string) => void>('observeTraexAutoModelCapacity', scope);
+
+    vi.useFakeTimers();
+    try {
+      // 1) 6.1-sol (114%) queues for 5s -> switches to 5.6-sol (140%) with its own settings.
+      vi.setSystemTime(0); observe('queue');
+      vi.setSystemTime(5_000); observe('queue');
+      await vi.waitFor(() => expect(scope.restartCliProcess).toHaveBeenCalledTimes(1));
+      expect(scope.lastInitConfig).toMatchObject({
+        model: '5.6-sol', reasoningEffort: 'high', modelBackendVariant: 'standard',
+      });
+      expect(notices.at(-1)).toMatchObject({
+        key: 'worker.traex_auto_model.capacity_switch_with_load',
+        vars: expect.objectContaining({ fromModel: '6.1-sol', toModel: '5.6-sol', load: 140 }),
+      });
+
+      // 2) 5.6-sol confirms queueing after 1s -> switches to 5.6-luna (180%) with its own settings.
+      scope.traexAutoModelSwitching = false;
+      vi.setSystemTime(6_000); observe('queue');
+      vi.setSystemTime(7_000); observe('queue');
+      await vi.waitFor(() => expect(scope.restartCliProcess).toHaveBeenCalledTimes(2));
+      expect(scope.lastInitConfig).toMatchObject({
+        model: '5.6-luna', reasoningEffort: 'xhigh', modelBackendVariant: 'max',
+      });
+      expect(notices.at(-1)).toMatchObject({
+        key: 'worker.traex_auto_model.queued_backup_with_load',
+        vars: expect.objectContaining({ fromModel: '5.6-sol', toModel: '5.6-luna', load: 180 }),
+      });
+
+      // 3) 5.6-luna also queues -> holds on 5.6-luna with exhausted_with_load, never cycles.
+      scope.traexAutoModelSwitching = false;
+      vi.setSystemTime(8_000); observe('queue');
+      vi.setSystemTime(9_000); observe('queue');
+      await vi.waitFor(() => expect(scope.publishActiveRuntime).toHaveBeenCalledTimes(1));
+      expect(scope.restartCliProcess).toHaveBeenCalledTimes(2);
+      expect(controller.currentModel()).toBe('5.6-luna');
+      expect(controller.runtimeState('native').waitingOnFinalModel).toBe(true);
+      expect(notices.at(-1)).toMatchObject({
+        key: 'worker.traex_auto_model.exhausted_with_load',
+        vars: expect.objectContaining({ count: 3, model: '5.6-luna', load: 180 }),
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('aborts an in-flight capacity load check when the user stops the turn', async () => {
+    const pool = { enabled: true as const, models: ['6.1-sol', '5.6-sol'], queueTimeoutMs: 5_000 };
+    const controller = new TraexAutoModelController(pool);
+    controller.beginTurn('turn');
+    const authority = new ActiveTurnAuthority();
+    authority.reserve({ turnId: 'turn' });
+    authority.markStarted({ turnId: 'turn' });
+    let resolveLoad!: (value: any) => void;
+    const scope: Record<string, any> = {
+      traexAutoModelController: controller,
+      traexAutoModelRuntimeEligible: () => true,
+      traexAutoModelSwitching: false,
+      cliRestartInProgress: false,
+      isFlushing: false,
+      isPromptReady: false,
+      traexAutoModelTurnReplayForbidden: false,
+      commandLineWritesPending: 0,
+      lastInitConfig: { cliId: 'traex', cliSessionId: 'native', model: '6.1-sol' },
+      activeTurnAuthority: authority,
+      currentBotmuxTurnId: 'turn',
+      backend: {},
+      cliSpawnGeneration: 1,
+      pendingMessages: [],
+      inflightInputs: new InflightInputTracker(),
+      traexCapacityQueueVisible: () => true,
+      traexCapacityQueuePosition: () => 1629,
+      traexModelProgressVisible: () => false,
+      traexQueuedTypeAheadVisible: () => false,
+      currentTraexLoadSnapshot: () => new Promise(resolve => { resolveLoad = resolve; }),
+      rememberTraexModelLoadSnapshot: vi.fn(),
+      reconcileTraexModelCatalog: vi.fn(async () => true),
+      executeTraexAutoModelSwitch: vi.fn(),
+      publishActiveRuntime: vi.fn(),
+      send: vi.fn(),
+      log: vi.fn(),
+      t: (key: string) => key,
+      readTraexCatalogWithRetry: async ({ read }: { read: () => Promise<any> }) => read(),
+    };
+    const observe = loadWorkerFunction<(screen: string) => void>('observeTraexAutoModelCapacity', scope);
+    const holdStop = loadWorkerFunction<(turnId: string | undefined) => void>('holdTraexRecoveryForStop', scope);
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(0); observe('queue');
+      vi.setSystemTime(5_000); observe('queue');
+      // User clicks Stop while load_check is in flight.
+      holdStop('turn');
+      expect(controller.recoveryStopped('turn')).toBe(true);
+      resolveLoad({ loads: new Map([['6.1-sol', 114], ['5.6-sol', 140]]), reasoningEfforts: new Map() });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(scope.executeTraexAutoModelSwitch).not.toHaveBeenCalled();
+      vi.setSystemTime(60_000); observe('queue');
+      expect(scope.executeTraexAutoModelSwitch).not.toHaveBeenCalled();
+      expect(controller.currentModel()).toBe('6.1-sol');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('disables automatic switching when a user manually pins a concrete model', () => {
+    const pool = { enabled: true as const, models: ['6.1-sol', '5.6-sol', '5.6-luna'], queueTimeoutMs: 5_000 };
+    const botCfg = { cliId: 'traex' as const, model: 'auto', traexAutoModel: pool };
+    const autoChoice = resolveSessionLaunchModelChoice(
+      { session: { cliId: 'traex', cliSessionId: 'native' } },
+      botCfg,
+    );
+    expect(autoChoice).toEqual({ model: '6.1-sol', traexAutoModel: pool });
+
+    const manualChoice = resolveSessionLaunchModelChoice(
+      { session: { cliId: 'traex', cliSessionId: 'native', modelPin: { cliId: 'traex', model: '5.6-sol' } } },
+      botCfg,
+    );
+    expect(manualChoice).toEqual({ model: '5.6-sol' });
+
+    const cfg: any = {
+      cliId: 'traex', cliSessionId: 'native', model: manualChoice.model, prompt: '',
+      traexAutoModel: manualChoice.traexAutoModel,
+    };
+    const scope: Record<string, any> = {
+      lastInitConfig: cfg, traexAutoModelController: new TraexAutoModelController(pool),
+      TraexAutoModelController, resolveTraexAutoModelSettings, validTraexAutoModelRuntime,
+    };
+    configureAutoModel(scope, cfg);
+    expect(scope.traexAutoModelController).toBeNull();
+    expect(cfg.model).toBe('5.6-sol');
+  });
 });

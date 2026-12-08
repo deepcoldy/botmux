@@ -2550,6 +2550,31 @@ describe('onLarkTurnStarted evidence', () => {
     }]]);
   });
 
+  it('keeps full and exact content proof after removing a real Claude paste shell', () => {
+    const seen: unknown[] = [];
+    const q = queueWith((turn, evidence) => seen.push([turn.turnId, evidence]));
+    q.mark('om_wrapped', makeFingerprint(marked), Date.now(), normaliseForFingerprint(marked));
+    const wrapped = `\n\n<pasted_content id="0022">\n${marked}\n</pasted_content id="0022">\n`;
+    q.ingest([user('u-wrapped', wrapped)], '/claude/projects/x/wrapped-session.jsonl');
+    expect(seen).toEqual([['om_wrapped', {
+      fullContentMatch: true,
+      exactContentMatch: true,
+      sourceJsonlPath: '/claude/projects/x/wrapped-session.jsonl',
+    }]]);
+  });
+
+  it.each(['quoted', 'unquoted'])('does not grant exact proof to %s mismatched wrapper ids', style => {
+    const seen: Array<[string, { exactContentMatch?: boolean }]> = [];
+    const q = queueWith((turn, evidence) => seen.push([turn.turnId, evidence]));
+    q.mark('om_mismatched', makeFingerprint(marked), Date.now(), normaliseForFingerprint(marked));
+    const wrapped = style === 'quoted'
+      ? `<pasted_content id="one">\n${marked}\n</pasted_content id="two">`
+      : `<pasted_content id=one>\n${marked}\n</pasted_content id=two>`;
+    q.ingest([user(`u-${style}`, wrapped)]);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.[1].exactContentMatch).toBe(false);
+  });
+
   it('reports fingerprint-only and truncated binds as non-proof', () => {
     const seen: boolean[] = [];
     const q = queueWith((_turn, evidence) => seen.push(evidence.fullContentMatch));
@@ -2615,6 +2640,15 @@ describe('input held in Claude\'s own queue', () => {
     // Enqueue carried the residue; remove did not. Their candidate sets still
     // describe the same input, so the mirror must not strand the held mark.
     q.ingest([queueOp('remove', 2_000, sent, 'cancelled')]);
+    expect(isHeldInCliQueue(q.peek()[0])).toBe(false);
+  });
+
+  it('binds and releases a real paste-wrapped enqueue through appended unwrapped candidates', () => {
+    const wrapped = `\n\n<pasted_content id="0022">\n${text}\n</pasted_content id="0022">\n`;
+    const q = marked(text);
+    q.ingest([queueOp('enqueue', 1_000, wrapped)]);
+    expect(isHeldInCliQueue(q.peek()[0])).toBe(true);
+    q.ingest([queueOp('remove', 2_000, text, 'cancelled')]);
     expect(isHeldInCliQueue(q.peek()[0])).toBe(false);
   });
 

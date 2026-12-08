@@ -7,7 +7,7 @@ import { killProcessTree } from './helpers/process-tree.js';
 
 const quote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
 
-async function waitFor(check: () => boolean, timeoutMs = 8_000, intervalMs = 100): Promise<void> {
+async function waitFor(check: () => boolean, timeoutMs = 15_000, intervalMs = 100): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!check()) {
     if (Date.now() > deadline) throw new Error(`waitFor condition not met within ${timeoutMs}ms`);
@@ -73,6 +73,12 @@ child.on('exit', (code, signal) => {
           BOTMUX_NO_CLAIM: '1',
           BOTMUX_TEST_ATOMCODE_RUNNER_PATH: runnerShim,
           ATOMCODE_TEST_LOG: join(root, 'calls.jsonl'),
+          // Push IdleDetector's quiescence/spinner-guard fallbacks out to 6000ms
+          // (production defaults: 2000ms / 3000ms) so the wall-clock bound below
+          // can tolerate multi-process CI shard jitter (< 4500ms) while still
+          // proving OSC 7501 bypassed the fallback timers completely.
+          BOTMUX_TEST_IDLE_QUIESCENCE_MS: '6000',
+          BOTMUX_TEST_IDLE_SPINNER_GUARD_MS: '6000',
         },
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       });
@@ -99,12 +105,15 @@ child.on('exit', (code, signal) => {
       const done = new Promise<void>((resolveDone, rejectDone) => {
         const timer = setTimeout(() => {
           rejectDone(new Error(`timed out in phase=${phase} timeline=${JSON.stringify(timeline)}\nlogs=${logs.slice(-1500)}`));
-        }, 25_000);
+        }, 35_000);
         const fail = (reason: string) => {
           clearTimeout(timer);
           rejectDone(new Error(`${reason}; timeline=${JSON.stringify(timeline)}\nlogs=${logs.slice(-1500)}`));
         };
         worker!.on('error', err => { clearTimeout(timer); rejectDone(err); });
+        worker!.once('exit', (code, signal) => {
+          if (phase < 6) fail(`worker exited prematurely (code=${code}, signal=${signal})`);
+        });
         worker!.on('message', (msg: any) => {
           if (!msg || typeof msg !== 'object') return;
           const now = performance.now();
@@ -182,11 +191,13 @@ child.on('exit', (code, signal) => {
       // flight, so wait for the log drain instead of counting immediately.
       await waitFor(
         () => (logs.match(/Prompt detected \(idle\) source=program-status/g) ?? []).length >= 3,
-        8_000,
+        15_000,
       );
-      // Deterministic proof: all 3 idle edges (boot + turn 1 + turn 2) came from OSC 7501 program-status.
+      // Deterministic proof: all 3 idle edges (boot + turn 1 + turn 2) came from OSC 7501 program-status,
+      // and bounded recovery (RUNNER_PROGRAM_STATUS_RECOVERY_MS = 2500ms) never triggered.
       const programStatusIdles = logs.match(/Prompt detected \(idle\) source=program-status/g) ?? [];
       expect(programStatusIdles.length).toBeGreaterThanOrEqual(3);
+      expect(logs).not.toContain('bounded recovery released the held working');
 
       // R2 finding 2: the idle screen snapshot for each turn must already contain
       // that turn's streamed final text. Without the renderer writeAndFlush
@@ -194,12 +205,12 @@ child.on('exit', (code, signal) => {
       // frame (xterm-headless applies renderer.write() asynchronously).
       await waitFor(
         () => idleScreens.some(s => s.turnId === 'turn-fast-1' && s.content.includes('echo:fast-1')),
-        8_000,
+        15_000,
       );
       expect(idleScreens.some(s => s.turnId === 'turn-fast-1' && s.content.includes('echo:fast-1'))).toBe(true);
       await waitFor(
         () => idleScreens.some(s => s.turnId === 'turn-fast-2' && s.content.includes('echo:fast-2')),
-        8_000,
+        15_000,
       );
       expect(idleScreens.some(s => s.turnId === 'turn-fast-2' && s.content.includes('echo:fast-2'))).toBe(true);
 
@@ -214,15 +225,18 @@ child.on('exit', (code, signal) => {
         'prompt_ready',
       ]);
 
-      // Without OSC 7501, fast turns hit IdleDetector's 2000ms QUIESCENCE_MS + 3000ms SPINNER_GUARD_MS (~3100ms).
-      // With OSC 7501, final_output -> idle settles in a few milliseconds (generous CI margin < 1500ms).
-      expect(tTurn1Idle - tTurn1Final).toBeLessThan(1_500);
-      expect(tTurn2Idle - tTurn2Final).toBeLessThan(1_500);
+      // Without OSC 7501, fast turns would wait for IdleDetector's quiescence/spinner-guard
+      // timers (6000ms here; 2000ms/3000ms in prod) or bounded recovery (2500ms, already ruled
+      // out by `source=program-status` and the absence of bounded-recovery logs above).
+      // Allow 4500ms across the 3-process chain for CI shard scheduling jitter while still
+      // proving strictly faster than the 6000ms fallback wait.
+      expect(tTurn1Idle - tTurn1Final).toBeLessThan(4_500);
+      expect(tTurn2Idle - tTurn2Final).toBeLessThan(4_500);
     } finally {
       if (worker) await killProcessTree(worker);
       rmSync(root, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, 45_000);
 
   it('recovers a lost turn-end OSC 7501 idle via the trusted final plus rendered prompt bounded recovery', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-osc7501-recovery-'));

@@ -15,14 +15,19 @@ const fsControl: FsReadControl = { target: '', onRead: undefined };
 vi.mock('node:fs', async () => {
   const { createRequire } = await import('node:module');
   const actual = createRequire(import.meta.url)('node:fs') as typeof import('node:fs');
+  const isControlledPath = (state: FsReadControl, path: unknown): boolean => {
+    const candidate = String(path);
+    return candidate === state.target
+      || (state.target.endsWith('/mcp.json') && /^\/proc\/self\/fd\/\d+\/mcp\.json$/.test(candidate));
+  };
   const readFileSyncProxy = ((path: unknown, options?: unknown) => {
     const control = (globalThis as Record<string, FsReadControl | undefined>).__botmuxAgyConfigReadControl;
-    if (control && String(path) === control.target) control.onRead?.();
+    if (control && isControlledPath(control, path)) control.onRead?.();
     return actual.readFileSync(path as Parameters<typeof actual.readFileSync>[0], options as never);
   }) as typeof actual.readFileSync;
   const openSyncProxy = ((path: unknown, flags?: unknown, mode?: unknown) => {
     const control = (globalThis as Record<string, FsReadControl | undefined>).__botmuxAgyConfigReadControl;
-    if (control && String(path) === control.target) control.onRead?.();
+    if (control && isControlledPath(control, path)) control.onRead?.();
     return actual.openSync(
       path as Parameters<typeof actual.openSync>[0],
       flags as Parameters<typeof actual.openSync>[1],

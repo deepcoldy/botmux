@@ -122,6 +122,8 @@ bun run switch:here && bun run daemon:restart
 - `im/lark/` — 飞书：事件路由（`event-dispatcher`）、卡片（`card-builder`/`card-handler`）、API（`client`）、消息解析（`message-parser`）
 - `utils/` — `idle-detector`（CLI 空闲检测）、`terminal-renderer`（xterm.js 截屏）、`logger`
 
+MiniMax Code ACP 的模型选择须使用 CLI 广告的原值，兼容旧版 `m:` 和新版 `provider/model[#variant]`。`session/new` 只分配 ID；等原生轮次开始后再把 ID 交给 Botmux 持久化。
+
 ## 命令路由（改斜杠命令判定必读）
 
 daemon 两条入口（`handleNewTopicAdmitted` / `handleThreadReplyAdmitted`）对斜杠命令只做一次

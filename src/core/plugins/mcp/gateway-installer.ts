@@ -9,16 +9,22 @@ import {
   readFileSync,
   readSync,
   realpathSync,
+  statSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { parse as parseToml } from 'smol-toml';
 import type { CliAdapter, McpGatewayInstallSpec } from '../../../adapters/cli/types.js';
-import { atomicWriteFileSync } from '../../../utils/atomic-write.js';
+import { atomicWriteFileAtSync, atomicWriteFileSync } from '../../../utils/atomic-write.js';
 import { withFileLockSync } from '../../../utils/file-lock.js';
 import { expandHomePath } from '../../../utils/working-dir.js';
 import { readPluginRegistry } from '../../../services/plugin-registry-store.js';
+import {
+  QODER_DEFAULT_DIR_NAME,
+  canonicalizeParentPreservingLeaf,
+  resolveQoderHome,
+} from '../../../services/qoder-paths.js';
 import { readMaterializedPlugin } from '../materializer.js';
 import { readGlobalConfig } from '../../../global-config.js';
 import {
@@ -295,7 +301,10 @@ interface JsonConfigSnapshot {
 function readSafeRegularJsonFileSync(path: string): string | undefined {
   let fd: number | undefined;
   try {
-    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    const posixFlags = process.platform === 'win32'
+      ? 0
+      : ((fsConstants?.O_NOFOLLOW ?? 0) | (fsConstants?.O_NONBLOCK ?? 0));
+    fd = openSync(path, (fsConstants?.O_RDONLY ?? 0) | posixFlags);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     if (code === 'ENOENT') return undefined;
@@ -428,7 +437,21 @@ function managedJsonServers(data: Record<string, unknown>): Record<string, unkno
   return (data.mcpServers as Record<string, unknown> | undefined) ?? {};
 }
 
-function ensureManagedJsonServerEntry(path: string, desired: Record<string, unknown>): boolean {
+interface ManagedJsonFileTarget {
+  /** Read/stat path; on Linux this is anchored through the opened directory fd. */
+  ioPath: string;
+  /** Ensure the caller-visible directory still names the directory opened for I/O. */
+  verifyCurrentDirectory(): void;
+  /** Commit without resolving a potentially replaced parent path when anchored. */
+  write(body: string): void;
+}
+
+function ensureManagedJsonServerEntry(
+  path: string,
+  desired: Record<string, unknown>,
+  target?: ManagedJsonFileTarget,
+): boolean {
+  const ioPath = target?.ioPath ?? path;
   // Both agy (initial migration) and atomcode accept a 0-byte / whitespace-only
   // config as empty `{}`; accept whitespace-only files while still rejecting
   // malformed non-empty JSON, JSONC comments, or non-object `mcpServers`.
@@ -439,22 +462,32 @@ function ensureManagedJsonServerEntry(path: string, desired: Record<string, unkn
   // final comparison can still be replaced (concurrent CLI writers race the
   // same way). A strict guarantee requires a shared writer/locking protocol.
   for (let attempt = 0; attempt < 3; attempt++) {
-    const before = readJsonConfigSnapshot(path, true);
+    target?.verifyCurrentDirectory();
+    const before = readJsonConfigSnapshot(ioPath, true);
     const servers = managedJsonServers(before.data);
     if (isDeepStrictEqual(servers.botmux, desired)) return false;
     const next = {
       ...before.data,
       mcpServers: { ...servers, botmux: desired },
     };
-    const beforeWrite = readJsonConfigSnapshot(path, true);
+    const beforeWrite = readJsonConfigSnapshot(ioPath, true);
     managedJsonServers(beforeWrite.data);
     if (beforeWrite.raw !== before.raw) continue;
-    assertSafeJsonWriteTarget(path);
-    mkdirSync(dirname(path), { recursive: true });
-    atomicWriteFileSync(path, `${JSON.stringify(next, null, 2)}\n`, {
-      mode: 0o600,
-      followTargetSymlink: false,
-    });
+    target?.verifyCurrentDirectory();
+    assertSafeJsonWriteTarget(ioPath);
+    const body = `${JSON.stringify(next, null, 2)}\n`;
+    if (target) {
+      target.write(body);
+      // A pinned write is confined to the old directory even if its public path
+      // was swapped; report that handoff as unsafe instead of claiming success.
+      target.verifyCurrentDirectory();
+    } else {
+      mkdirSync(dirname(path), { recursive: true });
+      atomicWriteFileSync(path, body, {
+        mode: 0o600,
+        followTargetSymlink: false,
+      });
+    }
     return true;
   }
   throw new Error('cli_mcp_json_config_changed');
@@ -464,20 +497,156 @@ function ensureAntigravityEntry(path: string, entry: GatewayEntry): boolean {
   return ensureManagedJsonServerEntry(path, antigravityGatewayJsonValue(entry));
 }
 
-function ensureAtomcodeEntry(path: string, entry: GatewayEntry): boolean {
-  const desired = atomcodeGatewayJsonValue(entry);
-  // Fast read-only pre-check: avoid creating a lock file (or failing on a
-  // read-only mount) when the target config already carries the exact entry.
-  const precheck = readJsonConfigSnapshot(path, true);
-  if (precheck.raw !== undefined) {
-    const servers = managedJsonServers(precheck.data);
-    if (isDeepStrictEqual(servers.botmux, desired)) return false;
+function assertNotSymlinkAtomcodeConfigDir(dirPath: string): boolean {
+  const normalized = resolve(dirPath);
+  try {
+    const st = lstatSync(normalized);
+    if (st.isSymbolicLink()) throw new Error('cli_mcp_json_unsafe_file');
+    if (!st.isDirectory()) throw new Error('invalid_cli_mcp_json_config');
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
+    throw err;
   }
-  mkdirSync(dirname(path), { recursive: true });
-  // Canonicalize the parent directory for the lock target so daemon ensureCliEnv,
-  // host worker pre-spawn, and canonicalized runner processes share one lock.
-  const lockTarget = join(canonicalOrResolved(dirname(path)), basename(path));
-  return withFileLockSync(lockTarget, () => ensureManagedJsonServerEntry(path, desired));
+}
+
+interface PinnedAtomcodeConfigDirectory {
+  /** Canonical directory, or `/proc/self/fd/<fd>` when Linux anchoring is available. */
+  ioDir: string;
+  /** Only descriptor-anchored commits are safe against a public parent swap. */
+  canCommitSafely: boolean;
+  verifyCurrentDirectory(): void;
+  write(body: string): void;
+  release(): void;
+}
+
+function sameFileIdentity(
+  left: Pick<import('node:fs').Stats, 'dev' | 'ino'>,
+  right: Pick<import('node:fs').Stats, 'dev' | 'ino'>,
+): boolean {
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
+/**
+ * Open the real ATOMCODE_HOME leaf once, then keep all gateway I/O on that inode.
+ * Linux procfs provides full parent-swap resistance. Without that anchor, an exact
+ * existing entry may still be inspected, but a needed write fails before lock/temp
+ * creation: Node/Bun expose no portable renameat/openat, and path revalidation
+ * alone cannot prevent a victim write between the final check and rename.
+ */
+function openAtomcodeConfigDirectory(normalizedDir: string, leafName: string): PinnedAtomcodeConfigDirectory {
+  let fd: number | undefined;
+  try {
+    const flags = (fsConstants?.O_RDONLY ?? 0)
+      | (process.platform === 'win32' ? 0 : (fsConstants?.O_DIRECTORY ?? 0))
+      | (process.platform === 'win32' ? 0 : (fsConstants?.O_NOFOLLOW ?? 0));
+    try {
+      fd = openSync(normalizedDir, flags);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'ELOOP' || code === 'ENOTDIR' || code === 'EMLINK') {
+        throw new Error('cli_mcp_json_unsafe_file');
+      }
+      throw error;
+    }
+
+    const opened = fstatSync(fd);
+    if (!opened.isDirectory()) throw new Error('invalid_cli_mcp_json_config');
+    const canonicalDir = realpathSync(normalizedDir);
+    if (!sameFileIdentity(opened, statSync(canonicalDir))) {
+      throw new Error('cli_mcp_json_unsafe_file');
+    }
+
+    let ioDir = canonicalDir;
+    let anchored = false;
+    if (process.platform === 'linux') {
+      const candidate = `/proc/self/fd/${fd}`;
+      try {
+        if (sameFileIdentity(opened, statSync(candidate))) {
+          ioDir = candidate;
+          anchored = true;
+        }
+      } catch {
+        // Minimal/chrooted Linux without procfs uses the revalidation fallback.
+      }
+    }
+
+    const verifyCurrentDirectory = (): void => {
+      let current: import('node:fs').Stats;
+      try {
+        current = lstatSync(normalizedDir);
+      } catch {
+        throw new Error('cli_mcp_json_unsafe_file');
+      }
+      if (current.isSymbolicLink() || !current.isDirectory() || !sameFileIdentity(opened, current)) {
+        throw new Error('cli_mcp_json_unsafe_file');
+      }
+    };
+
+    return {
+      ioDir,
+      canCommitSafely: anchored,
+      verifyCurrentDirectory,
+      write(body: string): void {
+        if (!anchored || fd === undefined) throw new Error('cli_mcp_json_unsafe_file');
+        atomicWriteFileAtSync(fd, leafName, body, { mode: 0o600, followTargetSymlink: false });
+      },
+      release(): void {
+        if (fd !== undefined) {
+          try { closeSync(fd); } catch { /* best effort */ }
+          fd = undefined;
+        }
+      },
+    };
+  } catch (error) {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* best effort */ }
+    }
+    throw error;
+  }
+}
+
+function ensureAtomcodeEntry(path: string, entry: GatewayEntry): boolean {
+  const normalized = resolve(path);
+  const dir = dirname(normalized);
+  const leafName = basename(normalized);
+  // Refuse symlinked ATOMCODE_HOME config dir or mcp.json BEFORE creating dirs or lock files.
+  const dirExists = assertNotSymlinkAtomcodeConfigDir(dir);
+  assertSafeJsonWriteTarget(normalized);
+  if (!dirExists) {
+    mkdirSync(dir, { recursive: true });
+    assertNotSymlinkAtomcodeConfigDir(dir);
+  }
+
+  const pinned = openAtomcodeConfigDirectory(dir, leafName);
+  try {
+    const ioPath = join(pinned.ioDir, leafName);
+    const desired = atomcodeGatewayJsonValue(entry);
+    // Fast read-only pre-check: the directory fd is readable even on a read-only
+    // mount, and no lock file is created when the desired entry is already exact.
+    const precheck = readJsonConfigSnapshot(ioPath, true);
+    if (precheck.raw !== undefined) {
+      const servers = managedJsonServers(precheck.data);
+      if (isDeepStrictEqual(servers.botmux, desired)) {
+        pinned.verifyCurrentDirectory();
+        return false;
+      }
+    }
+    // A needed commit without a directory-fd anchor is unsafe even with repeated
+    // path checks. Refuse before creating a lock or temporary file.
+    if (!pinned.canCommitSafely) throw new Error('cli_mcp_json_unsafe_file');
+    // Opening through either spelling of a symlinked parent reaches the same
+    // directory entry; the lock therefore remains shared without dereferencing
+    // an ATOMCODE_HOME leaf or depending on process-local fd numbers.
+    const lockTarget = join(pinned.ioDir, leafName);
+    return withFileLockSync(lockTarget, () => ensureManagedJsonServerEntry(normalized, desired, {
+      ioPath,
+      verifyCurrentDirectory: pinned.verifyCurrentDirectory,
+      write: body => pinned.write(body),
+    }));
+  } finally {
+    pinned.release();
+  }
 }
 
 function qoderGatewayJsonValue(entry: GatewayEntry): Record<string, unknown> {
@@ -534,8 +703,8 @@ function readQoderJsonConfigSnapshot(path: string): JsonConfigSnapshot {
   try {
     const posixFlags = process.platform === 'win32'
       ? 0
-      : (fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
-    fd = openSync(normalized, fsConstants.O_RDONLY | posixFlags);
+      : ((fsConstants?.O_NOFOLLOW ?? 0) | (fsConstants?.O_NONBLOCK ?? 0));
+    fd = openSync(normalized, (fsConstants?.O_RDONLY ?? 0) | posixFlags);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === 'ENOENT') return { data: {}, raw: undefined };
@@ -703,8 +872,17 @@ export function inspectGatewayEntry(
           && isOwnedJsonEntry((servers as Record<string, unknown>).botmux);
         break;
       }
-      case 'antigravity-json':
+      case 'antigravity-json': {
+        const snap = readJsonConfigSnapshot(path, true);
+        if (snap.raw === undefined) return { cliId: adapter.id, state: 'absent', configPath: path };
+        const servers = managedJsonServers(snap.data);
+        configured = isOwnedEnabledJsonEntry(servers.botmux);
+        break;
+      }
       case 'atomcode-json': {
+        if (!assertNotSymlinkAtomcodeConfigDir(dirname(resolve(path)))) {
+          return { cliId: adapter.id, state: 'absent', configPath: path };
+        }
         const snap = readJsonConfigSnapshot(path, true);
         if (snap.raw === undefined) return { cliId: adapter.id, state: 'absent', configPath: path };
         const servers = managedJsonServers(snap.data);
@@ -828,11 +1006,14 @@ export function ensureEffectiveHomeGatewayEntry(
 
 function resolveAtomcodeGatewayConfigPath(env: NodeJS.ProcessEnv): string | undefined {
   // Mirror atomcodeDataDir + native atomcode: preserve literal whitespace in
-  // non-blank HOME, only expand leading `~/`, and never write to relative paths.
+  // non-blank HOME, expand exact `~` and leading `~/`, and never write to relative paths.
   const effectiveHome = env.HOME?.trim() ? env.HOME : homedir();
   const configured = env.ATOMCODE_HOME?.trim();
   if (configured) {
-    if (configured.startsWith('~/')) {
+    if (configured === '~') {
+      return isAbsolute(effectiveHome) ? join(effectiveHome, 'mcp.json') : undefined;
+    }
+    if (configured.startsWith('~/') || (process.platform === 'win32' && configured.startsWith('~\\'))) {
       return isAbsolute(effectiveHome) ? join(effectiveHome, configured.slice(2), 'mcp.json') : undefined;
     }
     return isAbsolute(configured) ? join(configured, 'mcp.json') : undefined;
@@ -874,30 +1055,6 @@ export function ensureAtomcodeGatewayForAcpSession(
   return ensureAtomcodeGatewayForEnv(adapter, env, entry);
 }
 
-function canonicalNearest(path: string): string {
-  const abs = resolve(path);
-  const tail: string[] = [];
-  let cursor = abs;
-  while (true) {
-    try {
-      const real = realpathSync(cursor);
-      return tail.length ? join(real, ...tail.reverse()) : real;
-    } catch {
-      const parent = dirname(cursor);
-      if (parent === cursor) return abs;
-      tail.push(basename(cursor));
-      cursor = parent;
-    }
-  }
-}
-
-function canonicalizeParentPreservingLeaf(path: string): string {
-  const abs = resolve(path);
-  const parent = dirname(abs);
-  if (parent === abs) return abs;
-  return join(canonicalNearest(parent), basename(abs));
-}
-
 /**
  * Resolve Qoder CLI's `settings.json` path from the supplied effective child
  * environment: `<QODER_CONFIG_DIR>/settings.json` when `QODER_CONFIG_DIR` is
@@ -912,14 +1069,14 @@ export function resolveQoderGatewayConfigPathForEnv(env: NodeJS.ProcessEnv): str
   // Mirror qoderConfigDir + ensureAtomcodeGatewayForEnv: read strictly from the
   // supplied effective env (never resurrecting keys stripped from process.env by
   // envPolicy or envUnset) and never write to relative paths.
-  const effectiveHome = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+  const effectiveHome = resolveQoderHome(env);
   const configured = env.QODER_CONFIG_DIR?.trim();
   let dir: string;
   if (configured) {
     if (configured === '~') {
       if (!isAbsolute(effectiveHome)) return undefined;
       dir = effectiveHome;
-    } else if (configured.startsWith('~/')) {
+    } else if (configured.startsWith('~/') || (process.platform === 'win32' && configured.startsWith('~\\'))) {
       if (!isAbsolute(effectiveHome)) return undefined;
       dir = resolve(effectiveHome, configured.slice(2));
     } else {
@@ -928,7 +1085,7 @@ export function resolveQoderGatewayConfigPathForEnv(env: NodeJS.ProcessEnv): str
     }
   } else {
     if (!isAbsolute(effectiveHome)) return undefined;
-    dir = join(effectiveHome, '.qoder');
+    dir = join(effectiveHome, QODER_DEFAULT_DIR_NAME);
   }
   return join(canonicalizeParentPreservingLeaf(dir), 'settings.json');
 }

@@ -554,6 +554,11 @@ export function applySessionOwnerEnv(
   delete env.__OWNER_OPEN_ID;
 }
 
+export function applyOncallTraceDirEnv(env: NodeJS.ProcessEnv, traceDir: string | undefined): void {
+  if (traceDir) env.BOTMUX_ONCALL_TRACE_DIR = traceDir;
+  else delete env.BOTMUX_ONCALL_TRACE_DIR;
+}
+
 /** Delete inherited session-level CLI data-root pointers from `env` in place
  *  (see SESSION_CLI_HOME_ENV_KEYS). Values a session actually needs are
  *  computed and re-set AFTER this scrub (worker isolation pins / adapter
@@ -769,6 +774,7 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   'BOTMUX_SESSION_ID',
   'BOTMUX_SESSION_SCOPE',
   'BOTMUX_CHAT_ID',
+  'BOTMUX_ONCALL_TRACE_DIR',
   // Per-launch runtime binding the worker opened for THIS CLI process (spawnCli
   // → WorkerSessionEventScope.beginRuntime). Session-scoped hooks carry it back
   // so the daemon can prove which runtime is signalling: without it
@@ -993,6 +999,7 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   'BOTMUX_SESSION_ID',
   'BOTMUX_CHAT_ID',
   'BOTMUX_CHAT_TYPE',
+  'BOTMUX_ONCALL_TRACE_DIR',
   'BOTMUX_ROOT_MESSAGE_ID',
   'BOTMUX_TURN_ID',
   'BOTMUX_DISPATCH_ATTEMPT',
