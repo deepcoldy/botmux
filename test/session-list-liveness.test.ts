@@ -121,6 +121,22 @@ describe('botmux list session liveness', () => {
     expect(isRealManagedSession({ lastCliInput: 'hi' })).toBe(true);
     expect(isRealManagedSession({ adoptedFrom: { source: 'tmux' } })).toBe(true);
     expect(isRealManagedSession({ headless: { id: 'hl_1' } })).toBe(true);
+    // A persisted /cli launch selection is deferred user intent, not a picker scratch.
+    expect(isRealManagedSession({ cliLaunchSnapshot: { state: 'pending', cliId: 'codex' } })).toBe(true);
     expect(isRealManagedSession({})).toBe(false);
+  });
+
+  it('keeps a row carrying a pending cliLaunchSnapshot past the grace window (offline /cli selection)', () => {
+    const nowMs = Date.parse('2026-12-08T04:00:00.000Z');
+    const oldCreatedAt = new Date(nowMs - 10 * 60_000).toISOString();
+    const snapshot = { state: 'pending', cliId: 'codex' };
+    // Past the 60s grace and with no top-level cliId/pid, the snapshot marker
+    // alone must still classify the row as keep so `botmux list` never sends a
+    // prune that the offline layer would apply.
+    expect(sessionListDisposition(
+      { createdAt: oldCreatedAt, cliLaunchSnapshot: snapshot },
+      { hasPid: false, hasBackingSession: false },
+      nowMs,
+    )).toBe('keep');
   });
 });

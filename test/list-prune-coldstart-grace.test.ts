@@ -360,4 +360,30 @@ describe('botmux list --plain cold-start grace integration', () => {
     expect(result.stdout).not.toContain('abandoned-scratch-picker');
     expect(readPersistedSessionRows(fixture.dataDir, APP_ID)[sid].status).toBe('closed');
   });
+
+  it('does not offline-close a stale row carrying a pending cliLaunchSnapshot (R2 P2 regression)', async () => {
+    // Sequence from independent R2 reproduction: `/cli codex` before the first
+    // business turn persists a pending snapshot (no top-level cliId/pid); past
+    // the 60s grace and with no daemon answering, `botmux list --plain` must
+    // keep the row instead of applying the offline prune and dropping the
+    // user's CLI selection.
+    const sid = 'stale-pending-snapshot-1';
+    const fixture = createCliFixture({
+      [sid]: {
+        sessionId: sid,
+        larkAppId: APP_ID,
+        chatId: 'oc_snapshot_offline',
+        rootMessageId: 'om_snapshot_offline',
+        title: 'pending-cli-selection-task',
+        status: 'active',
+        createdAt: '2026-07-22T00:00:00.000Z',
+        cliLaunchSnapshot: { state: 'pending', cliId: 'codex' },
+      },
+    });
+
+    const result = await runListPlain(fixture.env);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain('pending-cli-selection-task');
+    expect(readPersistedSessionRows(fixture.dataDir, APP_ID)[sid].status).toBe('active');
+  });
 });

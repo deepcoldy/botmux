@@ -198,6 +198,8 @@ describe('prune', () => {
       { adoptedFrom: { source: 'tmux', tmuxTarget: 't:0.0', cwd: '/tmp' } },
       { headless: { id: 'hl_1', createdAt: '2026-01-01T00:00:00.000Z', source: 'cli' } },
       { suspendedColdResume: true },
+      // /cli pre-launch selection: pending snapshot with no top-level cliId yet.
+      { cliLaunchSnapshot: { state: 'pending', cliId: 'codex' } as unknown as NonNullable<Session['cliLaunchSnapshot']> },
     ]) {
       const r = row(extra as Partial<Session>);
       expect(applySessionRowCommand(r, { type: 'prune' }, { now: NOW })).toEqual({

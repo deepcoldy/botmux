@@ -5,6 +5,11 @@ export interface SessionListMarkers {
   lastCliInput?: unknown;
   adoptedFrom?: unknown;
   codexAppDispatchLedger?: readonly unknown[];
+  /** Persisted per-session CLI launch selection (`state: 'pending'` before the
+   *  worker forks and promotes the top-level `cliId`). A deliberate `/cli`
+   *  choice or entry-agent selection is deferred user intent, not a disposable
+   *  picker scratch, so prune/disposition/sweep must keep the row. */
+  cliLaunchSnapshot?: unknown;
   createdAt?: string | number;
   lastMessageAt?: string | number;
   lastActivityAt?: string | number;
@@ -60,15 +65,19 @@ export function isWithinScratchPruneGrace(
 
 /**
  * A "real" managed session is one that ever ran a CLI (frozen `cliId`), took a
- * turn (`lastCliInput`), or adopted a foreign process (`adoptedFrom`). Its CLI
+ * turn (`lastCliInput`), adopted a foreign process (`adoptedFrom`), or carries
+ * a persisted CLI launch selection (`cliLaunchSnapshot`, e.g. a `/cli <id>`
+ * chosen before the first business turn while the snapshot is still
+ * `state: 'pending'` and the top-level `cliId` is not promoted yet). Its CLI
  * transcript on disk is resumable, so the daemon can always cold-resume it and,
  * if the transcript is genuinely gone, fall back to a fresh session with a
  * user-visible notice — never a dead end. A row with none of these markers
- * never became a real CLI session (an unconfirmed /adopt picker, /help, an
- * abandoned /relay picker): it is a disposable scratch, safe to prune silently.
+ * never became a real CLI session or a committed launch intent (an unconfirmed
+ * /adopt picker, /help, an abandoned /relay picker): it is a disposable
+ * scratch, safe to prune silently.
  */
 export function isRealManagedSession(session: SessionListMarkers): boolean {
-  return !!(session.headless || session.cliId || session.lastCliInput || session.adoptedFrom);
+  return !!(session.headless || session.cliId || session.lastCliInput || session.adoptedFrom || session.cliLaunchSnapshot);
 }
 
 /**
