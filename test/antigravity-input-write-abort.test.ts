@@ -81,11 +81,18 @@ describe('Antigravity soft-newline input stops at the first rejected write', () 
     expect(ops.some(isEnter)).toBe(false);
   });
 
-  it('reports a rejected Enter as not submitted', async () => {
-    const { pty } = tmuxLikePty({ rejectAt: op => isEnter(op) });
+  it('keeps the read-only receipt path when the final Enter write is rejected and never replays Enter', async () => {
+    const { pty, ops } = tmuxLikePty({ rejectAt: op => isEnter(op) });
     const result = await legacyAdapter().writeInput(pty, 'short');
-    // Definitively not submitted: no deferred history recheck is armed.
-    expect(result).toEqual({ submitted: false });
+    // A rejected Enter is ambiguous (the key may already have reached agy): the
+    // adapter must still arm the history recheck instead of returning a bare
+    // failure that skips the receipt/ledger path, and it must not send a second
+    // Enter.
+    expect(result).toMatchObject({ submitted: false });
+    const recheck = (result as { recheck?: () => Promise<boolean> | boolean }).recheck;
+    expect(typeof recheck).toBe('function');
+    expect(ops.filter(isEnter)).toHaveLength(1);
+    expect(await recheck!()).toBe(false);
   });
 });
 

@@ -1300,15 +1300,24 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         return cliSessionId ? { submitted: true as const, cliSessionId } : undefined;
       };
 
-      const trySendEnter = (): boolean => {
+      // Outcome of the single submit Enter. A thrown call is a hard transport
+      // failure (the long-standing bail contract pinned by
+      // antigravity-submit tests). A `false` return from the backend only means
+      // "unconfirmed": the tmux client call can fail after the server queued
+      // the key, so Enter may already have reached agy. That case must fall
+      // through to the read-only history receipt poll / deferred recheck
+      // instead of skipping them (and never sends a second Enter).
+      const trySendEnter = (): 'entered' | 'rejected' | 'failed' => {
         try {
-          if (pty.sendSpecialKeys) return pty.sendSpecialKeys('Enter') !== false;
+          if (pty.sendSpecialKeys) {
+            return pty.sendSpecialKeys('Enter') !== false ? 'entered' : 'rejected';
+          }
           pty.write('\r');
-          return true;
+          return 'entered';
         } catch {
           // tmux session gone (CLI exited mid-write) — bail cleanly rather
           // than crashing the worker on an unhandled execFileSync error.
-          return false;
+          return 'failed';
         }
       };
 
@@ -1362,7 +1371,9 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         }
 
         await delay(300);
-        if (!trySendEnter()) return { submitted: false };
+        // Only a thrown Enter write is a definitive bail. A backend `false` is
+        // ambiguous and continues into the receipt/recheck path below.
+        if (trySendEnter() === 'failed') return { submitted: false };
       }
 
       // The input may now reach agy: from here on it can own a USER_INPUT, so a
