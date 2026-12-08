@@ -492,4 +492,60 @@ describe('Card 2.0 forms with behaviors-based submit and reset', () => {
     };
     expect(findDisallowedCardCallback(foreignCallback, 'card', pluginPolicy)).not.toBeNull();
   });
+
+  it.each(['v2', 'v1'] as const)(
+    'accepts the schema-required plain unique name on a native %s reset under a classifier policy',
+    marker => {
+      // Card 2.0 requires form buttons (submit/reset) to have a globally unique
+      // `name`; `reset` is a plain label, not a routable plugin selector
+      // (classifyName -> undefined; gateway resolves unmatched -> builtin).
+      const canonical = formCard([multilineInput(), behaviorsSubmit(), namedNativeReset(marker, 'reset')]);
+      expect(findDisallowedCardCallback(canonical, 'card', routingPolicy)).toBeNull();
+
+      // A name that classifies as another plugin's selector is still blocked.
+      const foreign = formCard([multilineInput(), behaviorsSubmit(), namedNativeReset(marker, 'victim.reboot')]);
+      expect(findDisallowedCardCallback(foreign, 'card', routingPolicy)).not.toBeNull();
+
+      // A self-owned reset name remains admitted.
+      const self = formCard([multilineInput(), behaviorsSubmit(), namedNativeReset(marker, 'demo.reset')]);
+      expect(findDisallowedCardCallback(self, 'card', routingPolicy)).toBeNull();
+
+      // Policies without classifyName keep the conservative allowsAction rule:
+      // the plain `reset` name is not a self action and stays rejected.
+      expect(findDisallowedCardCallback(canonical, 'card', pluginPolicy)).not.toBeNull();
+    },
+  );
+
+  it('treats a behaviors field inside a callback value payload as data', () => {
+    // R5 P2-2: `value` is developer-defined callback data; `value.behaviors`
+    // (and deeper `value.metadata.behaviors`) is not the component's behaviors
+    // list. The payload action/key fences and the generic callback walk remain.
+    const flatPayload = {
+      tag: 'button',
+      value: { action: 'demo.submit', behaviors: ['hover'] },
+    };
+    expect(findDisallowedCardCallback(flatPayload, 'card', pluginPolicy)).toBeNull();
+
+    const nestedPayload = {
+      tag: 'button',
+      value: { action: 'demo.submit', metadata: { behaviors: ['hover'] } },
+    };
+    expect(findDisallowedCardCallback(nestedPayload, 'card', pluginPolicy)).toBeNull();
+
+    // A foreign callback nested inside the payload data is still caught.
+    const foreignInPayload = {
+      tag: 'button',
+      value: { action: 'demo.submit', extra: { type: 'callback', value: { action: 'other.evil' } } },
+    };
+    expect(findDisallowedCardCallback(foreignInPayload, 'card', pluginPolicy)).not.toBeNull();
+
+    // The component's OWN behaviors array is still strictly validated even when
+    // the top-level value carries a self action.
+    const componentBehaviors = {
+      tag: 'button',
+      value: { action: 'demo.submit' },
+      behaviors: ['hover'],
+    };
+    expect(findDisallowedCardCallback(componentBehaviors, 'card', pluginPolicy)).not.toBeNull();
+  });
 });

@@ -674,6 +674,56 @@ describe('normalizeInteractiveCardInput', () => {
     expect(result.ok).toBe(true);
   });
 
+  it('accepts a schema-required named plain reset under a classifier policy', () => {
+    // R5 P2-1: the canonical Card 2.0 form reset carries a unique plain name
+    // (`reset`); classifyName returns undefined for it and the gateway falls
+    // back to built-in. A foreign selector name is still rejected.
+    const classifierPolicy = {
+      allowsAction: (action: string) => action.startsWith('demo.'),
+      classifyName: (name: string): 'self' | 'other' | undefined => {
+        if (name.startsWith('victim.')) return 'other';
+        if (name.startsWith('demo.')) return 'self';
+        return undefined;
+      },
+    };
+    const card = {
+      schema: '2.0',
+      body: { elements: [{
+        tag: 'form', name: 'plugin_form',
+        elements: [
+          {
+            tag: 'button', name: 'submit', form_action_type: 'submit',
+            text: { tag: 'plain_text', content: 'submit' },
+            behaviors: [{ type: 'callback', value: { action: 'demo.form_submit' } }],
+          },
+          { tag: 'button', name: 'reset', form_action_type: 'reset',
+            text: { tag: 'plain_text', content: 'reset' } },
+        ],
+      }] },
+    };
+    const accepted = normalizeInteractiveCardInput(JSON.stringify(card), { callbackPolicy: classifierPolicy });
+    expect(accepted.ok).toBe(true);
+
+    const foreign = JSON.parse(JSON.stringify(card)) as typeof card;
+    (foreign.body.elements[0].elements[1] as { name: string }).name = 'victim.reboot';
+    const denied = normalizeInteractiveCardInput(JSON.stringify(foreign), { callbackPolicy: classifierPolicy });
+    expect(denied.ok).toBe(false);
+  });
+
+  it('accepts behaviors data inside a callback value payload', () => {
+    // R5 P2-2: `value.behaviors` / `value.metadata.behaviors` are developer
+    // callback data, not the component's behaviors interaction array.
+    const policy = { callbackPolicy: { allowsAction: (action: string) => action.startsWith('demo.') } };
+    const flat = normalizeInteractiveCardInput(JSON.stringify({
+      tag: 'button', value: { action: 'demo.submit', behaviors: ['hover'] },
+    }), policy);
+    expect(flat.ok).toBe(true);
+    const nested = normalizeInteractiveCardInput(JSON.stringify({
+      tag: 'button', value: { action: 'demo.submit', metadata: { behaviors: ['hover'] } },
+    }), policy);
+    expect(nested.ok).toBe(true);
+  });
+
   it('keeps built-in key/root routing sealed in plugin-card mode', () => {
     const res = normalizeInteractiveCardInput(JSON.stringify({
       schema: '2.0',

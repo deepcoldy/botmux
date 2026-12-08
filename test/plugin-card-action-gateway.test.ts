@@ -198,6 +198,27 @@ describe('plugin card action gateway', () => {
     expect(fallback).toHaveBeenCalledTimes(3);
   });
 
+  it('falls back to built-in for a named reset button whose name is no plugin selector', async () => {
+    // R5 P2-1 positive control: the schema-required plain reset name (`reset`)
+    // is a button label; plugin routing resolves it unmatched and the event
+    // reaches the built-in handler with zero plugin requests.
+    const record = makeRecord('demo', { actions: ['demo.submit'] });
+    const request = vi.fn(async () => successResponse());
+    const fallback = vi.fn(async () => ({ toast: { type: 'info', content: 'builtin' } }));
+    const gateway = createPluginCardActionGateway({
+      resolvePluginIds: () => [record.id],
+      readRegistry: () => registryOf(record),
+      readServiceState: pluginId => onlineState(pluginId),
+      readToken: () => 'secret',
+      request,
+      fallback,
+    });
+
+    await gateway.dispatch({ action: { tag: 'button', name: 'reset' } }, 'cli_a');
+    expect(request).not.toHaveBeenCalled();
+    expect(fallback).toHaveBeenCalledOnce();
+  });
+
   it('forwards host-computed privileges and degrades a failing resolver to no authority', async () => {
     const record = makeRecord('privileged', { actions: ['example.priv.submit'] });
     const request = vi.fn(async () => successResponse());

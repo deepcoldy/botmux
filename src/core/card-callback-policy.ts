@@ -35,7 +35,12 @@ export const CARD_CALLBACK_CONTROL_TAGS = new Set([
 // not run inside these subtrees (a data field may legitimately be named
 // `behaviors` with arbitrary contents); the unconditional recursive callback
 // checks (action whitelist, key/root_id fences) still apply there.
-const OPAQUE_DATA_KEYS = new Set(['chart_spec']);
+// - `chart_spec`: the chart component's free-form spec.
+// - `value`: the developer-defined callback payload carried by a button or
+//   behavior item (and option value data); its own `behaviors` field is data,
+//   not the component's interaction array. The payload's `action` and
+//   `key`/`root_id` are checked by the owning element's gates.
+const OPAQUE_DATA_KEYS = new Set(['chart_spec', 'value']);
 
 function isOpenUrlButton(element: Record<string, unknown>): boolean {
   if (typeof element.url === 'string' && element.url.trim() !== '') return true;
@@ -139,10 +144,20 @@ function walkCardCallback(
   const resetSelectorName = typeof value.name === 'string' && value.name.trim()
     ? value.name.trim()
     : undefined;
+  // Card 2.0 requires form buttons (submit AND reset) to carry a globally
+  // unique `name`; a plain name such as `reset` is a button/field label, not a
+  // plugin selector (the gateway resolves it unmatched and falls back to the
+  // built-in handler). With a classifier policy, only an explicit `other`
+  // owner blocks the reset; `self` and unroutable names are admitted. Policies
+  // without classifyName keep the conservative allowsAction-only rule.
+  const resetNameAdmitted = !resetSelectorName
+    || (policy?.classifyName
+      ? policy.classifyName(resetSelectorName) !== 'other'
+      : !!policy && policy.allowsAction(resetSelectorName));
   const nativeResetInAllowedForm =
     (value.form_action_type === 'reset' || value.action_type === 'form_reset')
     && allowedPluginForm
-    && (!resetSelectorName || (!!policy && policy.allowsAction(resetSelectorName)));
+    && resetNameAdmitted;
 
   if (isRecord(value.value)) {
     for (const field of ['key', 'root_id'] as const) {
