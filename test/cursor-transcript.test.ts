@@ -598,6 +598,65 @@ describe('drainCursorTranscript', () => {
     }
   });
 
+  it('strips real-world Gemini observed-heading and protocol-monologue leaks appended after BOTMUX_NOTHING_TO_SEND', () => {
+    const leakedFinals = [
+      // Multi-paragraph single-newline Gemini reasoning leak with `processing` verb
+      [
+        'BOTMUX_NOTHING_TO_SEND',
+        '',
+        '**Analyzing Notifications**',
+        "I'm currently processing the latest system notifications, specifically focusing on the message delivery status.",
+        '',
+        '**Confirming Response Status**',
+        "I'm analyzing the recent botmux communications to verify no duplicate sends are needed.",
+      ].join('\n'),
+      // Observed heading outside the 16-word Rule 2 set + cognition verb
+      [
+        'BOTMUX_NOTHING_TO_SEND',
+        '',
+        '**Resolving Botmux Queue Logic**',
+        "I've identified the active message queue and confirmed no follow-up action is required.",
+      ].join('\n'),
+      // Backticked XML tag inside ASCII observed heading
+      [
+        'BOTMUX_NOTHING_TO_SEND',
+        '',
+        '**Analyzing `<botmux_routing>` Rules**',
+        "I'm currently examining the `<botmux_routing>` rules for shell command timeouts.",
+      ].join('\n'),
+      // Post-delivery / protocol self-monologue referencing internal protocol tokens
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Task Completion**\n\nI\'ve confirmed the synthetic background task for `980538` has finished.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Acknowledging Receipt and Success**\n\nMy internal monologue confirms the successful transmission of the final response.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming User Query Handling**\n\nI\'ve identified the `<user_query>` wrapper and confirmed the appropriate `BOTMUX_NOTHING_TO_SEND` output.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'ve confirmed the `--response-kind final` transmission completed.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Uncovering Session ID**\n\nI\'ve pinpointed the connection to the `BOTMUX_TURN_ID` environment variable.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Debugging Cursor\'s Shell Behavior**\n\nIt seems `AckNotification` is directly tied to `<botmux_routing>` behavior.',
+    ];
+    for (const raw of leakedFinals) {
+      writeFileSync(path, line(assistantFinal(raw)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(true);
+    }
+  });
+
+  it('keeps Rule 2 on its original conservative body gate and isolated from sentinel-only additions', () => {
+    const rule2KeepCases = [
+      // Post-reply rollout plan and debugging conclusion must not be truncated by Rule 2.
+      'Here is the rollout plan.\n\n**Planning Deployment**\n\nMy focus is to deploy at noon, then monitor the error rate.',
+      'The fix is ready.\n\n**Debugging Parser**\n\nI\'ve pinpointed the root cause and fixed it. All parser tests pass.',
+      // Sentinel-only protocol-token gate must NOT apply under Rule 2 (after a real reply).
+      '已完成交付。\n\n**Checking Status**\n\nI\'ve confirmed the `--response-kind final` transmission completed.',
+    ];
+    for (const raw of rule2KeepCases) {
+      writeFileSync(path, line(assistantFinal(raw)));
+      const kept = drainCursorTranscript(path, 0);
+      expect(kept.events).toHaveLength(1);
+      expect(kept.events[0].text).toBe(raw);
+    }
+  });
+
   it('keeps sentinel-prefixed real delivery/status answers visible in non-adopt and adopt post text', () => {
     // R2/R3 review findings: a genuine delivery or status report that happens
     // to use a Title Case bold heading plus first-person outcome / ongoing
@@ -608,6 +667,29 @@ describe('drainCursorTranscript', () => {
       'BOTMUX_NOTHING_TO_SEND\n\n**Deployment Complete**\n\nI\'ve updated the service and verified the release.',
       'BOTMUX_NOTHING_TO_SEND\n\n**Deployment Complete**\n\nI\'ve confirmed the service update and checked the release.',
       'BOTMUX_NOTHING_TO_SEND\n\n**Deployment in Progress**\n\nI\'m updating the service now.',
+      // Review cross-cases: bare product words ("botmux"/"Feishu"), non-observed
+      // headings ("Deploying"/"Updating"/"Testing"), failure/negation alerts,
+      // mixed-language headings, and space+tab indented code blocks must stay
+      // fail-open even after a sentinel.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nI\'ve confirmed the botmux service update and checked the release.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Updating Documentation**\n\nI\'ll update the installation guide for Feishu users.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Deploying Service**\n\nI\'ve identified the root cause and fixed it.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nI\'ve confirmed the final reply failed to send due to timeout.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nMy final reply has been sent, but delivery failed with an error. Please retry.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nMy final reply has been sent.\nBut delivery failed with an error. Please retry.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nI\'ve noted the latest output.\nBut delivery failed with an error. Please retry.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'ve identified the latest output.\nBut delivery failed with an error. Please retry.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'m checking whether the final reply should be sent after approval.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nI\'ve noted that the final reply failed to send via botmux.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nI\'ve confirmed the final reply should be sent after approval.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nI\'ve confirmed the final reply should be sent after approval via botmux.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nI\'ve confirmed the delivery of the final reply is pending approval.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nI\'ve confirmed the final reply is missing and needs to be regenerated.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Testing Established Baseline**\n\nI\'ve confirmed the successful execution of all 58 tests.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Reviewing 配置**\n\nI\'m reviewing the config now.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\n \tI\'ve confirmed the synthetic background task finished.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\n  \tI\'ve confirmed the synthetic background task finished.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\n   \tI\'ve confirmed the synthetic background task finished.',
       // R4 review (6137329690): generic task-status / next-step / key-finding
       // headings are ordinary replies and must stay fail-open on rule 1.
       'BOTMUX_NOTHING_TO_SEND\n\n**Task Summary**\n\nThis task is complete.',
@@ -641,6 +723,18 @@ describe('drainCursorTranscript', () => {
     const live = drainCursorTranscript(path, 0);
     expect(live.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
     expect(isBridgeNothingToSendFinal(live.events[0].text)).toBe(true);
+
+    // Gerund + sentinel-meta narration and 16-word Rule 2 headings after a
+    // sentinel must NOT bypass adoptMode via Rule 2.
+    const adoptMeta = 'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nMy internal monologue confirms the successful transmission via `--response-kind final`.';
+    writeFileSync(path, line(assistantFinal(adoptMeta)));
+    expect(drainCursorTranscript(path, 0, { adoptMode: true }).events[0].text).toBe(adoptMeta);
+    expect(drainCursorTranscript(path, 0).events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
+
+    const adoptKnownHeading = 'BOTMUX_NOTHING_TO_SEND\n\n**Planning Deployment**\n\nMy plan is to deploy at noon.';
+    writeFileSync(path, line(assistantFinal(adoptKnownHeading)));
+    expect(drainCursorTranscript(path, 0, { adoptMode: true }).events[0].text).toBe(adoptKnownHeading);
+    expect(drainCursorTranscript(path, 0).events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
 
     // Rule 2 (reasoning suffix after a real reply) still applies in adopt.
     const rule2 = '已完成交付。\n\n**Considering user response**\n\nThis paragraph is internal reasoning from the Cursor transcript mirror.';

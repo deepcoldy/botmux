@@ -398,15 +398,24 @@ const REASONING_KNOWN_HEADING_WORDS = [
   'Responding',
 ];
 
-/** Rule 1 (sentinel-prefixed block): the 16 classic words plus the observed
- *  Gemini incident labels. Matched against `raw.trimEnd()` so leading
- *  indentation never matches; the trailing `[^*\n]{0,80}` mirrors the
- *  original heading shape (e.g. "**Delivering Final Adaptation**"). */
+/** Rule 1 (sentinel-prefixed block): the 16 classic words plus the finite set
+ *  of empirically observed Cursor/Gemini reasoning mirror heading verbs after
+ *  `BOTMUX_NOTHING_TO_SEND` / `BOTMUX_NO_REPLY` (never an open-ended gerund
+ *  regex, so ordinary task-output headings like "**Deploying Service**" or
+ *  "**Updating Documentation**" stay fail-open). Restricted to printable ASCII
+ *  excluding `*` (`[ -)+-~]`) so mixed-language headings like
+ *  "**Reviewing 配置**" never match. Matched against `raw.trimEnd()` so
+ *  leading indentation never matches. */
 const REASONING_SENTINEL_HEADING_RE = new RegExp(
   `^\\*\\*(?:${[
     ...REASONING_KNOWN_HEADING_WORDS,
     'Delivering', 'Examining', 'Processing', 'Discovered', 'Acquiring', 'Final',
-  ].join('|')})\\b[^*\\n]{0,80}\\*\\*$`,
+    'Confirming', 'Finalizing', 'Refining', 'Completing', 'Resolving',
+    'Acknowledging', 'Concluding', 'Synthesizing', 'Submitting', 'Validating',
+    'Monitoring', 'Observing', 'Verifying', 'Clarifying', 'Discovering',
+    'Waiting', 'Uncovering', 'Identifying', 'Addressing',
+    'Sending', 'Transmitting', 'Receiving',
+  ].join('|')})\\b[ -)+-~]{0,80}\\*\\*$`,
 );
 
 /**
@@ -414,8 +423,8 @@ const REASONING_SENTINEL_HEADING_RE = new RegExp(
  * original 16-word activity-heading vocabulary. Open-ended English gerund
  * headings are common as ordinary answer sections ("**Writing
  * Documentation**", "**Updating the Configuration**"), so the sentinel-prefixed
- * path (rule 1) uses the slightly larger observed set
- * (`REASONING_SENTINEL_HEADING_RE`) but never an open-ended title regex.
+ * path (rule 1) uses the finite observed set (`REASONING_SENTINEL_HEADING_RE`)
+ * while rule 2 stays strictly on the 16-word vocabulary.
  * Case-sensitive, matching the released regex; matched against
  * `raw.trimEnd()` so leading indentation never matches.
  */
@@ -424,14 +433,14 @@ const REASONING_REPLY_HEADING_RE = new RegExp(
 );
 
 /**
- * Body evidence for the Cursor/Gemini reasoning mirror. Every first-person
- * branch is restricted to narration about the agent's OWN inspection,
- * reasoning or discovery. Generic task-execution / delivery / plan sentences
- * ("I'm updating the service now", "I've confirmed the release",
- * "I'll update the configuration", "Let me verify the deployment") are normal
- * user-facing status prose and must not satisfy the gate. The meta frames in
- * `INTERNAL_REASONING_BODY_RE` ("My latest progress ...", "This paragraph is
- * internal reasoning ...") are the strongest mirror signal and stay as-is.
+ * Body evidence for the Cursor/Gemini reasoning mirror (shared by Rule 1 and
+ * Rule 2). Every first-person branch is restricted to narration about the
+ * agent's OWN inspection, reasoning or discovery. Generic task-execution /
+ * delivery / plan sentences ("I'm updating the service now", "I've confirmed
+ * the release", "I'll update the configuration", "Let me verify the
+ * deployment") are normal user-facing status prose and must not satisfy the
+ * gate. Kept strictly unchanged for Rule 2 so post-reply sections never
+ * regress.
  */
 const REASONING_BODY_ING =
   '(?:reviewing|checking|reflecting|investigating|analyzing|analysing|looking|monitoring|waiting|noting|reading|scanning|examining|tracking|debugging|evaluating|planning|considering|thinking|exploring|summarizing|summarising|clarifying|pinpointing|inspecting|gathering|comparing|assessing|observing|validating|focusing|trying|continuing|rechecking|acknowledging|locating|finding|identifying|diagnosing|troubleshooting|responding|formulating|refining|digging)';
@@ -459,6 +468,50 @@ const INTERNAL_REASONING_BODY_RE = new RegExp([
   ].join('|'),
   ')',
 ].join(''), 'i');
+
+/** Additional internal-cognition openers used ONLY on Rule 1 (after a leading
+ *  silence sentinel in non-adopt mode, under a finite observed heading).
+ *  Isolated from Rule 2 so normal post-reply plans or debugging conclusions
+ *  ("My focus is to deploy at noon", "I've pinpointed the root cause and
+ *  fixed it") remain untouched. */
+const SENTINEL_COGNITION_BODY_RE = new RegExp([
+  '^(?:(?:Okay|Alright|Hmm|Wait|Whoa|Wow|Now|Next|First|Finally|Great|Good|Actually|So|Well),\\s*)?',
+  '(?:',
+  [
+    `I(?:['’]m|\\s+am)\\s+(?:(?:now|currently|just|still|also|about\\s+to)\\s+)?(?:processing|parsing|scrutinizing|scrutinising|digesting|deciphering|working\\s+through|focused\\s+on)\\b`,
+    `I(?:['’]ve|\\s+have)\\s+(?:(?:just|already|successfully|now)\\s+)?(?:pinpointed|realized|realised|noted)\\b`,
+    `My\\s+(?:recent\\s+analysis|internal\\s+monologue|thoughts)\\s+(?:has|have|is|are|confirms?)\\b`,
+  ].join('|'),
+  ')',
+].join(''), 'i');
+
+/** Strict internal-protocol token gate used ONLY on Rule 1.
+ *  Matches ONLY explicit internal prompt/CLI protocol markers that never appear
+ *  in user-facing status/approval replies (never bare product words like
+ *  "botmux"/"Feishu"/"via botmux", and never English prose about delivery
+ *  status). Guarded against negation/failure/pending-approval wording across
+ *  the entire trailing suffix that would be stripped. */
+const SENTINEL_PROTOCOL_OPENER_RE =
+  /^(?:(?:Okay|Alright|Hmm|Wait|Whoa|Wow|Now|Next|First|Finally|Great|Good|Actually|So|Well),\s*)?(?:I(?:['’](?:m|ve)|\s+(?:am|have))|My\s+(?:final|latest|recent|internal|thoughts|current|analysis)|The\s+(?:final|system|user)|It\s+(?:sent|was\s+sent|seems|appears))\b/i;
+
+const SENTINEL_PROTOCOL_TOKEN_RE = new RegExp([
+  '\\b(?:BOTMUX_NOTHING_TO_SEND|BOTMUX_NO_REPLY|BOTMUX_TURN_ID|AckNotification|internal\\s+monologue)\\b',
+  '(?:^|[\\s`"\'(])--response-kind\\s+final\\b',
+  '<(?:user_query|botmux_routing|system_notification|system_reminder)>',
+  '\\bsynthetic\\s+(?:background|notification|cursor)\\b',
+].join('|'), 'i');
+
+const SENTINEL_FAIL_OPEN_GUARD_RE =
+  /\b(?:not|never|failed|failure|error|missing|unable|retry|pending|approval|didn['’]t|haven['’]t|hasn['’]t|cannot|can['’]t|won['’]t)\b/i;
+
+function isSentinelReasoningBody(bodyTrimmed: string, suffixToStrip: string): boolean {
+  if (SENTINEL_FAIL_OPEN_GUARD_RE.test(suffixToStrip)) {
+    return false;
+  }
+  return INTERNAL_REASONING_BODY_RE.test(bodyTrimmed)
+    || SENTINEL_COGNITION_BODY_RE.test(bodyTrimmed)
+    || (SENTINEL_PROTOCOL_OPENER_RE.test(bodyTrimmed) && SENTINEL_PROTOCOL_TOKEN_RE.test(bodyTrimmed));
+}
 
 interface IndexedLine {
   start: number;
@@ -547,8 +600,9 @@ function stripCursorReasoningLeak(text: string, adoptMode = false): string {
         const blankAfter = bodyIdx - i - 1;
         const heading = raw.trimEnd();
         const bodyRaw = lines[bodyIdx].raw;
-        // Skip Markdown indented code blocks (4+ spaces or leading tab) as body.
-        if (/^(?: {4}|\t)/.test(bodyRaw)) {
+        // Skip Markdown indented code blocks (4+ columns, including 0-3 spaces
+        // followed by a tab per CommonMark tab expansion) as body.
+        if (/^(?: {4}| {0,3}\t)/.test(bodyRaw)) {
           seenContent = true;
           if (!BRIDGE_SENTINEL_LINE_RE.test(trimmed)) onlySentinelsSoFar = false;
           blankBefore = 0;
@@ -558,22 +612,26 @@ function stripCursorReasoningLeak(text: string, adoptMode = false): string {
 
         // 1) Sentinel-prefixed Cursor/Gemini reasoning leak (supports 1-block \n\n,
         //    2-block \n, and 3-block [sentinel, heading, body] joins). The heading
-        //    must be one of the observed mirror labels (finite set, not an
-        //    open-ended title regex) and the body must match the tightened
-        //    internal-narration gate; anything unproven stays fail-open so a
-        //    real status/plan/conclusion reply after a sentinel is not silenced.
+        //    must match the finite observed ASCII heading set and the body must
+        //    satisfy either the strict internal-narration gate or the
+        //    sentinel-only cognition / protocol-monologue gate; anything unproven
+        //    stays fail-open so a real status/plan/conclusion reply after a
+        //    sentinel is not silenced.
         //    Disabled in adopt mode: there the leading sentinel is content, not
         //    a silence signal (see stripCursorReasoningLeak's adoptMode note).
-        if (!adoptMode && onlySentinelsSoFar && REASONING_SENTINEL_HEADING_RE.test(heading) && INTERNAL_REASONING_BODY_RE.test(bodyTrimmed)) {
+        //    `onlySentinelsSoFar` turns false on the first non-sentinel line,
+        //    so `text.slice(start)` runs at most once per call (O(n) overall).
+        if (!adoptMode && onlySentinelsSoFar && REASONING_SENTINEL_HEADING_RE.test(heading) && isSentinelReasoningBody(bodyTrimmed, text.slice(start))) {
           return text.slice(0, start).trimEnd();
         }
 
         // 2) Normal reply followed by a paragraph-separated reasoning summary
         //    whose heading uses the fixed known activity vocabulary (the
-        //    released conservative set) plus the tightened internal-narration
-        //    body gate. Open-ended gerund headings in ordinary answer sections
-        //    are deliberately not matched here.
-        if (blankBefore >= 1 && blankAfter >= 1 && REASONING_REPLY_HEADING_RE.test(heading) && INTERNAL_REASONING_BODY_RE.test(bodyTrimmed)) {
+        //    released conservative set) plus the original internal-narration
+        //    body gate. Requires `!onlySentinelsSoFar` so a sentinel-prefixed
+        //    block (including under adoptMode or with a mixed-language heading)
+        //    cannot bypass Rule 1 through Rule 2.
+        if (!onlySentinelsSoFar && blankBefore >= 1 && blankAfter >= 1 && REASONING_REPLY_HEADING_RE.test(heading) && INTERNAL_REASONING_BODY_RE.test(bodyTrimmed)) {
           return text.slice(0, start).trimEnd();
         }
       }
