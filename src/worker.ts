@@ -2595,10 +2595,6 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
   }
 }
 
-/** RPC panes    if (pendingRpcEngagement === engagement) pendingRpcEngagement = undefined;
-  }
-}
-
 /** RPC panes have NO terminal input path (turns go via JSON-RPC), so codex's
  *  interactive startup dialogs — most notably "Update available … Press enter to
  *  continue" right after a codex release — would block the `--remote resume` TUI
