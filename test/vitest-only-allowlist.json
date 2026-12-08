@@ -424,6 +424,7 @@
   "test/worker-module-snapshot-cache.test.ts",
   "test/worker-pool-delayed-input-identity.test.ts",
   "test/worker-ready-display-mode.test.ts",
+  "test/worker-rpc-native-id-persistence.test.ts",
   "test/worker-topic-output.test.ts",
   "test/workflow-dashboard-drafts-faults.test.ts",
   "test/workflow-dashboard-library-fixes.test.ts",
