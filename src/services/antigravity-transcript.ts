@@ -531,8 +531,10 @@ export interface AntigravityTranscriptState {
    *  explicit `USER_INPUT`. Cleared on `USER_INPUT` and turn flush so late
    *  attach replay never classifies pre-existing history daemons as new. */
   currentTurnDaemonTaskIds?: string[];
-  /** Turn-scoped `manage_task(Action="kill")` calls for active daemons awaiting
-   *  their `GENERIC` `DONE` confirmation (a `GENERIC ERROR` leaves the daemon active). */
+  /** `manage_task(Action="kill")` calls for active daemons awaiting their
+   *  `GENERIC` `DONE` confirmation (a `GENERIC ERROR` leaves the daemon active).
+   *  Carried across turn/interrupt resets via `ignoredDaemonTaskState` so a
+   *  late kill result still settles the daemon after an interrupt or new input. */
   pendingDaemonKills?: { taskId: string; stepIndex?: number }[];
   /** Ephemeral launch hints for `IsDaemon: true` background calls in the latest
    *  tool_calls batch so standing daemons (dev servers / standing crons) are
@@ -1307,12 +1309,9 @@ function replaceCommandState(
 }
 
 function turnDaemonState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
-  return {
-    ...(state?.currentTurnDaemonTaskIds?.length ? { currentTurnDaemonTaskIds: [...state.currentTurnDaemonTaskIds] } : {}),
-    ...(state?.pendingDaemonKills?.length
-      ? { pendingDaemonKills: state.pendingDaemonKills.map(entry => ({ ...entry })) }
-      : {}),
-  };
+  return state?.currentTurnDaemonTaskIds?.length
+    ? { currentTurnDaemonTaskIds: [...state.currentTurnDaemonTaskIds] }
+    : {};
 }
 
 function pendingState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
@@ -1325,10 +1324,13 @@ function pendingState(state: AntigravityTranscriptState | undefined): Antigravit
 }
 
 function ignoredDaemonTaskState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
+  const active = state?.activeDaemonTaskIds;
+  const activeKills = state?.pendingDaemonKills?.filter(entry => !active || active.includes(entry.taskId));
   return {
     ...(state?.ignoredDaemonTaskIds?.length ? { ignoredDaemonTaskIds: [...state.ignoredDaemonTaskIds] } : {}),
-    ...(state?.activeDaemonTaskIds?.length ? { activeDaemonTaskIds: [...state.activeDaemonTaskIds] } : {}),
+    ...(active?.length ? { activeDaemonTaskIds: [...active] } : {}),
     ...(state?.scheduleDaemonTaskIds?.length ? { scheduleDaemonTaskIds: [...state.scheduleDaemonTaskIds] } : {}),
+    ...(activeKills?.length ? { pendingDaemonKills: activeKills.map(entry => ({ ...entry })) } : {}),
   };
 }
 
@@ -1337,14 +1339,17 @@ function removeActiveDaemonTaskId(state: AntigravityTranscriptState, taskId: str
   const hadActive = state.activeDaemonTaskIds?.includes(taskId) === true;
   const hadSchedule = state.scheduleDaemonTaskIds?.includes(taskId) === true;
   const hadCurrent = state.currentTurnDaemonTaskIds?.includes(taskId) === true;
-  if (!hadActive && !hadSchedule && !hadCurrent) return state;
+  const hadPendingKill = state.pendingDaemonKills?.some(entry => entry.taskId === taskId) === true;
+  if (!hadActive && !hadSchedule && !hadCurrent && !hadPendingKill) return state;
   const nextActive = state.activeDaemonTaskIds?.filter(id => id !== taskId);
   const nextSchedule = state.scheduleDaemonTaskIds?.filter(id => id !== taskId);
   const nextCurrent = state.currentTurnDaemonTaskIds?.filter(id => id !== taskId);
+  const nextPendingKills = state.pendingDaemonKills?.filter(entry => entry.taskId !== taskId);
   const {
     activeDaemonTaskIds: _prevActive,
     scheduleDaemonTaskIds: _prevSchedule,
     currentTurnDaemonTaskIds: _prevCurrent,
+    pendingDaemonKills: _prevPendingKills,
     ...rest
   } = state;
   return {
@@ -1352,7 +1357,39 @@ function removeActiveDaemonTaskId(state: AntigravityTranscriptState, taskId: str
     ...(nextActive?.length ? { activeDaemonTaskIds: nextActive } : {}),
     ...(nextSchedule?.length ? { scheduleDaemonTaskIds: nextSchedule } : {}),
     ...(nextCurrent?.length ? { currentTurnDaemonTaskIds: nextCurrent } : {}),
+    ...(nextPendingKills?.length ? { pendingDaemonKills: nextPendingKills } : {}),
   };
+}
+
+function hasExactTaskIdToken(content: string, taskId: string): boolean {
+  if (!content || !taskId) return false;
+  const idChar = /[A-Za-z0-9._/-]/;
+  const continuationAfterDot = /[A-Za-z0-9_-]/;
+  let searchFrom = 0;
+  while (searchFrom < content.length) {
+    const idx = content.indexOf(taskId, searchFrom);
+    if (idx < 0) return false;
+    const before = idx > 0 ? content[idx - 1]! : '';
+    const end = idx + taskId.length;
+    const after = end < content.length ? content[end]! : '';
+    const afterNext = end + 1 < content.length ? content[end + 1]! : '';
+    const afterIsTokenChar = !!after && idChar.test(after)
+      && !(after === '.' && (!afterNext || !continuationAfterDot.test(afterNext)));
+    if ((!before || !idChar.test(before)) && !afterIsTokenChar) {
+      return true;
+    }
+    searchFrom = idx + 1;
+  }
+  return false;
+}
+
+/** Strict structural correlation for stepless `manage_task(kill)` results.
+ *  Never wildcard-consumes an unrelated tool's DONE result: requires the exact
+ *  daemon task ID token, plus explicit termination phrasing on non-error DONE. */
+function steplessKillResultMatchesTask(content: string, taskId: string, isError: boolean): boolean {
+  if (!hasExactTaskIdToken(content, taskId)) return false;
+  if (isError) return true;
+  return /\b(?:killed|terminated|stopped|cancell?ed)\b/i.test(content);
 }
 
 function commandWaitCount(state: AntigravityTranscriptState | undefined): number {
@@ -2487,11 +2524,15 @@ function foldRecord(
     let consumedPendingKill = false;
     if (withCommandResult.pendingDaemonKills?.length) {
       const pendingKills = withCommandResult.pendingDaemonKills;
+      // Require strict correlation: exact logical step match, OR (only for a
+      // stepless pending kill) explicit exact task ID + kill confirmation in
+      // content. Never wildcard-consume an unrelated tool's DONE result.
       let killIdx = step !== undefined
-        ? pendingKills.findIndex(entry => entry.stepIndex === step)
-        : 0;
-      if (killIdx < 0 && step !== undefined) {
-        killIdx = pendingKills.findIndex(entry => entry.stepIndex === undefined);
+        ? pendingKills.findIndex(entry => entry.stepIndex !== undefined && entry.stepIndex === step)
+        : -1;
+      if (killIdx < 0) {
+        killIdx = pendingKills.findIndex(entry =>
+          entry.stepIndex === undefined && steplessKillResultMatchesTask(content, entry.taskId, isErrorGeneric));
       }
       if (killIdx >= 0) {
         consumedPendingKill = true;

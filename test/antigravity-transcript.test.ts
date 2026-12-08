@@ -7,6 +7,7 @@ import {
   ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE,
   antigravityTurnAnsweredInTranscript,
   antigravityTurnFailedWithoutOutput,
+  clearAntigravityTranscriptTurnState,
   drainAntigravityTranscript,
   drainAntigravityTranscriptForRestartScan,
   hasAntigravityPendingTasks,
@@ -1822,6 +1823,76 @@ describe('hasAntigravityTranscriptPendingTasks & multi-task/daemon tracking', ()
     d = drainAntigravityTranscript(path, d.newOffset, d.state);
     expect(d.state.activeDaemonTaskIds).toBeUndefined();
     expect(d.state.ignoredDaemonTaskIds).toEqual([cron1, cron2, devServer, cron3]);
+  });
+
+  it('never wildcard-settles stepless pendingDaemonKills on unrelated DONE and preserves pendingDaemonKills across USER_INPUT / clear', () => {
+    const d1 = `${convId}/task-stepless-1`;
+    const d2 = `${convId}/task-stepless-2`;
+    // 1) Stepless kill followed by unrelated read_file DONE, then true kill ERROR:
+    //    must NOT retire d1 on the unrelated DONE.
+    writeFileSync(path, [
+      line({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: d1 } }] }),
+      line({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/a.txt' } }] }),
+      line({ source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'file contents without kill confirmation' }),
+      line({ source: 'MODEL', type: 'GENERIC', status: 'ERROR', content: `Failed to kill ${d1}: permission denied` }),
+    ].join(''));
+    let d = drainAntigravityTranscript(path, 0, {
+      ignoredDaemonTaskIds: [d1, d2],
+      activeDaemonTaskIds: [d1, d2],
+    });
+    expect(d.state.activeDaemonTaskIds).toEqual([d1, d2]);
+    expect(d.state.pendingDaemonKills).toBeUndefined();
+
+    // 2) Two stepless pending kills: explicit DONE naming only d2 retires only d2.
+    appendFileSync(path, [
+      line({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+        { name: 'manage_task', args: { Action: 'kill', TaskId: d1 } },
+        { name: 'manage_task', args: { Action: 'kill', TaskId: d2 } },
+      ] }),
+      line({ source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'unrelated tool output' }),
+      line({ source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `Killed task ${d2}.` }),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, d.state);
+    expect(d.state.activeDaemonTaskIds).toEqual([d1]);
+    expect(d.state.pendingDaemonKills).toEqual([{ taskId: d1 }]);
+
+    // 3) Step-indexed pendingDaemonKills survives clearAntigravityTranscriptTurnState and
+    //    a follow-up USER_INPUT so a physically late GENERIC DONE/ERROR still correlates.
+    const d3 = `${convId}/task-late-kill`;
+    const d4 = `${convId}/task-late-err`;
+    appendFileSync(path, [
+      line(plannerStep({
+        step: 20,
+        toolCalls: [
+          { name: 'manage_task', args: { Action: 'kill', TaskId: d3 } },
+          { name: 'manage_task', args: { Action: 'kill', TaskId: d4 } },
+        ],
+      })),
+      line({ step_index: 25, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nnext turn\n</USER_REQUEST>' }),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, {
+      ...d.state,
+      ignoredDaemonTaskIds: [d1, d2, d3, d4],
+      activeDaemonTaskIds: [d1, d3, d4],
+      pendingDaemonKills: undefined,
+    });
+    expect(d.state.pendingDaemonKills).toEqual([
+      { taskId: d3, stepIndex: 21 },
+      { taskId: d4, stepIndex: 22 },
+    ]);
+    const afterClear = clearAntigravityTranscriptTurnState(d.state);
+    expect(afterClear.pendingDaemonKills).toEqual([
+      { taskId: d3, stepIndex: 21 },
+      { taskId: d4, stepIndex: 22 },
+    ]);
+
+    appendFileSync(path, [
+      line({ step_index: 21, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Killed.' }),
+      line({ step_index: 22, source: 'MODEL', type: 'GENERIC', status: 'ERROR', content: 'permission denied' }),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, afterClear);
+    expect(d.state.activeDaemonTaskIds).toEqual([d1, d4]);
+    expect(d.state.pendingDaemonKills).toBeUndefined();
   });
 
   it('does not block idle for IsDaemon: true dev servers or standing crons, while preserving normal sibling tasks', () => {

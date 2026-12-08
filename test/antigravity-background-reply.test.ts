@@ -776,9 +776,9 @@ describe('Antigravity replies while background work is still running', () => {
       ]);
       expect(h.scope.send).not.toHaveBeenCalled();
 
-      // Mixed case: 2 standing daemons + 1 ordinary non-daemon task (footer = 3
-      // tasks, transcript has no RUNNING yet or cleared): effective count = 1
-      // still holds the turn until footer drops back to 2.
+      // Mixed case (reverse of A1'): 2 standing daemons + 1 transcript-tracked
+      // ordinary task (footer = 3 -> 2 after completion SYSTEM_MESSAGE).
+      // Holds while ordinary task runs, then flushes cleanly once transcript settles it.
       h.scope.cliSpawnGeneration = 1;
       h.scope.codexBridgeFallbackActive = () => true;
       h.scope.antigravityFooterTurnBaseline = {
@@ -787,26 +787,64 @@ describe('Antigravity replies while background work is still running', () => {
         count: 2,
         lastCount: 3,
         preExistingDaemonCap: 2,
+        lastAccountedDaemons: 2,
         observedCurrentPending: false,
         sawIncrease: true,
         daemonIdsAtStart: ['conv/task-8486', 'conv/task-8487'],
       };
       h.scope.screen = '>\n────────\n? for shortcuts · 3 task(s) · /tasks';
       h.queue.mark('om_mixed_turn', '再跑一个普通任务', Date.now());
-      h.append(user('再跑一个普通任务'), answer('正在跑普通任务'));
+      h.append(
+        user('再跑一个普通任务'),
+        {
+          type: 'GENERIC',
+          status: 'RUNNING',
+          content: 'Tool is running as a background task with task id: conv/task-ord-1\nTask Description: bun test\n',
+        },
+        answer('正在跑普通任务'),
+      );
       h.tick();
       h.tick();
       expect(h.queue.drainEmittable()).toEqual([]);
 
-      // Ordinary task exits -> footer drops 3 -> 2 (only the 2 standing daemons
-      // remain, effective count = 0) -> re-arms and flushes cleanly.
+      // Ordinary task completes in transcript -> footer drops 3 -> 2 (only the 2
+      // standing daemons remain, effective count = 0) -> flushes cleanly.
+      h.append(
+        {
+          type: 'SYSTEM_MESSAGE',
+          content: '<SYSTEM_MESSAGE>\n[Message] sender=conv/task-ord-1 content=Task id "conv/task-ord-1" finished with result: ok\n</SYSTEM_MESSAGE>',
+        },
+        answer('普通任务已完成。'),
+      );
       h.scope.screen = '>\n────────\n? for shortcuts · 2 task(s) · /tasks';
       h.tick();
       expect(h.queue.drainEmittable()).toEqual([]);
       h.tick();
       expect(h.queue.drainEmittable()).toMatchObject([
-        { turnId: 'om_mixed_turn', finalText: '正在跑普通任务' },
+        { turnId: 'om_mixed_turn', finalText: '普通任务已完成。' },
       ]);
+
+      // R3 P2-3: antigravity_interrupted must preserve pendingDaemonKills via
+      // clearAntigravityTranscriptTurnState so a delayed GENERIC DONE/ERROR
+      // still correlates after the interrupt.
+      const interruptDaemon = 'conv/task-interrupt-daemon';
+      h.scope.state = {
+        ignoredDaemonTaskIds: [interruptDaemon],
+        activeDaemonTaskIds: [interruptDaemon],
+        currentTurnDaemonTaskIds: [interruptDaemon],
+        pendingDaemonKills: [{ taskId: interruptDaemon, stepIndex: 5 }],
+      };
+      h.scope.structuredBridgeDriverState = h.scope.state;
+      h.queue.mark('om_interrupt_turn', '中断回合', Date.now());
+      h.append(user('中断回合'));
+      const owner = h.queue.peek().find(t => t.turnId === 'om_interrupt_turn');
+      h.scope.antigravityObservedWorkingOwner = owner;
+      h.scope.screen = '>\n────────\nRequest cancelled by user\n? for shortcuts';
+      h.tick();
+      expect(h.scope.structuredBridgeDriverState.pendingDaemonKills).toEqual([
+        { taskId: interruptDaemon, stepIndex: 5 },
+      ]);
+      expect(h.scope.structuredBridgeDriverState.activeDaemonTaskIds).toEqual([interruptDaemon]);
     } finally { h.close(); }
   });
 

@@ -1453,5 +1453,120 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
       expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(true);
       expect(h.antigravityFooterBackgroundTasks).toBe(1);
     }
+
+    // R3 P2-1 (A1'): Same-turn IsDaemon `d` + footer-only ordinary task `o`
+    // (raw = 2, no transcript pending). When `d` silently exits (2 -> 1 without
+    // hitting 0 or transcript settlement), must stay fail-closed (live = true)
+    // until raw reaches 0; AND reverse case (transcript-tracked `o` completes
+    // while `d` survives, 2 -> 1) must settle cleanly; AND launch-lag (footer
+    // shows 1 before `d` RUNNING lands) must not deadlock.
+    {
+      const twoTasksScreen = '>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
+      let screen = cleanScreen;
+      const { h, cid } = sendModeHarness({ screen, records: [] });
+      h.captureBackendScreen = () => screen;
+      h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+      h.codexBridgeFallbackActive = () => true;
+      const queue = new CodexBridgeQueue(Date.now);
+      h.codexBridgeQueue = queue;
+      let driverState: AntigravityTranscriptState = {};
+      h.antigravityBridgeState = () => driverState;
+
+      loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+      queue.mark('turn-a', 'launch daemon and ordinary task', Date.now());
+      queue.ingest([{ uuid: 'u-a1', timestampMs: Date.now(), kind: 'user', text: 'launch daemon and ordinary task' }]);
+      driverState = {
+        ignoredDaemonTaskIds: [`${cid}/task-d`],
+        activeDaemonTaskIds: [`${cid}/task-d`],
+        scheduleDaemonTaskIds: [`${cid}/task-d`],
+        currentTurnDaemonTaskIds: [`${cid}/task-d`],
+      };
+
+      // Step 1: d + footer-only o => raw = 2, effective = 1, latches excess floor = 1.
+      screen = twoTasksScreen;
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(true);
+      expect(h.antigravityFooterBackgroundTasks).toBe(1);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+
+      // Step 2 (A1'): d silently exits (2 -> 1), o still running with no transcript settlement.
+      screen = oneTaskScreen;
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(true);
+      expect(h.antigravityFooterBackgroundTasks).toBe(1);
+
+      // Step 3: o finishes => raw = 0 clears excess floor and releases idle.
+      screen = cleanScreen;
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(false);
+      expect(h.antigravityFooterBackgroundTasks).toBe(0);
+    }
+
+    // Reverse of A1': same-turn IsDaemon `d` + transcript-tracked ordinary `o`
+    // (raw = 2 -> 1 after `o` settles in transcript, `d` remains running) => settles cleanly.
+    {
+      const twoTasksScreen = '>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
+      let screen = cleanScreen;
+      const { h, cid } = sendModeHarness({ screen, records: [] });
+      h.captureBackendScreen = () => screen;
+      h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+      h.codexBridgeFallbackActive = () => true;
+      const queue = new CodexBridgeQueue(Date.now);
+      h.codexBridgeQueue = queue;
+      let driverState: AntigravityTranscriptState = {};
+      h.antigravityBridgeState = () => driverState;
+
+      loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+      queue.mark('turn-a', 'daemon plus tracked ordinary', Date.now());
+      queue.ingest([{ uuid: 'u-rev', timestampMs: Date.now(), kind: 'user', text: 'daemon plus tracked ordinary' }]);
+
+      // Even if footer paints 2 slightly before `o`'s RUNNING reaches disk (latching floor=1),
+      // once `o` settles in transcript (`backgroundWorkSettledUuid` advances), 2 -> 1 releases cleanly.
+      driverState = {
+        ignoredDaemonTaskIds: [`${cid}/task-d`],
+        activeDaemonTaskIds: [`${cid}/task-d`],
+        scheduleDaemonTaskIds: [`${cid}/task-d`],
+        currentTurnDaemonTaskIds: [`${cid}/task-d`],
+      };
+      screen = twoTasksScreen;
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(true);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+
+      driverState = {
+        ...driverState,
+        backgroundWorkSettledUuid: 'transcript.jsonl:450',
+      };
+      screen = oneTaskScreen;
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(false);
+      expect(h.antigravityFooterBackgroundTasks).toBe(0);
+    }
+
+    // Launch-lag guard: TUI footer paints `1 task(s)` before the daemon's RUNNING
+    // record lands in transcript; once the daemon RUNNING lands, excess floor relaxes to 0.
+    {
+      let screen = cleanScreen;
+      const { h, cid } = sendModeHarness({ screen, records: [] });
+      h.captureBackendScreen = () => screen;
+      h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+      h.codexBridgeFallbackActive = () => true;
+      const queue = new CodexBridgeQueue(Date.now);
+      h.codexBridgeQueue = queue;
+      let driverState: AntigravityTranscriptState = {};
+      h.antigravityBridgeState = () => driverState;
+
+      loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+      queue.mark('turn-a', 'pure daemon with lag', Date.now());
+      queue.ingest([{ uuid: 'u-lag', timestampMs: Date.now(), kind: 'user', text: 'pure daemon with lag' }]);
+
+      screen = oneTaskScreen;
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(true);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+
+      driverState = {
+        ignoredDaemonTaskIds: [`${cid}/task-d`],
+        activeDaemonTaskIds: [`${cid}/task-d`],
+        scheduleDaemonTaskIds: [`${cid}/task-d`],
+        currentTurnDaemonTaskIds: [`${cid}/task-d`],
+      };
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(false);
+      expect(h.antigravityFooterBackgroundTasks).toBe(0);
+    }
   });
 });
