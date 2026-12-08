@@ -30,15 +30,6 @@ export const DURABLE_API_TOKEN_TYPE = 'botmux.api-token' as const;
 export const DURABLE_API_TOKEN_PREFIX = 'auxiliary::api-token::id::' as const;
 /** Outside `DURABLE_API_TOKEN_PREFIX` so token listing and retention GC never see it. */
 export const DURABLE_API_TOKEN_CREATE_GATE_KEY = 'auxiliary::api-token::create-gate' as const;
-/**
- * Persistent ledger of local token ids already imported from a host file. This
- * prefix is deliberately OUTSIDE `DURABLE_API_TOKEN_PREFIX` (`...::id::`), so
- * the api-token retention GC never removes receipts: a revoked token row is
- * pruned 30 days after revocation, but the receipt keeps the id "seen" and a
- * later migration run must not re-import the frozen local (still-active) record
- * and resurrect the revoked plaintext token.
- */
-export const DURABLE_API_TOKEN_MIGRATION_SEEN_PREFIX = 'auxiliary::api-token::migration-seen::id::' as const;
 
 export const DURABLE_API_TOKEN_LEASE_DEFAULT_MS = 10_000;
 export const DURABLE_API_TOKEN_POLL_DEFAULT_MS = 5_000;
@@ -75,6 +66,14 @@ export interface DurableApiTokenRecord {
   expiresAt: number | null;
   revokedAt: number | null;
   sourceReplicaId?: string;
+  /**
+   * True for records imported from a legacy per-host local file during the
+   * one-time upgrade migration. Migrated rows act as the permanent "this local
+   * id was imported" ledger and are exempt from the 30-day retention GC, so a
+   * revoked migrated token can never be re-imported from the frozen local file
+   * after its durable row would otherwise have been pruned.
+   */
+  migrated?: boolean;
 }
 
 function boundedOwnerId(value: unknown): string {
@@ -178,6 +177,7 @@ export function parseDurableApiTokenRecord(
     revokedAt = parsedRevoked;
   }
   const sourceReplicaId = optionalReplicaId(raw.sourceReplicaId);
+  const migrated = raw.migrated === true;
 
   return {
     version: DURABLE_API_TOKEN_VERSION,
@@ -191,6 +191,7 @@ export function parseDurableApiTokenRecord(
     expiresAt,
     revokedAt,
     ...(sourceReplicaId ? { sourceReplicaId } : {}),
+    ...(migrated ? { migrated: true } : {}),
   };
 }
 
@@ -329,10 +330,15 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
   function markRevokedLocally(tokenId: string, revision?: number): void {
     if (!API_TOKEN_ID_PATTERN.test(tokenId)) return;
     const existing = liveMirror.get(tokenId);
-    // Local revocation intent (revoke commit, peer tombstone teardown, poll hit) is
-    // sticky even when no row revision is available; keep the known high-water mark.
+    // Update-only: negative verify results for attacker-chosen well-formed but
+    // unknown ids must NOT allocate mirror entries, otherwise an unauthenticated
+    // flood of missing ids could evict the live/fence entries of real bound
+    // connections from the bounded LRU. Every legitimate teardown path
+    // (revoke commit, poll hit, peer tombstone -> endDashboardAuthSession) acts
+    // on an id whose authenticated verify already created the entry.
+    if (!existing) return;
     applyMirrorObservation(tokenId, {
-      revision: revision ?? existing?.revision ?? 0,
+      revision: revision ?? existing.revision,
       revoked: true,
       expiresAt: null,
     });
@@ -340,7 +346,7 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
 
   async function withKeyLease<T>(
     stateKey: string,
-    fn: (lease: SessionLease) => Promise<T>,
+    fn: (lease: SessionLease, leaseState: { renewalLost: boolean }) => Promise<T>,
     options: { renew?: boolean } = {},
   ): Promise<T> {
     let lastOccupiedOwner = '';
@@ -363,19 +369,23 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
         // on a slow provider) from expiring while the work is in flight; otherwise
         // another replica could acquire the gate and bypass the active cap.
         let renewTimer: ReturnType<typeof setInterval> | undefined;
+        const leaseState = { renewalLost: false };
         if (options.renew) {
           const renewIntervalMs = Math.max(1_000, Math.floor(leaseDurationMs / 3));
           renewTimer = setInterval(() => {
             void input.store.renewSessionLease({ lease: acquired.lease, leaseDurationMs }).then(result => {
               if (result.kind === 'stale') {
+                leaseState.renewalLost = true;
                 input.onWarn?.(`durable api token lease renewal lost for ${stateKey}`);
               }
-            }).catch(() => undefined);
+            }).catch(() => {
+              leaseState.renewalLost = true;
+            });
           }, renewIntervalMs);
           renewTimer.unref?.();
         }
         try {
-          return await fn(acquired.lease);
+          return await fn(acquired.lease, leaseState);
         } finally {
           if (renewTimer) clearInterval(renewTimer);
           await input.store.releaseSessionLease(acquired.lease).catch(() => undefined);
@@ -480,7 +490,7 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
       );
     }
 
-    return withKeyLease(DURABLE_API_TOKEN_CREATE_GATE_KEY, async () => {
+    return withKeyLease(DURABLE_API_TOKEN_CREATE_GATE_KEY, async (_gateLease, gateState) => {
       const ts = now();
       const existing = await scanTokenRecords({ failOnTruncated: true });
       const activeCount = existing.filter(rec => isActiveRecord(rec, ts)).length;
@@ -493,6 +503,15 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
 
       const expiresAt = ttlMs === null ? null : ts + ttlMs;
       for (let idAttempt = 0; idAttempt < 2; idAttempt += 1) {
+        // If the gate lease lost renewal (e.g. store outage), do not commit a
+        // token under a gate another replica may now hold; fail closed and let
+        // the caller retry.
+        if (gateState.renewalLost) {
+          throw new DurableApiTokenStoreError(
+            'store_unavailable',
+            'create gate lease renewal was lost; aborting before token write',
+          );
+        }
         const id = `tok_${randomBytes(8).toString('hex')}`;
         const secret = randomBytes(32).toString('base64url');
         const token = `${API_TOKEN_PREFIX}${id}_${secret}`;
@@ -867,31 +886,14 @@ export interface MigrateLocalApiTokensResult {
 }
 
 /**
- * One-time, idempotent import of the legacy per-host `~/.botmux/.api-tokens.json`
- * records into the durable `auxiliary::api-token::id::` namespace when a
- * `primary` deployment upgrades.
- *
- * Semantics that make the rolling upgrade safe:
- * - The local file already stores only SHA-256 hashes + metadata, so records are
- *   copied verbatim into the durable envelope; existing token plaintext keeps
- *   working because `hashApiTokenSecret` is the same digest over the full token.
- * - Writes are create-only (`expectedRevision: null`) under the per-token lease:
- *   a durable key that already exists is never overwritten, so a revocation that
- *   happened in the durable store after migration cannot be resurrected by a
- *   re-run against the frozen local file.
- * - Each replica host runs this against its OWN local file at Dashboard/CLI start;
- *   distinct hosts may hold disjoint token sets in a non-shared-storage
- *   deployment, and the shared durable store converges to the union. Concurrent
- *   migrators are deduped by create-only conflict.
- * - The local file is left untouched as a backup; primary-mode code never writes
- *   it afterwards. There is deliberately no runtime fallback from durable storage
- *   back to the local file (that would re-introduce split-brain and revoked-token
- *   resurrection across replicas).
+ * List all state keys under a prefix with a COMPLETE cursor scan. A stalled
+ * cursor or the page ceiling is a hard error: migration idempotency relies on
+ * the set, so a partial listing must abort the run rather than treat unseen
+ * ids as never-imported.
  */
-async function listAuxiliaryKeyIds(
+async function listAllAuxiliaryKeyIds(
   store: DurableCoordinationStore,
   prefix: string,
-  onWarn?: (message: string) => void,
 ): Promise<Set<string>> {
   const ids = new Set<string>();
   let afterStateKey: string | undefined;
@@ -913,14 +915,19 @@ async function listAuxiliaryKeyIds(
       if (row.stateKey.startsWith(prefix)) ids.add(row.stateKey.slice(prefix.length));
     }
     const next = page.nextStateKey;
-    if (!next) break;
+    if (!next) return ids;
     if (afterStateKey !== undefined && next <= afterStateKey) {
-      onWarn?.(`durable scan under ${prefix} cursor stalled; stopping pagination`);
-      break;
+      throw new DurableApiTokenStoreError(
+        'store_unavailable',
+        `durable auxiliary scan under ${prefix} stalled at cursor ${next}`,
+      );
     }
     afterStateKey = next;
   }
-  return ids;
+  throw new DurableApiTokenStoreError(
+    'store_unavailable',
+    `durable auxiliary scan under ${prefix} exceeded the page ceiling`,
+  );
 }
 
 /** Create-only (`expectedRevision: null`) write under a per-key lease with bounded retries. */
@@ -964,6 +971,27 @@ async function createOnlyAuxiliaryWrite(
   return 'failed';
 }
 
+/**
+ * One-time, idempotent import of the legacy per-host `~/.botmux/.api-tokens.json`
+ * records into the durable `auxiliary::api-token::id::` namespace when a
+ * `primary` deployment upgrades.
+ *
+ * The migrated durable row itself is the permanent "this local id was imported"
+ * ledger: imported records carry `migrated: true` and the retention GC never
+ * prunes them. This closes the resurrection window where a revoked migrated
+ * token's row would otherwise be deleted after the 30-day grace while the frozen
+ * local file still holds its pre-revocation active record, allowing a later
+ * migration run to re-create the token. Create-only CAS is a second backstop:
+ * even a redundant re-import hits the existing key and never overwrites the
+ * durable revocation. The only write is the token row itself, so a failed
+ * import leaves nothing committed and is safely retried on the next start.
+ *
+ * Each replica host runs this against its OWN local file at Dashboard startup
+ * and in `botmux token` primary mode; disjoint host files converge in the
+ * shared store. The local file is left untouched as a backup and primary-mode
+ * code never writes it afterwards; there is no runtime fallback to the local
+ * file on durable outage (that would re-introduce split-brain).
+ */
 export async function migrateLocalApiTokensIntoDurable(input: {
   store: DurableCoordinationStore;
   ownerId: string;
@@ -979,29 +1007,8 @@ export async function migrateLocalApiTokensIntoDurable(input: {
   };
   if (localRecords.length === 0) return result;
 
-  // Two independent id sets: live token rows (GC'd after retention for revoked
-  // credentials) and the persistent migration-seen ledger (never GC'd). The
-  // ledger is the authoritative "this local id was already imported" evidence.
-  const [tokenIds, seenIds] = await Promise.all([
-    listAuxiliaryKeyIds(input.store, DURABLE_API_TOKEN_PREFIX, input.onWarn),
-    listAuxiliaryKeyIds(input.store, DURABLE_API_TOKEN_MIGRATION_SEEN_PREFIX, input.onWarn),
-  ]);
-
-  const writeReceipt = async (id: string): Promise<void> => {
-    const receiptKey = `${DURABLE_API_TOKEN_MIGRATION_SEEN_PREFIX}${id}`;
-    const receiptValue = {
-      version: DURABLE_API_TOKEN_VERSION,
-      type: 'botmux.api-token-migration-seen',
-      id,
-      migratedAt: Date.now(),
-    } as unknown as DurableJson;
-    const outcome = await createOnlyAuxiliaryWrite(
-      input.store, receiptKey, `${input.ownerId}:receipt`, receiptValue,
-    );
-    if (outcome === 'failed') {
-      input.onWarn?.(`migration receipt for local token ${id} could not be persisted; next run repairs it`);
-    }
-  };
+  // A complete listing is required; an incomplete scan throws and aborts.
+  const tokenIds = await listAllAuxiliaryKeyIds(input.store, DURABLE_API_TOKEN_PREFIX);
 
   for (const rec of localRecords) {
     if (!API_TOKEN_ID_PATTERN.test(rec.id)) {
@@ -1010,21 +1017,9 @@ export async function migrateLocalApiTokensIntoDurable(input: {
       continue;
     }
     const id = rec.id;
-
-    if (seenIds.has(id)) {
-      // The ledger remembers this id even if its token row was later GC'd after
-      // the 30-day retention. The frozen local file may still hold an active
-      // record (revocations after migration live only in durable), so importing
-      // again would resurrect a revoked token. Never re-import.
-      result.existing += 1;
-      continue;
-    }
-
     if (tokenIds.has(id)) {
-      // Token row exists from an earlier import but its receipt is missing
-      // (crash between the token write and the receipt). Repair the ledger.
-      await writeReceipt(id);
-      seenIds.add(id);
+      // Already imported (the migrated row is GC-exempt, so this stays true for
+      // the lifetime of the credential). Never overwrite durable state.
       result.existing += 1;
       continue;
     }
@@ -1042,10 +1037,11 @@ export async function migrateLocalApiTokensIntoDurable(input: {
         createdAt: rec.createdAt,
         expiresAt: rec.expiresAt,
         revokedAt: rec.revokedAt,
-      }, rec.id);
+        migrated: true,
+      }, id);
     } catch (error) {
       result.failed += 1;
-      input.onWarn?.(`skip local api token ${rec.id} that fails durable record validation: ${error instanceof Error ? error.message : String(error)}`);
+      input.onWarn?.(`skip local api token ${id} that fails durable record validation: ${error instanceof Error ? error.message : String(error)}`);
       continue;
     }
 
@@ -1066,12 +1062,6 @@ export async function migrateLocalApiTokensIntoDurable(input: {
       // Create-only conflict: a racing migrator (another replica/CLI) imported it.
       result.existing += 1;
     }
-
-    // Receipt is written only AFTER the token row is committed. If this write
-    // is lost (process crash / outage), the next run finds the token id in
-    // tokenIds and repairs the receipt via the branch above.
-    await writeReceipt(id);
-    seenIds.add(id);
     tokenIds.add(id);
   }
 

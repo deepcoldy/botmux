@@ -515,20 +515,25 @@ describe('durable-api-token-store', () => {
     const activeRowBeforeRevoke = await store.readAuxiliaryState(key);
     expect(activeRowBeforeRevoke?.revision).toBe(1);
 
-    // Hold the victim's first read of the key until after the revocation and the
-    // newer revoked observation, then release it with the old active snapshot.
+    // The real SSE lifecycle: the connection's initial authenticated verify
+    // populates the mirror before any racing concurrent verify.
+    expect((await victim.verify(created.token)).ok).toBe(true);
+    expect(victim.isCachedTokenLive(id)).toBe(true);
+
+    // Hold the next victim read (the racing stale verify) until after revoke.
     let resolveStaleRead: (row: unknown) => void = () => undefined;
     const staleRead = new Promise<unknown>(resolve => { resolveStaleRead = resolve; });
     const baseRead = store.readAuxiliaryState.bind(store);
-    let intercepted = false;
+    let armed = false;
     store.readAuxiliaryState = (async (k: string) => {
-      if (k === key && !intercepted) {
-        intercepted = true;
+      if (k === key && armed) {
+        armed = false;
         return staleRead;
       }
       return baseRead(k);
     }) as typeof store.readAuxiliaryState;
 
+    armed = true;
     const staleVerify = victim.verify(created.token);
     await new Promise(resolve => setTimeout(resolve, 50));
 
@@ -620,18 +625,23 @@ describe('durable-api-token-store', () => {
     const activeRowBeforeCorrupt = await store.readAuxiliaryState(key);
     expect(activeRowBeforeCorrupt?.revision).toBe(1);
 
+    // Initial authenticated verify (the SSE connection setup) populates the mirror.
+    expect((await victim.verify(created.token)).ok).toBe(true);
+    expect(victim.isCachedTokenLive(id)).toBe(true);
+
     let resolveStaleRead: (row: unknown) => void = () => undefined;
     const staleRead = new Promise<unknown>(resolve => { resolveStaleRead = resolve; });
     const baseRead = store.readAuxiliaryState.bind(store);
-    let intercepted = false;
+    let armed = false;
     store.readAuxiliaryState = (async (k: string) => {
-      if (k === key && !intercepted) {
-        intercepted = true;
+      if (k === key && armed) {
+        armed = false;
         return staleRead;
       }
       return baseRead(k);
     }) as typeof store.readAuxiliaryState;
 
+    armed = true;
     const staleVerify = victim.verify(created.token);
     await new Promise(resolve => setTimeout(resolve, 50));
 
@@ -653,8 +663,8 @@ describe('durable-api-token-store', () => {
     resolveStaleRead(activeRowBeforeCorrupt);
     const staleResult = await staleVerify;
     expect(staleResult.ok).toBe(true);
-    // The corrupt fail-closed observation must not have deleted the fence; the
-    // stale revision-1 active snapshot must not resurrect the mirror.
+    // The corrupt fail-closed observation fences the existing mirror entry; the
+    // stale revision-1 active snapshot must not resurrect it.
     expect(victim.isCachedTokenLive(id)).toBe(false);
 
     store.close();
@@ -676,18 +686,23 @@ describe('durable-api-token-store', () => {
     const activeRowBeforeDelete = await store.readAuxiliaryState(key);
     expect(activeRowBeforeDelete?.revision).toBe(1);
 
+    // Initial authenticated verify populates the mirror for the bound connection.
+    expect((await victim.verify(created.token)).ok).toBe(true);
+    expect(victim.isCachedTokenLive(id)).toBe(true);
+
     let resolveStaleRead: (row: unknown) => void = () => undefined;
     const staleRead = new Promise<unknown>(resolve => { resolveStaleRead = resolve; });
     const baseRead = store.readAuxiliaryState.bind(store);
-    let intercepted = false;
+    let armed = false;
     store.readAuxiliaryState = (async (k: string) => {
-      if (k === key && !intercepted) {
-        intercepted = true;
+      if (k === key && armed) {
+        armed = false;
         return staleRead;
       }
       return baseRead(k);
     }) as typeof store.readAuxiliaryState;
 
+    armed = true;
     const staleVerify = victim.verify(created.token);
     await new Promise(resolve => setTimeout(resolve, 50));
 
@@ -709,6 +724,32 @@ describe('durable-api-token-store', () => {
     const staleResult = await staleVerify;
     expect(staleResult.ok).toBe(true);
     expect(victim.isCachedTokenLive(id)).toBe(false);
+
+    store.close();
+  });
+
+  it('R4-P2-flood: unauthenticated missing-id traffic cannot evict bound live mirror entries', async () => {
+    const clock = { value: 1_750_000_000_000 };
+    const store = createTempStore(clock);
+    const backend = createDurableApiTokenStore({
+      store, ownerId: 'dashboard:1', now: () => clock.value, sleep: async () => undefined,
+    });
+    const created = await backend.create({ name: 'bound-sse', scopes: ['sessions:read'], ttl: '24h' });
+    const validId = created.record.id;
+    expect((await backend.verify(created.token)).ok).toBe(true);
+    expect(backend.isCachedTokenLive(validId)).toBe(true);
+
+    // Flood 1,001 unique well-formed but nonexistent Bearer ids (no credential).
+    for (let i = 0; i < 1001; i += 1) {
+      const hex = i.toString(16).padStart(16, '0').slice(-16);
+      const fakeId = `tok_${hex}`;
+      const fakeBearer = `${API_TOKEN_PREFIX}${fakeId}_${'a'.repeat(32)}`;
+      const result = await backend.verify(fakeBearer);
+      expect(result.ok).toBe(false);
+    }
+
+    // The legitimate bound connection's fence must survive the flood.
+    expect(backend.isCachedTokenLive(validId)).toBe(true);
 
     store.close();
   });

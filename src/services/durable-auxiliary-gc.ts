@@ -297,6 +297,13 @@ function apiTokenExpiry(record: DurableAuxiliaryStateRecord, now: number, graceM
   } catch {
     return corruptExpired(record, now, corruptMs);
   }
+  // Migrated legacy rows double as the permanent "this local id was imported"
+  // ledger: they must survive retention so a later migration run cannot re-import
+  // the frozen local record (which may predate a durable revocation) after the
+  // row would otherwise have been pruned. The set is bounded by legacy tokens.
+  if (parsed.migrated === true) {
+    return false;
+  }
   // Never prune active credentials (including non-expiring tokens with expiresAt === null).
   if (parsed.revokedAt !== null && parsed.revokedAt + graceMs <= now) {
     return true;
