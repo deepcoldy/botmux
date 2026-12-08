@@ -55,7 +55,7 @@ export async function runUserPromptHook(): Promise<void> {
   // 也不能把目录改可写（会给沙箱里的模型伪造 sidecar 的能力）。
   // 不需要 inline 检测：daemon 按权威 turnId 取，上一轮的 stale sidecar 不会被返回。
   try {
-    const [{ fingerprintPromptText, prefixOf }, { claimPromptContextEnvelopeWithLiveOrigin }] = await Promise.all([
+    const [{ fingerprintHookPromptText, prefixOfHookPrompt }, { claimPromptContextEnvelopeWithLiveOrigin }] = await Promise.all([
       import('./prompt-context-store.js'),
       import('./prompt-context-claim-client.js'),
     ]);
@@ -84,8 +84,11 @@ export async function runUserPromptHook(): Promise<void> {
     // A queued turn may advance and rotate its capability (and on reattached
     // persistent panes, its live daemon ipcPort) during a retry. Keep a live
     // reader; each attempt constructs a fresh authenticated body + port.
-    const fingerprint = fingerprintPromptText(prompt);
-    const prefix = prefixOf(prompt);
+    // Hook 侧看到的 prompt 可能带 Claude 的 <pasted_content> 传输壳；用方向专用
+    // 键只在这一侧脱至多一层壳，与写 sidecar 的原始逻辑正文键对齐（写侧不剥壳，
+    // 以免字面包装正文与壳内文本跨轮碰撞）。
+    const fingerprint = fingerprintHookPromptText(prompt);
+    const prefix = prefixOfHookPrompt(prompt);
     const path = `/api/sessions/${encodeURIComponent(sessionId)}/prompt-ctx/claim`;
     const envelope = await claimPromptContextEnvelopeWithLiveOrigin({
       fingerprint,

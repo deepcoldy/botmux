@@ -39,10 +39,14 @@ const SIDECAR_TTL_MS = 24 * 60 * 60 * 1000;
 /** 前缀兜底匹配长度：与 makeSubmitFingerprint 一致，足以覆盖 paste 污染前的完好区。 */
 const PREFIX_FALLBACK_LEN = 30;
 
-/** Claude Code 把多行 paste 包成 `<pasted_content id="…">…</pasted_content id="…">`
- *  再交给 UserPromptSubmit hook；PTY 侧写 sidecar 时没有这层壳，两侧都先解包再算键。 */
+/** 写侧/台账身份归一化：去除 Claude PTY 写入会剥离的不可见字符并折叠空白。
+ *  刻意**不**在这里解包 `<pasted_content>`：用户真正输入的字面包装元素是逻辑
+ *  正文，写 sidecar、rekey 与 WrittenInputLedger 必须保留它和壳内正文的区分，
+ *  否则字面包装轮会与普通壳内正文轮共享指纹，导致跨轮误归属、rejectDuplicate
+ *  误判 duplicate。Claude 的传输壳只在 hook 读回侧由 fingerprintHookPromptText /
+ *  prefixOfHookPrompt 移除至多一层。 */
 function normalisePromptKeyText(text: string): string {
-  return normaliseForFingerprint(unwrapClaudePastedContent(text).replace(CLAUDE_STRIPPED_INVISIBLE_RE, ''));
+  return normaliseForFingerprint(text.replace(CLAUDE_STRIPPED_INVISIBLE_RE, ''));
 }
 
 function sessionDir(sessionId: string, dataDir = config.session.dataDir): string {
@@ -57,6 +61,26 @@ export function fingerprintPromptText(text: string): string {
 /** 前缀指纹：与全量指纹同口径归一化后取前 N 字符。仅用于 paste 污染时的兜底匹配。 */
 export function prefixOf(text: string): string {
   return normalisePromptKeyText(text).slice(0, PREFIX_FALLBACK_LEN);
+}
+
+/**
+ * Hook 读回侧全量指纹：UserPromptSubmit 收到的 prompt 可能被 Claude Code
+ * ≥2.1.33x 套了一层 `<pasted_content id="…">…</pasted_content id="…">`
+ * 传输壳（多行 bracketed paste），而 sidecar 按 daemon 写入的原始逻辑正文定键。
+ * 这里只脱**至多一层**真实传输壳（开闭 id 一致才脱；id 不一致/非完整锚定的
+ * 字面元素保持原样，与 #4765 的保守规则一致），再走与写侧相同的归一化。
+ * 若用户正文本身是字面包装元素、Claude 又在外面套一层 outer 壳，脱 outer 后
+ * 剩下的字面元素仍按写侧原始身份成键，不会递归剥掉用户正文。
+ */
+export function fingerprintHookPromptText(prompt: string): string {
+  return createHash('sha256')
+    .update(normalisePromptKeyText(unwrapClaudePastedContent(prompt)), 'utf8')
+    .digest('hex');
+}
+
+/** Hook 读回侧前缀：与 fingerprintHookPromptText 同口径，取归一化后前 N 字符。 */
+export function prefixOfHookPrompt(prompt: string): string {
+  return normalisePromptKeyText(unwrapClaudePastedContent(prompt)).slice(0, PREFIX_FALLBACK_LEN);
 }
 
 /** turnId 文件名键：全量 sha256(turnId) hex。

@@ -585,4 +585,53 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
 
     expect(existsSync(join(dataDir, 'prompt-ctx', sessionId))).toBe(false);
   });
+
+  it('claims a <pasted_content>-wrapped hook prompt via the real hook subprocess with the hook-direction key', async () => {
+    // PR #4818 修正：传输壳只在 hook 读回侧脱一层；hook 上报给 IPC/worker 的指纹
+    // 必须等于写侧按原始逻辑正文算的键，而不是带壳原文的键。
+    const sessionId = 'e2e-pasted-wrap';
+    const turnId = 'om_pasted_turn';
+    const logical = '<role context="team" chat_id="oc_e2e">\n团队规则正文\n</role>\n\n@Bot 验证 wrapped claim';
+    const wrapped = `\n\n<pasted_content id="b8b1">\n${logical}\n</pasted_content id="b8b1">\n`;
+    const envelope = '<mentions><mention name="bot" /></mentions>';
+
+    const worker = new EventEmitter();
+    const send = vi.fn((message: unknown, callback?: (error?: Error | null) => void) => {
+      callback?.(null);
+    });
+    const ds = {
+      session: { sessionId, status: 'active', cliId: 'claude-code' },
+      worker: Object.assign(worker, { connected: true, killed: false, send }),
+      managedTurnOrigin: { turnId, capability: CAPABILITY },
+      workerGeneration: 1,
+    } as unknown as DaemonSession;
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+
+    expect(writePromptContext(sessionId, turnId, logical, envelope)).toBe('written');
+
+    const daemonRegistry = join(dataDir, 'dashboard-daemons');
+    mkdirSync(daemonRegistry, { recursive: true });
+    writeFileSync(join(daemonRegistry, `${APP_ID}.json`), JSON.stringify({
+      larkAppId: APP_ID, ipcPort: handle!.port, lastHeartbeat: Date.now(),
+    }));
+
+    const res = await runUserPromptHook({
+      homeDir,
+      dataDir,
+      sessionId,
+      ipcPort: handle!.port,
+      prompt: wrapped,
+    });
+    expect(res.status).toBe(0);
+    const out = JSON.parse(res.stdout) as { hookSpecificOutput: { additionalContext: string } };
+    expect(out.hookSpecificOutput.hookEventName).toBe('UserPromptSubmit');
+    expect(out.hookSpecificOutput.additionalContext).toBe(envelope);
+    expect(send.mock.calls[0]?.[0]).toEqual({
+      type: 'prompt_submitted',
+      fingerprint: fingerprintPromptText(logical),
+      prefix: prefixOf(logical),
+    });
+
+    removePromptContextDir(sessionId);
+  });
 });

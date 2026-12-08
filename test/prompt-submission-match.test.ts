@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { fingerprintPromptText, prefixOf } from '../src/services/prompt-context-store.js';
+import {
+  fingerprintHookPromptText,
+  fingerprintPromptText,
+  prefixOf,
+  prefixOfHookPrompt,
+} from '../src/services/prompt-context-store.js';
 import { WrittenInputLedger } from '../src/services/prompt-submission-match.js';
 
 const WAKE = '[workflow] run r1: checkpoint after node a. Review its result, then reply.';
@@ -180,5 +185,28 @@ describe('WrittenInputLedger', () => {
     expect(ledger.takeSubmittedIdentity(submitted('same durable payload'))).toEqual({
       turnId: 'om_retry', dispatchAttempt: 2,
     });
+  });
+
+  it('a literal <pasted_content> written turn keeps its identity from a plain inner-text submit', () => {
+    // PR #4818 P2：解包只能发生在 hook 读回侧。写侧台账按原始逻辑正文成键，
+    // 字面包装元素（开闭 id 一致）不得与壳内普通正文撞指纹。
+    const literal = '<pasted_content id="literal">\nfoo\n</pasted_content id="literal">';
+    const ledger = new WrittenInputLedger();
+    ledger.noteWritten('turn-literal', literal, 1);
+    ledger.noteWritten('turn-plain', 'foo', 1);
+
+    // 普通 foo 的 hook 报告（无传输壳）必须归 turn-plain，不能被字面包装轮抢走。
+    expect(ledger.takeSubmittedIdentity({
+      fingerprint: fingerprintPromptText('foo'),
+      prefix: prefixOf('foo'),
+    })).toEqual({ turnId: 'turn-plain', dispatchAttempt: 1 });
+
+    // 字面轮的 hook 报告带 Claude 再套的 outer 传输壳：hook 方向键只脱 outer 一层，
+    // 等于写侧字面原文键，归 turn-literal（而不是剥成内部的 foo）。
+    const outerWrapped = `\n\n<pasted_content id="outer1">\n${literal}\n</pasted_content id="outer1">\n`;
+    expect(ledger.takeSubmittedIdentity({
+      fingerprint: fingerprintHookPromptText(outerWrapped),
+      prefix: prefixOfHookPrompt(outerWrapped),
+    })).toEqual({ turnId: 'turn-literal', dispatchAttempt: 1 });
   });
 });
