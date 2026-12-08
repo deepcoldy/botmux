@@ -106,7 +106,13 @@ export type ClusterOverviewApiSnapshot = {
     recentClaims: ClusterOverviewScheduleClaim[];
     truncated: boolean;
   };
-  degradedSections?: Array<{ section: 'replicas' | 'sessions' | 'schedules'; reason: string }>;
+  degradedSections?: Array<{
+    section: 'replicas' | 'sessions' | 'schedules';
+    // Wire contract of ClusterDegradedSection: `error` is the sanitized detail
+    // code; `reason` is only the failed|truncated classification.
+    error: string;
+    reason?: 'failed' | 'truncated';
+  }>;
 };
 
 function formatScheduleStateBadge(
@@ -289,7 +295,7 @@ export function ReplicaPoolPanel({
               </span>
             ) : null}
             {totalQuarantined > 0 ? (
-              <span className="resource-pill is-warn">
+              <span className="resource-pill is-warn" data-cluster-quarantined="">
                 <span>{tr('monitoring.replicas.quarantined')}</span>
                 <strong>{totalQuarantined}</strong>
               </span>
@@ -299,7 +305,7 @@ export function ReplicaPoolPanel({
 
         {degradedSections.length > 0 ? (
           <p className="replica-pool-error" role="status" data-cluster-degraded="">
-            {tr('monitoring.replicas.degradedNotice')}: {degradedSections.map(d => `${d.section} (${d.reason})`).join(', ')}
+            {tr('monitoring.replicas.degradedNotice')}: {degradedSections.map(d => `${d.section} (${d.error || d.reason || 'unknown'})`).join(', ')}
           </p>
         ) : null}
 

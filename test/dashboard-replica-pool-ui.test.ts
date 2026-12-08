@@ -364,13 +364,17 @@ describe('dashboard replica pool panel', () => {
           },
         ],
       },
-      degradedSections: [{ section: 'schedules', reason: 'timeout' }],
+      // Wire shape from collectClusterOverview: `error` carries the sanitized
+      // detail code while `reason` is only the failed|truncated classification.
+      degradedSections: [{ section: 'schedules', error: 'pagination_truncated', reason: 'truncated' }],
     };
 
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => {
       renderer = TestRenderer.create(React.createElement(ReplicaPoolPanel, {
-        snapshot: makePrimarySnapshot(),
+        // Replica-pool quarantine count is a third aggregation source (4),
+        // alongside sessions.quarantined (1) and schedules.quarantined (2).
+        snapshot: { ...makePrimarySnapshot(), quarantinedCount: 4 },
         overview,
       }));
     });
@@ -381,12 +385,14 @@ describe('dashboard replica pool panel', () => {
     expect(obsText).toContain('9/42+');
     expect(obsText).toContain('28.4% / 45.9%');
     expect(obsText).toContain('4.0 GiB / 16.0 GiB');
-    // Quarantined total = 0 (replicas) + 1 (sessions) + 2 (schedules) = 3.
-    expect(obsText).toContain('3');
+    // Quarantined total = 4 (replicas) + 1 (sessions) + 2 (schedules) = 7.
+    const quarantinePill = renderer.root.findAllByProps({ 'data-cluster-quarantined': '' });
+    expect(quarantinePill).toHaveLength(1);
+    expect(textContent(quarantinePill[0]!)).toContain('7');
 
     const degraded = renderer.root.findAllByProps({ 'data-cluster-degraded': '' });
     expect(degraded).toHaveLength(1);
-    expect(textContent(degraded[0]!)).toContain('schedules (timeout)');
+    expect(textContent(degraded[0]!)).toContain('schedules (pagination_truncated)');
 
     const claims = renderer.root.findAllByProps({ 'data-cluster-schedule-claims': '' });
     expect(claims).toHaveLength(1);
@@ -429,6 +435,83 @@ describe('dashboard replica pool panel', () => {
       });
       expect(requestedUrls.some(u => u.includes('/api/replicas'))).toBe(true);
       expect(requestedUrls.some(u => u.includes('/api/cluster/overview'))).toBe(false);
+      act(() => {
+        renderer.unmount();
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window: unknown }).window = originalWindow;
+      }
+    }
+  });
+
+  it('keeps the last-good overview when a post-action overview refresh fails', async () => {
+    const overviewOk: ClusterOverviewApiSnapshot = {
+      ok: true,
+      coordinationMode: 'primary',
+      sessions: { supported: true, total: 42, active: 9, closed: 33, quarantined: 0, truncated: false },
+      schedules: {
+        supported: true,
+        liveFenceClaims: 1,
+        settledRetainedClaims: 0,
+        reclaimableClaims: 0,
+        gcEligibleClaims: 0,
+        quarantined: 0,
+        recentClaims: [],
+        truncated: false,
+      },
+    };
+    const overviewCalls: string[] = [];
+    const originalFetch = globalThis.fetch;
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window: unknown }).window = {
+      setInterval: () => 0,
+      clearInterval: () => undefined,
+    };
+    globalThis.fetch = (async (url: string) => {
+      const target = String(url);
+      if (target.includes('/api/replicas')) {
+        return { ok: true, json: async () => makePrimarySnapshot() };
+      }
+      if (target.includes('/api/cluster/overview')) {
+        overviewCalls.push(target);
+        // The mount poll gets a good overview; the post-mutation refresh fails.
+        if (overviewCalls.length === 1) {
+          return { ok: true, json: async () => overviewOk };
+        }
+        return { ok: false, status: 503, json: async () => ({ ok: false, error: 'cluster_observability_unavailable' }) };
+      }
+      if (target.includes('/api/resources/current') || target.includes('/api/resources/history')) {
+        return { ok: true, json: async () => ({ supported: true, bots: [], sessions: [] }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    }) as unknown as typeof fetch;
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(React.createElement(MonitoringPage, {
+          initialCurrent: { supported: true, bots: [], sessions: [] },
+          initialHistory: { supported: true, bots: [], sessions: [] },
+          poll: true,
+        }));
+        await new Promise(resolve => setTimeout(resolve, 10));
+      });
+      // Mount poll applied the good overview (durable sessions 9/42).
+      expect(textContent(renderer.root)).toContain('9/42');
+
+      const panel = renderer.root.findAllByType(ReplicaPoolPanel)[0]!;
+      await act(async () => {
+        await (panel.props.onMutated as () => Promise<void>)();
+        await new Promise(resolve => setTimeout(resolve, 10));
+      });
+      // The refresh overview fetch failed: the last-good snapshot stays on screen.
+      expect(overviewCalls).toHaveLength(2);
+      expect(textContent(renderer.root)).toContain('9/42');
+
       act(() => {
         renderer.unmount();
       });
