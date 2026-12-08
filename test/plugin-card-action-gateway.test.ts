@@ -470,6 +470,37 @@ describe('plugin card action gateway', () => {
     expect(provenance.get('om_empty_card')?.pluginId).toBe('plugin-a');
   });
 
+  it('does not rebind on a schema-only card ack without renderable elements', async () => {
+    // Kimi R19 schema-only ACK: `{schema:'2.0'}` passes parsing and the old
+    // key-presence predicate treated it as a replacement card and rebound.
+    const a = makeRecord('plugin-a', { actions: ['a.old'] });
+    const b = makeRecord('plugin-b', { actions: ['shared.next'] });
+    const provenance = new MemoryCardActionProvenanceStore();
+    provenance.record({ messageId: 'om_schema_only', larkAppId: 'cli_a', pluginId: 'plugin-a', source: 'cli-send' });
+    const recordProvenance = vi.fn((input: any) => provenance.record(input));
+    const request = vi.fn(async () => new Response(JSON.stringify({
+      schemaVersion: 1, ack: { card: { schema: '2.0' } },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    const gateway = createPluginCardActionGateway({
+      resolvePluginIds: () => ['plugin-a', 'plugin-b'],
+      readRegistry: () => registryOf(a, b),
+      readServiceState: pluginId => onlineState(pluginId, pluginId === 'plugin-b' ? 43211 : 43210),
+      readToken: () => 'secret',
+      request,
+      fallback: vi.fn(async () => ({ fallback: true })),
+      readProvenance: messageId => provenance.get(messageId),
+      recordProvenance,
+    });
+
+    const ack = await gateway.dispatch(
+      { action: { value: { action: 'shared.next' } }, open_message_id: 'om_schema_only' } as any,
+      'cli_a',
+    );
+    expect(ack).toMatchObject({ card: { type: 'raw' } });
+    expect(recordProvenance).not.toHaveBeenCalled();
+    expect(provenance.get('om_schema_only')?.pluginId).toBe('plugin-a');
+  });
+
   it('does not route form-control name events through the action.name fallback', async () => {
     // Runtime half of the form-control name boundary: input/select/date-picker events carry the control
     // tag and a field `name`; that name is a form field key, not a selector.

@@ -330,6 +330,12 @@ export interface RecordUnifiedReplyCardProvenanceInput {
   responseKind?: string;
   /** A legacy identity-schema replay: suppress the owner write entirely. */
   legacyBridge?: boolean;
+  /**
+   * The send was served from a turn-ledger replay (no actual create/PATCH
+   * delivery happened). A replay must NOT rebind ownership: only a real final
+   * content replacement may move the binding to the new plugin.
+   */
+  deliveryReplayed?: boolean;
   /** Inject a store (tests); defaults to the process singleton. */
   store?: CardActionProvenanceStore;
 }
@@ -355,6 +361,8 @@ export function recordUnifiedReplyCardProvenance(
     larkAppId: input.larkAppId ?? '',
     pluginId,
     source: 'cli-send',
-    rebind: input.responseKind === 'final',
+    // Only an actual (non-replayed) final delivery replaces the turn card
+    // content and may rebind; progress and ledger replays stay immutable.
+    rebind: input.responseKind === 'final' && input.deliveryReplayed !== true,
   });
 }

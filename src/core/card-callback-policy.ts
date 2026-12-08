@@ -54,18 +54,44 @@ function hasAllowedCallbackBehavior(element: Record<string, unknown>, policy?: I
 }
 
 function hasAllowedFormSubmit(value: unknown, policy: InteractiveCardCallbackPolicy): boolean {
-  if (Array.isArray(value)) return value.some(child => hasAllowedFormSubmit(child, policy));
+  return findAllowedFormSubmit(value, policy, false);
+}
+
+/**
+ * Search a card subtree for a policy-admitted form submit. The recursion must
+ * respect the same opaque-data boundary as the main walker: a submit marker
+ * embedded inside free-form data (`chart_spec` spec rows, or a callback
+ * payload's nested `value` data) must NOT admit the surrounding form —
+ * otherwise an ordinary field control (e.g. `input name=close_reason`) is
+ * admitted by a fake submit hidden in data (Kimi R19 opaque-form bypass).
+ * A real submit's canonical callback is evaluated at the submit node itself
+ * (its own top-level `value.action` or `behaviors[]`), so descent into a
+ * `value` key is never needed for discovery.
+ */
+function findAllowedFormSubmit(
+  value: unknown,
+  policy: InteractiveCardCallbackPolicy,
+  inOpaqueData: boolean,
+): boolean {
+  if (Array.isArray(value)) return value.some(child => findAllowedFormSubmit(child, policy, inOpaqueData));
   if (!isRecord(value)) return false;
-  const isSubmit = value.form_action_type === 'submit' || value.action_type === 'form_submit';
-  if (isSubmit) {
-    const action = pluginActionFor(value);
-    // Card 2.0 stores the callback on the button's `behaviors`; the legacy
-    // shape stores it on the button's top-level `value.action`.
-    if ((!!action && policy.allowsAction(action)) || hasAllowedCallbackBehavior(value, policy)) {
-      return true;
+  if (!inOpaqueData) {
+    const isSubmit = value.form_action_type === 'submit' || value.action_type === 'form_submit';
+    if (isSubmit) {
+      const action = pluginActionFor(value);
+      // Card 2.0 stores the callback on the button's `behaviors`; the legacy
+      // shape stores it on the button's top-level `value.action`.
+      if ((!!action && policy.allowsAction(action)) || hasAllowedCallbackBehavior(value, policy)) {
+        return true;
+      }
     }
   }
-  return Object.values(value).some(child => hasAllowedFormSubmit(child, policy));
+  for (const [key, child] of Object.entries(value)) {
+    // Opaque free-form data subtrees cannot contain a form-admitting submit.
+    if (key === 'chart_spec' || key === 'value') continue;
+    if (findAllowedFormSubmit(child, policy, inOpaqueData)) return true;
+  }
+  return false;
 }
 
 /**

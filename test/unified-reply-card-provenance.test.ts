@@ -86,6 +86,27 @@ describe('recordUnifiedReplyCardProvenance (unified reply-card final rebind)', (
     expect(requests[0]!.action).toBe('demo.pick');
   });
 
+  it('does not rebind on a ledger replay (no actual create/PATCH)', () => {
+    const store = new MemoryCardActionProvenanceStore();
+    // A owns the card, then B's real final PATCH moved ownership to B.
+    recordUnifiedReplyCardProvenance({
+      messageId: MESSAGE, pluginId: 'plugin-a', larkAppId: APP, responseKind: 'final', store,
+    });
+    recordUnifiedReplyCardProvenance({
+      messageId: MESSAGE, pluginId: 'plugin-b', larkAppId: APP, responseKind: 'final', store,
+    });
+    expect(store.get(MESSAGE)?.pluginId).toBe('plugin-b');
+
+    // A's retry is served from the ledger replay (deliveryReplayed=true, no
+    // new PATCH): the seam must NOT rebind back to A even though kind=final.
+    const replay = recordUnifiedReplyCardProvenance({
+      messageId: MESSAGE, pluginId: 'plugin-a', larkAppId: APP,
+      responseKind: 'final', deliveryReplayed: true, store,
+    });
+    expect(replay?.conflict).toBe(true);
+    expect(store.get(MESSAGE)?.pluginId).toBe('plugin-b');
+  });
+
   it('keeps first-owner immutability for progress deliveries (no rebind)', () => {
     const store = new MemoryCardActionProvenanceStore();
     recordUnifiedReplyCardProvenance({

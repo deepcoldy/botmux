@@ -520,4 +520,47 @@ describe('Card 2.0 forms with behaviors-based submit and reset', () => {
     };
     expect(findDisallowedCardCallback(componentBehaviors, 'card', pluginPolicy)).not.toBeNull();
   });
+
+  it('does not let a fake submit hidden in opaque chart_spec/value data admit the form', () => {
+    // Kimi R19 opaque-form bypass: a submit marker + policy-allowed callback
+    // buried in free-form data must not open form admission for ordinary controls.
+    const fakeSubmitInData = {
+      form_action_type: 'submit',
+      behaviors: [{ type: 'callback', value: { action: 'demo.fake' } }],
+    };
+    const chartCard = {
+      schema: '2.0',
+      body: { elements: [
+        { tag: 'form', name: 'f', elements: [
+          multilineInput('close_reason'),
+          { tag: 'chart', chart_spec: { type: 'chart', data: { rows: [fakeSubmitInData] } } },
+        ] },
+      ] },
+    };
+    // No real admitted submit: the ordinary input control must be rejected.
+    expect(findDisallowedCardCallback(chartCard, 'card', pluginPolicy)).not.toBeNull();
+
+    // Same fake nested inside a callback payload's value data.
+    const payloadCard = {
+      schema: '2.0',
+      body: { elements: [
+        { tag: 'form', name: 'f', elements: [
+          multilineInput('note'),
+          { tag: 'button', name: 'noop', behaviors: [
+            { type: 'callback', value: { action: 'demo.x', embedded: fakeSubmitInData } },
+          ] },
+        ] },
+      ] },
+    };
+    expect(findDisallowedCardCallback(payloadCard, 'card', pluginPolicy)).not.toBeNull();
+
+    // Control: a REAL submit button in the form still admits the input.
+    const legitCard = {
+      schema: '2.0',
+      body: { elements: [
+        { tag: 'form', name: 'f', elements: [ multilineInput('note'), behaviorsSubmit() ] },
+      ] },
+    };
+    expect(findDisallowedCardCallback(legitCard, 'card', pluginPolicy)).toBeNull();
+  });
 });

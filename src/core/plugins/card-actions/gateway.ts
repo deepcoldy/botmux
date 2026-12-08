@@ -336,16 +336,25 @@ const recordProvenanceBestEffort = (
   }
 };
 
-/** A replacement-card ack must carry a non-empty, recognizable card payload.
- *  An empty record (`ack.card = {}`) is not a renderable card replacement;
- *  committing ownership on it would route later clicks to the responder while
- *  the visible message still shows the old card (the actual Feishu patch is a
- *  separate best-effort delivery step). */
+/** A replacement-card ack must carry actual renderable element content. A
+ *  bare marker like `{schema:'2.0'}` (or an empty object) is not a visible
+ *  card replacement; committing ownership on it would move name-only routing
+ *  to the responder while the message still shows the old card (Kimi R19
+ *  schema-only ACK rebind). Card 2.0 puts elements under `body.elements`;
+ *  Card 1.0 carries `elements` at the top level. */
+const hasNonEmptyElements = (value: unknown): boolean => Array.isArray(value) && value.length > 0;
 const isRenderableCardData = (data: unknown): boolean => {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
   const card = data as Record<string, unknown>;
-  if (Object.keys(card).length === 0) return false;
-  return ['schema', 'config', 'header', 'body', 'elements', 'i18n_elements'].some(key => key in card);
+  if (hasNonEmptyElements(card.elements) || hasNonEmptyElements(card.i18n_elements)) return true;
+  const body = card.body;
+  if (body && typeof body === 'object' && !Array.isArray(body)) {
+    const bodyCard = body as Record<string, unknown>;
+    if (hasNonEmptyElements(bodyCard.elements) || hasNonEmptyElements(bodyCard.i18n_elements)) {
+      return true;
+    }
+  }
+  return false;
 };
 
 /** A provenance write is only justified by a successfully parsed response that

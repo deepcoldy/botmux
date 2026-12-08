@@ -869,46 +869,40 @@ describe('TurnSendLedger legacy identity fingerprint bridge', () => {
     }
   });
 
-  it('keeps the provider idempotency UUID stable across v1→v2 upgrade without a persisted record', async () => {
-    // R18 (R17 provider-uuid divergence): an upgrade-era v1 send whose Feishu
-    // effect was accepted but whose ledger receipt is lost (record gone) must
-    // retry with the SAME bts_ uuid the old code derived from the v1 identity,
-    // so Feishu dedupes instead of accepting a duplicate final.
-    const root = mkdtempSync(join(tmpdir(), 'ledger-uuid-upgrade-'));
+  it('keeps distinct provider UUIDs for different plugin requests even with the legacy base supplied', async () => {
+    // R20 (R19 providerUuidCollision): deriving the fallback Feishu UUID from
+    // the plugin-stripped v1 legacy base for EVERY send collapsed A/B requests
+    // to one idempotency key. New requests keep the current plugin-aware
+    // identity; legacy UUID reuse is only via a persisted publication UUID
+    // (covered by the legacy publication recovery test).
+    const root = mkdtempSync(join(tmpdir(), 'ledger-uuid-ab-'));
     try {
       const ledger = new TurnSendLedger(root);
-      const uuidKey = { ...key, turnId: 'turn_uuid_upgrade' };
-      const identityInput = {
-        content: 'upgrade card',
+      const uuidKey = { ...key, turnId: 'turn_uuid_ab' };
+      const identityBase = {
+        content: 'same card',
         destination: { mode: 'lark-im', larkAppId: 'cli_test', sessionId: 'session_test', chatId: 'oc_1' },
         addressing: { mentions: [] },
         presentation: { customCard: true },
         controls: {},
         attachments: { images: [], files: [], videos: [] },
-        pluginCardActionId: 'plugin-b',
       };
-      const legacyV1 = buildLegacyTurnRequestIdentity(identityInput);
-      const currentV2 = buildTurnRequestIdentity(identityInput);
-      expect(legacyV1).toContain('"version":1');
-      expect(currentV2).toContain('"version":2');
+      const idA = buildTurnRequestIdentity({ ...identityBase, pluginCardActionId: 'plugin-a' });
+      const idB = buildTurnRequestIdentity({ ...identityBase, pluginCardActionId: 'plugin-b' });
+      const legacyBase = buildLegacyTurnRequestIdentity({ ...identityBase, pluginCardActionId: 'plugin-a' });
 
-      // Old build: v1 canonical identity as rendered content.
-      const firstDispatch = vi.fn(async () => 'om_old_accepted');
-      await ledger.execute(uuidKey, 'final', legacyV1, firstDispatch, { fenced: true });
-      const oldUuid = firstDispatch.mock.calls[0]?.[0] as string;
-      expect(oldUuid).toMatch(/^bts_[0-9a-f]{32}$/);
+      const dispatchA = vi.fn(async () => 'om_a');
+      await ledger.execute(uuidKey, 'final', idA, dispatchA, { fenced: true, legacyRenderedContent: legacyBase });
+      const uuidA = dispatchA.mock.calls[0]?.[0] as string;
+      expect(uuidA).toMatch(/^bts_[0-9a-f]{32}$/);
 
-      // Receipt loss: the ledger record is gone (no publication/final to reuse).
+      // Receipt loss removes the fence record; B is a fresh execute.
       rmSync(ledger.recordPath(uuidKey), { force: true });
-
-      // New build retry: v2 current identity + frozen v1 legacy base.
-      const retryDispatch = vi.fn(async () => 'om_old_accepted');
-      await ledger.execute(uuidKey, 'final', currentV2, retryDispatch, {
-        fenced: true,
-        legacyRenderedContent: legacyV1,
-      });
-      const retryUuid = retryDispatch.mock.calls[0]?.[0] as string;
-      expect(retryUuid).toBe(oldUuid);
+      const dispatchB = vi.fn(async () => 'om_b');
+      await ledger.execute(uuidKey, 'final', idB, dispatchB, { fenced: true, legacyRenderedContent: legacyBase });
+      const uuidB = dispatchB.mock.calls[0]?.[0] as string;
+      expect(uuidB).toMatch(/^bts_[0-9a-f]{32}$/);
+      expect(uuidB).not.toBe(uuidA);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

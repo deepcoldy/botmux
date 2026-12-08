@@ -17933,6 +17933,7 @@ async function cmdSend(
             larkAppId: appId ?? s.larkAppId ?? '',
             responseKind: effectiveResponseKind,
             legacyBridge: replyDelivery.matchedLegacy === true,
+            deliveryReplayed: replyDelivery.replayed === true,
           });
         } catch { /* absence fails closed at click */ }
       } else {
