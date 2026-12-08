@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
@@ -23,8 +23,14 @@ import {
 } from '../src/core/traex-leaf-pid.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { isObserveBackend } from '../src/adapters/backend/types.js';
-import { acquireTraexRuntimeOccupancy, traexLaunchUsesSharedRuntimeGate } from '../src/services/traex-runtime-gate.js';
-import { readTraexRuntimeOccupants, type TraexReleaseFence } from '../src/services/traex-runtime-registry.js';
+import {
+  acquireTraexRuntimeLease,
+  acquireTraexRuntimeOccupancy,
+  acquireTraexRuntimePeerLease,
+  traexLaunchUsesSharedRuntimeGate,
+} from '../src/services/traex-runtime-gate.js';
+import { TraexRuntimeViewerBlockedError } from '../src/core/traex-runtime-exit.js';
+import { abandonTraexRuntime, readTraexRuntimeOccupants, type TraexReleaseFence } from '../src/services/traex-runtime-registry.js';
 import * as fileLocks from '../src/utils/file-flock.js';
 import * as processIdentity from '../src/utils/process-identity.js';
 import * as processAlive from '../src/utils/process-alive.js';
@@ -1322,6 +1328,50 @@ describe('TraeX lease lifecycle', () => {
     expect(appLease.release).not.toHaveBeenCalled();
     await scope.settleTraexSpawnLease(app);
     expect(appLease.release).toHaveBeenCalledTimes(1);
+  });
+
+  it('classifies a timeout from the REAL RPC viewer peer gate as a viewer-blocked error', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'traex-real-viewer-peer-'));
+    const home = join(root, 'home');
+    const releaseA = join(root, 'release-a');
+    const releaseB = join(root, 'release-b');
+    mkdirSync(home); mkdirSync(releaseA); mkdirSync(releaseB);
+    writeFileSync(join(releaseA, 'traex'), 'traex-a');
+    writeFileSync(join(releaseB, 'traex'), 'traex-b');
+    let app: Awaited<ReturnType<typeof acquireTraexRuntimeLease>> | undefined;
+    let unknown: Awaited<ReturnType<typeof acquireTraexRuntimeOccupancy>> | undefined;
+    try {
+      app = await acquireTraexRuntimeLease({
+        traeHome: home, releaseDir: releaseA, snapshotsRoot: join(root, 'snapshots'),
+        workerPid: process.pid, daemonPid: process.pid, waitMs: 0,
+      });
+      expect(app.kind).toBe('granted');
+      if (app.kind !== 'granted') return;
+      await app.lease.markRunning(process.pid);
+      // A live, unproven runtime is a REAL blocker even though the app-server's
+      // own content is fully verified and marked running.
+      unknown = await acquireTraexRuntimeOccupancy({
+        traeHome: home, releaseDir: releaseB, existingRuntime: true,
+        workerPid: process.pid, daemonPid: process.pid,
+      });
+      expect(unknown.kind).toBe('granted');
+      const prepare = loadWorkerFunction<(context: any) => Promise<any>>('prepareTraexRpcViewerLease', {
+        acquireTraexRuntimePeerLease,
+        TraexRuntimeViewerBlockedError,
+        resolveTraexRuntimeGateWaitMs: () => 0,
+        readProcessStartIdentity: () => 'worker-birth',
+        daemonBirthIdentity: () => ({ daemonPid: process.pid }),
+      });
+      await expect(prepare({ lease: app.lease })).rejects.toMatchObject({
+        name: 'TraexRuntimeViewerBlockedError',
+        blockers: expect.arrayContaining([expect.objectContaining({ comboKey: '' })]),
+      });
+      await expect(prepare({ lease: app.lease })).rejects.toBeInstanceOf(TraexRuntimeViewerBlockedError);
+    } finally {
+      if (unknown?.kind === 'granted') await abandonTraexRuntime(unknown.lease.domain, unknown.lease.occupantId);
+      if (app?.kind === 'granted') await abandonTraexRuntime(app.lease.domain, app.lease.occupantId);
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('selects the app-server parent lease for an owned RPC viewer', async () => {

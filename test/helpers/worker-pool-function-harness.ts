@@ -31,6 +31,8 @@ import { acceptQueuedRecoveryReplyCardHandoff } from '../../src/core/reply-card-
 import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
 import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuidanceFinal, recordSteeredGuidanceFailure, recordSteeredGuidanceFinal } from '../../src/services/private-guidance.js';
 import { resolveStaleWindowLaunchModel } from '../../src/core/card-runtime-identity.js';
+import { forgetTraexRuntimeDeferredNotice, shouldPublishTraexRuntimeDeferredNotice } from '../../src/core/traex-runtime-exit.js';
+import { traexBlockerSuspendSessionIds } from '../../src/services/traex-runtime-registry.js';
 
 /** deliverFinalOutput's protected final gate reads `config.session.dataDir` and
  * constructs ProtectedResultStore. Sliced closures do not load module imports,
@@ -198,6 +200,9 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
     return scope[key] ??= loadWorkerPoolFunction(key, scope);
   }
   if (key === 'traexRuntimeDeferredNoticeKey') return (detail: string) => detail;
+  if (key === 'shouldPublishTraexRuntimeDeferredNotice') return shouldPublishTraexRuntimeDeferredNotice;
+  if (key === 'forgetTraexRuntimeDeferredNotice') return forgetTraexRuntimeDeferredNotice;
+  if (key === 'traexBlockerSuspendSessionIds') return traexBlockerSuspendSessionIds;
   return (globalThis as any)[key];
 }
 

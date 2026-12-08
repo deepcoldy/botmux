@@ -128,6 +128,8 @@ import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { standaloneSleep } from './helpers/standalone-sleep.js';
 import { materializeTraexSnapshot } from '../src/services/traex-runtime-snapshot.js';
 import * as sessionStore from '../src/services/session-store.js';
+import { t } from '../src/i18n/index.js';
+import * as scheduler from '../src/core/scheduler.js';
 
 const dirs: string[] = [];
 const children: ChildProcess[] = [];
@@ -356,6 +358,201 @@ describe('canSafelyReclaimWorkerForInstallChange', () => {
     worker.emit('message', { type: 'traex_runtime_deferred', turnId: 'om_plain', detail: 'blocked plain VC', blockers: [] });
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(replies).toHaveLength(2);
+  });
+
+  it('keeps one blocked notice across a 78 exit and the next worker generation', async () => {
+    const ds = makeDs();
+    const replies: unknown[][] = [];
+    initWorkerPool({
+      sessionReply: vi.fn(async (...args: unknown[]) => { replies.push(args); return 'om_notice'; }),
+      getSessionWorkingDir: () => '/repo', getActiveCount: () => 1, closeSession: vi.fn(),
+    } as any);
+    const first = ds.worker as any;
+    __testOnly_setupWorkerHandlers(ds, first);
+    const message = { type: 'traex_runtime_deferred', terminal: true, detail: 'cross-generation blocker', blockers: [] };
+    first.emit('message', message);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(replies).toHaveLength(1);
+    first.emit('exit', 78, null);
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    const second = makeFakeWorker();
+    ds.worker = second;
+    ds.workerGeneration += 1;
+    ds.session.workerGeneration = ds.workerGeneration;
+    ds.workerReady = true;
+    __testOnly_setupWorkerHandlers(ds, second);
+    second.emit('message', message);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(replies).toHaveLength(1);
+
+    second.emit('message', { ...message, detail: 'cross-generation blocker changed' });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(replies).toHaveLength(2);
+  });
+
+  it.each([78, 77])('retries a failed terminal notice on the next generation instead of caching the rejection (exit %s)', async code => {
+    const ds = makeDs();
+    let attempts = 0;
+    let delivered = 0;
+    initWorkerPool({
+      sessionReply: vi.fn(async () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error('controlled notice outage');
+        delivered += 1;
+        return 'om_notice';
+      }),
+      getSessionWorkingDir: () => '/repo', getActiveCount: () => 1, closeSession: vi.fn(),
+    } as any);
+    const first = ds.worker as any;
+    __testOnly_setupWorkerHandlers(ds, first);
+    const message = {
+      type: code === 77 ? 'traex_runtime_post_dispatch' : 'traex_runtime_deferred',
+      terminal: true, detail: `retry-after-reject-${code}`, blockers: [],
+    };
+    first.emit('message', message);
+    await vi.waitFor(() => expect(attempts).toBe(1));
+    first.emit('exit', code, null);
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    const second = makeFakeWorker();
+    ds.worker = second;
+    ds.workerGeneration += 1;
+    ds.session.workerGeneration = ds.workerGeneration;
+    ds.workerReady = true;
+    __testOnly_setupWorkerHandlers(ds, second);
+    second.emit('message', message);
+    await vi.waitFor(() => expect(attempts).toBe(2));
+    expect(delivered).toBe(1);
+  });
+
+  it('keeps a newer same-millisecond successful notice when the old send rejects late', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    const ds = makeDs();
+    let attempts = 0;
+    let rejectFirst!: (error: Error) => void;
+    const firstReply = new Promise<string>((_resolve, reject) => { rejectFirst = reject; });
+    initWorkerPool({
+      sessionReply: vi.fn(() => {
+        attempts += 1;
+        return attempts === 1 ? firstReply : Promise.resolve('om_notice');
+      }),
+      getSessionWorkingDir: () => '/repo', getActiveCount: () => 1, closeSession: vi.fn(),
+    } as any);
+    const message = { type: 'traex_runtime_deferred', terminal: true, detail: 'same-ms-old-reject', blockers: [] };
+    const replaceWorker = () => {
+      const next = makeFakeWorker();
+      ds.worker = next;
+      ds.workerGeneration += 1;
+      ds.session.workerGeneration = ds.workerGeneration;
+      ds.workerReady = true;
+      __testOnly_setupWorkerHandlers(ds, next);
+      return next;
+    };
+    try {
+      const first = ds.worker as any;
+      __testOnly_setupWorkerHandlers(ds, first);
+      first.emit('message', message);
+      await vi.waitFor(() => expect(attempts).toBe(1));
+      // End the old lifecycle without an extra startup-failure reply. Its cache
+      // entry is cleared, but its actual Lark send is still pending.
+      first.killed = true;
+      first.emit('exit', 0, null);
+      await new Promise(resolve => setTimeout(resolve, 20));
+
+      const second = replaceWorker();
+      second.emit('message', message);
+      await vi.waitFor(() => expect(attempts).toBe(2));
+      // Second send succeeded in the SAME millisecond. Only now does the old
+      // send reject; object identity must keep the second generation's entry.
+      rejectFirst(new Error('late first-generation rejection'));
+      await new Promise(resolve => setTimeout(resolve, 0));
+      second.emit('exit', 78, null);
+      await new Promise(resolve => setTimeout(resolve, 20));
+
+      const third = replaceWorker();
+      third.emit('message', message);
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(attempts).toBe(2);
+    } finally {
+      rejectFirst?.(new Error('test cleanup'));
+      now.mockRestore();
+    }
+  });
+
+  it('corrects a scheduled run only for pre-dispatch deferral, never for a dispatched RPC opening', async () => {
+    const correction = vi.spyOn(scheduler, 'noteWorkerRuntimeDeferred').mockImplementation(() => true);
+    const ds = makeDs();
+    const turnId = 'schedule:defer001:00000000-0000-0000-0000-000000000000';
+    ds.session.scheduledRuns = { [turnId]: { taskId: 'defer001', runId: 'run-rpc', turnId } };
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_notice'), getSessionWorkingDir: () => '/repo',
+      getActiveCount: () => 1, closeSession: vi.fn(),
+    } as any);
+    const worker = ds.worker as any;
+    __testOnly_setupWorkerHandlers(ds, worker);
+    try {
+      worker.emit('message', {
+        type: 'traex_runtime_deferred', terminal: true, detail: 'scheduled pre-dispatch',
+        blockers: [], turnId, dispatchAttempt: 1,
+      });
+      await vi.waitFor(() => expect(correction).toHaveBeenCalledTimes(1));
+      worker.emit('message', {
+        type: 'traex_runtime_post_dispatch', terminal: true, detail: 'scheduled post-dispatch',
+        blockers: [], turnId, dispatchAttempt: 1,
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(correction).toHaveBeenCalledTimes(1);
+    } finally {
+      correction.mockRestore();
+    }
+  });
+
+  it('renders localized suspend commands and does not hide a post-dispatch terminal behind an earlier wait', async () => {
+    const ds = makeDs();
+    const replies: unknown[][] = [];
+    initWorkerPool({
+      sessionReply: vi.fn(async (...args: unknown[]) => { replies.push(args); return 'om_notice'; }),
+      getSessionWorkingDir: () => '/repo', getActiveCount: () => 1, closeSession: vi.fn(),
+    } as any);
+    const worker = ds.worker as any;
+    __testOnly_setupWorkerHandlers(ds, worker);
+    const blockers = [
+      { occupantId: 'occ-a', comboKey: 'a', phase: 'running', sessionId: 'sid-blocker-a' },
+      { occupantId: 'occ-b', comboKey: 'b', phase: 'running', sessionId: 'sid-blocker-b' },
+    ];
+    worker.emit('message', { type: 'traex_runtime_deferred', detail: 'localized blocker', blockers });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const suspendHint = `${t('worker.traex_runtime_suspend_sessions', {
+      commands: 'botmux suspend sid-blocker-a ; botmux suspend sid-blocker-b',
+    }, 'zh')} `;
+    expect(replies[0]?.[1]).toBe(t('worker.traex_runtime_deferred', { detail: 'localized blocker', suspendHint }, 'zh'));
+
+    worker.emit('message', {
+      type: 'traex_runtime_post_dispatch', terminal: true, detail: 'localized blocker', blockers,
+      turnId: 'om_rpc_opening', dispatchAttempt: 1,
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(replies).toHaveLength(2);
+    expect(replies[1]?.[1]).toBe(t('worker.traex_runtime_post_dispatch', { detail: 'localized blocker', suspendHint }, 'zh'));
+    expect(ds.initialStartPending).toBe(false);
+
+    worker.emit('message', {
+      type: 'traex_runtime_deferred', terminal: true, journalFailed: true,
+      detail: 'pre-dispatch preservation failure', blockers,
+    });
+    worker.emit('message', {
+      type: 'traex_runtime_post_dispatch', terminal: true, journalFailed: true,
+      detail: 'post-dispatch preservation failure', blockers,
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(replies).toHaveLength(4);
+    expect(replies[2]?.[1]).toBe(t('worker.traex_runtime_deferred_preserve_failed', {
+      detail: 'pre-dispatch preservation failure', suspendHint,
+    }, 'zh'));
+    expect(replies[3]?.[1]).toBe(t('worker.traex_runtime_post_dispatch_preserve_failed', {
+      detail: 'post-dispatch preservation failure', suspendHint,
+    }, 'zh'));
   });
 });
 

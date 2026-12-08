@@ -25,6 +25,15 @@ export const WORKER_EXIT_RUNTIME_RETIRED = 79;
  */
 export const WORKER_EXIT_TRAEX_RUNTIME_BLOCKED = 78;
 
+/**
+ * The RPC app-server had already received the fresh opening turn, but the
+ * remote viewer could not join the frozen runtime before its bounded peer wait
+ * expired. This is deliberately separate from 78: the opening prompt must NOT
+ * enter the successor journal. RPC teardown owns its exact ambiguous/terminal
+ * outcome; only later, still-unwritten inputs are journaled.
+ */
+export const WORKER_EXIT_TRAEX_RPC_VIEWER_BLOCKED = 77;
+
 /** How long the retired worker waits for the lifecycle operation that
  *  superseded its runtime. Close, suspend and transfer reach it in the same
  *  daemon flow as the retirement notice; this only bridges that IPC gap so

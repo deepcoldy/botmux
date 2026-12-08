@@ -16,7 +16,12 @@ import { config } from '../src/config.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import * as bots from '../src/bot-registry.js';
 import * as sessionStore from '../src/services/session-store.js';
-import { RETIRED_RUNTIME_SUCCESSOR_COOLDOWN_MS, WORKER_EXIT_RUNTIME_RETIRED } from '../src/core/retired-runtime-exit.js';
+import {
+  RETIRED_RUNTIME_SUCCESSOR_COOLDOWN_MS,
+  WORKER_EXIT_RUNTIME_RETIRED,
+  WORKER_EXIT_TRAEX_RPC_VIEWER_BLOCKED,
+  WORKER_EXIT_TRAEX_RUNTIME_BLOCKED,
+} from '../src/core/retired-runtime-exit.js';
 import { saveUnsentInputs, unsentInputJournalFile } from '../src/services/unsent-input-journal.js';
 import { t } from '../src/i18n/index.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -50,7 +55,11 @@ afterEach(() => {
 const SESSION = 'retired-runtime-session';
 
 /** A ready worker of the session, through the daemon's real IPC handlers. */
-async function readyWorker(sessionReply = vi.fn(async (..._args: unknown[]) => 'om_reply'), ds?: DaemonSession) {
+async function readyWorker(
+  sessionReply = vi.fn(async (..._args: unknown[]) => 'om_reply'),
+  ds?: DaemonSession,
+  startupTurnId?: string,
+) {
   workerPool.initWorkerPool({ sessionReply, getSessionWorkingDir: () => dir, getActiveCount: () => 1, closeSession: vi.fn() } as any);
   const worker = new EventEmitter() as any;
   worker.killed = false; worker.connected = true; worker.pid = process.pid;
@@ -66,19 +75,31 @@ async function readyWorker(sessionReply = vi.fn(async (..._args: unknown[]) => '
     spawnedAt: Date.now(), cliVersion: '1', lastMessageAt: Date.now(), hasHistory: true,
   } as unknown as DaemonSession;
   (ds as any).worker = worker; (ds as any).workerGeneration = generation; ds.session.workerGeneration = generation;
-  workerPool.__testOnly_setupWorkerHandlers(ds, worker, undefined, generation);
+  workerPool.__testOnly_setupWorkerHandlers(ds, worker, {
+    ready: false, failureNotified: false, ...(startupTurnId ? { initTurnId: startupTurnId } : {}),
+  }, generation);
   await Promise.all(worker.listeners('message').map((listener: (m: unknown) => unknown) => listener({ type: 'ready', port: 0, token: 'token' })));
   return { ds, worker, sessionReply };
 }
 
 /** A message the daemon has handed to IPC that the worker has not received
  *  yet when it exits with `code`. */
-async function exitWithMessageInFlight(code: number) {
-  const { ds, worker, sessionReply } = await readyWorker();
+async function exitWithMessageInFlight(
+  code: number,
+  opts: { received?: boolean; waitForNotice?: boolean; startupTurnId?: string } = {},
+) {
+  const { ds, worker, sessionReply } = await readyWorker(undefined, undefined, opts.startupTurnId);
   expect(workerPool.sendWorkerInput(ds, 'a question', TURN, { trustedCaller: caller })).toBe(true);
   expect(workerPool.hasPendingOrdinaryImDelivery(ds)).toBe(true);
+  if (opts.received) {
+    await Promise.all(worker.listeners('message').map((listener: (m: unknown) => unknown) => listener({
+      type: 'turn_input_received', turnId: TURN,
+    })));
+    expect(workerPool.hasPendingOrdinaryImDelivery(ds)).toBe(true);
+  }
   worker.emit('exit', code, null);
-  await vi.waitFor(() => expect(sessionReply).toHaveBeenCalled());
+  if (opts.waitForNotice === false) await settle();
+  else await vi.waitFor(() => expect(sessionReply).toHaveBeenCalled());
   return { ds, notices: sessionReply.mock.calls.map(args => String(args[1])) };
 }
 
@@ -101,6 +122,63 @@ describe('a worker that ended its generation after its runtime was retired', () 
 
   it('still reports an unexplained worker exit as an unknown outcome', async () => {
     const { notices } = await exitWithMessageInFlight(1);
+    expect(notices.filter(text => rendered('worker.input_delivery_failed').includes(text))).toHaveLength(1);
+    expect(notices.some(text => rendered('worker.input_retired_unconfirmed').includes(text))).toBe(false);
+  });
+
+  it('silently settles a received 78 input only when its exact turn is present in the journal', async () => {
+    handOver();
+    const { ds, notices } = await exitWithMessageInFlight(WORKER_EXIT_TRAEX_RUNTIME_BLOCKED, {
+      received: true, waitForNotice: false,
+    });
+    expect(notices.some(text => rendered('worker.input_retired_unconfirmed').includes(text))).toBe(false);
+    expect(notices.some(text => rendered('worker.input_delivery_failed').includes(text))).toBe(false);
+    expect(workerPool.hasPendingOrdinaryImDelivery(ds)).toBe(false);
+    expect(ds.worker).toBeNull();
+  });
+
+  it('reports a received 78 input whose journal write failed instead of silently clearing it', async () => {
+    const { ds, notices } = await exitWithMessageInFlight(WORKER_EXIT_TRAEX_RUNTIME_BLOCKED, { received: true });
+    expect(notices.filter(text => rendered('worker.input_retired_unconfirmed').includes(text))).toHaveLength(1);
+    expect(notices.some(text => rendered('worker.input_delivery_failed').includes(text))).toBe(false);
+    expect(workerPool.hasPendingOrdinaryImDelivery(ds)).toBe(false);
+  });
+
+  it('does not mistake another turn\'s journal entry for a partially saved 78 input', async () => {
+    saveUnsentInputs(unsentInputJournalFile(dir, SESSION), [{ turnId: 'om_other', content: 'other' } as any]);
+    const { notices } = await exitWithMessageInFlight(WORKER_EXIT_TRAEX_RUNTIME_BLOCKED, { received: true });
+    expect(notices.filter(text => rendered('worker.input_retired_unconfirmed').includes(text))).toHaveLength(1);
+    expect(notices.some(text => rendered('worker.input_delivery_failed').includes(text))).toBe(false);
+  });
+
+  it('keeps a 77 RPC opening on the ambiguous RPC path even when a follow-up journal failed', async () => {
+    const { notices } = await exitWithMessageInFlight(WORKER_EXIT_TRAEX_RPC_VIEWER_BLOCKED, {
+      received: true, startupTurnId: TURN,
+    });
+    expect(notices.filter(text => rendered('worker.input_delivery_failed').includes(text))).toHaveLength(1);
+    expect(notices.some(text => rendered('worker.input_retired_unconfirmed').includes(text))).toBe(false);
+  });
+
+  it('silently settles a 77 follow-up only when its own journal entry exists', async () => {
+    handOver();
+    const { ds, notices } = await exitWithMessageInFlight(WORKER_EXIT_TRAEX_RPC_VIEWER_BLOCKED, {
+      received: true, startupTurnId: 'om_rpc_opening', waitForNotice: false,
+    });
+    expect(notices.some(text => rendered('worker.input_retired_unconfirmed').includes(text))).toBe(false);
+    expect(notices.some(text => rendered('worker.input_delivery_failed').includes(text))).toBe(false);
+    expect(workerPool.hasPendingOrdinaryImDelivery(ds)).toBe(false);
+  });
+
+  it('reports a 77 follow-up whose journal entry is missing without giving the opening a resend notice', async () => {
+    const { notices } = await exitWithMessageInFlight(WORKER_EXIT_TRAEX_RPC_VIEWER_BLOCKED, {
+      received: true, startupTurnId: 'om_rpc_opening',
+    });
+    expect(notices.filter(text => rendered('worker.input_retired_unconfirmed').includes(text))).toHaveLength(1);
+    expect(notices.some(text => rendered('worker.input_delivery_failed').includes(text))).toBe(false);
+  });
+
+  it('does not silently discard an UNRECEIVED input on a bounded 78 exit', async () => {
+    const { notices } = await exitWithMessageInFlight(WORKER_EXIT_TRAEX_RUNTIME_BLOCKED);
     expect(notices.filter(text => rendered('worker.input_delivery_failed').includes(text))).toHaveLength(1);
     expect(notices.some(text => rendered('worker.input_retired_unconfirmed').includes(text))).toBe(false);
   });

@@ -24,7 +24,7 @@ import {
   type PendingCliInput,
 } from '../src/utils/pending-input-queue.js';
 import { appendUnsentInputs, settleTakenUnsentInputs, takeUnsentInputs } from '../src/services/unsent-input-journal.js';
-import { classifyTraexRuntimeExit } from '../src/core/traex-runtime-exit.js';
+import { classifyTraexRuntimeExit, TraexRuntimeViewerBlockedError } from '../src/core/traex-runtime-exit.js';
 import {
   shouldDeferInitialPromptForReattach,
   shouldDeferInitialPromptForStartup,
@@ -1629,7 +1629,6 @@ describe('bounded TRAE gate timeout keeps the cold-start prompt for the next mes
         sendAndFlush: vi.fn(async (m: any) => { sent.push(m); }),
         teardownSandboxBestEffort: () => {},
         cleanup: () => {},
-        formatTraexBlockerSuspendHint: () => 'release with: botmux suspend sess-blocked',
       });
       await h.handleInit({
         type: 'init',
@@ -1746,7 +1745,6 @@ describe('bounded TRAE gate timeout keeps the cold-start prompt for the next mes
         sendAndFlush: vi.fn(async () => {}),
         teardownSandboxBestEffort: () => {},
         cleanup: () => {},
-        formatTraexBlockerSuspendHint: () => 'hint',
       });
       await h.handleInit({
         type: 'init',
@@ -1770,5 +1768,114 @@ describe('bounded TRAE gate timeout keeps the cold-start prompt for the next mes
     } finally {
       rmSync(dataDir, { recursive: true, force: true });
     }
+  });
+
+  it('reports real journal write failures to the bounded-exit notice', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'bmx-blocked-write-failure-'));
+    const journalPath = join(dataDir, 'turn-marks', 'sess-failed.unsent.json');
+    // A directory at the journal filename makes the real atomic write fail on
+    // every platform, including tests running as root.
+    mkdirSync(journalPath, { recursive: true });
+    try {
+      const saveInitial = loadWorkerFunction<(cfg: any) => boolean>('saveInitialPromptForSuccessor', {
+        buildColdStartUnsentInput,
+        isCodexAppCliId: () => false,
+        unsentInputJournalPath: () => journalPath,
+        appendUnsentInputs,
+        log: () => {},
+      });
+      const saveUnsent = loadWorkerFunction<(reason: string) => boolean>('saveUnsentInputsForSuccessor', {
+        handOverFailedTurnRewind: () => {},
+        unsentInputJournalPath: () => journalPath,
+        lastInitConfig: { adoptMode: false, cliId: 'traex' },
+        isCodexAppCliId: () => false,
+        predecessorUnsentInputsTaken: false,
+        appendedUnsentInputs: new Set<unknown>(),
+        pendingMessages: [{ content: 'follow-up', turnId: 'om_followup' }],
+        appendUnsentInputs,
+        log: () => {},
+      });
+      expect(saveInitial({ cliId: 'traex', prompt: 'opening', turnId: 'om_opening' })).toBe(false);
+      expect(saveUnsent('controlled journal failure')).toBe(false);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  async function runViewerBlockedInit(freshOpeningDispatched: boolean, failJournal = false) {
+    const sent: any[] = [];
+    const exit = vi.fn();
+    const fakeProcess = new Proxy(process, {
+      get(target, prop) {
+        if (prop === 'exit') return exit;
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const saveInitial = vi.fn(() => failJournal ? false : undefined);
+    const saveUnsent = vi.fn(() => failJournal ? false : undefined);
+    const stopOwned = vi.fn(async () => true);
+    const settleLeases = vi.fn(async () => {});
+    const flush = vi.fn(async (message: any) => { sent.push(message); });
+    const blockers = [{ occupantId: 'unknown-occupant', comboKey: '', phase: 'running' as const, sessionId: 'other-session' }];
+    const h = buildInitHandlerHarness({
+      process: fakeProcess,
+      deferredFreshRpcTurn: freshOpeningDispatched
+        ? { identity: { turnId: 'om_first', dispatchAttempt: 2 }, generation: {} }
+        : undefined,
+      spawnCli: vi.fn(async () => { throw new TraexRuntimeViewerBlockedError('unknown content', blockers); }),
+      TraexRuntimeViewerBlockedError,
+      WORKER_EXIT_TRAEX_RPC_VIEWER_BLOCKED: 77,
+      WORKER_EXIT_TRAEX_RUNTIME_BLOCKED: 78,
+      saveUnsentInputsForSuccessor: saveUnsent,
+      saveInitialPromptForSuccessor: saveInitial,
+      stopOwnedProcessesForTraexSettlement: stopOwned,
+      settleTraexLeasesForShutdown: settleLeases,
+      sendAndFlush: flush,
+      teardownSandboxBestEffort: () => {},
+      cleanup: () => {},
+    });
+    const init = {
+      type: 'init', sessionId: 'sess-viewer', chatId: 'oc_chat', rootMessageId: 'om_first',
+      turnId: 'om_first', dispatchAttempt: 2, workingDir: '/tmp/repo', cliId: 'traex', backendType: 'tmux',
+      prompt: freshOpeningDispatched ? 'fresh opening' : 'resume waking prompt', resume: !freshOpeningDispatched,
+      cliSessionId: freshOpeningDispatched ? undefined : 'native-thread', larkAppId: 'app-traex', larkAppSecret: '',
+    } as any;
+    await h.handleInit(init);
+    return { sent, exit, saveInitial, saveUnsent, stopOwned, settleLeases, flush, init };
+  }
+
+  it('keeps an already-dispatched fresh RPC opening out of the journal when its viewer gate expires', async () => {
+    const r = await runViewerBlockedInit(true);
+    expect(r.saveInitial).not.toHaveBeenCalled();
+    expect(r.saveUnsent).toHaveBeenCalledExactlyOnceWith('traex RPC viewer gate blocked after opening dispatch');
+    expect(r.sent.filter(message => message.type === 'traex_runtime_post_dispatch')).toEqual([
+      expect.objectContaining({ terminal: true, turnId: 'om_first', dispatchAttempt: 2, detail: 'unknown content' }),
+    ]);
+    expect(r.sent.some(message => message.type === 'traex_runtime_deferred' || message.type === 'error')).toBe(false);
+    expect(r.stopOwned).toHaveBeenCalledTimes(1);
+    expect(r.settleLeases).toHaveBeenCalledTimes(1);
+    expect(r.stopOwned.mock.invocationCallOrder[0]).toBeLessThan(r.settleLeases.mock.invocationCallOrder[0]);
+    expect(r.settleLeases.mock.invocationCallOrder[0]).toBeLessThan(r.flush.mock.invocationCallOrder[0]);
+    expect(r.exit).toHaveBeenCalledExactlyOnceWith(77);
+  });
+
+  it('journals a resumed waking prompt when the viewer gate expires before that prompt is dispatched', async () => {
+    const r = await runViewerBlockedInit(false);
+    expect(r.saveInitial).toHaveBeenCalledExactlyOnceWith(r.init);
+    expect(r.saveUnsent).toHaveBeenCalledExactlyOnceWith('traex runtime gate blocked');
+    expect(r.sent.filter(message => message.type === 'traex_runtime_deferred' && message.terminal)).toHaveLength(1);
+    expect(r.sent.some(message => message.type === 'traex_runtime_post_dispatch')).toBe(false);
+    expect(r.stopOwned).toHaveBeenCalledTimes(1);
+    expect(r.settleLeases).toHaveBeenCalledTimes(1);
+    expect(r.settleLeases.mock.invocationCallOrder[0]).toBeLessThan(r.flush.mock.invocationCallOrder[0]);
+    expect(r.exit).toHaveBeenCalledExactlyOnceWith(78);
+  });
+
+  it.each([true, false])('marks journal preservation failure without changing the fresh dispatch boundary (fresh=%s)', async fresh => {
+    const r = await runViewerBlockedInit(fresh, true);
+    const message = r.sent.find(item => item.type === (fresh ? 'traex_runtime_post_dispatch' : 'traex_runtime_deferred'));
+    expect(message).toMatchObject({ journalFailed: true, terminal: true });
+    expect(r.exit).toHaveBeenCalledExactlyOnceWith(fresh ? 77 : 78);
   });
 });

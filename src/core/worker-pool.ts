@@ -219,9 +219,16 @@ import { archiveUndeliveredReply, shellQuoteDisplayDir } from '../services/undel
 import { readGlobalConfig, configuredProtectedMcpEnvKeys } from '../global-config.js';
 import { workerExitDashboardEvent } from './worker-exit-dashboard-event.js';
 import type { WorkerOwnerDiagnostic } from './worker-owner-diagnostic.js';
-import { RETIRED_RUNTIME_SUCCESSOR_COOLDOWN_MS, WORKER_EXIT_RUNTIME_RETIRED } from './retired-runtime-exit.js';
-import { classifyTraexRuntimeExit, traexRuntimeDeferredNoticeKey } from './traex-runtime-exit.js';
-import { hasUnsentInputs, unsentInputJournalFile } from '../services/unsent-input-journal.js';
+import { RETIRED_RUNTIME_SUCCESSOR_COOLDOWN_MS } from './retired-runtime-exit.js';
+import {
+  classifyTraexRuntimeExit,
+  forgetTraexRuntimeDeferredNotice,
+  shouldPublishTraexRuntimeDeferredNotice,
+  traexRuntimeDeferredNoticeKey,
+  type TraexRuntimeDeferredNoticeCache,
+} from './traex-runtime-exit.js';
+import { traexBlockerSuspendSessionIds } from '../services/traex-runtime-registry.js';
+import { hasUnsentInputTurn, hasUnsentInputs, unsentInputJournalFile } from '../services/unsent-input-journal.js';
 import { checkWorkerAdmission, tierWorkerAdmission, type WorkerAdmissionDecision } from './worker-budget.js';
 import { MarginalAdmissionRescue } from './admission-reclaim.js';
 import { reclaimIdleWorkersForAdmissionAfterTurnDrain, unsettledReplyHoldUntil } from './idle-worker-sweeper.js';
@@ -16851,7 +16858,7 @@ const CLI_INSTALL_CHANGED_SUSPEND = 'cli_install_changed';
  *  keeps polling the shared-cache domain notifies once per distinct blocker
  *  instead of every 500ms. Purely a notification dedupe — the worker holds the
  *  input itself; this never records delivery. */
-const traexRuntimeDeferredNotice = new Map<string, string>();
+const traexRuntimeDeferredNotice: TraexRuntimeDeferredNoticeCache = new Map();
 
 type InstallClaimVerdict = 'stale' | 'replaced' | 'reverted' | 'unknown';
 
@@ -19329,7 +19336,11 @@ function recordCompletedTerminalTurn(
   }
 }
 
-function clearWorkerRuntimeProvenance(ds: DaemonSession, worker?: ChildProcess | null): void {
+function clearWorkerRuntimeProvenance(
+  ds: DaemonSession,
+  worker?: ChildProcess | null,
+  opts: { preserveTraexRuntimeDeferredNotice?: boolean } = {},
+): void {
   if (worker) workersWithLiveWorkingStatus.delete(worker);
   if (ds.worker) workersWithLiveWorkingStatus.delete(ds.worker);
   visibleStreamingCardStatus.delete(ds);
@@ -19338,7 +19349,7 @@ function clearWorkerRuntimeProvenance(ds: DaemonSession, worker?: ChildProcess |
   completedTerminalTurns.delete(ds);
   ds.lastTurnTerminalExecutionHost = undefined;
   ds.lastScreenStatusFromSuppressedFrame = undefined;
-  traexRuntimeDeferredNotice.delete(ds.session.sessionId);
+  if (!opts.preserveTraexRuntimeDeferredNotice) traexRuntimeDeferredNotice.delete(ds.session.sessionId);
   postTerminalDirectSubmitSessions.delete(ds);
   clearDedupReconcileRetryTimer(ds);
   activeReadyFallbackPosts.delete(ds);
@@ -19893,6 +19904,13 @@ function settleOrdinaryImDeliveriesForWorker(
     suppressAllFailures: boolean;
     startupOwnedTurnId?: string;
     retiredBeforeCommit?: boolean;
+    /** A bounded TraeX exit has an exact owner for every input it RECEIVED:
+     * the successor journal, or RPC teardown plus the follow-up journal. */
+    preservedBeforeCommit?: 'deferred-journal' | 'rpc-teardown';
+    /** Actual journal to verify per turn; its presence alone proves nothing. */
+    journalPath?: string;
+    /** The one opening owned by RPC, never by the follow-up journal. */
+    rpcOpeningTurnId?: string;
   },
 ): void {
   for (const record of pendingOrdinaryImDeliveries.values()) {
@@ -19906,6 +19924,40 @@ function settleOrdinaryImDeliveriesForWorker(
       // claim certainty either: report an honest unconfirmed outcome that
       // asks the user to check the session before resending. Transfer, close
       // and plain kill keep silent settling.
+      if (options.preservedBeforeCommit) {
+        const rpcOpening = options.preservedBeforeCommit === 'rpc-teardown'
+          && record.turnId === options.rpcOpeningTurnId;
+        const journalProven = !rpcOpening && record.received && !!options.journalPath
+          && hasUnsentInputTurn(options.journalPath, record.turnId);
+        if (journalProven) {
+          // Silence requires THIS turn's durable journal entry, not merely a
+          // receipt or a successful earlier write of a different turn.
+          clearOrdinaryImDelivery(record);
+          logger.info(`[${tag(record.ds)}] Settled ordinary IM delivery through ${options.preservedBeforeCommit}: turn=${record.turnId.substring(0, 16)}`);
+        } else if (rpcOpening || !record.received) {
+          // The RPC opening never needs a journal entry: its outcome is
+          // ambiguous, not safely resendable. An unreceived follow-up likewise
+          // has no durable preservation proof and stays fail-closed.
+          failOrdinaryImDelivery(
+            record,
+            rpcOpening
+              ? 'worker_rpc_opening_outcome_unconfirmed'
+              : record.transportConfirmed
+                ? 'worker_exited_after_ipc_enqueue_before_runtime_recovery'
+                : 'worker_exited_before_ipc_enqueue_before_runtime_recovery',
+          );
+        } else {
+          // This pre-dispatch input was received but its exact journal entry is
+          // absent (full or partial write failure). It did not run, so the user
+          // may resend after checking; do NOT apply this branch to an RPC opening.
+          failOrdinaryImDelivery(
+            record,
+            'worker_traex_journal_entry_unconfirmed',
+            'worker.input_retired_unconfirmed',
+          );
+        }
+        continue;
+      }
       if (options.retiredBeforeCommit) {
         failOrdinaryImDelivery(record, 'worker_retired_before_commit', 'worker.input_retired_unconfirmed');
         continue;
@@ -33200,18 +33252,18 @@ function setupWorkerHandlers(
         break;
       }
 
-      case 'traex_runtime_deferred': {
+      case 'traex_runtime_deferred':
+      case 'traex_runtime_post_dispatch': {
         if (!ownsLifecycleMutation()) break;
-        // A terminal deferred means the worker's bounded gate expired and it is
-        // ending this generation without ever accepting the opening turn. Clear
-        // the opening-start flag so the next user message is not buffered behind
-        // a start that can never complete.
+        const postDispatch = msg.type === 'traex_runtime_post_dispatch';
+        // Both terminal kinds end this generation. Clear the opening-start flag
+        // so the next user message is not buffered behind a start that cannot
+        // complete; only the pre-dispatch kind says the opening never ran.
         if (msg.terminal) ds.initialStartPending = false;
-        // The daemon may already have accounted this scheduled dispatch. The
-        // worker never reached the CLI, so keep a still-parked target waiting
-        // instead of letting it settle as dispatched. Best-effort: a settled
-        // run is intentionally left alone (the worker still holds the input).
-        if (msg.turnId) {
+        // A pre-dispatch scheduled run may already have been accounted as
+        // dispatched. Post-dispatch explicitly skips this correction: its RPC
+        // opening has a real (possibly ambiguous) execution outcome instead.
+        if (!postDispatch && msg.turnId) {
           const taskId = parseScheduledTurnId(msg.turnId);
           const run = scheduledSessionRun(ds.session, msg.turnId);
           if (taskId && run) {
@@ -33223,30 +33275,53 @@ function setupWorkerHandlers(
               .catch(() => { /* correction is best-effort */ });
           }
         }
-        // Dedupe across respawns: the same session + blocker/request signature
-        // must produce exactly one notice even if the worker exits and a later
-        // message starts a new generation that hits the same blocker again.
-        const noticeKey = traexRuntimeDeferredNoticeKey(msg.detail);
+        const locale = localeForBot(ds.larkAppId);
+        const suspendSessionIds = traexBlockerSuspendSessionIds(msg.blockers);
+        const suspendHint = suspendSessionIds.length > 0
+          ? tr('worker.traex_runtime_suspend_sessions', {
+            commands: suspendSessionIds.map(sessionId => `botmux suspend ${sessionId}`).join(' ; '),
+          }, locale)
+          : tr('worker.traex_runtime_status_hint', { commands: 'botmux traex-runtime status' }, locale);
+        // Prefix the event kind and retention outcome: an earlier waiting or
+        // successfully preserved notice must not hide a later failure/terminal.
+        const noticeKey = traexRuntimeDeferredNoticeKey(
+          `${msg.type}\0${msg.detail}\0${msg.journalFailed === true ? 'journal-failed' : 'journal-ok'}`,
+        );
         if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt) || ds.session.principalLane) {
           traexRuntimeDeferredNotice.delete(ds.session.sessionId);
           break;
         }
-        if (traexRuntimeDeferredNotice.get(ds.session.sessionId) === noticeKey) break;
-        traexRuntimeDeferredNotice.set(ds.session.sessionId, noticeKey);
-        // The worker still owns the input and is waiting inside the start gate;
-        // this only explains the wait. It is NOT a delivery or run receipt.
-        logger.warn(`[${t}] TRAE runtime deferred: ${msg.detail}`);
-        void cb.sessionReply(
-          sessionAnchorId(ds),
-          tr('worker.traex_runtime_deferred', {
-            detail: msg.detail,
-            suspendHint: msg.suspendHint ? `${msg.suspendHint} ` : '',
-          }, localeForBot(ds.larkAppId)),
-          'text',
-          ds.larkAppId,
-          undefined,
-          { sourceSessionId: ds.session.sessionId },
-        ).catch(err => logger.warn(`[${t}] TRAE defer notice failed: ${err instanceof Error ? err.message : String(err)}`));
+        const notifiedAtMs = Date.now();
+        if (!shouldPublishTraexRuntimeDeferredNotice(traexRuntimeDeferredNotice, ds.session.sessionId, noticeKey, notifiedAtMs)) break;
+        const noticeEntry = traexRuntimeDeferredNotice.get(ds.session.sessionId);
+        if (!noticeEntry) break;
+        // A non-terminal deferred is only an explanation of the wait, never a
+        // delivery or run receipt. Terminal kinds carry their own exact recovery.
+        logger.warn(`[${t}] TRAE runtime ${postDispatch ? 'post-dispatch interruption' : 'deferred'}: ${msg.detail}`);
+        const messageKey = postDispatch
+          ? (msg.journalFailed === true ? 'worker.traex_runtime_post_dispatch_preserve_failed' : 'worker.traex_runtime_post_dispatch')
+          : (msg.journalFailed === true ? 'worker.traex_runtime_deferred_preserve_failed' : 'worker.traex_runtime_deferred');
+        void (async () => {
+          try {
+            await cb.sessionReply(
+              sessionAnchorId(ds),
+              tr(messageKey, {
+                detail: msg.detail,
+                suspendHint: `${suspendHint} `,
+              }, locale),
+              'text',
+              ds.larkAppId,
+              undefined,
+              { sourceSessionId: ds.session.sessionId },
+            );
+          } catch (err) {
+            // A rejected send is not a delivered notice. Roll back only this
+            // exact cache entry so the next generation can retry instead of
+            // staying silent for the whole cross-generation TTL.
+            forgetTraexRuntimeDeferredNotice(traexRuntimeDeferredNotice, ds.session.sessionId, noticeEntry);
+            logger.warn(`[${t}] TRAE runtime notice failed: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        })();
         break;
       }
 
@@ -40199,7 +40274,8 @@ function setupWorkerHandlers(
     // Bounded gate timeout: deliberate, but must NOT auto-start a successor for
     // the handed-over inputs (that would re-hit the same blocker). The inputs
     // wait for the next user message / released occupant.
-    const traexBlockedExit = classifyTraexRuntimeExit(code).blocked;
+    const traexRuntimeExit = classifyTraexRuntimeExit(code);
+    const traexBlockedExit = traexRuntimeExit.blocked;
     const unexpectedWorkerExit = !transferRetirement
       && !lifecycleRetirement
       && !traexBlockedExit
@@ -40229,7 +40305,7 @@ function setupWorkerHandlers(
     // The worker ended itself because this daemon retired its live runtime and
     // no lifecycle operation took it over: as deliberate as a suspend, and it
     // handed its unwritten inputs to the next worker the same way.
-    const retiredRuntimeExit = code === WORKER_EXIT_RUNTIME_RETIRED;
+    const retiredRuntimeExit = traexRuntimeExit.autoSuccessor;
     const deliberateRetirement = lifecycleRetirement || retiredRuntimeExit || traexBlockedExit;
     const suppressDeliveryFailure = transferRetirement
       || deliberateRetirement
@@ -40244,12 +40320,23 @@ function setupWorkerHandlers(
       startupOwnedTurnId: !suppressDeliveryFailure && preReadyExit
         ? startupState.initTurnId
         : undefined,
-      // A deliberate retirement suppresses the misleading crash/ambiguity
-      // notices, but a tracked turn that never committed still owes the user
-      // a terminal outcome: it will never run and nothing redelivers it.
+      // A normal deliberate retirement still owes an unconfirmed outcome for
+      // a tracked turn that never committed. Bounded 78/77 exits first take the
+      // preserved-input branch above: received inputs belong to journal or exact
+      // RPC recovery, while unreceived inputs keep an unknown-outcome notice.
       retiredBeforeCommit: deliberateRetirement
         && !transferRetirement
         && ds.session.status !== 'closed',
+      ...(traexRuntimeExit.inputRecovery === 'deferred-journal'
+        || traexRuntimeExit.inputRecovery === 'rpc-teardown'
+        ? {
+          preservedBeforeCommit: traexRuntimeExit.inputRecovery,
+          journalPath: unsentInputJournalFile(config.session.dataDir, ds.session.sessionId),
+          ...(traexRuntimeExit.inputRecovery === 'rpc-teardown' && startupState.initTurnId
+            ? { rpcOpeningTurnId: startupState.initTurnId }
+            : {}),
+        }
+        : {}),
     });
     settleWorkerCliInputBacklog(ds, worker, {
       notify: deliberateRetirement
@@ -40313,7 +40400,7 @@ function setupWorkerHandlers(
     // A stale takeover worker never clears the replacement — during takeover the
     // old worker's exit fires AFTER the new worker has been assigned.
     if (ds.worker === worker) {
-      clearWorkerRuntimeProvenance(ds, worker);
+      clearWorkerRuntimeProvenance(ds, worker, { preserveTraexRuntimeDeferredNotice: traexBlockedExit });
       const failedActiveRestart = restartCoordinator.failSession(ds.session.sessionId);
       if (!failedActiveRestart && ds.antigravityRotation?.inFlightToken) {
         ds.antigravityRotation = clearInFlightAntigravityRotation(ds.antigravityRotation);

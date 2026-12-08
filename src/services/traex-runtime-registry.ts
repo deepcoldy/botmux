@@ -944,12 +944,10 @@ export function describeTraexRuntimeBlockers(
   }).join('; ');
 }
 
-/** Build a copy-pasteable release hint from the blockers' owning sessions.
- *  Falls back to the read-only status command when no session is known. */
-export function formatTraexBlockerSuspendHint(blockers: readonly TraexRuntimeBlocker[]): string {
-  const sessions = [...new Set(blockers.map(blocker => blocker.sessionId).filter((id): id is string => !!id))];
-  if (sessions.length === 0) return 'run `botmux traex-runtime status` to locate the occupying session';
-  return `release with: ${sessions.map(id => `botmux suspend ${id}`).join(' ; ')}`;
+/** Distinct blocker owners whose sessions can be suspended to release the
+ *  shared-cache domain. Rendering and localization belong to the daemon. */
+export function traexBlockerSuspendSessionIds(blockers: readonly { sessionId?: string }[]): string[] {
+  return [...new Set(blockers.map(blocker => blocker.sessionId).filter((id): id is string => !!id))];
 }
 
 /**

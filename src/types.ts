@@ -3507,15 +3507,38 @@ export type WorkerToDaemonBase =
       detail: string;
       /** Content this start wanted; makes the notice show both sides. */
       requestedComboKey?: string;
-      /** Copy-pasteable release hint (`botmux suspend <sessionId>`), or a
-       *  status-command fallback when the blocker's session is unknown. */
-      suspendHint?: string;
-      /** The bounded wait expired; the worker is ending this generation. The
-       *  daemon must not auto-start a successor for the handed-over input. */
+      /** At least one journal write failed; the daemon must verify each turn on
+       *  disk and use preserve-failure wording instead of claiming retention. */
+      journalFailed?: true;
+      /** The bounded wait expired before opening dispatch; the worker is ending
+       *  this generation with the opening and queued inputs in the journal. */
       terminal?: true;
       /** Turn this spawn is holding. Lets the daemon correct a scheduled run
        *  that was already accounted as dispatched but whose worker is waiting
        *  in the start gate (no input was accepted yet). */
+      turnId?: string;
+      dispatchAttempt?: number;
+    }
+  /** A fresh RPC opening was already dispatched when the remote viewer's peer
+   *  gate expired. Unlike `traex_runtime_deferred`, this is NOT an undelivered
+   *  scheduled-run correction: exact RPC teardown owns the opening outcome. */
+  | {
+      type: 'traex_runtime_post_dispatch';
+      preBinding?: true;
+      terminal: true;
+      blockers: Array<{
+        occupantId: string;
+        comboKey: string;
+        phase: 'starting' | 'running' | 'draining';
+        fixedPath?: boolean;
+        pid?: number;
+        sessionId?: string;
+        larkAppId?: string;
+      }>;
+      detail: string;
+      /** Follow-up journal preservation failed; the RPC opening still remains
+       *  owned by RPC recovery and must not get a pre-dispatch resend notice. */
+      journalFailed?: true;
       turnId?: string;
       dispatchAttempt?: number;
     }

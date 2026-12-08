@@ -22,7 +22,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
@@ -39,7 +39,7 @@ import {
   acquireTraexRuntimeStart,
   contentCompatible,
   describeTraexRuntimeBlockers,
-  formatTraexBlockerSuspendHint,
+  traexBlockerSuspendSessionIds,
   occupantLiveness,
   readTraexRuntimeOccupants,
   releaseTraexRuntime,
@@ -57,6 +57,7 @@ import { resolveInstallIdentity } from '../src/services/cli-install-identity.js'
 import {
   captureTraexReleaseIdentity,
   comboKeyFromHashes,
+  loadVerifiedTraexSnapshot,
   materializeTraexSnapshot,
   __testOnly_resetTraexSnapshotCache,
 } from '../src/services/traex-runtime-snapshot.js';
@@ -425,6 +426,71 @@ describe('contentCompatible', () => {
   });
 });
 
+describe('cohort snapshot loading trust boundary', () => {
+  it('loads a real verified snapshot from its direct content-keyed child', async () => {
+    const snapshotsRoot = tempDir('botmux-traex-snapshot-root-');
+    const snapshot = await materializeTraexSnapshot({ releaseDir: release('cohort'), snapshotsRoot });
+    const loaded = await loadVerifiedTraexSnapshot({
+      snapshotDir: snapshot.dir, expectedComboKey: snapshot.comboKey, snapshotsRoot,
+    });
+    expect(loaded?.traexPath).toBe(snapshot.traexPath);
+    expect(loaded?.comboKey).toBe(snapshot.comboKey);
+  });
+
+  it.each(['direct-path', 'symlink', 'parent-traversal'] as const)(
+    'rejects a fully valid snapshot outside the trusted root via %s',
+    async mode => {
+      const outsideRoot = tempDir('botmux-traex-outside-root-');
+      const trustedRoot = tempDir('botmux-traex-trusted-root-');
+      const snapshot = await materializeTraexSnapshot({ releaseDir: release('outside'), snapshotsRoot: outsideRoot });
+      if (mode === 'symlink') symlinkSync(snapshot.dir, join(trustedRoot, 'snapshot-link'), 'dir');
+      const snapshotDir = mode === 'direct-path'
+        ? snapshot.dir
+        : mode === 'symlink'
+          ? join(trustedRoot, 'snapshot-link')
+          : join(trustedRoot, '..', basename(outsideRoot), basename(snapshot.dir));
+      // Every content proof is valid. ONLY the root/direct-child boundary can
+      // reject this candidate, so removing that guard makes this test fail.
+      expect(await loadVerifiedTraexSnapshot({
+        snapshotDir, expectedComboKey: snapshot.comboKey, snapshotsRoot: trustedRoot,
+      })).toBeUndefined();
+    },
+  );
+
+  it('rejects a valid snapshot whose real directory basename does not match its content key', async () => {
+    const snapshotsRoot = tempDir('botmux-traex-snapshot-root-');
+    const snapshot = await materializeTraexSnapshot({ releaseDir: release('mislabeled'), snapshotsRoot });
+    const mislabeled = join(snapshotsRoot, 'not-the-content-key');
+    renameSync(snapshot.dir, mislabeled);
+    expect(await loadVerifiedTraexSnapshot({
+      snapshotDir: mislabeled, expectedComboKey: snapshot.comboKey, snapshotsRoot,
+    })).toBeUndefined();
+  });
+
+  it('rejects completion, manifest and same-size byte tampering', async () => {
+    for (const mutation of ['complete', 'manifest', 'bytes'] as const) {
+      const snapshotsRoot = tempDir('botmux-traex-snapshot-root-');
+      const snapshot = await materializeTraexSnapshot({ releaseDir: release(`tamper-${mutation}`), snapshotsRoot });
+      if (mutation === 'complete') writeFileSync(join(snapshot.dir, '.complete'), 'wrong');
+      if (mutation === 'manifest') {
+        const manifestPath = join(snapshot.dir, 'manifest.json');
+        const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+        manifest.comboKey = '0'.repeat(64);
+        writeFileSync(manifestPath, JSON.stringify(manifest));
+      }
+      if (mutation === 'bytes') {
+        const executable = join(snapshot.dir, 'traex');
+        const original = readFileSync(executable);
+        // Same inode and size: only the final SHA-256 proof can catch this.
+        writeFileSync(executable, 'x'.repeat(original.length));
+      }
+      expect(await loadVerifiedTraexSnapshot({
+        snapshotDir: snapshot.dir, expectedComboKey: snapshot.comboKey, snapshotsRoot,
+      })).toBeUndefined();
+    }
+  });
+});
+
 describe('traex runtime registry', () => {
   function domainFor(home: string) {
     const resolved = resolveTraexRuntimeDomain(home);
@@ -452,6 +518,38 @@ describe('traex runtime registry', () => {
     }
     expect(readTraexRuntimeOccupants(domain)?.map((occupant) => occupant.occupantId).sort())
       .toEqual(['a', 'b']);
+  });
+
+  it('returns domain-empty after the followed occupant disappears, clears both registries, then retries current content', async () => {
+    const domain = domainFor(traeHome());
+    const seeded = await acquireTraexRuntimeStart(domain, {
+      occupantId: 'dead-follow-target', comboKey: 'content-old', cliPid: 2_000_000_000,
+      workerPid: process.pid, daemonPid: process.pid,
+    });
+    expect(seeded.decision).toBe('start');
+
+    const follow = await acquireTraexRuntimeStart(domain, {
+      occupantId: 'cohort-follower', comboKey: 'content-old', requireExistingOccupants: true,
+      workerPid: process.pid, daemonPid: process.pid,
+    });
+    expect(follow.decision).toBe('domain-empty');
+    if (follow.decision === 'domain-empty') expect(follow.pruned).toContain('dead-follow-target');
+    // The stale legacy mirror must be cleared in the same critical section;
+    // otherwise the next attempt would seed the dead target back into the domain.
+    expect(readTraexRuntimeOccupants(domain)).toEqual([]);
+    // An empty legacy mirror is represented by unlinking the file (see
+    // writeLegacyMirror); either that or an explicit empty array must prevent
+    // the next acquire from re-seeding the dead target.
+    expect(existsSync(domain.legacyRegistryPath)
+      ? JSON.parse(readFileSync(domain.legacyRegistryPath, 'utf8')).occupants
+      : []).toEqual([]);
+
+    const current = await acquireTraexRuntimeStart(domain, {
+      occupantId: 'current-content', comboKey: 'content-current',
+      workerPid: process.pid, daemonPid: process.pid,
+    });
+    expect(current.decision).toBe('start');
+    expect(readTraexRuntimeOccupants(domain)?.map(occupant => occupant.comboKey)).toEqual(['content-current']);
   });
 
   it('seeds the relocated registry and keeps a legacy live CLI visible in both generations', async () => {
@@ -1455,7 +1553,7 @@ describe('acquireTraexRuntimeLease', () => {
     await adopted.lease.abandon();
   });
 
-  it('reports both content sides and a copy-pasteable suspend hint', () => {
+  it('reports both content sides and the distinct sessions that can release the domain', () => {
     const blockers = [{
       occupantId: 'occ-1',
       comboKey: 'a'.repeat(64),
@@ -1469,9 +1567,8 @@ describe('acquireTraexRuntimeLease', () => {
     expect(detail).toContain('requested content bbbbbbbbbbbb');
     expect(detail).toContain('content aaaaaaaaaaaa');
     expect(detail).toContain('session session-xyz');
-    expect(formatTraexBlockerSuspendHint(blockers)).toBe('release with: botmux suspend session-xyz');
-    expect(formatTraexBlockerSuspendHint([{ ...blockers[0], sessionId: undefined }]))
-      .toContain('botmux traex-runtime status');
+    expect(traexBlockerSuspendSessionIds([...blockers, { ...blockers[0], occupantId: 'occ-2' }])).toEqual(['session-xyz']);
+    expect(traexBlockerSuspendSessionIds([{ ...blockers[0], sessionId: undefined }])).toEqual([]);
   });
 
   it.skipIf(rootIgnoresWritePermissionBits)('fails closed when the shared cache cannot be coordinated', async () => {

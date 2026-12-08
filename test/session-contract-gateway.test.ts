@@ -208,6 +208,27 @@ describe('contract gateway and real worker boundaries', () => {
     },
   );
 
+  it('admits a post-dispatch terminal after the opening is accepted, without treating it as a queued wait', () => {
+    const s = fixture();
+    const execution = s.controller.admitInput('om_rpc_post_dispatch');
+    const scope = new WorkerSessionEventScope(s.ref, s.worker);
+    scope.noteAdmission({ ref: execution, runtime: s.runtime, phase: 'accepted' });
+    const metadata = loadWorkerFunction<(message: any) => any>('sessionEventMetadata', { workerSessionEventScope: scope });
+    s.store.bindQueuedExecution(s.ref, execution, s.runtime);
+    s.store.apply(s.ref, { type: 'execution_phase', execution, runtime: s.runtime, phase: 'accepted' });
+    const message = metadata({
+      type: 'traex_runtime_post_dispatch', preBinding: true, terminal: true,
+      turnId: execution.turnId, detail: 'viewer blocked after dispatch', blockers: [],
+    });
+    expect(s.controller.ingest(message, s.worker)).toMatchObject({ kind: 'worker' });
+    // RPC teardown may publish the exact opening terminal before this notice.
+    // The worker-scoped post-dispatch explanation remains admissible; a queued
+    // runtime wait would (correctly) be rejected at this same phase.
+    s.store.apply(s.ref, { type: 'execution_terminal', execution, runtime: s.runtime, status: 'ambiguous', evidence: 'native_terminal' });
+    expect(s.controller.ingest(message, s.worker)).toMatchObject({ kind: 'worker' });
+    expect(s.controller.ingest(message, s.controller.bindWorker(2).worker)).toMatchObject({ kind: 'reject' });
+  });
+
   it.each(['abort-write-failed', 'replacement-reserved', 'replacement-bound', 'orphan-reservation'] as const)(
     'fences a runtime wait across %s without trusting the allocator high-water mark',
     scenario => {

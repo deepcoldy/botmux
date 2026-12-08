@@ -378,7 +378,7 @@ import {
   STARTUP_CMD_NON_OSC_RESUBMIT_DELAY_MS as DEFAULT_STARTUP_CMD_NON_OSC_RESUBMIT_DELAY_MS,
   STARTUP_CMD_RESUBMIT_COOLDOWN_MS as DEFAULT_STARTUP_CMD_RESUBMIT_COOLDOWN_MS,
 } from './core/startup-command-recovery.js';
-import { RETIRED_RUNTIME_EXIT_GRACE_MS, WORKER_EXIT_RUNTIME_RETIRED, WORKER_EXIT_TRAEX_RUNTIME_BLOCKED } from './core/retired-runtime-exit.js';
+import { RETIRED_RUNTIME_EXIT_GRACE_MS, WORKER_EXIT_RUNTIME_RETIRED, WORKER_EXIT_TRAEX_RPC_VIEWER_BLOCKED, WORKER_EXIT_TRAEX_RUNTIME_BLOCKED } from './core/retired-runtime-exit.js';
 import { spawnHasStartupWork } from './core/initial-native-rename.js';
 import { validateCodexConfigHome } from './services/codex-config-home.js';
 import { botInjectedEnv, buildSessionChildEnv } from './core/env-policy.js';
@@ -622,7 +622,7 @@ import {
   type TraexRuntimeBlocker,
   type TraexRuntimeLease,
 } from './services/traex-runtime-gate.js';
-import { formatTraexBlockerSuspendHint } from './services/traex-runtime-registry.js';
+import { TraexRuntimeGateBlockedError, TraexRuntimeViewerBlockedError } from './core/traex-runtime-exit.js';
 import { releaseDirForExecutable } from './services/traex-runtime-snapshot.js';
 import { TRAEX_CAPACITY_ERROR_CODE, drainTraexRollout, traexResumeTargetLeftInDefaultHome, resolveTraexResumeSessionId, findTraexRolloutBySessionId, findTraexRolloutByPid, findTraexRolloutSetByPid, readLatestTraexRuntime, traexHistorySidIsOwned, traexSessionIdFromRolloutPath, traexProcessFileSource, type TraexDrainResult, type TraexRuntimeSnapshot } from './services/traex-transcript.js';
 import { bridgeCodexUserInput, postCodexAsk } from './services/codex-user-input.js';
@@ -2287,7 +2287,6 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
               ...(blocker.larkAppId ? { larkAppId: blocker.larkAppId } : {}),
             })),
             detail,
-            suspendHint: formatTraexBlockerSuspendHint(blockers),
             ...(cfg.turnId ? { turnId: cfg.turnId } : {}),
             ...(cfg.dispatchAttempt !== undefined ? { dispatchAttempt: cfg.dispatchAttempt } : {}),
           });
@@ -2949,7 +2948,7 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
   // Keep the pending binding and restart operation as wait-episode fences, not
   // runtime authority. RPC engages before spawnCli creates that binding, so a
   // previous runtime's binding must not be borrowed for the new app-server.
-  if (msg.type === 'traex_runtime_deferred') {
+  if (msg.type === 'traex_runtime_deferred' || msg.type === 'traex_runtime_post_dispatch') {
     if (msg.preBinding) {
       context.runtimeWaitOrigin = context.scope.runtime
         ? { runtime: structuredClone(context.scope.runtime) } : {};
@@ -3172,20 +3171,6 @@ class CliSpawnSupersededError extends Error {
   constructor() {
     super('CLI spawn was superseded by a newer lifecycle operation');
     this.name = 'CliSpawnSupersededError';
-  }
-}
-
-/**
- * The shared-cache start gate waited its bounded budget and an incompatible
- * runtime still occupied the domain. This is a deliberate terminal outcome,
- * not a crash: the init catch preserves unwritten inputs for the next worker
- * and reports one actionable notice, so the session stays resumable instead of
- * hanging forever.
- */
-class TraexRuntimeGateBlockedError extends Error {
-  constructor(readonly detail: string, readonly blockers: TraexRuntimeBlocker[] = []) {
-    super(`TRAE runtime gate stayed blocked: ${detail}`);
-    this.name = 'TraexRuntimeGateBlockedError';
   }
 }
 
@@ -4818,7 +4803,8 @@ async function prepareTraexRpcViewerLease(
     abort,
   });
   if (gate.kind === 'aborted') throw new CliSpawnSupersededError();
-  if (gate.kind !== 'granted') throw new Error(`TRAE runtime gate refused the RPC viewer: ${gate.kind === 'blocked' ? gate.detail : gate.reason}`);
+  if (gate.kind === 'blocked') throw new TraexRuntimeViewerBlockedError(gate.detail, gate.blockers);
+  if (gate.kind !== 'granted') throw new Error(`TRAE runtime gate refused the RPC viewer: ${gate.reason}`);
   const peer = createTraexSpawnLeaseContext(gate.lease);
   peer.configuredEntry = context.configuredEntry;
   peer.sourceInstallIdentity = context.sourceInstallIdentity;
@@ -17445,38 +17431,42 @@ function unsentInputJournalPath(): string | undefined {
  * once. Scheduled turns are excluded: the scheduler's deferredRun owns their
  * retry, and journaling them would double-dispatch.
  */
-function saveInitialPromptForSuccessor(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
+function saveInitialPromptForSuccessor(cfg: Extract<DaemonToWorker, { type: 'init' }>): boolean {
   const initial = buildColdStartUnsentInput(cfg);
-  if (!initial) return;
-  if (isCodexAppCliId(cfg.cliId)) return;
+  if (!initial) return true;
+  if (isCodexAppCliId(cfg.cliId)) return true;
   const path = unsentInputJournalPath();
-  if (!path) return;
+  if (!path) return false;
   try {
     const saved = appendUnsentInputs(path, [initial]);
     if (saved > 0) log('Saved the uncommitted initial prompt for the session\'s next worker (traex runtime gate blocked)');
+    return true;
   } catch (err) {
     log(`Saving the initial prompt failed (traex runtime gate blocked): ${err instanceof Error ? err.message : String(err)}`);
+    return false;
   }
 }
 
-function saveUnsentInputsForSuccessor(reason: string): void {  handOverFailedTurnRewind();
+function saveUnsentInputsForSuccessor(reason: string): boolean {  handOverFailedTurnRewind();
   const path = unsentInputJournalPath();
-  if (!path || lastInitConfig?.adoptMode || isCodexAppCliId(lastInitConfig?.cliId)) return;
+  if (!path || lastInitConfig?.adoptMode || isCodexAppCliId(lastInitConfig?.cliId)) return true;
   try {
     if (!predecessorUnsentInputsTaken) {
       const unsaved = pendingMessages.filter(item => !appendedUnsentInputs.has(item));
       const saved = appendUnsentInputs(path, unsaved);
       for (const item of unsaved) appendedUnsentInputs.add(item);
       if (saved > 0) log(`Saved ${saved} unwritten input(s) behind the previous worker's for this session's next worker (${reason})`);
-      return;
+      return true;
     }
     const saved = saveUnsentInputs(path, pendingMessages);
     // Restored inputs not written yet are in that save; the rest are written.
     settleTakenUnsentInputs(path);
     restoredUnsentInputs.clear();
     if (saved > 0) log(`Saved ${saved} unwritten input(s) for this session's next worker (${reason})`);
+    return true;
   } catch (err) {
     log(`Saving unwritten inputs failed (${reason}): ${err instanceof Error ? err.message : String(err)}`);
+    return false;
   }
 }
 
@@ -45503,7 +45493,6 @@ async function spawnCliBody(
             ...(blocker.larkAppId ? { larkAppId: blocker.larkAppId } : {}),
           })),
           detail,
-          suspendHint: formatTraexBlockerSuspendHint(blockers),
           ...(currentBotmuxTurnId ? { turnId: currentBotmuxTurnId } : {}),
           ...(currentBotmuxDispatchAttempt !== undefined ? { dispatchAttempt: currentBotmuxDispatchAttempt } : {}),
         });
@@ -59274,49 +59263,65 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       } catch (err: any) {
         if (err instanceof CliSpawnSupersededError) return;
         initialInputOwnershipPending = false;
-        if ((typeof TraexRuntimeGateBlockedError !== 'undefined' && err instanceof TraexRuntimeGateBlockedError) || (err instanceof Error && err.name === 'TraexRuntimeGateBlockedError')) {
+        const preDispatchBlocked = (typeof TraexRuntimeGateBlockedError !== 'undefined' && err instanceof TraexRuntimeGateBlockedError)
+          || (err instanceof Error && err.name === 'TraexRuntimeGateBlockedError');
+        const viewerBlocked = (typeof TraexRuntimeViewerBlockedError !== 'undefined' && err instanceof TraexRuntimeViewerBlockedError)
+          || (err instanceof Error && err.name === 'TraexRuntimeViewerBlockedError');
+        if (preDispatchBlocked || viewerBlocked) {
           const blocked = err as TraexRuntimeGateBlockedError;
-          // Bounded gate timeout is a deliberate terminal outcome, not a crash.
-          // Hand every unwritten input to the successor journal so the next
-          // user message replays it after the occupant is released. Exit with a
-          // dedicated code so the daemon does NOT auto-start a successor for
-          // those inputs: that would immediately hit the same blocker and turn
-          // the hang into a restart storm.
-          // The opening prompt (cfg.prompt) was admitted first; follow-up
-          // messages may have entered pendingMessages while the gate waited.
-          // Journal the opening first: appendUnsentInputs is FIFO, and saving
-          // the queued follow-ups first inverted replay order (the next worker
-          // processed a later follow-up before the topic's opening turn).
-          saveInitialPromptForSuccessor(msg);
-          saveUnsentInputsForSuccessor('traex runtime gate blocked');
+          // A fresh RPC opening is sent by engageCodexRpc BEFORE the viewer peer
+          // gate. Only its exact deferred lifecycle marker proves that dispatch;
+          // a resumed RPC viewer has not sent its waking prompt yet and must keep
+          // the ordinary pre-dispatch journal contract.
+          const postDispatch = viewerBlocked && deferredFreshRpcTurn !== undefined;
+          // Preserve FIFO: the opening was admitted before follow-ups. Never
+          // journal a fresh RPC opening twice after its frame was dispatched.
+          const openingSaved = postDispatch ? true : saveInitialPromptForSuccessor(msg);
+          const followUpsSaved = saveUnsentInputsForSuccessor(postDispatch
+            ? 'traex RPC viewer gate blocked after opening dispatch'
+            : 'traex runtime gate blocked');
+          const journalFailed = openingSaved === false || followUpsSaved === false;
+          const blockers = blocked.blockers.map(blocker => ({
+            occupantId: blocker.occupantId,
+            comboKey: blocker.comboKey,
+            phase: blocker.phase,
+            ...(blocker.fixedPath ? { fixedPath: true } : {}),
+            ...(blocker.pid !== undefined ? { pid: blocker.pid } : {}),
+            ...(blocker.sessionId ? { sessionId: blocker.sessionId } : {}),
+            ...(blocker.larkAppId ? { larkAppId: blocker.larkAppId } : {}),
+          }));
+          const notice = {
+            preBinding: true as const,
+            terminal: true as const,
+            blockers,
+            detail: blocked.detail,
+            ...(journalFailed ? { journalFailed: true as const } : {}),
+            // Interactive Lark turn ids simply fail the scheduled-turn parse.
+            // Post-dispatch notices deliberately do NOT correct the scheduler as
+            // an undelivered run; exact RPC teardown owns that opening outcome.
+            ...(msg.turnId ? { turnId: msg.turnId } : {}),
+            ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+          };
+          if (viewerBlocked) {
+            // The app-server already exists on every viewer-gate path. Await its
+            // exact RPC terminal/ambiguity teardown and lease settlement BEFORE
+            // the final flush; otherwise process.exit could truncate those bare
+            // process.send terminals and leave the opening without an outcome.
+            try {
+              if (await stopOwnedProcessesForTraexSettlement()) await settleTraexLeasesForShutdown();
+            } catch { /* best effort: preserve the bounded terminal exit */ }
+          }
           try {
-            await sendAndFlush({
-              type: 'traex_runtime_deferred',
-              preBinding: true,
-              terminal: true,
-              blockers: blocked.blockers.map(blocker => ({
-                occupantId: blocker.occupantId,
-                comboKey: blocker.comboKey,
-                phase: blocker.phase,
-                ...(blocker.fixedPath ? { fixedPath: true } : {}),
-                ...(blocker.pid !== undefined ? { pid: blocker.pid } : {}),
-                ...(blocker.sessionId ? { sessionId: blocker.sessionId } : {}),
-                ...(blocker.larkAppId ? { larkAppId: blocker.larkAppId } : {}),
-              })),
-              detail: blocked.detail,
-              suspendHint: formatTraexBlockerSuspendHint(blocked.blockers),
-              // Carry the exact turn identity so the daemon's scheduler
-              // correction and silent-turn suppression correlate this terminal
-              // edge with the dispatch (the viewer-peer path has no earlier
-              // onBlocked message). Interactive Lark turn ids simply fail the
-              // scheduled-turn id parse and are ignored by that correction.
-              ...(msg.turnId ? { turnId: msg.turnId } : {}),
-              ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
-            });
+            // This ordered flush also covers any RPC terminal/user-notice sent
+            // during teardown above. The post-dispatch IPC kind remains valid
+            // after the opening reaches its exact terminal state.
+            await sendAndFlush(postDispatch
+              ? { type: 'traex_runtime_post_dispatch', ...notice }
+              : { type: 'traex_runtime_deferred', ...notice });
           } catch { /* best effort: the notice must never block the exit */ }
           try { teardownSandboxBestEffort(); } catch { /* best effort */ }
           try { cleanup(); } catch { /* best effort */ }
-          process.exit(WORKER_EXIT_TRAEX_RUNTIME_BLOCKED);
+          process.exit(postDispatch ? WORKER_EXIT_TRAEX_RPC_VIEWER_BLOCKED : WORKER_EXIT_TRAEX_RUNTIME_BLOCKED);
           // Unreachable in production (exit does not return); keeps the
           // terminal contract correct under an injected exit stub.
           return;

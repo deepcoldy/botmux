@@ -73,6 +73,13 @@ export function hasUnsentInputs(path: string): boolean {
   return (readUnsentInputFile(path)?.length ?? 0) > 0;
 }
 
+/** Per-turn durable proof used by bounded-exit delivery settlement. A journal
+ *  containing OTHER turns is not evidence that THIS input survived a partial
+ *  two-stage save. Missing/corrupt/unreadable files fail closed to false. */
+export function hasUnsentInputTurn(path: string, turnId: string): boolean {
+  return (readUnsentInputFile(path) ?? []).some(entry => entry.input.turnId === turnId);
+}
+
 /** Save the replayable inputs (nothing to save removes any older file). */
 export function saveUnsentInputs(path: string, items: readonly PendingCliInput[], nowMs: number = Date.now()): number {
   const inputs = items.filter(isUnsentInputReplayable);
