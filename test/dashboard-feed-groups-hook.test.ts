@@ -330,8 +330,16 @@ describe('FeedGroupAuthPrompt / FeedGroupAuthOverlay', () => {
     expect(r.root.findAllByProps({ role: 'alert' })).toHaveLength(0);
   });
 
-  it('Dashboard 登录失效 / 网络失败时 Prompt 不给飞书授权，只给原因 + 重试', () => {
-    for (const failure of [{ kind: 'dashboard-auth' }, { kind: 'network' }] as LoadFailure[]) {
+  it('Dashboard 登录失效 / 网络失败 / 应用 scope 错误时 Prompt 不给飞书授权，只给原因 + 重试', () => {
+    const cases: LoadFailure[] = [
+      { kind: 'dashboard-auth' },
+      { kind: 'network' },
+      // 99991672 是应用未申请 API scope（应用配置），重复用户 OAuth 修不好：
+      // 前端只应如实展示原始原因 + 重试，不能出现「立即授权」。
+      { kind: 'http', status: 503, code: 'feishu_99991672', message: 'Access denied: app scope im:feed_group_v1:read not granted' },
+      { kind: 'http', status: 503, code: 'feishu_20027', message: 'scope not enabled on the authorization page' },
+    ];
+    for (const failure of cases) {
       const openLogin = vi.fn(async () => {});
       const reload = vi.fn();
       const r = render(React.createElement(FeedGroupAuthPrompt, {

@@ -22,34 +22,79 @@ export class FeedGroupApiError extends Error {
 }
 
 /**
- * 飞书标签（feed group）owner 用户授权类业务码：owner 的 user token 被吊销/
- * 过期，或该 token 缺少标签 scope 时，飞书在 HTTP 200 信封里返回这些码
- * （`userApi` 会把它们包成 `FeedGroupApiError('feishu_<code>', 200)`）。
- * 码表与 `src/services/feed-group-tagger.ts` 的 AUTH_ERROR_CODES 同源——
- * 同一业务域里那张表用于标签自愈时区分「授权失败」与「标签不存在」。
- * 只放高置信度授权码；99991663 这类语境敏感码（应用凭据无效/限流）不放，
- * 避免把应用级或瞬时问题误导向「用户重新授权飞书标签」。
+ * 飞书标签读取走的是 owner 的 user_access_token。这里按「正确的补救动作」
+ * 对授权类错误分类，而不是复用宽泛的权限码桶：`feed-group-tagger` 的
+ * AUTH_ERROR_CODES 服务于缓存安全（授权/权限错误绝不能当成「标签不存在」），
+ * 把 app scope、user scope、token 失效混在一起；若把它们都导向「立即授权」，
+ * 应用未开通 scope（99991672）或授权页 scope 未开通（20027）的用户会陷入
+ * 重复 OAuth 也无法成功的循环。
+ *
+ * 码语义以飞书通用错误码文档与仓库 `src/im/lark/lark-errors.ts` 的具名常量
+ * 为准（R3 复审 6238817355 逐项核对官方文档后定稿）：
+ * - 99991677：user_access_token 已过期，需更新/重新授权；
+ * - 99991679：用户未授予所需权限，应请用户重新授权（OAuth 带 FEED_GROUP_SCOPES）；
+ * - 20005：access token 无效（本路径即 owner user token）；
+ * - 99991668：user_access_token 异常，但文档同时说明可能是「该接口不支持
+ *   user_access_token」——只有 message 明确指向 token 无效/失效时才恢复，
+ *   含 "not support / 不支持" 时属接口/配置错误。
+ * 明确排除：99991672（应用未申请 API 权限，应用配置）、20027（授权页未开通
+ * 所请求 scope，见 src/utils/user-token.ts）、HTTP 403（资源撤回/跨租户等，
+ * 见 src/im/lark/client.ts 的 401/403 区分）、限流与语境敏感码。
  */
-export const FEED_GROUP_USER_AUTH_CODES: readonly number[] = [99991672, 99991679, 20027, 20005];
+const FEED_GROUP_USER_TOKEN_REAUTH_CODES: ReadonlySet<number> = new Set([
+  99991677, // user token 过期
+  99991679, // 用户身份缺 scope（LARK_CODE_USER_SCOPE_MISSING）
+  20005,    // access token 无效
+]);
 
-/**
- * 一个 feed-groups 错误码是否表示「需要 owner 重新做飞书标签用户授权」。
- * 覆盖两种形态：本地无 token 的 `user_login_required`，以及上游信封码
- * `feishu_<数字>` 命中高置信授权码集合。
- */
-export function isFeedGroupUserAuthCode(code: unknown): boolean {
-  if (code === 'user_login_required') return true;
-  if (typeof code === 'number') return FEED_GROUP_USER_AUTH_CODES.includes(code);
+/** 99991668 的 message 只有明确说 user token 无效/失效时才算 token 问题。 */
+function isInvalidUserTokenMessage(message: unknown): boolean {
+  const text = typeof message === 'string' ? message : '';
+  if (/not\s*support|不支持/i.test(text)) return false;
+  return /invalid|expired|无效|失效|过期/i.test(text)
+    && /user|access[_\s-]?token|用户.{0,6}token|token.{0,6}用户/i.test(text);
+}
+
+/** 从 FeedGroupApiError.code（`user_login_required` / `feishu_<n>` /
+ *  `http_<status>` 形态）或裸数字中提取飞书业务码。 */
+function extractFeishuCode(code: unknown): number | undefined {
+  if (typeof code === 'number') return code;
   if (typeof code === 'string') {
     const match = /^feishu_(\d+)$/.exec(code);
-    return !!match && FEED_GROUP_USER_AUTH_CODES.includes(Number(match[1]));
+    if (match) return Number(match[1]);
   }
+  return undefined;
+}
+
+/**
+ * 错误码是否表示「owner 的飞书用户授权需要重做」。99991668 需连同上游
+ * message 一起判定；无业务码的直接 HTTP 401（`http_401`）是 token 传输层
+ * 失效，同 `src/im/lark/client.ts` 的口径。
+ */
+export function isFeedGroupUserAuthCode(code: unknown, message?: unknown): boolean {
+  if (code === 'user_login_required') return true;
+  if (code === 'http_401') return true;
+  const numeric = extractFeishuCode(code);
+  if (numeric === undefined) return false;
+  if (FEED_GROUP_USER_TOKEN_REAUTH_CODES.has(numeric)) return true;
+  if (numeric === 99991668) return isInvalidUserTokenMessage(message);
   return false;
 }
 
-/** 一个抛出值是否为「需要重新授权飞书标签」的 FeedGroupApiError。 */
+/**
+ * 一个抛出值是否为「需要 owner 重新做飞书标签用户授权」的 FeedGroupApiError。
+ * 结构化业务码按语义判定；HTTP 401 仅在没有更具体业务码时按 token 失效处理
+ * （若带 99991672 等业务码，以码语义为准，不被状态码 blanket 覆盖）；
+ * HTTP 403 永远不在此列。
+ */
 export function isFeedGroupUserAuthError(error: unknown): error is FeedGroupApiError {
-  return error instanceof FeedGroupApiError && isFeedGroupUserAuthCode(error.code);
+  if (!(error instanceof FeedGroupApiError)) return false;
+  if (error.code === 'user_login_required') return true;
+  if (isFeedGroupUserAuthCode(error.code, error.message)) return true;
+  if (error.status === 401 && extractFeishuCode(error.code) === undefined && error.code !== 'http_401') {
+    return true;
+  }
+  return false;
 }
 
 type ApiEnvelope = {
@@ -57,6 +102,34 @@ type ApiEnvelope = {
   msg?: string;
   data?: Record<string, unknown>;
 };
+
+/**
+ * 读取飞书响应信封。不能用 `response.json().catch(() => ({}))`：上游 200
+ * 响应体中途断流或返回非 JSON 时会得到 `{}`，调用方把它当成「成功但没有
+ * groups」，`listFeedGroups` 于是返回权威空列表，把已有标签在 Dashboard 上
+ * 显示成空（R3 复审 6238817355 探针复现的既存边界问题，与本 PR「失败不得
+ * 画成空状态」同一产品边界）。
+ * - 非 2xx 且体不可解析：返回 `{}`，交给下面的 `!response.ok` 分支按 HTTP
+ *   状态构造错误；
+ * - 2xx 体不是合法 JSON（SyntaxError）或 body 流中断（其它异常）：抛
+ *   FeedGroupApiError，由路由按读取失败展示，绝不落成空数据。
+ */
+async function readFeedGroupEnvelope(response: Response): Promise<ApiEnvelope> {
+  let parsed: unknown;
+  try {
+    parsed = await response.json();
+  } catch (error) {
+    if (error instanceof SyntaxError && !response.ok) return {};
+    throw new FeedGroupApiError(
+      error instanceof SyntaxError
+        ? '飞书标签接口返回了无法解析的响应。'
+        : '飞书标签接口响应体读取中断，请重试。',
+      error instanceof SyntaxError ? 'feed_group_invalid_response' : 'feed_group_stream_failed',
+      response.status || 502,
+    );
+  }
+  return (parsed ?? {}) as ApiEnvelope;
+}
 
 async function userApi(
   bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'ownerOpenId'>,
@@ -82,7 +155,7 @@ async function userApi(
       ...init.headers,
     },
   });
-  const envelope = await response.json().catch(() => ({})) as ApiEnvelope;
+  const envelope = await readFeedGroupEnvelope(response);
   if (!response.ok || (typeof envelope.code === 'number' && envelope.code !== 0)) {
     const code = envelope.code ? `feishu_${envelope.code}` : `http_${response.status}`;
     throw new FeedGroupApiError(envelope.msg || `飞书标签接口请求失败（${code}）`, code, response.status || 502);

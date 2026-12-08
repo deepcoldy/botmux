@@ -101,14 +101,28 @@ beforeAll(async () => {
     globalThis.fetch = async (input, init) => {
       const url = new URL(typeof input === 'string' ? input : input.url ?? String(input));
       if (url.hostname === 'open.feishu.cn' && url.pathname === '/open-apis/im/v1/groups') {
-        // 测试可在隔离 HOME 的 .botmux 下写 feishu-mock-mode=stale-user-auth，
-        // 让所有标签读取返回「owner token 被吊销」的高置信授权码（HTTP 200 信封）。
+        // 测试可在隔离 HOME 的 .botmux 下写 feishu-mock-mode 选择上游失败语义：
+        // user-token-expired=99991677（user token 过期）、invalid-user-token=99991668
+        // （message 明确 invalid user token）、direct-401=空体 HTTP 401、
+        // app-scope-denied=99991672（应用未申请 scope，不应导向用户重新授权）。
         try {
           const fs = await import('node:fs');
           const path = await import('node:path');
           const mode = fs.readFileSync(path.join(process.env.HOME ?? '', '.botmux', 'feishu-mock-mode'), 'utf8').trim();
-          if (mode === 'stale-user-auth') {
-            return new Response(JSON.stringify({ code: 99991672, msg: 'user access token rejected' }), { status: 200 });
+          if (mode === 'user-token-expired') {
+            return new Response(JSON.stringify({ code: 99991677, msg: 'token expire' }), { status: 200 });
+          }
+          if (mode === 'invalid-user-token') {
+            return new Response(JSON.stringify({ code: 99991668, msg: 'Invalid user_access_token' }), { status: 200 });
+          }
+          if (mode === 'direct-401') {
+            return new Response('', { status: 401 });
+          }
+          if (mode === 'app-scope-denied') {
+            return new Response(JSON.stringify({
+              code: 99991672,
+              msg: 'Access denied. One of the following scopes is required: im:feed_group_v1:read',
+            }), { status: 200 });
           }
         } catch { /* 无标记文件时走默认夹具 */ }
         const auth = new Headers(init?.headers).get('authorization');
@@ -214,21 +228,42 @@ describe('Dashboard feed groups with per-person OAuth tokens', () => {
     expect({ appId: pending.appId, openId: pending.openId }).toEqual({ appId: fixture.appId, openId: fixture.owner });
   });
 
-  it('normalizes a revoked owner Feishu token (99991672) to the user_login_required 401 with feishu-user scope', async () => {
-    // R2 P2-1 端到端：所有 bot 的 owner token 都被上游以 99991672 拒绝时，
-    // 路由必须把这类高置信授权失败归一为前端已懂的 user_login_required 契约，
-    // 并打 feishu-user scope 让全局 fetch 包装豁免 Dashboard 登录遮罩。
-    const marker = join(botmuxDir, 'feishu-mock-mode');
-    writeFileSync(marker, 'stale-user-auth');
+  const markerPath = join(botmuxDir, 'feishu-mock-mode');
+  async function withMockMode(mode: string, fn: () => Promise<void>): Promise<void> {
+    writeFileSync(markerPath, mode);
     try {
+      await fn();
+    } finally {
+      rmSync(markerPath, { force: true });
+    }
+  }
+
+  it.each([
+    ['user-token-expired', '99991677 user token expired'],
+    ['invalid-user-token', '99991668 invalid user_access_token'],
+    ['direct-401', 'empty HTTP 401'],
+  ])('normalizes genuine user-token failure (%s) to user_login_required 401 with feishu-user scope', async mode => {
+    await withMockMode(mode, async () => {
       const response = await request('/api/feed-groups');
       const body = await response.json();
-      expect(response.status).toBe(401);
-      expect(response.headers.get('x-botmux-auth-scope')).toBe('feishu-user');
-      expect(body).toMatchObject({ ok: false, error: 'user_login_required' });
-    } finally {
-      rmSync(marker, { force: true });
-    }
+      expect(response.status, `mode=${mode}`).toBe(401);
+      expect(response.headers.get('x-botmux-auth-scope'), `mode=${mode}`).toBe('feishu-user');
+      expect(body, `mode=${mode}`).toMatchObject({ ok: false, error: 'user_login_required' });
+    });
+  });
+
+  it('does not turn an app-scope denial (99991672) into user re-authorization; preserves the raw code/message', async () => {
+    await withMockMode('app-scope-denied', async () => {
+      const response = await request('/api/feed-groups');
+      const body = await response.json();
+      // 应用未申请 scope 是应用配置问题：不归一为 user_login_required、不打
+      // feishu-user scope（不触发/豁免全局遮罩的前提也不成立），原始码与
+      // message 保留在 503 响应里供前端如实展示 + 重试。
+      expect(response.status).toBe(503);
+      expect(response.headers.get('x-botmux-auth-scope')).toBeNull();
+      expect(body).toMatchObject({ ok: false, error: 'feishu_99991672' });
+      expect(String(body.message)).toContain('scope');
+    });
   });
 
   it.each(['/api/feed-groups', '/api/feed-groups/auth-url'])('rejects %s without a descriptor or configured owner', async path => {
