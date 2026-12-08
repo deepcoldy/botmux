@@ -972,7 +972,15 @@ export function createPeerTriggerForwardHandler(deps: PeerTriggerForwardHandlerD
         return true;
       }
 
-      // Defense in depth: re-check actor/host privilege boundary & request shape.
+      // Defense in depth: re-check actor/host privilege boundary & request shape
+      // on the RAW signed request. A verified webhook peer payload carries the
+      // caller identity in the signed `webhookUser` envelope; the edge's trigger
+      // deliberately has no `runAs` yet — the receiving dispatchLocal
+      // (dispatchTriggerRequest) injects it from webhookUser.email, matching the
+      // Dashboard→daemon hop (trigger-api.ts). Normalize to that same shape
+      // before the strict verified-webhook validation so the genuine payload is
+      // not rejected for missing runAs; a raw request that already claims an
+      // identity is still refused by the check above.
       if (!payload.allowOwnerActor && (hasTriggerIdentityClaim(payload.request) || hasTriggerHostOption(payload.request))) {
         replySigned(403, {
           ok: false,
@@ -982,7 +990,10 @@ export function createPeerTriggerForwardHandler(deps: PeerTriggerForwardHandlerD
         return true;
       }
 
-      const valid = validateTriggerRequest(payload.request, Boolean(payload.webhookUser));
+      const validationRequest = payload.webhookUser
+        ? { ...payload.request, runAs: payload.webhookUser.email, payloadTrusted: undefined }
+        : payload.request;
+      const valid = validateTriggerRequest(validationRequest, Boolean(payload.webhookUser));
       if (!valid.ok) {
         replySigned(valid.status, valid.body);
         return true;
