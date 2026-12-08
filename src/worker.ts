@@ -59282,8 +59282,13 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           // dedicated code so the daemon does NOT auto-start a successor for
           // those inputs: that would immediately hit the same blocker and turn
           // the hang into a restart storm.
-          saveUnsentInputsForSuccessor('traex runtime gate blocked');
+          // The opening prompt (cfg.prompt) was admitted first; follow-up
+          // messages may have entered pendingMessages while the gate waited.
+          // Journal the opening first: appendUnsentInputs is FIFO, and saving
+          // the queued follow-ups first inverted replay order (the next worker
+          // processed a later follow-up before the topic's opening turn).
           saveInitialPromptForSuccessor(msg);
+          saveUnsentInputsForSuccessor('traex runtime gate blocked');
           try {
             await sendAndFlush({
               type: 'traex_runtime_deferred',
@@ -59300,6 +59305,13 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               })),
               detail: blocked.detail,
               suspendHint: formatTraexBlockerSuspendHint(blocked.blockers),
+              // Carry the exact turn identity so the daemon's scheduler
+              // correction and silent-turn suppression correlate this terminal
+              // edge with the dispatch (the viewer-peer path has no earlier
+              // onBlocked message). Interactive Lark turn ids simply fail the
+              // scheduled-turn id parse and are ignored by that correction.
+              ...(msg.turnId ? { turnId: msg.turnId } : {}),
+              ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
             });
           } catch { /* best effort: the notice must never block the exit */ }
           try { teardownSandboxBestEffort(); } catch { /* best effort */ }

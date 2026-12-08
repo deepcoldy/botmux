@@ -4,6 +4,7 @@ import { DASHBOARD_H5_ENV_KEYS, DASHBOARD_H5_ENV_PREFIX } from '../src/utils/chi
 import { resolveDashboardH5AuthConfig } from '../src/dashboard/h5-auth.js';
 import { resolveWorktreeCreateTimeoutMs } from '../src/config.js';
 import { BOT_LOOP_LIMIT, resolveBotLoopLimit } from '../src/services/bot-loop-breaker.js';
+import { resolveTraexRuntimeGateWaitMs } from '../src/services/traex-runtime-gate.js';
 
 it('reloads final-output handoff and clears a removed switch on managed restart', () => {
   expect(resolveDaemonEnv({ BOTMUX_SESSION_ID: 'session-1', BOTMUX_FINAL_OUTPUT_HANDOFF: '0' }, 'BOTMUX_FINAL_OUTPUT_HANDOFF=1'))
@@ -206,6 +207,32 @@ describe('resolveDaemonEnv()', () => {
     ].join('\n'));
     expect(removed).toMatchObject({ BOTMUX_WORKTREE_CREATE_TIMEOUT_MS: '' });
     expect(resolveWorktreeCreateTimeoutMs(removed)).toBe(60_000);
+  });
+
+  it('re-reads the TRAE gate wait budget from .env on a session-origin restart, including rollback', () => {
+    // The gate resolver runs in the spawned worker, which inherits the daemon
+    // environment; the same file-authority gap as the other budgets applies:
+    // a restart issued from a session inherits the old daemon's value and the
+    // daemon's dotenv load never overrides an inherited key.
+    const inheritedWithStaleValue = {
+      BOTMUX_SESSION_ID: 'session-1',
+      BOTMUX_TRAEX_RUNTIME_GATE_WAIT_MS: '30000',
+    };
+
+    const edited = resolveDaemonEnv(inheritedWithStaleValue, [
+      'BOTMUX_TRAEX_RUNTIME_GATE_WAIT_MS=90000',
+    ].join('\n'));
+    expect(edited).toMatchObject({ BOTMUX_TRAEX_RUNTIME_GATE_WAIT_MS: '90000' });
+    // End-to-end consumption: the restarted environment resolves the new budget.
+    expect(resolveTraexRuntimeGateWaitMs(edited)).toBe(90_000);
+
+    // Rollback: key removed from the file resolves to '' and the consumer
+    // falls back to its 60s default instead of keeping the stale inherited value.
+    const removed = resolveDaemonEnv(inheritedWithStaleValue, [
+      'BOTMUX_FORWARD_FOLLOWUP_WAIT_MS=1500',
+    ].join('\n'));
+    expect(removed).toMatchObject({ BOTMUX_TRAEX_RUNTIME_GATE_WAIT_MS: '' });
+    expect(resolveTraexRuntimeGateWaitMs(removed)).toBe(60_000);
   });
 
   it('re-reads the bot-loop limit from .env on a session-origin restart, including rollback', () => {

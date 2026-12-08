@@ -1637,6 +1637,7 @@ describe('bounded TRAE gate timeout keeps the cold-start prompt for the next mes
         chatId: 'oc_chat',
         rootMessageId: 'om_first',
         turnId: 'om_first',
+        dispatchAttempt: 3,
         workingDir: '/tmp/repo',
         cliId: 'traex',
         backendType: 'pty',
@@ -1652,7 +1653,13 @@ describe('bounded TRAE gate timeout keeps the cold-start prompt for the next mes
       expect(journal.inputs).toEqual([expect.objectContaining({ content: 'first message', turnId: 'om_first' })]);
       // Bounded timeout is a deliberate exit (78), not a crash notice.
       expect(exit).toHaveBeenCalledWith(78);
+      const terminalMsg = sent.find(m => m.type === 'traex_runtime_deferred' && m.terminal);
+      expect(terminalMsg).toBeTruthy();
       expect(sent.filter(m => m.type === 'traex_runtime_deferred' && m.terminal)).toHaveLength(1);
+      // The terminal edge carries the exact turn/attempt so the daemon can
+      // correlate scheduler correction and silent-turn suppression.
+      expect(terminalMsg.turnId).toBe('om_first');
+      expect(terminalMsg.dispatchAttempt).toBe(3);
       expect(sent.some(m => m.type === 'error')).toBe(false);
       // 78 must never auto-start a successor (that would re-hit the blocker).
       expect(classifyTraexRuntimeExit(78)).toMatchObject({ deliberate: true, blocked: true, autoSuccessor: false });
@@ -1665,6 +1672,7 @@ describe('bounded TRAE gate timeout keeps the cold-start prompt for the next mes
         chatId: 'oc_chat',
         rootMessageId: 'om_first',
         turnId: 'om_first',
+        dispatchAttempt: 3,
         workingDir: '/tmp/repo',
         cliId: 'traex',
         backendType: 'pty',
@@ -1681,6 +1689,84 @@ describe('bounded TRAE gate timeout keeps the cold-start prompt for the next mes
       expect(taken.inputs).toEqual([expect.objectContaining({ content: 'first message', turnId: 'om_first' })]);
       settleTakenUnsentInputs(journalPath);
       expect(takeUnsentInputs(journalPath).inputs).toEqual([]);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the opening prompt ahead of follow-up messages in the successor journal', async () => {
+    // Regression for the journal ordering inversion found by the independent
+    // overlap probe: follow-up messages arriving while the gate waited were
+    // appended before cfg.prompt because saveUnsentInputsForSuccessor ran
+    // first. The catch must journal the opening prompt first so FIFO replay
+    // preserves arrival order.
+    const dataDir = mkdtempSync(join(tmpdir(), 'bmx-blocked-order-'));
+    const journalPath = join(dataDir, 'turn-marks', 'sess-order.unsent.json');
+    class BlockedError extends Error {
+      constructor(readonly detail: string, readonly blockers: any[] = []) {
+        super(detail);
+        this.name = 'TraexRuntimeGateBlockedError';
+      }
+    }
+    const exit = vi.fn();
+    const fakeProcess = new Proxy(process, {
+      get(target, prop) {
+        if (prop === 'exit') return exit;
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const saveInitial = loadWorkerFunction<(cfg: any) => void>('saveInitialPromptForSuccessor', {
+      buildColdStartUnsentInput,
+      isCodexAppCliId: () => false,
+      unsentInputJournalPath: () => journalPath,
+      appendUnsentInputs,
+      log: () => {},
+    });
+    const pendingFollowUps = [{ content: 'SECOND_FOLLOWUP', turnId: 'om_second' }];
+    const saveUnsentReal = loadWorkerFunction<(reason: string) => void>('saveUnsentInputsForSuccessor', {
+      handOverFailedTurnRewind: () => {},
+      unsentInputJournalPath: () => journalPath,
+      lastInitConfig: { adoptMode: false, cliId: 'traex' },
+      isCodexAppCliId: () => false,
+      predecessorUnsentInputsTaken: false,
+      appendedUnsentInputs: new Set<unknown>(),
+      pendingMessages: pendingFollowUps,
+      appendUnsentInputs,
+      log: () => {},
+    });
+    try {
+      const h = buildInitHandlerHarness({
+        process: fakeProcess,
+        spawnCli: vi.fn(async () => { throw new BlockedError('blocked', [{ occupantId: 'occ' }]); }),
+        TraexRuntimeGateBlockedError: BlockedError,
+        WORKER_EXIT_TRAEX_RUNTIME_BLOCKED: 78,
+        saveUnsentInputsForSuccessor: saveUnsentReal,
+        saveInitialPromptForSuccessor: saveInitial,
+        sendAndFlush: vi.fn(async () => {}),
+        teardownSandboxBestEffort: () => {},
+        cleanup: () => {},
+        formatTraexBlockerSuspendHint: () => 'hint',
+      });
+      await h.handleInit({
+        type: 'init',
+        sessionId: 'sess-order',
+        chatId: 'oc_chat',
+        rootMessageId: 'om_first',
+        turnId: 'om_first',
+        workingDir: '/tmp/repo',
+        cliId: 'traex',
+        backendType: 'pty',
+        prompt: 'FIRST_OPENING',
+        resume: false,
+        larkAppId: 'app-traex',
+        larkAppSecret: '',
+      } as any);
+      expect(exit).toHaveBeenCalledWith(78);
+      const journal = JSON.parse(readFileSync(journalPath, 'utf8')) as { inputs: Array<{ turnId?: string; content: string }> };
+      expect(journal.inputs.map(i => i.turnId)).toEqual(['om_first', 'om_second']);
+      expect(journal.inputs[0].content).toBe('FIRST_OPENING');
+      expect(journal.inputs[1].content).toBe('SECOND_FOLLOWUP');
     } finally {
       rmSync(dataDir, { recursive: true, force: true });
     }

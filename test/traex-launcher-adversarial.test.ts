@@ -1297,6 +1297,7 @@ describe('TraeX lease lifecycle', () => {
       resolveInstallIdentity: () => ({}),
       readProcessStartIdentity: () => 'worker-birth',
       daemonBirthIdentity: () => ({ daemonPid: process.pid }),
+      resolveTraexRuntimeGateWaitMs: () => 0,
       acquireTraexRuntimePeerLease: vi.fn(async () => ({ kind: 'granted', lease: viewerLease })),
       log: vi.fn(),
     };

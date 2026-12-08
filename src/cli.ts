@@ -9671,6 +9671,8 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
   env-policy get|set <JSON>|unset [--bot <name|appId>]
               查看或配置本 bot 的进程环境继承（仅显示模式/变量名）
   status      查看 daemon 状态
+  traex-runtime status [--json] [--trae-home <dir>]
+              只读查看 TRAE 共享 skills 缓存域的占用运行时、存活状态与所属 bot 会话（门控阻塞排障）
   upgrade     升级到最新版本（别名：update）
               支持可选 target：canary / beta / rc 等频道，或具体版本号（默认 latest）
   dashboard current

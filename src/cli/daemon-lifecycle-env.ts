@@ -109,6 +109,15 @@ export const DAEMON_ENV_KEYS = [
   // ignored on those restarts and deleting the key can never restore the 60s
   // default.
   'BOTMUX_WORKTREE_CREATE_TIMEOUT_MS',
+  // Bounded wait budget for the TRAE shared skills-cache start gate
+  // (src/services/traex-runtime-gate.ts resolveTraexRuntimeGateWaitMs,
+  // default 60000; invalid/negative values fall back to the default, 0 is a
+  // single attempt). The resolver runs in the spawned worker, which inherits
+  // the daemon environment, so the same file-authority requirement applies:
+  // a session-origin restart inherits the old daemon's value and the daemon's
+  // dotenv load never overrides it. Without this entry an edited budget is
+  // ignored on that restart path and deleting the key cannot restore 60s.
+  'BOTMUX_TRAEX_RUNTIME_GATE_WAIT_MS',
   // Bot↔Bot mention-loop breaker cap consumed by src/services/bot-loop-breaker.ts
   // (resolveBotLoopLimit; default 6, valid integer 1..1000). Same file-authority
   // requirement as the budgets above: the breaker runs inside the daemon and a
