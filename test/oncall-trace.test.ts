@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   appendFileSync, closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync,
@@ -196,7 +197,7 @@ describe('Oncall session trace files', () => {
       bot.skills = { include: ['skill:explicit'] };
 
       const path = prepare();
-      expect(path).toBe(join(bot.defaultOncall!.traceDir!, '2026-12-07', '080910-业务-Ops-abcdefgh'));
+      expect(path).toBe(join(bot.defaultOncall!.traceDir!, '2026-12-07', '20261207-080910-业务-Ops-abcdefgh'));
       expect(statSync(path).mode & 0o777).toBe(0o700);
       expect(statSync(dirname(path)).mode & 0o777).toBe(0o700);
       expect(statSync(join(path, 'meta.json')).mode & 0o777).toBe(0o600);
@@ -740,6 +741,73 @@ describe('Oncall session trace files', () => {
     expect(unchanged!.skillsHash).toEqual(first!.skillsHash);
     expect(changed!.skillsHash).toContainEqual({ name: 'target', path: skill, dirSha256: expected('second') });
     expect(readMeta(path).loadedSkills).toContainEqual({ name: 'large-entrypoint', path: join(largeEntry, 'SKILL.md'), skipped: 'too_large' });
+  });
+
+  it('writes the starting code version into meta.json before any turn', async () => {
+    const work = session.workingDir!;
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.test', '-C', work, ...args],
+      { encoding: 'utf8' }).trim();
+    git('init', '-q', '-b', 'main');
+    writeFileSync(join(work, 'README'), 'x');
+    git('add', '.'); git('commit', '-qm', 'init');
+    const path = prepare();
+    await vi.waitFor(() => expect(readMeta(path).startVersions).toMatchObject({
+      repos: [{ root: realpathSync(work), head: git('rev-parse', 'HEAD'), branch: 'main', dirty: false }],
+      versionsFile: expect.stringMatching(/^versions\/[a-f0-9]{32}\.json$/),
+    }));
+    expect(existsSync(join(path, 'events.jsonl'))).toBe(false);
+  });
+
+  it('records git checkouts with submodules, user-level Skill hashes and content-addressed Skill snapshots', async () => {
+    const git = (cwd: string, ...args: string[]) => execFileSync('git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@example.test', '-c', 'protocol.file.allow=always', '-C', cwd, ...args],
+      { encoding: 'utf8', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' } }).trim();
+    const lib = join(dir, 'lib-repo');
+    mkdirSync(lib);
+    git(lib, 'init', '-q', '-b', 'main');
+    writeFileSync(join(lib, 'README'), 'lib');
+    git(lib, 'add', '.'); git(lib, 'commit', '-qm', 'lib');
+    const work = session.workingDir!;
+    git(work, 'init', '-q', '-b', 'feature');
+    git(work, 'remote', 'add', 'origin', 'https://user:secret-token@git.example.test/team/repo.git');
+    git(work, 'submodule', '-q', 'add', lib, 'vendor/lib');
+    const skill = join(work, '.agents', 'skills', 'playbook');
+    mkdirSync(skill, { recursive: true });
+    writeFileSync(join(skill, 'SKILL.md'), '---\nname: playbook\n---\nStep one.');
+    writeFileSync(join(skill, 'notes.md'), 'api_key = sk-abcdefghijklmnopqrstuvwxyz0123456789');
+    git(work, 'add', '.'); git(work, 'commit', '-qm', 'init');
+    const head = git(work, 'rev-parse', 'HEAD');
+    const libHead = git(lib, 'rev-parse', 'HEAD');
+    const global = join(homedir(), '.agents', 'skills', 'global-helper');
+    mkdirSync(global, { recursive: true });
+    writeFileSync(join(global, 'SKILL.md'), 'global v1');
+
+    const path = prepare();
+    await record('om_versions_first');
+    await record('om_versions_same');
+    writeFileSync(join(skill, 'SKILL.md'), '---\nname: playbook\n---\nStep two.');
+    await record('om_versions_changed');
+    const [first, same, changed] = readEvents(path);
+
+    expect(first!.repos).toEqual([{ root: realpathSync(work), head, branch: 'feature', dirty: false }]);
+    expect(same!.versionsFile).toBe(first!.versionsFile);
+    expect(changed!.versionsFile).not.toBe(first!.versionsFile);
+    const manifest = JSON.parse(readFileSync(join(path, first!.versionsFile as string), 'utf8'));
+    expect(manifest.repos[0]).toMatchObject({ head, branch: 'feature', remote: 'https://git.example.test/team/repo.git',
+      submodules: [{ path: 'vendor/lib', commit: libHead, state: 'clean' }] });
+    expect(JSON.stringify(manifest)).not.toContain('secret-token');
+    expect(manifest.userSkills).toContainEqual({ name: 'global-helper', path: realpathSync(join(global, 'SKILL.md')),
+      scope: 'entrypoint', fileSha256: createHash('sha256').update('global v1').digest('hex') });
+    const playbook = manifest.skills.find((entry: { name: string }) => entry.name === 'playbook');
+    const snapshot = JSON.parse(readFileSync(join(path, playbook.snapshot), 'utf8'));
+    expect(snapshot.files).toEqual([
+      { path: 'SKILL.md', encoding: 'utf8', content: '---\nname: playbook\n---\nStep one.' },
+      { path: 'notes.md', omitted: 'possible_secret' },
+    ]);
+    expect(playbook.snapshot).toBe(`skills/${playbook.dirSha256}.json`);
+    const changedManifest = JSON.parse(readFileSync(join(path, changed!.versionsFile as string), 'utf8'));
+    expect(changedManifest.repos[0]).toMatchObject({ dirty: true, changedFiles: 1 });
+    expect(readdirSync(join(path, 'skills'))).toHaveLength(2);
   });
 
   it('keeps unsafe turn IDs inside the archive and preserves an existing artifact across attempts', async () => {

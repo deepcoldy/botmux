@@ -22,6 +22,33 @@ describe('Oncall improvement policy', () => {
     expect(next.startAt).toBe(Date.parse('2026-07-14T04:00:00Z'));
   });
 
+  it('runs only on chosen weekdays and reviews everything since the previous chosen day', () => {
+    const shanghai = { ...settings, timezone: 'Asia/Shanghai', time: '22:00' };
+    // 2026-12-07 is a Monday.
+    const weekly = (now: string) => improvementWindow({ ...shanghai, weekdays: [1] }, Date.parse(now));
+    const monday = weekly('2026-12-07T15:00:00Z');
+    expect(monday.dueAt).toBe(Date.parse('2026-12-07T14:00:00Z'));
+    expect(monday.startAt).toBe(Date.parse('2026-11-30T16:00:00Z'));
+    expect(monday.nextAt).toBe(Date.parse('2026-12-14T14:00:00Z'));
+    const tuesday = weekly('2026-12-08T15:00:00Z');
+    expect(tuesday.dueAt).toBeUndefined();
+    expect(tuesday.nextAt).toBe(Date.parse('2026-12-14T14:00:00Z'));
+    // Workdays: Monday covers the weekend, Tuesday covers only itself.
+    const workdays = (now: string) => improvementWindow({ ...shanghai, weekdays: [1, 2, 3, 4, 5] }, Date.parse(now));
+    expect(workdays('2026-12-07T15:00:00Z').startAt).toBe(Date.parse('2026-12-04T16:00:00Z'));
+    expect(workdays('2026-12-08T15:00:00Z').startAt).toBe(Date.parse('2026-12-07T16:00:00Z'));
+    expect(workdays('2026-12-12T15:00:00Z').dueAt).toBeUndefined();
+    expect(workdays('2026-12-12T15:00:00Z').nextAt).toBe(Date.parse('2026-12-14T14:00:00Z'));
+  });
+
+  it('stores weekdays sorted and unique, and every day as no weekdays', () => {
+    expect(normalizeOncallSelfImprovementConfig({ ...settings, weekdays: [5, 1, 1] })!.weekdays).toEqual([1, 5]);
+    expect(normalizeOncallSelfImprovementConfig({ ...settings, weekdays: [0, 1, 2, 3, 4, 5, 6] })!.weekdays).toBeUndefined();
+    for (const bad of [[], [7], [1.5], 'mon']) {
+      expect(() => normalizeOncallSelfImprovementConfig({ ...settings, weekdays: bad })).toThrow('invalid_oncall_improvement_config');
+    }
+  });
+
   it('requires a positive expansion rule and adds only the chat-list scope', () => {
     expect(() => normalizeOncallSelfImprovementConfig({ ...settings,
       expansion: { kind: 'rules', rules: { excludeChatIds: ['oc_skip'] } },
@@ -42,6 +69,19 @@ describe('Oncall improvement policy', () => {
     expect(() => normalizeOncallSelfImprovementConfig({ ...settings,
       analyzer: { kind: 'openai-compatible', endpoint: 'https://example.test/v1/chat/completions', model: 'test', apiKeyEnv: 'PATH' },
     })).toThrow('invalid_analyzer');
+  });
+
+  it('accepts the bot-cli analyzer with an optional source bot and rejects anything else', () => {
+    expect(normalizeOncallSelfImprovementConfig({ ...settings, analyzer: { kind: 'bot-cli' } })!.analyzer).toEqual({ kind: 'bot-cli' });
+    expect(normalizeOncallSelfImprovementConfig({ ...settings, analyzer: { kind: 'bot-cli', fromBot: 'cli_source' } })!.analyzer)
+      .toEqual({ kind: 'bot-cli', fromBot: 'cli_source' });
+    expect(normalizeOncallSelfImprovementConfig({ ...settings, analyzer: { kind: 'bot-cli', cliId: 'antigravity' } })!.analyzer)
+      .toEqual({ kind: 'bot-cli', cliId: 'antigravity' });
+    for (const analyzer of [{ kind: 'bot-cli', cliId: 'unknown-cli' }, { kind: 'bot-cli', fromBot: 'cli_source', cliId: 'codex' },{ kind: 'bot-cli', fromBot: '../etc' }, { kind: 'bot-cli', fromBot: 7 }, { kind: 'bot-cli', model: 'x' },
+      { kind: 'isolated-cli', fromBot: 'cli_source' },
+      { kind: 'openai-compatible', endpoint: 'https://example.test/v1/chat/completions', model: 'x', fromBot: 'cli_source' }]) {
+      expect(() => normalizeOncallSelfImprovementConfig({ ...settings, analyzer })).toThrow();
+    }
   });
 
   it('keeps a disabled saved configuration visible when offline and in modified-only', () => {

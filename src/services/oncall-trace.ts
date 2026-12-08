@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
   closeSync, constants, fchmodSync, fstatSync, fsyncSync, ftruncateSync, lstatSync,
-  mkdirSync, openSync, readSync, realpathSync, statSync, writeFileSync,
+  mkdirSync, openSync, readdirSync, readSync, realpathSync, statSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -25,7 +25,9 @@ import {
   boundedTraceText, encodeTraceArtifact, maxArtifactBytes, persistTraceArtifact, safeTraceTurnId, traceLabel,
 } from './oncall-trace-artifact.js';
 import { scrubTraceArtifactText } from './oncall-trace-scrub.js';
+import { traceRepoVersions, type TraceRepoVersion } from './oncall-trace-repo.js';
 import { hashTraceSkill, type SkillHash } from './oncall-trace-skills.js';
+import { botHomeForSessionDataDir, botUsesIsolatedCodexHome } from './codex-isolated-config.js';
 import {
   maxTraceTools, readTranscriptArtifacts, traceTranscriptEnd, traceTranscriptSnapshot, withTraceTranscript,
   type ArtifactCursor, type TranscriptArtifacts,
@@ -39,6 +41,8 @@ export { suggestOncallTraceDir } from '../utils/oncall-trace-path.js';
 
 export interface OncallTraceMeta {
   schemaVersion: 1;
+  /** Code and Skill versions when the CLI last started, before any turn. */
+  startVersions?: { at: string } & TraceVersionsRef;
   sessionId: string;
   larkAppId: string;
   cliId: string;
@@ -114,6 +118,8 @@ const maxMetaBytes = 512 * 1024;
 const maxSkillBytes = 64 * 1024;
 const maxTraceTranscriptBytes = 2 * 1024 * 1024;
 const maxRecordedTurns = 200;
+const maxUserSkills = 500;
+const maxSkillSnapshotBytes = 900 * 1024;
 const noFollow = constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const pendingTraceWrites = new Map<string, Promise<unknown>>();
 type CapturedInput = ReturnType<typeof boundedTraceText> & { sessionId: string };
@@ -266,7 +272,7 @@ function withTraceFiles<T>(root: string, path: string, operation: (files: TraceF
   } finally { closeSync(fd); }
 }
 
-function withArtifactDir<T>(parent: TraceFiles, name: 'inputs' | 'tools', operation: (files: TraceFiles) => T): T {
+function withArtifactDir<T>(parent: TraceFiles, name: 'inputs' | 'tools' | 'skills' | 'versions', operation: (files: TraceFiles) => T): T {
   const child = join(parent.dir, name);
   const path = join(parent.path, name);
   let created = false;
@@ -348,7 +354,8 @@ function writeMeta(files: TraceFiles, meta: DiskMeta): void {
 
 function snapshotSkills(
   bot: BotConfig, workingDir: string | undefined, cliId: BotConfig['cliId'], hashDirectories = false,
-): { loadedSkills: OncallTraceMeta['loadedSkills']; hashes: SkillHash[] } {
+): { loadedSkills: OncallTraceMeta['loadedSkills']; hashes: SkillHash[]; files: Map<SkillHash, Map<string, Buffer>>;
+  userHashes: SkillHash[] } {
   const bound = bot.oncallSelfImprovement?.skillPaths ?? [];
   const selected = new Set(directSkillNames(bot.skills));
   const packIds = packIdsInPolicy(bot.skills);
@@ -369,6 +376,7 @@ function snapshotSkills(
 
   const skills = new Map<string, OncallTraceMeta['loadedSkills'][number]>();
   const hashes: SkillHash[] = [];
+  const files = new Map<SkillHash, Map<string, Buffer>>();
   let project: string | undefined;
   try { if (workingDir) project = realpathSync(expandHomePath(workingDir)); } catch { /* unavailable project */ }
   for (const candidate of chosen) {
@@ -380,11 +388,50 @@ function snapshotSkills(
         const content = readBoundedFileSync(fd, maxSkillBytes);
         const name = content ? readSkillFrontmatter(content.toString('utf8')).name || candidate.name : candidate.name;
         skills.set(path, content ? { name, path, sha256: sha256(content) } : { name, path, skipped: 'too_large' });
-        if (hashDirectories) hashes.push(hashTraceSkill(name, path, project));
+        if (hashDirectories) {
+          const contents = new Map<string, Buffer>();
+          const hash = hashTraceSkill(name, path, project, contents);
+          hashes.push(hash);
+          if (contents.size) files.set(hash, contents);
+        }
       } finally { closeSync(fd); }
     } catch { /* One unavailable skill must not hide the rest of the snapshot. */ }
   }
-  return { loadedSkills: [...skills.values()], hashes };
+  return { loadedSkills: [...skills.values()], hashes, files,
+    userHashes: hashDirectories ? hashUserSkills(bot, cliId, new Set(skills.keys())) : [] };
+}
+
+/**
+ * User-level Skills (~/.agents/skills, ~/.codex/skills, a bot's own
+ * CODEX_HOME/skills, ...) load into every session. There can be hundreds, so
+ * record only each SKILL.md's hash, which is enough to tell versions apart.
+ */
+function hashUserSkills(bot: BotConfig, cliId: BotConfig['cliId'], seen: Set<string>): SkillHash[] {
+  const candidates: Array<{ name: string; path: string }> = improvementSkillCandidates(undefined,
+    { cliId, includeUserSkills: true, includeOversizedEntrypoints: true }).filter(candidate => candidate.scope === 'user');
+  if (botUsesIsolatedCodexHome(bot)) {
+    const root = join(botHomeForSessionDataDir(config.session.dataDir, bot.larkAppId), 'codex', 'skills');
+    try {
+      for (const entry of readdirSync(root, { withFileTypes: true })) {
+        if (entry.isDirectory()) candidates.push({ name: entry.name, path: join(root, entry.name, 'SKILL.md') });
+      }
+    } catch { /* No private Skills for this bot. */ }
+  }
+  const hashes: SkillHash[] = [];
+  for (const candidate of candidates.slice(0, maxUserSkills)) {
+    try {
+      const path = realpathSync(candidate.path);
+      if (seen.has(path)) continue;
+      seen.add(path);
+      const fd = openTraceFile(path, constants.O_RDONLY);
+      try {
+        const content = readBoundedFileSync(fd, maxSkillBytes);
+        hashes.push(content ? { name: candidate.name, path, scope: 'entrypoint', fileSha256: sha256(content) }
+          : { name: candidate.name, path, skipped: 'too_large' });
+      } finally { closeSync(fd); }
+    } catch { /* One unreadable Skill must not hide the rest. */ }
+  }
+  return hashes;
 }
 
 function isProtected(bot: BotConfig, session: TraceSession, protection: Protection): boolean {
@@ -401,7 +448,8 @@ function sessionTracePath(root: string, session: TraceSession, title: string, no
     .replace(/-+/g, '-').replace(/^-|-$/g, '');
   const slug = Array.from(clean(title)).slice(0, 32).join('') || `chat-${clean(session.chatId.slice(-6))}`;
   const id = session.sessionId.slice(0, 8).replace(/[^A-Za-z0-9_-]/g, '_');
-  return join(root, day, `${clock}-${slug}-${id}`);
+  // The date is in the folder name too, so a copied-out trace still says which day it is.
+  return join(root, day, `${day.replaceAll('-', '')}-${clock}-${slug}-${id}`);
 }
 
 export function ensureSessionOncallTraceDir({
@@ -409,6 +457,38 @@ export function ensureSessionOncallTraceDir({
   model = session.model ?? bot.model, workingDir = session.workingDir, stillActive,
 }: TraceContext & {
   protection: Protection; cliId?: BotConfig['cliId']; model?: string; workingDir?: string; stillActive?: () => boolean;
+}): string | undefined {
+  const path = prepareSessionOncallTraceDir({ bot, session, protection, now, cliId, model, workingDir, stillActive });
+  if (path) void recordStartVersions(bot, session, protection, path, cliId, workingDir);
+  return path;
+}
+
+/**
+ * Record which code and Skills the CLI starts with, without waiting for the
+ * first turn. git runs off the event loop, so launch never waits for it.
+ */
+async function recordStartVersions(
+  bot: BotConfig, session: TraceSession, protection: Protection, path: string,
+  cliId: BotConfig['cliId'], workingDir: string | undefined,
+): Promise<void> {
+  try {
+    if (isProtected(bot, session, protection)) return;
+    const repos = await traceRepoVersions(traceRepoDirs(bot, workingDir)).catch(() => []);
+    await withQueuedTraceLock(traceLockTarget(bot, session), () => {
+      if (session.status === 'closed' || !isOncallTraceEligible(bot, session) || isProtected(bot, session, protection)) return;
+      withTraceFiles(sessionTraceRoot(bot, session), path, files => {
+        const meta = readMeta(files, bot, session);
+        const versions = publishVersions(files, repos, snapshotSkills(bot, workingDir, cliId, true));
+        writeMeta(files, { ...meta, startVersions: { at: new Date().toISOString(), ...versions } });
+      });
+    });
+  } catch (error) { warn('record start versions', error); }
+}
+
+function prepareSessionOncallTraceDir({
+  bot, session, protection, now, cliId, model, workingDir, stillActive,
+}: TraceContext & {
+  protection: Protection; now: Date; cliId: BotConfig['cliId']; model?: string; workingDir?: string; stillActive?: () => boolean;
 }): string | undefined {
   return traceAttempt('prepare session directory', () => {
     if (session.status === 'closed' || !isOncallTraceEligible(bot, session)) return undefined;
@@ -708,6 +788,69 @@ function publishTurnArtifacts(
   };
 }
 
+/** Directories whose git checkout a turn depends on: the working directory and every Skill folder outside it. */
+function traceRepoDirs(bot: BotConfig, workingDir: string | undefined): string[] {
+  const dirs: string[] = [];
+  if (workingDir) dirs.push(expandHomePath(workingDir));
+  for (const path of bot.oncallSelfImprovement?.skillPaths ?? []) dirs.push(dirname(expandHomePath(path)));
+  const selected = new Set(directSkillNames(bot.skills));
+  if (selected.size) {
+    try {
+      for (const skill of Object.values(readSkillRegistry().skills)) if (selected.has(skill.name)) dirs.push(skill.rootDir);
+    } catch { /* Registry unavailable: version the working directory alone. */ }
+  }
+  return dirs;
+}
+
+function skillSnapshotFile(files: Map<string, Buffer>): string | undefined {
+  let bytes = 0;
+  const entries: Array<Record<string, string>> = [];
+  for (const [path, content] of [...files].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
+    bytes += content.length;
+    if (bytes > maxSkillSnapshotBytes) return undefined;
+    const text = content.toString('utf8');
+    if (!Buffer.from(text, 'utf8').equals(content)) entries.push({ path, encoding: 'base64', content: content.toString('base64') });
+    // The hash still covers it; only the copy is left out.
+    else if (scrubSecrets(text) !== text) entries.push({ path, omitted: 'possible_secret' });
+    else entries.push({ path, encoding: 'utf8', content: text });
+  }
+  const encoded = JSON.stringify({ schemaVersion: 1, files: entries }) + '\n';
+  return Buffer.byteLength(encoded) <= maxArtifactBytes ? encoded : undefined;
+}
+
+/**
+ * Write the turn's version manifest: git checkouts and every Skill hash.
+ * Skill contents and manifests are stored under their own hash, so an
+ * unchanged version is written once per session and later turns only point to it.
+ */
+type TraceVersionsRef = { versionsFile: string; repos?: Array<Pick<TraceRepoVersion, 'root' | 'head' | 'branch' | 'dirty'>> };
+
+function publishVersions(
+  files: TraceFiles, repos: TraceRepoVersion[], snapshot: ReturnType<typeof snapshotSkills> | undefined,
+): TraceVersionsRef {
+  const skills = (snapshot?.hashes ?? []).map(hash => {
+    const sha = 'dirSha256' in hash ? hash.dirSha256 : 'fileSha256' in hash ? hash.fileSha256 : undefined;
+    const contents = snapshot?.files.get(hash);
+    if (!sha || !contents) return hash;
+    const leaf = `${sha}.json`;
+    const saved = traceAttempt('write skill snapshot', () => withArtifactDir(files, 'skills', dir => {
+      const encoded = skillSnapshotFile(contents);
+      if (!encoded) return undefined;
+      persistTraceArtifact(dir.dir, dir.fd, leaf, () => encoded);
+      return 'skills/' + leaf;
+    }));
+    return saved ? { ...hash, snapshot: saved } : { ...hash, snapshotSkipped: true };
+  });
+  const manifest = JSON.stringify({ schemaVersion: 1, repos, skills, userSkills: snapshot?.userHashes ?? [] }) + '\n';
+  const leaf = `${sha256(Buffer.from(manifest)).slice(0, 32)}.json`;
+  const versionsFile = withArtifactDir(files, 'versions', dir => {
+    persistTraceArtifact(dir.dir, dir.fd, leaf, () => manifest);
+    return 'versions/' + leaf;
+  });
+  return { versionsFile, ...(repos.length ? {
+    repos: repos.slice(0, 8).map(({ root, head, branch, dirty }) => ({ root, head, branch, dirty })) } : {}) };
+}
+
 function turnWithSkills(
   header: object, hashes: SkillHash[], delta: { fromOffset: number }, messages: InsightConversationMessage[], hasMore: boolean,
 ) {
@@ -777,6 +920,9 @@ export async function recordOncallTraceTurn({
   try {
     const path = session.oncallTraceDir;
     if (!path || !isOncallTraceEligible(bot, session)) return;
+    // git runs outside the lock and off the event loop; a slow repository
+    // delays only this trace write, never the daemon.
+    const repos = await traceRepoVersions(traceRepoDirs(bot, session.workingDir)).catch(() => []);
     await withQueuedTraceLock(traceLockTarget(bot, session), () => {
       if (!isOncallTraceEligible(bot, session)) return;
       withTraceFiles(sessionTraceRoot(bot, session), path, files => {
@@ -846,8 +992,9 @@ export async function recordOncallTraceTurn({
               offset: 0, limit: 200, maxTranscriptBytes: maxTraceTranscriptBytes,
               transcriptResolution: resolved, returnAll: true,
             }));
-          const hashes = redacted || alreadyRecorded ? [] :
-            traceAttempt('hash skills', () => snapshotSkills(bot, workingDir, cliId, true).hashes) ?? [];
+          const skillSnapshot = redacted || alreadyRecorded ? undefined :
+            traceAttempt('hash skills', () => snapshotSkills(bot, workingDir, cliId, true));
+          const hashes = skillSnapshot?.hashes ?? [];
           // A resolved Claude/Codex transcript whose native read produced no
           // result (anchor rejection or I/O failure) means tool evidence is
           // incomplete; surface that instead of looking like a turn with no tools.
@@ -896,8 +1043,9 @@ export async function recordOncallTraceTurn({
             let firstHeader: object | undefined;
             if (!alreadyRecorded) {
               const artifacts = publishTurnArtifacts(files, turn, at, capturedInputs.get(captureKey), native?.artifacts);
+              const versions = traceAttempt('write version manifest', () => publishVersions(files, repos, skillSnapshot));
               firstHeader = {
-                ...turnHeader, ...artifacts,
+                ...turnHeader, ...artifacts, ...versions,
                 toolFilesTruncated: baselineRequired || boundaryInvalid
                   || (gap && !native?.canRead) || nativeReadFailed || artifacts.toolFilesTruncated || undefined,
               };

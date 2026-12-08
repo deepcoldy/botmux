@@ -1,11 +1,11 @@
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { BotConfig } from '../src/bot-registry.js';
 import { readTeamRoleStrict } from '../src/core/role-resolver.js';
 import { oncallAuthorizationDiagnostics } from '../src/services/oncall-improvement/authorization-diagnostics.js';
-import { createOncallImprovementRuntime } from '../src/services/oncall-improvement/runtime.js';
+import { createOncallImprovementRuntime, improvementDashboardUrl } from '../src/services/oncall-improvement/runtime.js';
 import { ImprovementStore, type ImprovementProposal } from '../src/services/oncall-improvement/store.js';
 
 const appId = 'cli_fixture';
@@ -44,6 +44,10 @@ function fixture() {
   let deferredNotification: ReturnType<typeof heldOperation> | undefined;
   let deferredPair: ReturnType<typeof heldOperation> | undefined;
   let notifications = 0;
+  let analysisError: Error | undefined;
+  let analysisOutput: string | undefined;
+  const switchSuggestions: string[] = [];
+  const startNotices: string[] = [];
   let pairingNonce = '';
   const refreshed: ImprovementProposal[] = [];
   const pairOwners: string[] = [];
@@ -63,6 +67,8 @@ function fixture() {
       evidence: [{ id: 'observed', source: 'oncall', text: 'Please repeat the reproduction step.', at: now }] }),
     analyzer: () => ({ analyze: async () => {
       await deferredAnalysis?.wait();
+      if (analysisError) throw analysisError;
+      if (analysisOutput !== undefined) return analysisOutput;
       return JSON.stringify({ edits: [{ targetId: 'team-role', evidenceIds: ['observed'], rationale: 'Avoid repeat questions.',
         content: 'Record the reproduction steps.' }] });
     } }),
@@ -81,10 +87,18 @@ function fixture() {
     refreshCard: async (proposal, current) => {
       if (current()) refreshed.push(proposal);
     },
+    suggestSwitch: async (recipient, error, _runId, current) => {
+      if (current()) switchSuggestions.push(`${recipient}:${error}`);
+    },
+    notifyStarted: async (recipient, runId, current) => {
+      if (current()) startNotices.push(`${recipient}:${runId}`);
+    },
   });
   const runtime = create();
   const store = new ImprovementStore(dataDir, appId, () => now);
-  return { dataDir, runtime, store, create, bot, config, refreshed, pairOwners,
+  return { dataDir, runtime, store, create, bot, config, refreshed, pairOwners, switchSuggestions, startNotices,
+    failAnalysis: (error: Error | undefined) => { analysisError = error; },
+    answerWith: (output: string | undefined) => { analysisOutput = output; },
     setTime: (value: number) => { now = value; }, setOwner: (value: string) => { currentOwner = value; },
     pairingNonce: () => pairingNonce, setReady: (value: boolean) => { ready = value; }, blockAnalyzer: () => deferredAnalysis = heldOperation(),
     blockNotification: () => deferredNotification = heldOperation(), blockPair: () => deferredPair = heldOperation(),
@@ -359,4 +373,129 @@ it('does not start OAuth when the application lacks a required user scope', asyn
     globalThis.fetch = originalFetch;
     f.dispose();
   }
+});
+
+// The settle probe briefly holds the run slot; retry until the run is claimed.
+async function claimRun(runtime: ReturnType<typeof createOncallImprovementRuntime>, key: string) {
+  await vi.waitFor(async () => expect((await runtime.run(key, owner)).status).toBe('claimed'));
+}
+
+it('offers the bot-cli switch once per isolated-analyzer refusal and stays quiet on repeats or transient failures', async () => {
+  const f = fixture();
+  try {
+    f.failAnalysis(new Error('isolated_cli_native_required'));
+    await claimRun(f.runtime, 'refused-1');
+    await waitForRunToSettle(f.runtime);
+    expect(f.store.read().run).toMatchObject({ state: 'failed', error: 'isolated_cli_native_required' });
+    await vi.waitFor(() => expect(f.switchSuggestions).toEqual([`${owner}:isolated_cli_native_required`]));
+
+    // Same cause again (a nightly rerun): no second card.
+    await claimRun(f.runtime, 'refused-2');
+    await waitForRunToSettle(f.runtime);
+    expect(f.store.read().run?.error).toBe('isolated_cli_native_required');
+
+    // A CLI crash is not a configuration refusal.
+    f.failAnalysis(new Error('isolated_cli_failed'));
+    await claimRun(f.runtime, 'crash');
+    await waitForRunToSettle(f.runtime);
+    expect(f.store.read().run?.error).toBe('isolated_cli_failed');
+
+    // A different refusal after that is news again.
+    f.failAnalysis(new Error('isolated_cli_unsupported'));
+    await claimRun(f.runtime, 'refused-3');
+    await waitForRunToSettle(f.runtime);
+    await vi.waitFor(() => expect(f.switchSuggestions).toHaveLength(2));
+    expect(f.switchSuggestions[1]).toBe(`${owner}:isolated_cli_unsupported`);
+  } finally { f.dispose(); }
+});
+
+it('does not offer the switch when the bot already reviews with its CLI', async () => {
+  const f = fixture();
+  try {
+    f.bot.oncallSelfImprovement = { ...f.config, analyzer: { kind: 'bot-cli' } };
+    f.runtime.configChanged();
+    f.failAnalysis(new Error('isolated_cli_unsupported'));
+    await claimRun(f.runtime, 'bot-cli-run');
+    await waitForRunToSettle(f.runtime);
+    expect(f.store.read().run?.state).toBe('failed');
+    expect(f.switchSuggestions).toEqual([]);
+  } finally { f.dispose(); }
+});
+
+it('records which rule rejected the answer and keeps the rejected output for diagnosis', async () => {
+  const f = fixture();
+  try {
+    const answer = JSON.stringify({ edits: [{ targetId: 'team-role', evidenceIds: ['not-in-input'], rationale: 'r', content: 'Revised.' }] });
+    f.answerWith(answer);
+    await claimRun(f.runtime, 'rejected-output');
+    await waitForRunToSettle(f.runtime);
+    const run = f.store.read().run!;
+    expect(run).toMatchObject({ state: 'failed', error: 'invalid_analyzer_edit_evidence' });
+    const saved = JSON.parse(readFileSync(`${f.store.path}.last-rejected-output.json`, 'utf8'));
+    expect(saved).toMatchObject({ runId: run.id, error: 'invalid_analyzer_edit_evidence', output: answer });
+  } finally { f.dispose(); }
+});
+
+it('trims unusable citations instead of rejecting the run', async () => {
+  const f = fixture();
+  try {
+    f.answerWith(JSON.stringify({ edits: [{ targetId: 'team-role', evidenceIds: ['observed', 'unknown-id'], rationale: 'Avoid repeat questions.',
+      content: 'Record the reproduction steps.' }] }));
+    await claimRun(f.runtime, 'trimmed-citations');
+    await waitForRunToSettle(f.runtime);
+    expect(f.store.read().run?.state).toBe('done');
+    const proposal = f.store.readProposal(f.store.read().run!.id)!;
+    expect(proposal.edits[0]!.evidenceIds).toEqual(['observed']);
+  } finally { f.dispose(); }
+});
+
+it('keeps the list of left-out edits with the proposal', () => {
+  const f = fixture();
+  try {
+    const dropped = [{ targetId: 'skill-a', reason: 'unsafe_analyzer_edit' }];
+    f.store.transaction(state => {
+      f.store.addProposal(state, { id: 'p-dropped', version: 'v', nonce: 'n', epoch: 1, owner, createdAt: day, state: 'pending',
+        edits: [], coverage: { chatsRead: 0, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false },
+        evidence: [], notification: { state: 'pending' }, dropped });
+      return { value: undefined };
+    });
+    expect(f.store.readProposal('p-dropped')?.dropped).toEqual(dropped);
+  } finally { f.dispose(); }
+});
+
+it('tells the owner a manual run started and shows how far the analysis got', async () => {
+  const f = fixture();
+  try {
+    const gate = f.blockAnalyzer();
+    await claimRun(f.runtime, 'progress-run');
+    await gate.entered;
+    const running = f.store.read().run!;
+    expect(running.progress).toEqual({ stage: 'analyzing', done: 0, total: 1 });
+    await vi.waitFor(() => expect(f.startNotices).toEqual([`${owner}:${running.id}`]));
+    gate.complete();
+    await waitForRunToSettle(f.runtime);
+    expect(f.store.read().run).toMatchObject({ id: running.id, state: 'done' });
+    expect(f.store.read().run?.progress).toBeUndefined();
+  } finally { f.dispose(); }
+});
+
+it('does not announce the scheduled daily run', async () => {
+  const f = fixture();
+  try {
+    expect((await f.runtime.check()).state).toBe('ready');
+    f.setTime(day + 65 * 60_000);
+    await f.runtime.tick();
+    await vi.waitFor(() => expect(f.store.read().run?.state).toBe('done'));
+    expect(f.startNotices).toEqual([]);
+  } finally { f.dispose(); }
+});
+
+describe('improvementDashboardUrl', () => {
+  const path = `/#/bot-defaults?bot=${appId}&section=oncall-self-improve`;
+  it('prefers the platform login link, else the Dashboard origin, never a token', () => {
+    expect(improvementDashboardUrl(appId, next => `https://platform.example.test/open/m?next=${next}`, () => 'http://10.0.0.1:7891'))
+      .toBe(`https://platform.example.test/open/m?next=${path}`);
+    expect(improvementDashboardUrl(appId, () => undefined, () => 'http://10.0.0.1:7891')).toBe(`http://10.0.0.1:7891${path}`);
+    expect(improvementDashboardUrl(appId, () => undefined, () => undefined)).toBeUndefined();
+  });
 });

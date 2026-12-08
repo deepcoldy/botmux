@@ -401,7 +401,7 @@ it('shows target file and line number when save is blocked by sensitive_target_c
   expect(root.findAllByProps({ role: 'status' }).some(node => node.children.join('') === expected)).toBe(true);
 });
 
-it('localizes claimed run status, surfaces background isolated_cli_unsupported failure, and switches to HTTP analyzer', async () => {
+it('localizes claimed run status, surfaces background isolated_cli_unsupported failure, and switches to the bot-cli analyzer', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const enabledConfig = {
     enabled: true, time: '22:00', timezone: 'Asia/Shanghai', teamRole: true,
@@ -448,15 +448,15 @@ it('localizes claimed run status, surfaces background isolated_cli_unsupported f
   expect(failureCard.findAllByType('code').some(node => node.children.includes('isolated_cli_unsupported'))).toBe(true);
   expect(failureCard.findAllByType('p').some(node => node.children.includes(t('botDefaults.oncallImproveRunError.isolated_cli_unsupported')))).toBe(true);
 
-  // Clicking the switch button opens Advanced settings and switches the draft analyzer to openai-compatible.
-  const switchBtn = root.findByProps({ 'data-action': 'switch-oncall-http-analyzer' });
+  // Clicking the switch button opens Advanced settings and switches the draft analyzer to bot-cli.
+  const switchBtn = root.findByProps({ 'data-action': 'switch-oncall-bot-cli-analyzer' });
   await act(async () => { switchBtn.props.onClick(); });
   expect(root.findByProps({ className: 'oncall-v2-advanced' }).props.open).toBe(true);
-  expect(root.findAllByType('select').some(sel => sel.props.value === 'openai-compatible')).toBe(true);
-  expect(root.findAllByProps({ 'data-action': 'switch-oncall-http-analyzer' })).toHaveLength(0);
+  expect(root.findAllByType('select').some(sel => sel.props.value === 'bot-cli')).toBe(true);
+  expect(root.findAllByProps({ 'data-action': 'switch-oncall-bot-cli-analyzer' })).toHaveLength(0);
 });
 
-it('shows completed run coverage summary when a run finishes with no proposals and handles unknown errors without HTTP switch', async () => {
+it('shows completed run coverage summary when a run finishes with no proposals and handles unknown errors without the analyzer switch', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const enabledConfig = {
     enabled: true, time: '22:00', timezone: 'Asia/Shanghai', teamRole: true,
@@ -485,7 +485,62 @@ it('shows completed run coverage summary when a run finishes with no proposals a
   await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: enabledBot, active: true, patchBot: vi.fn() })); });
   const failedCard = mounted!.root.findByProps({ 'data-oncall-run-status': 'failed' });
   expect(failedCard.findAllByType('p').some(node => node.children.includes(t('botDefaults.oncallImproveRunErrorFallback', { code: 'custom_future_error' })))).toBe(true);
-  expect(mounted!.root.findAllByProps({ 'data-action': 'switch-oncall-http-analyzer' })).toHaveLength(0);
+  expect(mounted!.root.findAllByProps({ 'data-action': 'switch-oncall-bot-cli-analyzer' })).toHaveLength(0);
+});
+
+it('shows how far a running review got instead of the generic started notice', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const enabledConfig = {
+    enabled: true, time: '22:00', timezone: 'Asia/Shanghai', teamRole: true,
+    analyzer: { kind: 'bot-cli' as const }, skillPaths: [], playbookSkillName: 'oncall-playbook',
+  };
+  const enabledBot = { ...bot, oncallSelfImprovement: enabledConfig } as Parameters<typeof OncallImprovementSection>[0]['bot'];
+  let run: Record<string, unknown> | null = null;
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input).endsWith('/run') && init?.method === 'POST') {
+      run = { id: 'run-p', state: 'running', startedAt: Date.now(), progress: { stage: 'analyzing', done: 1, total: 3 } };
+      return Response.json({ status: 'claimed', id: 'run-p' });
+    }
+    return Response.json({ config: enabledConfig, available: true, candidates: [], proposals: [], run,
+      readiness: { state: 'ready', source: 'local', checkedAt: 1796731800000 } });
+  }));
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: enabledBot, active: true, patchBot: vi.fn() })); });
+  const root = mounted!.root;
+  const runBtn = root.findAllByType('button').find(node => node.children.includes(t('botDefaults.oncallV2RunOnce')))!;
+  await act(async () => { runBtn.props.onClick(); });
+  const footer = () => root.findAllByType('small').filter(node => node.props.role === 'status').map(node => node.children.join(''));
+  await vi.waitFor(async () => {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)); });
+    expect(footer().join(' ')).toContain(t('botDefaults.oncallImproveProgressAnalyzing', { done: 1, total: 3 }));
+  }, { timeout: 5000 });
+});
+
+it('picks a review cycle: every day, weekdays, or chosen days of the week', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const config = { enabled: true, time: '22:00', timezone: 'Asia/Shanghai', teamRole: true,
+    analyzer: { kind: 'bot-cli' as const }, skillPaths: [], playbookSkillName: 'oncall-playbook' };
+  const enabledBot = { ...bot, oncallSelfImprovement: config } as Parameters<typeof OncallImprovementSection>[0]['bot'];
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ config, available: true, candidates: [], proposals: [], run: null,
+    readiness: { state: 'ready', source: 'local', checkedAt: 1796731800000 } })));
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: enabledBot, active: true, patchBot: vi.fn() })); });
+  const root = mounted!.root;
+  const mode = (name: string) => root.findByProps({ 'data-oncall-frequency': name });
+  const day = (n: number) => root.findAllByProps({ 'data-oncall-weekday': n });
+  expect(mode('daily').props['aria-pressed']).toBe(true);
+  expect(day(1)).toHaveLength(0);
+
+  await act(async () => { mode('workdays').props.onClick(); });
+  expect(mode('workdays').props['aria-pressed']).toBe(true);
+
+  await act(async () => { mode('custom').props.onClick(); });
+  expect(day(1)[0]!.props['aria-pressed']).toBe(true);
+  expect(day(3)[0]!.props['aria-pressed']).toBe(false);
+  await act(async () => { day(3)[0]!.props.onClick(); });
+  expect(day(3)[0]!.props['aria-pressed']).toBe(true);
+  // The last chosen day cannot be switched off.
+  await act(async () => { day(1)[0]!.props.onClick(); });
+  await act(async () => { day(3)[0]!.props.onClick(); });
+  expect(day(3)[0]!.props['aria-pressed']).toBe(true);
 });
 
 it('settles claimed notice and 1.5s polling when another run supersedes latest state.run while inactive', async () => {

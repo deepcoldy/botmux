@@ -6543,12 +6543,15 @@ interface ImprovementView {
   pendingCount?: number;
   chatNames?: Record<string, string>;
   candidates: Array<{ name: string; path: string; scope?: 'project' | 'user'; sourceLabel?: string }>;
-  run: { id?: string; date?: string; startedAt?: number; state: string; error?: string; coverage?: ImprovementCoverage } | null;
+  cliSources?: BotCliOptionsView;
+  run: { id?: string; date?: string; startedAt?: number; state: string; error?: string; coverage?: ImprovementCoverage;
+    progress?: { stage: 'reading' | 'analyzing'; done?: number; total?: number } } | null;
   nextCursor?: string;
   cursorExpired?: boolean;
   proposals: Array<{
     id: string; version: string; createdAt: number; state: ImprovementProposal['state'];
     coverage: ImprovementCoverage; evidence: EvidenceRef[]; hasSnapshot: boolean; error?: string;
+    dropped?: Array<{ targetId: string; reason: string }>;
     notification: ImprovementProposal['notification']['state'];
     snapshot?: Array<{ kind: string; path?: string; existed: boolean; expectedNewSha256: string | null }>;
     edits: Array<{ targetId: string; kind: 'skill' | 'role'; path?: string; rationale: string; evidenceIds: string[]; diff: string }>;
@@ -6607,6 +6610,17 @@ const improvementRunStatusLabels = {
   ...improvementReadinessLabels,
 } as const;
 
+/** What a running run is doing now, for the status next to the run button. */
+function runningLabel(tr: (key: string, vars?: Record<string, string | number>) => string,
+  run: { startedAt?: number; progress?: { stage: 'reading' | 'analyzing'; done?: number; total?: number } }): string {
+  const minutes = run.startedAt ? Math.max(0, Math.floor((Date.now() - run.startedAt) / 60_000)) : undefined;
+  const step = run.progress?.stage === 'reading' ? tr('botDefaults.oncallImproveProgressReading')
+    : run.progress?.stage === 'analyzing' && run.progress.total
+      ? tr('botDefaults.oncallImproveProgressAnalyzing', { done: run.progress.done ?? 0, total: run.progress.total })
+      : tr('botDefaults.oncallImproveAlreadyRunning');
+  return minutes === undefined ? step : `${step} ${tr('botDefaults.oncallImproveProgressElapsed', { minutes })}`;
+}
+
 const improvementRunErrorLabels = {
   isolated_cli_unsupported: 'botDefaults.oncallImproveRunError.isolated_cli_unsupported',
   isolated_cli_native_required: 'botDefaults.oncallImproveRunError.isolated_cli_native_required',
@@ -6621,6 +6635,18 @@ const improvementRunErrorLabels = {
   invalid_model_response: 'botDefaults.oncallImproveRunError.invalid_model_response',
   invalid_analyzer_output: 'botDefaults.oncallImproveRunError.invalid_analyzer_output',
   invalid_analyzer_edit: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit',
+  invalid_analyzer_edit_target: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_target',
+  skill_frontmatter_changed: 'botDefaults.oncallImproveRunError.skill_frontmatter_changed',
+  proposal_too_large: 'botDefaults.oncallImproveRunError.proposal_too_large',
+  invalid_analyzer_edit_shape: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_shape',
+  invalid_analyzer_edit_sensitive: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_sensitive',
+  invalid_analyzer_edit_hidden_characters: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_hidden_characters',
+  invalid_analyzer_edit_evidence: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_evidence',
+  invalid_analyzer_edit_context_only: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_context_only',
+  bot_cli_failed: 'botDefaults.oncallImproveRunError.bot_cli_failed',
+  bot_cli_timeout: 'botDefaults.oncallImproveRunError.bot_cli_timeout',
+  bot_cli_unsupported: 'botDefaults.oncallImproveRunError.bot_cli_unsupported',
+  bot_cli_source_missing: 'botDefaults.oncallImproveRunError.bot_cli_source_missing',
   sensitive_target_content: 'botDefaults.oncallImproveRunError.sensitive_target_content',
   unsafe_analyzer_edit: 'botDefaults.oncallImproveRunError.unsafe_analyzer_edit',
   analyzer_input_too_large: 'botDefaults.oncallImproveRunError.analyzer_input_too_large',
@@ -6662,8 +6688,44 @@ interface ImprovementAuthorizationResponse {
   diagnostics?: AuthorizationDiagnostics;
 }
 
+type BotCliSourceView = { appId: string; cliId: string; launcher: string; model?: string; usedBy: string[]; appIds: string[] };
+type BotCliOptionsView = { installed: string[]; setups: BotCliSourceView[] };
+const botCliNames: Record<string, string> = {
+  'claude-code': 'Claude Code', codex: 'Codex', traex: 'TraeX', opencode: 'OpenCode', antigravity: 'Antigravity',
+};
+// CLI first, then what tells two setups of one CLI apart: the executable and model.
+function botCliSetupLabel(source: Pick<BotCliSourceView, 'cliId' | 'launcher' | 'model'>): string {
+  return [botCliNames[source.cliId] ?? source.cliId, source.launcher, source.model].filter(Boolean).join(' · ');
+}
+
+// Keep the option short enough to read: at most two names, then a count.
+function botCliUsedBy(names: string[], tr: (key: string, params?: Record<string, string | number>) => string): string {
+  return names.length <= 2 ? names.join(' / ')
+    : tr('botDefaults.oncallImproveBotCliUsedByMore', { names: names.slice(0, 2).join(' / '), count: names.length });
+}
+
+const WORKDAYS = [1, 2, 3, 4, 5];
+/** Monday first, the way the week reads in a calendar. */
+const WEEKDAY_ORDER = [1, 2, 3, 4, 5, 6, 0];
+
+type ScheduleMode = 'daily' | 'workdays' | 'custom';
+function scheduleMode(weekdays: number[] | undefined, customPicked: boolean): ScheduleMode {
+  if (customPicked) return 'custom';
+  if (!weekdays) return 'daily';
+  return JSON.stringify(weekdays) === JSON.stringify(WORKDAYS) ? 'workdays' : 'custom';
+}
+
+/** Toggle one day; keep at least one, and store all seven as "every day". */
+function toggleWeekday(weekdays: number[] | undefined, day: number): number[] | undefined {
+  const current = new Set(weekdays ?? [0, 1, 2, 3, 4, 5, 6]);
+  if (current.has(day)) { if (current.size > 1) current.delete(day); } else current.add(day);
+  const days = [...current].sort((a, b) => a - b);
+  return days.length === 7 ? undefined : days;
+}
+
 function sameOncallImprovementConfig(a: OncallSelfImprovementConfig, b: OncallSelfImprovementConfig): boolean {
   return a.playbookSkillName === b.playbookSkillName && a.enabled === b.enabled && a.time === b.time && a.timezone === b.timezone && a.teamRole === b.teamRole
+    && JSON.stringify(a.weekdays ?? null) === JSON.stringify(b.weekdays ?? null)
     && JSON.stringify(a.analyzer) === JSON.stringify(b.analyzer)
     && JSON.stringify(a.expansion ?? null) === JSON.stringify(b.expansion ?? null)
     && a.skillPaths.length === b.skillPaths.length && a.skillPaths.every(path => b.skillPaths.includes(path));
@@ -6721,6 +6783,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const [rolePreview, setRolePreview] = useState<string | null>();
   const [repairUrl, setRepairUrl] = useState<string>();
   const [customTime, setCustomTime] = useState(false);
+  const [customDays, setCustomDays] = useState(false);
   const [keywordText, setKeywordText] = useState<Partial<Record<'includeRules' | 'excludeRules', { text: string; normalized: string }>>>({});
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
@@ -6951,7 +7014,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     : needsTarget ? tr('botDefaults.oncallImproveTargetRequired')
     : needsRules ? tr('botDefaults.ownerGroupFollowIncludeRequired') : '');
   const runReason = authDisabledReason || (!view ? tr('botDefaults.oncallImproveUnavailable')
-    : view.run?.state === 'running' ? tr('botDefaults.oncallImproveAlreadyRunning')
+    : view.run?.state === 'running' ? runningLabel(tr, view.run)
     : !ready ? tr('botDefaults.oncallImproveReadBeforeRun') : !view.config?.enabled || isDirty ? tr('botDefaults.oncallImproveSaveBeforeRun') : '');
   const normalizedSkillQuery = skillQuery.trim().toLowerCase();
   const visibleSkills = skillChoices
@@ -6968,8 +7031,11 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const activeProposal = view?.proposals[0];
   const presets = ['18:00', '20:00', '22:00'];
   const showCustomTime = customTime || !presets.includes(draft.time);
+  const frequency = scheduleMode(draft.weekdays, customDays);
   const showAuthorization = working && !ready;
-  const footerStatus = (showAuthorization ? '' : notice) || saveReason || (isDirty ? tr('botDefaults.oncallImproveDirty') : runReason);
+  // Once the run reports progress, show that instead of the generic "started" notice.
+  const liveNotice = view?.run?.state === 'running' && notice === tr('botDefaults.oncallImproveRunStatus.claimed') ? '' : notice;
+  const footerStatus = (showAuthorization ? '' : liveNotice) || saveReason || (isDirty ? tr('botDefaults.oncallImproveDirty') : runReason);
   const manualLink = repairUrl ?? missing.find(item => item.url)?.url
     ?? (redirect?.status === 'missing' ? redirect.settingsUrl : undefined)
     ?? diagnostics?.appPermissions.scopes.find(item => item.status === 'pending_publication' && item.url)?.url
@@ -6984,11 +7050,18 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     { id: 'all', label: tV2('All'), help: tV2('AllHelp'), badge: tV2('Recommended') },
     { id: 'rules', label: tV2('Rules'), help: tV2('RulesHelp') },
   ] as const;
-  const analyzerLabel = tr(draft.analyzer.kind === 'isolated-cli' ? 'botDefaults.oncallV2LocalAnalyzer' : 'botDefaults.oncallImproveHttp');
-  const switchToHttpAnalyzer = () => {
-    setDraft(current => (current.analyzer.kind === 'openai-compatible'
-      ? current
-      : { ...current, analyzer: { kind: 'openai-compatible', endpoint: '', model: '' } }));
+  const cliOptions = view?.cliSources ?? { installed: [], setups: [] };
+  const ownCliSetup = cliOptions.setups.find(setup => setup.appIds.includes(bot.larkAppId));
+  const otherCliSetups = cliOptions.setups.filter(setup => setup !== ownCliSetup);
+  const cliChoice = draft.analyzer.kind !== 'bot-cli' ? '' : draft.analyzer.cliId ? `cli:${draft.analyzer.cliId}`
+    : draft.analyzer.fromBot && draft.analyzer.fromBot !== bot.larkAppId ? `bot:${draft.analyzer.fromBot}` : '';
+  // A saved setup that left the list stays selectable.
+  const missingSetup = cliChoice.startsWith('bot:') && !otherCliSetups.some(setup => `bot:${setup.appId}` === cliChoice)
+    ? cliChoice.slice(4) : undefined;
+  const analyzerLabel = tr(draft.analyzer.kind === 'isolated-cli' ? 'botDefaults.oncallV2LocalAnalyzer'
+    : draft.analyzer.kind === 'bot-cli' ? 'botDefaults.oncallImproveBotCli' : 'botDefaults.oncallImproveHttp');
+  const switchToBotCliAnalyzer = () => {
+    setDraft(current => (current.analyzer.kind === 'bot-cli' ? current : { ...current, analyzer: { kind: 'bot-cli' } }));
     setAdvancedOpen(true);
   };
   const latestRun = working ? view?.run ?? null : null;
@@ -7003,7 +7076,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const runTimeLabel = latestRun?.startedAt
     ? new Date(latestRun.startedAt).toLocaleString()
     : latestRun?.date ?? '';
-  const canSwitchToHttp = Boolean(
+  const canSwitchToBotCli = Boolean(
     latestRun?.state === 'failed'
     && isolatedCliRunErrors.has(latestRun.error ?? '')
     && draft.analyzer.kind === 'isolated-cli',
@@ -7102,6 +7175,24 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
           onChange={enabled => setDraft(value => ({ ...value, enabled }))} />
       </header>
       <section className="oncall-v2-step">{stepHeading(1, tV2('Time'), tV2('TimeHint', { zone: draft.timezone }))}
+        <div className="oncall-v2-inline" role="group" aria-label={tV2('Frequency')}>
+          {(['daily', 'workdays', 'custom'] as const).map(mode => <button type="button" key={mode}
+            className={`btn-sm ${frequency === mode ? 'btn-primary' : ''}`} aria-pressed={frequency === mode} disabled={disabled}
+            data-oncall-frequency={mode} onClick={() => {
+              setCustomDays(mode === 'custom');
+              if (mode === 'daily') setDraft({ ...draft, weekdays: undefined });
+              else if (mode === 'workdays') setDraft({ ...draft, weekdays: WORKDAYS });
+              else if (!draft.weekdays || scheduleMode(draft.weekdays, false) === 'workdays') setDraft({ ...draft, weekdays: [1] });
+            }}>{tV2(`Frequency_${mode}`)}</button>)}
+        </div>
+        {frequency === 'custom' && <div className="oncall-v2-inline" role="group" aria-label={tV2('Weekdays')}>
+          {WEEKDAY_ORDER.map(day => {
+            const on = !draft.weekdays || draft.weekdays.includes(day);
+            return <button type="button" key={day} className={`btn-sm ${on ? 'btn-primary' : ''}`} aria-pressed={on}
+              disabled={disabled} data-oncall-weekday={day}
+              onClick={() => setDraft({ ...draft, weekdays: toggleWeekday(draft.weekdays, day) })}>{tV2(`Weekday_${day}`)}</button>;
+          })}
+        </div>}
         <div className="oncall-v2-inline">
           {presets.map(time => <button type="button" key={time} className={`btn-sm ${!showCustomTime && draft.time === time ? 'btn-primary' : ''}`}
             aria-pressed={!showCustomTime && draft.time === time} disabled={disabled} onClick={() => {
@@ -7203,10 +7294,32 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
             <input value={draft.timezone} list="oncall-improvement-timezones" disabled={disabled} onChange={event => setDraft({ ...draft, timezone: event.currentTarget.value })} /></label>
           <datalist id="oncall-improvement-timezones">{Array.from(new Set(['UTC', ...Intl.supportedValuesOf('timeZone')])).map(zone => <option key={zone} value={zone} />)}</datalist>
           <label><FieldTitle>{tr('botDefaults.oncallImproveAnalyzer')}</FieldTitle>
-            <select value={draft.analyzer.kind} disabled={disabled} onChange={event => setDraft({ ...draft, analyzer: event.currentTarget.value === 'isolated-cli'
-              ? { kind: 'isolated-cli' } : { kind: 'openai-compatible', endpoint: '', model: '' } })}>
-              <option value="isolated-cli">{tr('botDefaults.oncallImproveIsolated')}</option><option value="openai-compatible">{tr('botDefaults.oncallImproveHttp')}</option>
+            <select value={draft.analyzer.kind} disabled={disabled} onChange={event => {
+              const kind = event.currentTarget.value;
+              setDraft({ ...draft, analyzer: kind === 'isolated-cli' ? { kind: 'isolated-cli' }
+                : kind === 'bot-cli' ? { kind: 'bot-cli' } : { kind: 'openai-compatible', endpoint: '', model: '' } });
+            }}>
+              <option value="isolated-cli">{tr('botDefaults.oncallImproveIsolated')}</option>
+              <option value="bot-cli">{tr('botDefaults.oncallImproveBotCli')}</option>
+              <option value="openai-compatible">{tr('botDefaults.oncallImproveHttp')}</option>
             </select></label>
+          {draft.analyzer.kind === 'bot-cli' && <label><FieldTitle>{tr('botDefaults.oncallImproveBotCliPick')}</FieldTitle>
+            <select value={cliChoice} disabled={disabled} onChange={event => {
+              const value = event.currentTarget.value;
+              setDraft({ ...draft, analyzer: value.startsWith('cli:') ? { kind: 'bot-cli', cliId: value.slice(4) as never }
+                : value.startsWith('bot:') ? { kind: 'bot-cli', fromBot: value.slice(4) } : { kind: 'bot-cli' } });
+            }}>
+              <option value="">{tr('botDefaults.oncallImproveBotCliFollow', { cli: ownCliSetup ? botCliSetupLabel(ownCliSetup) : (bot.cliId ?? '') })}</option>
+              {cliOptions.installed.length > 0 && <optgroup label={tr('botDefaults.oncallImproveBotCliDefaults')}>
+                {cliOptions.installed.map(cli => <option key={cli} value={`cli:${cli}`}>{tr('botDefaults.oncallImproveBotCliDefault', { cli: botCliNames[cli] ?? cli })}</option>)}
+              </optgroup>}
+              {(otherCliSetups.length > 0 || missingSetup) && <optgroup label={tr('botDefaults.oncallImproveBotCliSetups')}>
+                {otherCliSetups.map(setup => <option key={setup.appId} value={`bot:${setup.appId}`}>
+                  {tr('botDefaults.oncallImproveBotCliSetup', { setup: botCliSetupLabel(setup), bots: botCliUsedBy(setup.usedBy, tr) })}</option>)}
+                {missingSetup && <option value={`bot:${missingSetup}`}>{missingSetup}</option>}
+              </optgroup>}
+            </select>
+            <small>{tr('botDefaults.oncallImproveBotCliHelp')}</small></label>}
         </div>
         {draft.analyzer.kind === 'openai-compatible' && <div className="oncall-improve-fields">
           {(['endpoint', 'model', 'apiKeyEnv'] as const).map(key => <label key={key}><FieldTitle>{tr(key === 'endpoint' ? 'botDefaults.oncallImproveEndpoint'
@@ -7250,9 +7363,9 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
             </div>
             <p>{formatImprovementRunError(tr, latestRun.error)}</p>
           </div>
-          {canSwitchToHttp && <div className="oncall-v2-actions">
-            <button type="button" className="btn-sm oncall-v2-amber" data-action="switch-oncall-http-analyzer"
-              disabled={disabled} onClick={switchToHttpAnalyzer}>{tr('botDefaults.oncallImproveRunSwitchHttp')}</button>
+          {canSwitchToBotCli && <div className="oncall-v2-actions">
+            <button type="button" className="btn-sm oncall-v2-amber" data-action="switch-oncall-bot-cli-analyzer"
+              disabled={disabled} onClick={switchToBotCliAnalyzer}>{tr('botDefaults.oncallImproveRunSwitchBotCli')}</button>
           </div>}
         </div>
       </section>
@@ -7327,6 +7440,9 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
         <p>{new Date(proposal.createdAt).toLocaleString()} · {coverage}</p>
       </header>
       {proposal.error && <p role="status">{proposal.error}</p>}
+      {proposal.dropped?.length ? <p className="bd-section-note" data-oncall-dropped>
+        {tr('botDefaults.oncallImproveDropped', { count: proposal.dropped.length,
+          detail: proposal.dropped.map(item => `${item.targetId}（${formatImprovementRunError(tr, item.reason)}）`).join('；') })}</p> : null}
       {proposal.coverage.chatsSkipped.map((chat, index) => <p className="bd-section-note" key={index}>{chat.chatId} {chat.reason}</p>)}
       {proposal.coverage.truncated && <p className="bd-section-note">{tr('botDefaults.oncallImproveCapped')}</p>}
       {proposal.edits.map(edit => {
