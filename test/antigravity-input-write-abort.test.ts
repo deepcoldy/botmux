@@ -97,14 +97,72 @@ describe('Antigravity soft-newline input stops at the first rejected write', () 
     expect(stale.ops).toEqual([]);
   });
 
-  it('accepts a provably empty composer in the busy (esc to cancel) layout but rejects a busy draft', () => {
+  it('accepts a provably empty composer in the busy (esc to cancel) and native-error layouts but rejects drafts', () => {
     const busyEmpty = 'working\n────────\n>\n────────\nesc to cancel';
     const busyFragment = 'working\n────────\n> B-fragment\n────────\nesc to cancel';
+    const errorEmpty = [
+      '⚠ Request failed. Please try again.',
+      'Error ID: native-error-fixture',
+      '────────────────────────',
+      '>',
+      '────────────────────────',
+      '',
+    ].join('\n');
+    const errorWithDraft = [
+      '⚠ Request failed. Please try again.',
+      'Error ID: native-error-fixture',
+      '────────────────────────',
+      '> old-prefix',
+      '────────────────────────',
+      '',
+    ].join('\n');
     expect(isAntigravityEmptyComposerScreen(busyEmpty)).toBe(true);
     expect(isAntigravityEmptyComposerScreen(busyFragment)).toBe(false);
+    expect(isAntigravityEmptyComposerScreen(errorEmpty)).toBe(true);
+    expect(isAntigravityEmptyComposerScreen(errorWithDraft)).toBe(false);
     // The idle fixtures keep working through the same predicate.
     expect(isAntigravityEmptyComposerScreen(IDLE_EMPTY_COMPOSER)).toBe(true);
     expect(isAntigravityEmptyComposerScreen(IDLE_WITH_FRAGMENT)).toBe(false);
+  });
+
+  it('recovers the fence via a fresh native-error empty composer and refuses an error composer with a draft', async () => {
+    const errorEmpty = [
+      '⚠ Request failed. Please try again.',
+      'Error ID: native-error-fixture',
+      '────────────────────────',
+      '>',
+      '────────────────────────',
+      '',
+    ].join('\n');
+    const errorWithDraft = [
+      '⚠ Request failed. Please try again.',
+      'Error ID: native-error-fixture',
+      '────────────────────────',
+      '> old-prefix',
+      '────────────────────────',
+      '',
+    ].join('\n');
+
+    // Recovery: partial failure sets the fence; the next fresh capture is the
+    // native-error layout with an EMPTY composer -> fence releases and writes.
+    const adapter = legacyAdapter();
+    const failing = tmuxLikePty({ rejectAt: (op, index) => op[0] === 'lines' && index > 0 });
+    expect(await adapter.writeInput(failing.pty, longInput)).toMatchObject({ submitted: false });
+    const recovered = tmuxLikePty();
+    (recovered.pty as any).captureViewportAsync = async () => errorEmpty;
+    await adapter.writeInput(recovered.pty, 'after error');
+    expect(recovered.ops.some(op => op[0] === 'lines')).toBe(true);
+
+    // Negative: a fresh native-error screen still holding a draft keeps the fence.
+    const adapter2 = legacyAdapter();
+    const failing2 = tmuxLikePty({ rejectAt: (op, index) => op[0] === 'lines' && index > 0 });
+    await adapter2.writeInput(failing2.pty, longInput);
+    const blocked = tmuxLikePty();
+    (blocked.pty as any).captureViewportAsync = async () => errorWithDraft;
+    expect(await adapter2.writeInput(blocked.pty, 'another')).toMatchObject({
+      submitted: false, failureReason: 'antigravity_composer_holds_partial_input',
+    });
+    expect(blocked.ops).toEqual([]);
   });
 
   it('releases the fence for a busy type-ahead successor when the fresh busy composer is empty', async () => {

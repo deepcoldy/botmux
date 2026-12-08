@@ -598,6 +598,11 @@ export function isAntigravityEmptyComposerScreen(screen: string): boolean {
   const plain = stripAnsiScreenText(screen).replace(/\r\n/g, '\n');
   // A selection/picker surface owns the keyboard rather than the plain composer.
   if (/[┃|].*Enter\/Esc to cancel/i.test(plain)) return false;
+  // Native error layout has no shortcuts footer; ERROR_COMPOSER_PATTERN anchors
+  // an EMPTY composer via the Error ID + separators + bare '>' row (the same
+  // evidence isAntigravityIdleComposerScreen accepts). A draft in the error
+  // composer does not match the empty-row anchor.
+  if (ERROR_COMPOSER_PATTERN.test(plain)) return true;
   // Normalise the busy footer to the ready footer so the existing composer-row
   // walker can validate the empty prompt row above it (same trick as
   // hasAntigravitySideQuestionComposer).
