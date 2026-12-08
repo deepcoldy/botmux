@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { runGitPushClient } from '../src/cli/git-push.js';
+import { runGitPushClient, gitPushLocalChildEnv } from '../src/cli/git-push.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
 import { BYTEDCLI_EXEC_LIMITS } from '../src/cli/bytedcli-exec-protocol.js';
 
@@ -96,22 +96,90 @@ describe.skipIf(process.platform === 'win32')('mixed-mode Git push client', () =
     expect(process.env[key]).toBe(blockedConfig);
     expect(process.env.GIT_CONFIG_NOSYSTEM).toBe('0');
   });
-  it('ignores host push defaults while subsequent native Git calls retain their global config', async () => {
-    const f = fixture(), globalConfig = join(f.root, 'host.gitconfig');
-    const hostUrl = 'https://other.example.com/host/repo.git';
-    writeFileSync(globalConfig, `[push]\n\tdefault = matching\n[remote "origin"]\n\turl = ${hostUrl}\n`);
+  it('keeps legacy resolution for a readable global remote.pushDefault instead of silently retargeting', async () => {
+    const f = fixture();
+    f.git('remote', 'add', 'backup', 'git@code.example.com:ecom/backup.git');
+    const globalConfig = join(f.root, 'legit.gitconfig');
+    writeFileSync(globalConfig, '[remote]\n\tpushDefault = backup\n');
     vi.stubEnv('GIT_CONFIG_NOSYSTEM', '0');
     vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
     vi.stubEnv('GIT_CONFIG_GLOBAL', globalConfig);
     let request: any;
     const port = await host((body, _req, res) => { request = body; reply(body, res); });
-    expect(await run(f, port, ['push']).result).toBe(0);
-    expect(parseBytedcliOperation(request.argv).resources).toEqual({ repo: 'ecom/mix', branch: 'topic/test', commit: f.base });
-    const native = spawnSync('/usr/bin/git', ['config', '--global', '--get', 'remote.origin.url'],
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(0);
+    expect(invocation.stderr()).toBe('');
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources)
+      .toEqual({ repo: 'ecom/backup', branch: 'topic/test', commit: f.base });
+    expect(f.git('rev-parse', 'refs/remotes/backup/topic/test')).toBe(f.base);
+    // Positive control: the readable global is genuinely visible to native Git.
+    const native = spawnSync('/usr/bin/git', ['config', '--get', 'remote.pushDefault'],
       { cwd: f.root, env: process.env, encoding: 'utf8' });
     expect(native.status).toBe(0);
-    expect(native.stdout.trim()).toBe(hostUrl);
+    expect(native.stdout.trim()).toBe('backup');
     expect(process.env.GIT_CONFIG_GLOBAL).toBe(globalConfig);
+  });
+  it('honors global push.default=upstream and derives the tracked destination', async () => {
+    const f = fixture();
+    f.git('config', 'branch.topic/test.remote', 'origin');
+    f.git('config', 'branch.topic/test.merge', 'refs/heads/master');
+    const globalConfig = join(f.root, 'upstream.gitconfig');
+    writeFileSync(globalConfig, '[push]\n\tdefault = upstream\n');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '0');
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_GLOBAL', globalConfig);
+    let request: any;
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(0);
+    expect(parseBytedcliOperation(request.argv).resources)
+      .toEqual({ repo: 'ecom/mix', branch: 'master', commit: f.base });
+  });
+  it('still refuses an unsupported global push.default=matching without an HTTP call', async () => {
+    const f = fixture();
+    const globalConfig = join(f.root, 'matching.gitconfig');
+    writeFileSync(globalConfig, '[push]\n\tdefault = matching\n');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '0');
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_GLOBAL', globalConfig);
+    let calls = 0;
+    const port = await host((body, _req, res) => { calls++; reply(body, res); });
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(77);
+    expect(calls).toBe(0);
+    expect(invocation.stderr()).toContain('git_push_default_not_supported');
+  });
+  it('neutralizes GIT_CONFIG_PARAMETERS include.path pointing at a directory', async () => {
+    const f = fixture();
+    const blockedInclude = join(f.root, 'param-blocked');
+    mkdirSync(blockedInclude);
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_PARAMETERS', `'include.path=${blockedInclude}'`);
+    let request: any;
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(0);
+    expect(invocation.stderr()).toBe('');
+    expect(parseBytedcliOperation(request.argv).resources)
+      .toEqual({ repo: 'ecom/mix', branch: 'topic/test', commit: f.base });
+    // The caller environment is untouched; only the per-child env drops the channel.
+    expect(process.env.GIT_CONFIG_PARAMETERS).toContain('include.path');
+  });
+  it('does not let ambient GIT_CONFIG_PARAMETERS retarget resolution', async () => {
+    const f = fixture();
+    f.git('remote', 'add', 'backup', 'git@code.example.com:ecom/backup.git');
+    const includeConfig = join(f.root, 'param-include.gitconfig');
+    writeFileSync(includeConfig, '[remote]\n\tpushDefault = backup\n');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_PARAMETERS', `'include.path=${includeConfig}'`);
+    let request: any;
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    expect(await run(f, port, ['push']).result).toBe(0);
+    expect(parseBytedcliOperation(request.argv).resources.repo).toBe('ecom/mix');
   });
   it.each([
     ['push', '--force', 'origin'], ['push', '--delete', 'origin', 'master'], ['push', '--mirror'],
@@ -146,5 +214,45 @@ describe.skipIf(process.platform === 'win32')('mixed-mode Git push client', () =
       stdoutBase64: Buffer.from('unverified').toString('base64'), stderrBase64: '', exitCode: 0 })));
     const invocation = run(f, port, ['push']);
     expect(await invocation.result).toBe(75); expect(invocation.stdout()).toBe('');
+  });
+});
+
+describe('gitPushLocalChildEnv', () => {
+  it('preserves readable config files and the numbered identity pairs, drops GIT_CONFIG_PARAMETERS', () => {
+    const root = mkdtempSync(join(tmpdir(), 'git-push-env-')); roots.push(root);
+    const globalConfig = join(root, '.gitconfig'); writeFileSync(globalConfig, '[user]\n\tname = Test\n');
+    const systemConfig = join(root, 'gitconfig'); writeFileSync(systemConfig, '[push]\n\tdefault = simple\n');
+    const base: NodeJS.ProcessEnv = {
+      PATH: '/usr/bin:/bin', GIT_CONFIG_COUNT: '2',
+      GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '',
+      GIT_CONFIG_KEY_1: 'core.askPass', GIT_CONFIG_VALUE_1: '/bin/true',
+      GIT_CONFIG_GLOBAL: globalConfig, GIT_CONFIG_SYSTEM: systemConfig,
+      GIT_CONFIG_PARAMETERS: "'user.name=Ambient'",
+    };
+    const snapshot = { ...base };
+    const env = gitPushLocalChildEnv(base);
+    expect(env.GIT_CONFIG_GLOBAL).toBe(globalConfig);
+    expect(env.GIT_CONFIG_SYSTEM).toBe(systemConfig);
+    expect(env.GIT_CONFIG_PARAMETERS).toBeUndefined();
+    expect(env.GIT_CONFIG_COUNT).toBe('2');
+    expect(env.GIT_CONFIG_KEY_1).toBe('core.askPass');
+    expect(env.GIT_CONFIG_VALUE_1).toBe('/bin/true');
+    expect(env.GIT_TERMINAL_PROMPT).toBe('0');
+    expect(base).toEqual(snapshot);
+  });
+  it('redirects directory or missing config locations to /dev/null', () => {
+    const root = mkdtempSync(join(tmpdir(), 'git-push-env-bad-')); roots.push(root);
+    const dir = join(root, 'config-dir'); mkdirSync(dir);
+    const missing = join(root, 'missing.gitconfig');
+    const env = gitPushLocalChildEnv({ GIT_CONFIG_GLOBAL: dir, GIT_CONFIG_SYSTEM: missing, GIT_CONFIG_PARAMETERS: 'x' });
+    expect(env.GIT_CONFIG_GLOBAL).toBe('/dev/null');
+    expect(env.GIT_CONFIG_SYSTEM).toBe('/dev/null');
+    expect(env.GIT_CONFIG_PARAMETERS).toBeUndefined();
+  });
+  it('defaults to the process environment and forces GIT_TERMINAL_PROMPT', () => {
+    vi.stubEnv('GIT_CONFIG_PARAMETERS', "'x=y'");
+    const env = gitPushLocalChildEnv();
+    expect(env.GIT_TERMINAL_PROMPT).toBe('0');
+    expect(env.GIT_CONFIG_PARAMETERS).toBeUndefined();
   });
 });

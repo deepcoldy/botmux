@@ -1,3 +1,4 @@
+import { accessSync, constants, statSync } from 'node:fs';
 import { runBoundedBytedcliChild, BytedcliBrokerError } from '../core/bytedcli-broker-process.js';
 import { GIT_PUSH_COMMAND, validGitPushHost, validGitPushBranch, validGitPushRepo } from '../core/git-push-operation.js';
 import { BYTEDCLI_EXEC_LIMITS } from './bytedcli-exec-protocol.js';
@@ -8,6 +9,41 @@ export interface GitPushClientOptions {
   readonly gitHost?: string;
   readonly argv: readonly string[]; readonly stdout: (bytes: Buffer) => void; readonly stderr: (bytes: Buffer) => void;
   readonly signal?: AbortSignal;
+}
+function isReadableConfigFile(path: string): boolean {
+  try {
+    if (!statSync(path).isFile()) return false;
+    accessSync(path, constants.R_OK);
+    return true;
+  } catch { return false; }
+}
+/**
+ * Environment for the client's local Git preparation children. The client only
+ * parses the workspace repository and reconstructs the push resources; the
+ * host broker performs the write with its own clean environment.
+ *
+ * Healthy system/global config keeps participating so remote/branch resolution
+ * matches a normal `git push` (remote.pushDefault, push.default, ...); only a
+ * config location Git cannot read is redirected to /dev/null, because Git 2.39
+ * dies with exit 128 ("unknown error occurred while reading the configuration
+ * files") when GIT_CONFIG_GLOBAL/SYSTEM points at a directory or an
+ * unreadable file, which previously failed the whole preparation.
+ *
+ * GIT_CONFIG_PARAMETERS is an ambient `-c` channel that can carry
+ * include.path to the same broken sources or override resolution past the
+ * masked file scopes; it is dropped for these children. The turn's
+ * authoritative Git config pairs travel via GIT_CONFIG_COUNT /
+ * GIT_CONFIG_KEY_<n> / GIT_CONFIG_VALUE_<n> (injected by the worker) and are
+ * preserved. The caller's process.env is never mutated.
+ */
+export function gitPushLocalChildEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base, GIT_TERMINAL_PROMPT: '0' };
+  delete env.GIT_CONFIG_PARAMETERS;
+  for (const key of ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM'] as const) {
+    const value = env[key];
+    if (typeof value === 'string' && value.length > 0 && !isReadableConfigFile(value)) env[key] = '/dev/null';
+  }
+  return env;
 }
 function repoFromUrl(value: string, host: string): string {
   let repo: string;
@@ -52,10 +88,7 @@ export async function runGitPushClient(options: GitPushClientOptions): Promise<n
     const local = async (args: readonly string[], max = BYTEDCLI_EXEC_LIMITS.inputBytes, allowMissing = false) => {
       const result = await runBoundedBytedcliChild({ executable: options.realGit, argv: [...globals,
         '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], cwd: options.cwd ?? process.cwd(),
-        // Host Git configs are masked in mixed-mode sessions. Override only
-        // these local children; the broker and other CLI calls keep their env.
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1',
-          GIT_CONFIG_SYSTEM: '/dev/null', GIT_CONFIG_GLOBAL: '/dev/null' },
+        env: gitPushLocalChildEnv(),
         signal: controller.signal, timeoutMs: 30_000, outputLimitBytes: max });
       if (result.exitCode !== 0 && !(allowMissing && result.exitCode === 1)) fail('git_push_local_preparation_failed');
       return result;
