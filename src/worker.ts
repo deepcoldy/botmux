@@ -6022,11 +6022,37 @@ const CLI_HELD_INPUT_PROBE_INTERVAL_MS = 750;
 /** A write that settled at least this long before a screen showing the CLI
  *  free (nothing running, nothing queued) had time to be drawn as taken. */
 const CLI_HELD_INPUT_SETTLE_MS = 2_000;
-let cliHeldInputProbe: { atMs: number; generation: number; held: boolean; freeSinceMs?: number; settleAnchorMs?: number } | undefined;
+let cliHeldInputProbe: {
+  atMs: number;
+  generation: number;
+  held: boolean;
+  freeSinceMs?: number;
+  settleAnchorMs?: number;
+  /** Cursor-only: sole unstarted turn released by the 2s free-composer settle
+   *  gate (e.g. while beforeSubmitPrompt hooks ran >2s before `ctrl+c to stop`
+   *  painted), plus the input/interrupt generations at release. */
+  cursorFreeReleasedSoleTurn?: {
+    turn: CodexPendingTurn;
+    webInputGeneration: number;
+    rawInputGeneration: number;
+    interruptGeneration: number;
+  };
+  /** Cursor-only: turn already rescued once from cursorFreeReleasedSoleTurn so
+   *  repeated free->held cycles cannot keep a lost turn alive indefinitely. */
+  cursorRescuedTurn?: CodexPendingTurn;
+} | undefined;
 /** Heads the CLI was seen holding nothing pending at all after their write
  *  settled (screenShowsNoPendingInput). A later busy screen belongs to other
  *  work (e.g. a successor) and must not keep them. */
 let cliHeldInputReleased = new WeakSet<CodexPendingTurn>();
+/** Input/interrupt generation snapshot captured when each pending turn was
+ *  marked in codexBridgeQueue, so Cursor's free->held rescue proves no external
+ *  input or interrupt occurred anywhere between write and busy onset. */
+const cliHeldInputWriteGenerations = new WeakMap<CodexPendingTurn, {
+  webInputGeneration: number;
+  rawInputGeneration: number;
+  interruptGeneration: number;
+}>();
 
 /** An input the CLI took while busy (Doubao: into its own send queue) gets
  *  its native user record only when the running work ends — possibly minutes
@@ -6039,7 +6065,8 @@ function holdStructuredStartLeasesWhileCliHoldsInput(): void {
   const be = backend;
   const holds = cliAdapter?.screenHoldsSubmittedInput;
   if (!be || !holds || lastInitConfig?.adoptMode) return;
-  if (!codexBridgeQueue.peek().some(turn => !turn.started && turn.finalText === undefined)) return;
+  const turns = codexBridgeQueue.peek();
+  if (!turns.some(turn => !turn.started && turn.finalText === undefined)) return;
   const now = Date.now();
   if (!cliHeldInputProbe || cliHeldInputProbe.generation !== cliSpawnGeneration
     || now - cliHeldInputProbe.atMs >= CLI_HELD_INPUT_PROBE_INTERVAL_MS) {
@@ -6063,7 +6090,7 @@ function holdStructuredStartLeasesWhileCliHoldsInput(): void {
     // make the 2s Cursor settle gate pass on the new turn's FIRST transient
     // empty-composer sample, permanently adding it to cliHeldInputReleased
     // even when the follow-ups panel appears a second later (R2 #4390 P1).
-    const latestSettleMs = codexBridgeQueue.peek().reduce(
+    const latestSettleMs = turns.reduce(
       (max, turn) => Math.max(max, turn.writeSettledAtMs ?? 0), 0,
     );
     const newWriteEpisode = sameGeneration
@@ -6072,23 +6099,79 @@ function holdStructuredStartLeasesWhileCliHoldsInput(): void {
       ? cliHeldInputProbe?.freeSinceMs
       : undefined;
     const freeSinceMs = free ? inheritedFreeSinceMs ?? now : undefined;
+    const isCursor = cliAdapter?.id === 'cursor';
+    const currentWebInputGeneration = typeof webTerminalInputGeneration === 'number'
+      ? webTerminalInputGeneration : 0;
+    const currentRawInputGeneration = typeof rawInputWriteGeneration === 'number'
+      ? rawInputWriteGeneration : 0;
+    const currentInterruptGeneration = typeof cliInterruptGeneration === 'number'
+      ? cliInterruptGeneration : 0;
+    const writeGenerations = typeof cliHeldInputWriteGenerations === 'object'
+      && cliHeldInputWriteGenerations !== null
+      ? cliHeldInputWriteGenerations : undefined;
+    const activeTurns = turns.filter(turn => turn.finalText === undefined);
+    const soleUnstartedTurn = activeTurns.length === 1 && !activeTurns[0].started
+      ? activeTurns[0] : undefined;
+    let cursorRescuedTurn = sameGeneration && cliHeldInputProbe?.cursorRescuedTurn
+      && activeTurns.includes(cliHeldInputProbe.cursorRescuedTurn)
+      ? cliHeldInputProbe.cursorRescuedTurn : undefined;
+    let cursorFreeReleasedSoleTurn = isCursor && sameGeneration && !newWriteEpisode
+      && cliHeldInputProbe?.cursorFreeReleasedSoleTurn
+      && cliHeldInputProbe.cursorFreeReleasedSoleTurn.turn === soleUnstartedTurn
+      && cliHeldInputProbe.cursorFreeReleasedSoleTurn.webInputGeneration === currentWebInputGeneration
+      && cliHeldInputProbe.cursorFreeReleasedSoleTurn.rawInputGeneration === currentRawInputGeneration
+      && cliHeldInputProbe.cursorFreeReleasedSoleTurn.interruptGeneration === currentInterruptGeneration
+      ? cliHeldInputProbe.cursorFreeReleasedSoleTurn
+      : undefined;
+    // Cursor runs beforeSubmitPrompt hooks (often 3-15s) AFTER painting an
+    // empty composer and BEFORE rendering `ctrl+c to stop`. That hook window
+    // can exceed CLI_HELD_INPUT_SETTLE_MS (2s), prematurely adding the sole
+    // unstarted turn to cliHeldInputReleased. When Cursor then transitions to
+    // `held` with the exact same sole unstarted turn and no intervening write,
+    // Web Terminal / raw input, or interrupt, that busy screen proves the turn
+    // itself started — rescue it once so its pre-start lease can keep renewing
+    // while the model thinks before flushing its first transcript checkpoint.
+    if (isCursor && held && cursorFreeReleasedSoleTurn) {
+      cliHeldInputReleased.delete(cursorFreeReleasedSoleTurn.turn);
+      cursorRescuedTurn = cursorFreeReleasedSoleTurn.turn;
+      cursorFreeReleasedSoleTurn = undefined;
+    }
+    // Cursor can redraw the empty composer before it renders busy or the
+    // follow-ups box. A single such sample must not permanently disqualify
+    // the write from later queue evidence.
+    if (freeSinceMs !== undefined
+      && (!isCursor || now - freeSinceMs >= CLI_HELD_INPUT_SETTLE_MS)) {
+      for (const turn of turns) {
+        if (!turn.started && turn.writeSettledAtMs !== undefined
+          && now - turn.writeSettledAtMs >= CLI_HELD_INPUT_SETTLE_MS) {
+          const wasAlreadyReleased = cliHeldInputReleased.has(turn);
+          cliHeldInputReleased.add(turn);
+          const writeBaseline = writeGenerations?.get(turn);
+          if (isCursor && !wasAlreadyReleased && turn === soleUnstartedTurn
+            && cursorRescuedTurn !== turn
+            && writeBaseline
+            && writeBaseline.webInputGeneration === currentWebInputGeneration
+            && writeBaseline.rawInputGeneration === currentRawInputGeneration
+            && writeBaseline.interruptGeneration === currentInterruptGeneration) {
+            cursorFreeReleasedSoleTurn = {
+              turn,
+              webInputGeneration: writeBaseline.webInputGeneration,
+              rawInputGeneration: writeBaseline.rawInputGeneration,
+              interruptGeneration: writeBaseline.interruptGeneration,
+            };
+          }
+        }
+      }
+    }
     cliHeldInputProbe = {
       atMs: now,
       generation: cliSpawnGeneration,
       held,
       freeSinceMs,
       settleAnchorMs: latestSettleMs,
+      cursorFreeReleasedSoleTurn,
+      cursorRescuedTurn,
     };
-    // Cursor can redraw the empty composer before it renders busy or the
-    // follow-ups box. A single such sample must not permanently disqualify
-    // the write from later queue evidence.
-    if (freeSinceMs !== undefined
-      && (cliAdapter?.id !== 'cursor' || now - freeSinceMs >= CLI_HELD_INPUT_SETTLE_MS)) {
-      for (const turn of codexBridgeQueue.peek()) {
-        if (!turn.started && turn.writeSettledAtMs !== undefined
-          && now - turn.writeSettledAtMs >= CLI_HELD_INPUT_SETTLE_MS) cliHeldInputReleased.add(turn);
-      }
-    }
   }
   if (cliHeldInputProbe.held) {
     codexBridgeQueue.refreshUnstartedHeadAttributionLease(now, CLI_HELD_INPUT_MAX_MS,
@@ -6214,6 +6297,10 @@ function expireHeldInputBeforeReceivedTurn(turnId: string, dispatchAttempt?: num
     turn => turn === driverParked);
   if (expired.length === 0) return;
   for (const turn of expired) cliHeldInputReleased.add(turn);
+  if (cliHeldInputProbe?.cursorFreeReleasedSoleTurn
+    && expired.includes(cliHeldInputProbe.cursorFreeReleasedSoleTurn.turn)) {
+    cliHeldInputProbe.cursorFreeReleasedSoleTurn = undefined;
+  }
   log(`Later input ${turnId.slice(0, 12)} was received; expiring ${expired.length} earlier unstarted head(s) the CLI no longer holds`);
   pruneExpiredStructuredHeadsAndEmit('later input received');
 }
@@ -25698,6 +25785,17 @@ function codexBridgeMarkPendingTurn(
     submittedMessage,
     cursorInputMarker,
   );
+  if (typeof cliHeldInputWriteGenerations === 'object' && cliHeldInputWriteGenerations !== null) {
+    const markedTurns = codexBridgeQueue.peek();
+    const markedTurn = markedTurns[markedTurns.length - 1];
+    if (markedTurn && markedTurn.turnId === turnId && markedTurn.dispatchAttempt === dispatchAttempt) {
+      cliHeldInputWriteGenerations.set(markedTurn, {
+        webInputGeneration: typeof webTerminalInputGeneration === 'number' ? webTerminalInputGeneration : 0,
+        rawInputGeneration: typeof rawInputWriteGeneration === 'number' ? rawInputWriteGeneration : 0,
+        interruptGeneration: typeof cliInterruptGeneration === 'number' ? cliInterruptGeneration : 0,
+      });
+    }
+  }
   checkpointCodexAdoptRecovery();
   checkpointStructuredBridgeRecovery();
   return turnId;
