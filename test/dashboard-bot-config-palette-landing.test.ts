@@ -30,7 +30,7 @@ const cliState = { options: [{ id: 'codex', label: 'Codex' }, { id: 'claude-code
 
 /** 命令面板会单独列出配置项、且平台能力表对其收窄的区块：逐项校验落点。 */
 const ONCALL_AUTOMATION_SECTIONS = ['oncall-owner-group-follow', 'oncall-auto-start'];
-const FIELD_CHECKED_SECTIONS = new Set(['card-behavior', 'slash-commands', 'sender-tag', 'role', 'oncall-self-improve', ...ONCALL_AUTOMATION_SECTIONS]);
+const FIELD_CHECKED_SECTIONS = new Set(['card-behavior', 'slash-commands', 'sender-tag', 'role', 'feedback', 'oncall-feedback', 'oncall-self-improve', ...ONCALL_AUTOMATION_SECTIONS]);
 
 function textOf(node: ReactTestInstance | string): string {
   if (typeof node === 'string') return node;
@@ -87,6 +87,10 @@ function stubFetch(wecomConfig?: Record<string, unknown>): void {
     else if (url.includes('/command-triggers')) body = { enabled: false, commands: [], scope: 'all', chats: [], excludedChats: [], prompt: '' };
     else if (url.includes('/codex-profiles')) body = { status: 'empty', candidates: [] };
     else if (url.includes('/oncall-self-improvement')) body = { candidates: [], proposals: [] };
+    else if (url === '/api/groups') body = {
+      chats: [{ chatId: 'oc_palette', name: 'Fixture chat', memberBots: [{ larkAppId: 'cli_fixture', inChat: true }] }],
+    };
+    else if (url.includes('/feedback/effective?')) body = { ok: true, trace: { reason: 'disabled', effective: null } };
     return { ok: true, status: 200, json: async () => body };
   }));
 }
@@ -115,6 +119,8 @@ async function renderCard(element: React.ReactElement, wecomConfig?: Record<stri
       await act(async () => { renderer!.update(React.cloneElement(element as React.ReactElement<any>, { activeTab: tab })); });
     }
     for (let i = 0; i < 6; i += 1) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    const chat = renderer!.root.findAllByProps({ 'data-input': 'feedback-chat' })[0];
+    if (chat) await act(async () => chat.props.onChange({ currentTarget: { value: 'oc_palette' } }));
   }
   renderers.push(renderer!);
   return renderer!.root;
@@ -149,6 +155,7 @@ const larkCards = async (): Promise<ReactTestInstance[]> => [
   await renderCard(larkCard({
     cliId: 'codex', agentSelectionKey: 'codex', backendType: 'herdr', sandbox: true, sandboxMode: 'oncall',
     defaultOncall: { enabled: true }, replyCardMode: 'legacy', usageSupported: true,
+    feedback: { enabled: true, audience: 'reviewers', reviewers: ['ou_fixture'] },
     ownerGroupFollow: { enabled: true, includeRules: [{ field: 'name', op: 'contains', pattern: 'Incident' }] },
     oncallSelfImprovement: { enabled: true, time: '18:00', timezone: 'Asia/Shanghai', teamRole: true,
       playbookSkillName: 'oncall-playbook', skillPaths: [],
@@ -158,7 +165,9 @@ const larkCards = async (): Promise<ReactTestInstance[]> => [
   await renderCard(larkCard({ cliId: 'codex-app', agentSelectionKey: 'codex-app' })),
 ];
 const wecomCards = async (): Promise<ReactTestInstance[]> => [
-  await renderCard(wecomCard(), wecomConfig('codex', { sandbox: 'oncall', replyCardMode: 'legacy' }, 'herdr')),
+  await renderCard(wecomCard(), wecomConfig('codex', {
+    sandbox: 'oncall', replyCardMode: 'legacy', feedback: { enabled: true, audience: 'reviewers', reviewers: ['native_fixture'] },
+  }, 'herdr')),
   await renderCard(wecomCard(), wecomConfig('claude-code', { replyCardMode: 'unified' })),
   await renderCard(wecomCard(), wecomConfig('codex-app', {})),
 ];

@@ -58,6 +58,13 @@ function launch(...agents: string[]) {
   ]);
 }
 
+function expectTurnStateCleared() {
+  expect(hasAntigravityPendingTasks(state)).toBe(false);
+  expect(state.provisionalFinal).toBeUndefined();
+  expect(state.sourceTurnId).toBeUndefined();
+  expect(state.currentUserInputStep).toBeUndefined();
+}
+
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'agy-subagent-finals-'));
   path = join(dir, 'transcript.jsonl');
@@ -171,7 +178,9 @@ describe('Antigravity subagent final delivery', () => {
     // is recorded (the drain helper injects step_index; this record is step 6
     // after launch's five records and the ignored SYSTEM user input). All old
     // pending-subagent/wait state is reset; only the new input floor remains.
-    expect(state).toEqual({ currentUserInputStep: 6 });
+    expect(state.currentUserInputStep).toBe(6);
+    expect(hasAntigravityPendingTasks(state)).toBe(false);
+    expect(state.provisionalFinal).toBeUndefined();
   });
 
   it.each([true, false])('supersedes a managed pending-task turn cleanly without failure notice (hasProvisionalFinal=%s)', hasProvisionalFinal => {
@@ -462,7 +471,7 @@ describe('Antigravity subagent final delivery', () => {
     expect(state.hasPendingTask).toBeUndefined();
     expect(finalsOf(drain([reply('agent-1'), planner('Combined final report')])).map(e => e.text))
       .toEqual(['Combined final report']);
-    expect(state).toEqual({});
+    expectTurnStateCleared();
   });
 
   it('does not treat manage_subagents polling as proof that an independent command ended', () => {
@@ -488,7 +497,7 @@ describe('Antigravity subagent final delivery', () => {
     expect(state.pendingSubagentIds).toBeUndefined();
     expect(finalsOf(drain([reply('parent/task-1'), planner('Combined final report')])).map(e => e.text))
       .toEqual(['Combined final report']);
-    expect(state).toEqual({});
+    expectTurnStateCleared();
   });
 
   it('keeps a merely RUNNING command across launches and their creation results', () => {
@@ -515,7 +524,7 @@ describe('Antigravity subagent final delivery', () => {
 
     expect(finalsOf(drain([reply('parent/task-1'), planner('Combined build and review report')])).map(e => e.text))
       .toEqual(['Combined build and review report']);
-    expect(state).toEqual({});
+    expectTurnStateCleared();
   });
 
   it.each(['manage_task', 'manage_subagents'])('does not use a %s poll result as launch recovery evidence', name => {
@@ -535,7 +544,7 @@ describe('Antigravity subagent final delivery', () => {
     expect(finalsOf(drain([reply('agent-1'), planner('Review returned; command still running')]))).toEqual([]);
     expect(finalsOf(drain([reply('parent/task-1'), planner('Combined build and review report')])).map(e => e.text))
       .toEqual(['Combined build and review report']);
-    expect(state).toEqual({});
+    expectTurnStateCleared();
   });
 
   it.each(['manage_task', 'schedule', 'manage_subagents'])('ignores a reversed %s DONE/tool_call write without weakening the command wait', name => {
@@ -554,7 +563,7 @@ describe('Antigravity subagent final delivery', () => {
     expect(state.hasPendingTask).toBe(true);
     expect(finalsOf(drain([reply('parent/task-1'), planner('Combined build and review report')])).map(e => e.text))
       .toEqual(['Combined build and review report']);
-    expect(state).toEqual({});
+    expectTurnStateCleared();
   });
 
   it('keeps the logical command DONE adjacent to RUNNING across an intervening poll ERROR', () => {
@@ -573,7 +582,7 @@ describe('Antigravity subagent final delivery', () => {
     expect(drain([created('agent-1'), planner('Waiting for the reviewer')])).toEqual([]);
     expect(finalsOf(drain([reply('agent-1'), planner('Combined final report')])).map(e => e.text))
       .toEqual(['Combined final report']);
-    expect(state).toEqual({});
+    expectTurnStateCleared();
   });
 
   it('a second background RUNNING resets the prior command-result evidence before any invoke recovery', () => {

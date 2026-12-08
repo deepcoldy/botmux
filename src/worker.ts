@@ -5232,9 +5232,14 @@ function observeAuthoritativeStructuredTurnStart(
     // The native transcript consumed this exact queued input even when an
     // earlier turn still owns the terminal capture. Adapter write receipts
     // alone cannot prove dequeue; this full-content match can.
+    const userUuid = turn.userUuid;
+    const belongsToBoundAntigravityTranscript = !!codexBridgeRolloutPath && !!userUuid
+      && (userUuid.startsWith(`${codexBridgeRolloutPath}:`)
+        || (userUuid.startsWith(`${codexBridgeRolloutPath}#antigravity-generation-`)
+          && /:\d+$/.test(userUuid)));
     if (lastInitConfig?.cliId === 'antigravity' && !lastInitConfig.adoptMode
       && antigravityBridgeReceiptBindingIsAuthoritative()
-      && codexBridgeRolloutPath && turn.userUuid?.startsWith(`${codexBridgeRolloutPath}:`)) {
+      && belongsToBoundAntigravityTranscript) {
       const nativeSessionId = cliSessionId ?? inputDeliveryObservedCliSessionId;
       if (nativeSessionId) acknowledgeNativeInputConsumed(
         turn.turnId, 'antigravity_transcript_user_input', nativeSessionId, turn.userUuid, turn.dispatchAttempt,
@@ -17616,7 +17621,31 @@ function checkpointStructuredBridgeRecovery(strict = false): void {
   if (traexQuotaPending?.failedTurn) return;
   const path = structuredBridgeJournalPath();
   if (!path || !codexBridgeRolloutPath || !structuredBridgeRecoveryAttempted) return;
-  try { checkpointCodexAdoptTurns(path, codexBridgeRolloutPath, codexBridgeQueue, codexBridgeOffset, structuredBridgeIs('doubao')); }
+  const driverState = structuredBridgeDriverState as AntigravityTranscriptState | undefined;
+  const antigravityCursor = structuredBridgeIs('antigravity')
+    && driverState?.transcriptPath && driverState.transcriptFileIdentity
+    ? {
+      transcriptPath: driverState.transcriptPath,
+      transcriptFileIdentity: driverState.transcriptFileIdentity,
+      ...(driverState.transcriptMaxStepIndex !== undefined
+        ? { transcriptMaxStepIndex: driverState.transcriptMaxStepIndex } : {}),
+      ...(driverState.transcriptConsumedSteps
+        ? { transcriptConsumedSteps: driverState.transcriptConsumedSteps } : {}),
+      ...(driverState.transcriptConsumedRecordIds
+        ? { transcriptConsumedRecordIds: driverState.transcriptConsumedRecordIds } : {}),
+      ...(driverState.transcriptTail ? { transcriptTail: driverState.transcriptTail } : {}),
+      ...(driverState.transcriptCursorComplete !== undefined
+        ? { transcriptCursorComplete: driverState.transcriptCursorComplete } : {}),
+      ...(driverState.transcriptGeneration !== undefined
+        ? { transcriptGeneration: driverState.transcriptGeneration } : {}),
+    }
+    : undefined;
+  try {
+    checkpointCodexAdoptTurns(
+      path, codexBridgeRolloutPath, codexBridgeQueue, codexBridgeOffset,
+      structuredBridgeIs('doubao'), antigravityCursor,
+    );
+  }
   catch (error: unknown) {
     if (strict) throw error;
     log(`Structured bridge checkpoint failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -22298,9 +22327,9 @@ function rebindAntigravityBridgeTurn(nextPath: string): boolean {
   for (const event of replay.events) {
     if (event.kind !== 'user') continue;
     const prefix = `${nextPath}:`;
-    if (!event.uuid.startsWith(prefix)) continue;
-    const offset = Number(event.uuid.slice(prefix.length));
-    if (!Number.isSafeInteger(offset) || offset < 0) continue;
+    if (event.rolloutPath !== undefined ? event.rolloutPath !== nextPath : !event.uuid.startsWith(prefix)) continue;
+    const offset = event.rolloutOffset ?? Number(event.uuid.slice(event.uuid.lastIndexOf(':') + 1));
+    if (offset === undefined || !Number.isSafeInteger(offset) || offset < 0) continue;
     for (const turn of started) {
       if (!codexBridgeQueue.rebindStartedTurnToUser(turn.turnId, event, false)) continue;
       const matches = startedMatches.get(turn.turnId) ?? [];
@@ -22453,9 +22482,11 @@ function reanchorAntigravityTurnBaseline(
     if (matches.length !== 1) return false;
     const prefix = `${transcriptPath}:`;
     const uuid = matches[0]!.uuid;
-    if (!uuid.startsWith(prefix)) return false;
-    const offset = Number(uuid.slice(prefix.length));
-    if (!Number.isSafeInteger(offset) || offset < 0) return false;
+    if (matches[0]!.rolloutPath !== undefined
+      ? matches[0]!.rolloutPath !== transcriptPath
+      : !uuid.startsWith(prefix)) return false;
+    const offset = matches[0]!.rolloutOffset ?? Number(uuid.slice(uuid.lastIndexOf(':') + 1));
+    if (offset === undefined || !Number.isSafeInteger(offset) || offset < 0) return false;
     baseline.transcriptOffset = offset;
     baseline.transcriptDev = stat.dev;
     baseline.transcriptIno = stat.ino;
@@ -23545,11 +23576,57 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     // timestamp-cutoff replay cannot partition Cursor history, so Cursor stays on the offset EOF baseline.
     const canRecover = journalPath && !structuredBridgeRecoveryAttempted && !structuredBridgeIs('cursor');
     const restorable = canRecover ? selectRestorableBridgeTurns(readBridgeTurnJournal(journalPath), { currentJsonlPath: rolloutPath }) : [];
+    const cursorCandidates = structuredBridgeIs('antigravity')
+      ? restorable.flatMap(entry => entry.antigravityCursor?.transcriptPath === rolloutPath
+        ? [entry.antigravityCursor] : [])
+      : [];
+    const completeCursorCandidates = cursorCandidates.length === restorable.length && restorable.length > 0;
+    const cursorGenerations = new Set(cursorCandidates.map(cursor => cursor.transcriptGeneration ?? 0));
+    const cursorIdentities = new Set(cursorCandidates.map(cursor =>
+      `${cursor.transcriptPath}\n${cursor.transcriptFileIdentity}`));
+    // Every ordinary pending entry retains its mark-time cursor. The earliest
+    // frontier is the only single filter that can replay ALL pending starts;
+    // choosing the newest would consume an earlier pending USER_INPUT again.
+    const earliestCursorOffset = Math.min(...cursorCandidates.map(cursor => cursor.transcriptTail?.endOffset ?? 0));
+    const frontierCursors = cursorCandidates.filter(cursor =>
+      (cursor.transcriptTail?.endOffset ?? 0) === earliestCursorOffset);
+    const cursorVariants = new Set(frontierCursors.map(cursor => JSON.stringify(cursor)));
+    const earliestCursor = frontierCursors[0];
+    const persistedAntigravityCursor: AntigravityTranscriptState | undefined = earliestCursor
+      && completeCursorCandidates && cursorGenerations.size === 1
+      && cursorIdentities.size === 1 && cursorVariants.size === 1
+      ? {
+        transcriptPath: earliestCursor.transcriptPath,
+        transcriptFileIdentity: earliestCursor.transcriptFileIdentity,
+        ...(earliestCursor.transcriptMaxStepIndex !== undefined
+          ? { transcriptMaxStepIndex: earliestCursor.transcriptMaxStepIndex } : {}),
+        ...(earliestCursor.transcriptConsumedSteps
+          ? { transcriptConsumedSteps: earliestCursor.transcriptConsumedSteps } : {}),
+        ...(earliestCursor.transcriptConsumedRecordIds
+          ? { transcriptConsumedRecordIds: earliestCursor.transcriptConsumedRecordIds } : {}),
+        ...(earliestCursor.transcriptTail ? { transcriptTail: earliestCursor.transcriptTail } : {}),
+        ...(earliestCursor.transcriptCursorComplete !== undefined
+          ? { transcriptCursorComplete: earliestCursor.transcriptCursorComplete } : {}),
+        ...(earliestCursor.transcriptGeneration !== undefined
+          ? { transcriptGeneration: earliestCursor.transcriptGeneration } : {}),
+      }
+      : undefined;
     if (journalPath) structuredBridgeRecoveryAttempted = true;
     if (restorable.length > 0 && journalPath) {
       let rolloutSize = Number.NaN;
       try { rolloutSize = statSync(rolloutPath).size; } catch { /* plan fails closed below */ }
-      const recoveryPlan = planBridgeTurnRecovery(restorable, rolloutSize);
+      const offsets = restorable.map(entry => entry.offsetAtMark);
+      const maxPersistedOffset = Math.max(...offsets);
+      const canReanchorShrunkTranscript = persistedAntigravityCursor?.transcriptCursorComplete === true
+        && Number.isSafeInteger(rolloutSize) && rolloutSize >= 0
+        && offsets.every(offset => Number.isSafeInteger(offset) && offset >= 0)
+        && offsets.some(offset => offset > rolloutSize);
+      // Use an offset beyond EOF so the drainer observes the shrink even when
+      // an older turn's smaller mark would still fit. A proven re-anchor scans
+      // from zero and applies the persisted exact consumed identities.
+      const recoveryPlan: ReturnType<typeof planBridgeTurnRecovery> = canReanchorShrunkTranscript
+        ? { kind: 'recover', fromOffset: maxPersistedOffset, recoveryBytes: 0 }
+        : planBridgeTurnRecovery(restorable, rolloutSize);
       const skipRecovery = (reason: string): void => {
         const cursor = baselineJsonlCursor(rolloutPath);
         codexBridgeOffset = cursor.newOffset;
@@ -23564,6 +23641,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
       if (recoveryPlan.kind === 'skip') {
         skipRecovery(`${recoveryPlan.reason} range=${recoveryPlan.recoveryBytes} max=${recoveryPlan.maxBytes}`);
       } else {
+        if (persistedAntigravityCursor) structuredBridgeDriverState = persistedAntigravityCursor;
         try {
           // On a cold resume where the previous Antigravity process already
           // exited cleanly (e.g. manual_suspend before the 2-tick quiet flush),
@@ -23582,6 +23660,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
               rolloutPath,
               recoveryPlan.fromOffset,
               preRestartBeforeMs,
+              persistedAntigravityCursor ?? {},
             );
             if (!antigravityRestartTurnOpen(scan, preRestartBeforeMs)) {
               verifiedColdResumeFinal = scan.flushedTrailingFinal;
@@ -23597,7 +23676,10 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
           );
           const minMarkTime = Math.min(...restorable.map(e => e.markTimeMs));
           const cutoff = minMarkTime - 5_000;
-          const { history, live, restored } = restoreCodexAdoptTurns(journalPath, rolloutPath, codexBridgeQueue, result.events, cutoff);
+          const { history, live, restored } = restoreCodexAdoptTurns(
+            journalPath, rolloutPath, codexBridgeQueue, result.events, cutoff, undefined,
+            { transcriptReanchored: result.reanchored === true },
+          );
           codexBridgeQueue.absorb(history);
           codexBridgeQueue.ingest(live);
           // agy's last reply is held as a provisional final in driver state
@@ -25532,8 +25614,28 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
       antigravityInterruptedFallbackWatchdog.observe(undefined);
     }
     if (!owner || !sameViewportOwner || !maySettle) return;
-    const { ignoredDaemonTaskIds } = state;
-    structuredBridgeDriverState = ignoredDaemonTaskIds ? { ignoredDaemonTaskIds } : {};
+    const {
+      ignoredDaemonTaskIds,
+      transcriptPath: cursorPath,
+      transcriptFileIdentity,
+      transcriptMaxStepIndex,
+      transcriptConsumedSteps,
+      transcriptConsumedRecordIds,
+      transcriptTail,
+      transcriptCursorComplete,
+      transcriptGeneration,
+    } = state;
+    structuredBridgeDriverState = {
+      ...(ignoredDaemonTaskIds ? { ignoredDaemonTaskIds } : {}),
+      ...(cursorPath ? { transcriptPath: cursorPath } : {}),
+      ...(transcriptFileIdentity ? { transcriptFileIdentity } : {}),
+      ...(transcriptMaxStepIndex !== undefined ? { transcriptMaxStepIndex } : {}),
+      ...(transcriptConsumedSteps ? { transcriptConsumedSteps } : {}),
+      ...(transcriptConsumedRecordIds ? { transcriptConsumedRecordIds } : {}),
+      ...(transcriptTail ? { transcriptTail } : {}),
+      ...(transcriptCursorComplete !== undefined ? { transcriptCursorComplete } : {}),
+      ...(transcriptGeneration !== undefined ? { transcriptGeneration } : {}),
+    };
     antigravityObservedWorkingOwner = undefined;
     antigravityInterruptedFallbackWatchdog.observe(undefined);
     // The explicit interrupted terminal ends this subagent episode. Do not let

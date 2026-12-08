@@ -493,7 +493,9 @@ describe('Antigravity subagent waits in adopt mode', () => {
     if (idleFlush) result = drain(true, true);
     else { append({ type: 'CHECKPOINT' }); result = drain(true, true); }
     expect(result).toEqual([expect.objectContaining({ text: 'Completed', sourceTurnId: input.sourceTurnId })]);
-    expect(state).toEqual({});
+    expect(state.sourceTurnId).toBeUndefined();
+    expect(state.provisionalFinal).toBeUndefined();
+    expect(hasAntigravityPendingTasks(state)).toBe(false);
     append(reply('a'), final('Duplicate result narration'));
     expect(drain(true, true)).toEqual([]);
   });
