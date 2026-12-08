@@ -626,9 +626,10 @@ describe('target daemon consumes signed message authority', () => {
     const { admitSubstituteRoute } = await import('../src/services/substitute-route-audit.js');
     const source = ts.createSourceFile('daemon.ts', readFileSync('src/daemon.ts', 'utf8'), ts.ScriptTarget.Latest, true);
     const { clearSessionIdentity, clearSingleIdentityArtifacts, forgetProvenIdentityContent, removeUngovernedIdentityWrappers } = await import('../src/core/cli-identity.js');
-    const { rememberLarkToolDelegation } = await import('../src/core/lark-tool-delegation.js');
+    const { rememberLarkToolDelegation, getLarkToolDelegation } = await import('../src/core/lark-tool-delegation.js');
     const { releaseActiveIdentityTurn } = await import('../src/core/active-identity-turns.js');
     const { TRIGGER_USER_AUTH_TOOLS } = await import('../src/services/trigger-user-auth.js');
+    const { resolveConfiguredBotOwnerActor, botActorOwnerAuditLine, sameVerifiedBotActorOwner, hasConfiguredBotOwnerAttestation } = await import('../src/core/bot-actor-owner-actor.js');
     const code = ['triggerUserAuthEnabledFor', 'prepareTurnCliIdentity', 'prepareNativeScheduledControlIdentity',
       'dispatchUserForTurn', 'targetUserForDelegation', 'checkDelegationRecipient', 'delegatedScheduleRuntimeDeps',
       'talkerScheduleRuntimeDeps', 'talkerSchedulePolicyFor',
@@ -693,7 +694,7 @@ describe('target daemon consumes signed message authority', () => {
       // fail-closed single default; tests set ds.reportedModel to stage that.
       identityStorageModelForDaemonSession: (session: any) => session.reportedModel ?? 'proven',
       clearSessionIdentity, clearSingleIdentityArtifacts, forgetProvenIdentityContent, removeUngovernedIdentityWrappers,
-      rememberLarkToolDelegation, releaseActiveIdentityTurn, TRIGGER_USER_AUTH_TOOLS,
+      rememberLarkToolDelegation, getLarkToolDelegation, releaseActiveIdentityTurn, TRIGGER_USER_AUTH_TOOLS,
       // worker-pool's liveness rule (importing worker-pool here would pull in
       // the full IM stack against this file's narrow user-token mock).
       identityDecisionTurnIsLive: (session: any, turnId: string) => session.session.status === 'active'
@@ -730,6 +731,11 @@ describe('target daemon consumes signed message authority', () => {
       streamingCardDisabledFor: () => false,
       // This harness isolates identity; Oncall acceptance has no configured source.
       registerOncallTurn: () => {},
+      // refreshTurnCliIdentity's bot-actor owner promotion binds the real helpers.
+      resolveConfiguredBotOwnerActor,
+      botActorOwnerAuditLine,
+      sameVerifiedBotActorOwner,
+      hasConfiguredBotOwnerAttestation,
     };
     const handlers = new Function('scope', 'with (scope) { ' + code
       + '; return { refreshTurnCliIdentity, prepareTurnCliIdentity, handleIdentityDecisionFlip, noteTurnReceived, talkerScheduleRuntimeDeps }; }')(scopeValues);

@@ -1608,57 +1608,6 @@ export function markDeferredTargetDispatching(
   return changed;
 }
 
-/**
- * A worker start gate is waiting for a scheduled turn.
- *
- * This is NOT "not yet dispatched": the worker already owns the exact turn and
- * is waiting inside its gate. It must therefore neither settle success nor be
- * re-dispatched by a retry.
- *
- * - Still-parked run: mark the target `held` (excluded from re-dispatch).
- * - Already-settled run: the fork was accounted as success before the worker
- *   reported the wait. Reverse that settlement (repeat/once accounting and the
- *   auto-completed flag) and reopen the run as deferred, with the target
- *   `waiting` + `heldTargets` so the retry reuses the same turn.
- */
-export function noteWorkerRuntimeDeferred(
-  id: string,
-  runId: string,
-  chatId: string,
-  turnId: string,
-  appId?: string,
-): boolean {
-  let changed = false;
-  mutateRuntimeTask(id, task => {
-    const deferred = task.deferredRun;
-    if (!deferred || deferred.runId !== runId) return;
-    if (deferred.targetTurnIds?.[chatId] !== turnId) return;
-    // A late gate-wait notification cannot revoke an acceptance that already
-    // landed for the same exact turn.
-    if (deferred.acceptedTargets?.[chatId] === turnId) return;
-    const state = deferred.targets[chatId];
-    if (state !== 'dispatching' && state !== 'dispatched'
-      && state !== 'waiting' && state !== 'held') return;
-    changed = true;
-    const { [chatId]: _accepted, ...restAccepted } = deferred.acceptedTargets ?? {};
-    void _accepted;
-    return {
-      ...task,
-      lastStatus: 'deferred' as const,
-      deferredRun: {
-        ...deferred,
-        retryAt: new Date(Date.now() + TICK_INTERVAL_MS).toISOString(),
-        targets: { ...deferred.targets, [chatId]: 'held' as const },
-        heldTargets: { ...(deferred.heldTargets ?? {}), [chatId]: turnId },
-        ...(Object.keys(restAccepted).length > 0
-          ? { acceptedTargets: restAccepted }
-          : { acceptedTargets: undefined }),
-      },
-    };
-  }, appId);
-  return changed;
-}
-
 /** Record that a target's input was handed to a worker (fork/queue ownership)
  *  but not yet accepted. It must not settle or be re-dispatched. */
 export function markDeferredTargetHeld(
