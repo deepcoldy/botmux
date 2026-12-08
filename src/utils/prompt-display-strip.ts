@@ -17,6 +17,9 @@
 export function stripBotmuxDisplayBlocks(text: string): string {
   return text
     .replace(/<botmux_formatting>[\s\S]*?<\/botmux_formatting>/g, ' ')
+    // response-style rides the same appended-after-user shape in bare
+    // (transcript + solo) turns, so title/picker mirrors must drop it too.
+    .replace(/<botmux_response_style>[\s\S]*?<\/botmux_response_style>/g, ' ')
     .replace(/<message_location\b[^>]*\/>/g, ' ')
     .replace(/<cross_chat_reply_hint\b[^>]*>[\s\S]*?<\/cross_chat_reply_hint>/g, ' ');
 }

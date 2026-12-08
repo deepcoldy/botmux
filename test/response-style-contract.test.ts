@@ -186,7 +186,13 @@ describe('response-style contract in built prompts', () => {
       cliId: 'ebsd', locale: 'en', larkAppId: 'app_style', chatId: 'oc_ebsd',
     });
     expect(content).toContain('BotMux service user message');
-    expect(content.indexOf('<botmux_response_style>')).toBeLessThan(content.indexOf('continue'));
+    // Positive control: the block must actually be rendered (an absent block
+    // makes indexOf return -1 and the ordering assertion vacuously pass).
+    expect(content).toContain(`<botmux_response_style>${CONTRACT}</botmux_response_style>`);
+    const styleIdx = content.indexOf('<botmux_response_style>');
+    const userIdx = content.indexOf('continue');
+    expect(styleIdx).toBeGreaterThanOrEqual(0);
+    expect(styleIdx).toBeLessThan(userIdx);
   });
 
   it('does not reach a bot that asked for zero prompt injection', () => {
