@@ -38502,22 +38502,44 @@ dialog.workspace-agents-dialog {
   background: var(--surface);
   color: var(--fg);
   box-shadow: var(--modal-shadow);
+  overflow: auto;
 }
 dialog.workspace-agents-dialog[open] { display: flex; flex-direction: column; gap: 12px; }
+dialog.workspace-agents-dialog > :not(.workspace-agents-body) { flex-shrink: 0; }
+dialog.workspace-agents-dialog.is-fullscreen {
+  position: fixed;
+  inset: var(--workspace-agents-viewport-top, 0px) auto auto var(--workspace-agents-viewport-left, 0px);
+  margin: 0; width: var(--workspace-agents-viewport-width, 100vw); max-width: none;
+  height: var(--workspace-agents-viewport-height, 100dvh); max-height: none;
+  border: 0; border-radius: 0; box-shadow: none;
+  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+}
 .workspace-agents-dialog::backdrop { background: var(--modal-backdrop); }
 .workspace-agents-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .workspace-agents-header h3 { margin: 0; display: flex; align-items: center; gap: 8px; }
+.workspace-agents-header-actions { display: flex; gap: 8px; align-items: center; }
+.workspace-agents-fullscreen { width: 34px; min-width: 34px; height: 34px; padding: 8px; border-radius: var(--radius-full); }
+.workspace-agents-fullscreen svg { display: block; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .workspace-agents-meta { display: flex; flex-direction: column; gap: 4px; min-width: 0; color: var(--mut); font-size: 12px; }
 .workspace-agents-path { font-family: var(--mono); }
 .workspace-agents-tabs { display: flex; gap: 8px; }
 .workspace-agents-tabs button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }
 .workspace-agents-body { min-height: 180px; min-width: 0; overflow: auto; }
+/* Keep an editable area when a keyboard leaves less room than the controls need.
+   The dialog scrolls as a fallback; sticky actions remain reachable. */
+.workspace-agents-dialog.is-fullscreen .workspace-agents-body { flex: 1; min-height: 120px; }
+.workspace-agents-dialog.is-fullscreen .workspace-agents-header,
+.workspace-agents-dialog.is-fullscreen .workspace-agents-actions { position: sticky; z-index: 1; background: var(--surface); }
+.workspace-agents-dialog.is-fullscreen .workspace-agents-header { top: 0; }
+.workspace-agents-dialog.is-fullscreen .workspace-agents-actions { bottom: 0; }
 .workspace-agents-body textarea {
   display: block; box-sizing: border-box; width: 100%; height: min(48dvh, 440px); min-height: 180px;
   resize: vertical; padding: 12px; border: 1px solid var(--border-soft); border-radius: var(--radius-lg);
   background: var(--bg); color: var(--fg); font: 13px/1.65 var(--mono); tab-size: 2;
 }
 .workspace-agents-preview { min-height: min(48dvh, 440px); overflow-wrap: anywhere; line-height: 1.65; }
+.workspace-agents-dialog.is-fullscreen textarea { height: 100% !important; min-height: 0; resize: none; }
+.workspace-agents-dialog.is-fullscreen .workspace-agents-preview { min-height: 100%; }
 .workspace-agents-preview pre { overflow: auto; padding: 12px; background: var(--bg); border-radius: var(--radius-lg); }
 .workspace-agents-preview table { max-width: 100%; border-collapse: collapse; }
 .workspace-agents-preview td, .workspace-agents-preview th { padding: 6px; border: 1px solid var(--border-soft); }

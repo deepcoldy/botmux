@@ -26,9 +26,12 @@ async function mount(element: Parameters<typeof TestRenderer.create>[0]) {
   return renderer;
 }
 async function edit(renderer: ReactTestRenderer) {
-  await act(async () => renderer.root.findAllByType('dialog').find(dialog => dialog.props.className === 'workspace-agents-dialog')!
-    .findAllByType('button').find(button => button.props['aria-pressed'] === false)?.props.onClick());
+  await enterSource(renderer);
   await act(async () => renderer.root.findByProps({ 'data-workspace-agents-source': true }).props.onChange({ currentTarget: { value: 'unsaved draft' } }));
+}
+async function enterSource(renderer: ReactTestRenderer) {
+  await act(async () => renderer.root.findByType(WorkspaceAgentsDialog).findByProps({ role: 'group' })
+    .findAllByType('button').find(button => button.props['aria-pressed'] === false)!.props.onClick());
 }
 
 describe('workspace editor refresh and response boundaries', () => {
@@ -104,7 +107,7 @@ describe('workspace editor refresh and response boundaries', () => {
         return Response.json({ ok: true, ...readWorkspaceAgents(config) });
       }));
       const renderer = await mount(createElement(WorkspaceAgentsDialog, { appId: 'cli_test', onClose: vi.fn() }));
-      await act(async () => renderer.root.findAllByType('button').find(button => button.props['aria-pressed'] === false)!.props.onClick());
+      await enterSource(renderer);
       const textarea = renderer.root.findByProps({ 'data-workspace-agents-source': true });
       // The editable draft must not carry the invisible BOM as its first character.
       expect(textarea.props.value.charCodeAt(0)).not.toBe(0xfeff);
@@ -137,7 +140,7 @@ describe('workspace editor refresh and response boundaries', () => {
         return Response.json({ ok: true, ...readWorkspaceAgents(config) });
       }));
       const renderer = await mount(createElement(WorkspaceAgentsDialog, { appId: 'cli_test', onClose: vi.fn() }));
-      await act(async () => renderer.root.findAllByType('button').find(button => button.props['aria-pressed'] === false)!.props.onClick());
+      await enterSource(renderer);
       const textarea = renderer.root.findByProps({ 'data-workspace-agents-source': true });
       expect(textarea.props.value).toBe('# rules\n'); // encoding BOM stripped for editing
       // Operator explicitly types U+FEFF at the very start of the draft.
@@ -177,7 +180,7 @@ describe('workspace editor refresh and response boundaries', () => {
         return Response.json({ ok: true, ...readWorkspaceAgents(config) });
       }));
       const renderer = await mount(createElement(WorkspaceAgentsDialog, { appId: 'cli_test', onClose: vi.fn() }));
-      await act(async () => renderer.root.findAllByType('button').find(button => button.props['aria-pressed'] === false)!.props.onClick());
+      await enterSource(renderer);
       const textarea = renderer.root.findByProps({ 'data-workspace-agents-source': true });
       expect(textarea.props.value).toBe('# rules\n');
       // Operator types a leading U+FEFF (draft content) and changed text.
