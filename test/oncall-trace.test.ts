@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
   appendFileSync, closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync,
-  readdirSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, writeFileSync,
+  readdirSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, parse, sep } from 'node:path';
@@ -17,7 +17,7 @@ import {
 } from '../src/services/oncall-trace.js';
 import { scrubTraceArtifactText, isTraceSecretKey } from '../src/services/oncall-trace-scrub.js';
 import { encodeTraceArtifact } from '../src/services/oncall-trace-artifact.js';
-import { readTranscriptArtifacts, traceTranscriptEnd } from '../src/services/oncall-trace-transcript.js';
+import { readTranscriptArtifacts, traceTranscriptBoundary, traceTranscriptEnd, traceTranscriptSnapshot } from '../src/services/oncall-trace-transcript.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { applyOncallTraceDirEnv, scrubSessionTurnMarkerEnv } from '../src/utils/child-env.js';
 import { acquireFileLockSync } from '../src/utils/file-lock.js';
@@ -813,17 +813,104 @@ describe('Oncall session trace files', () => {
     expect(readEvents(path)[0]).not.toHaveProperty('toolFilesTruncated');
   });
 
+  it.each([
+    '<environment_context>synthetic workspace</environment_context>',
+    '<recommended_plugins>synthetic plugins</recommended_plugins>',
+    '<permissions>synthetic permissions</permissions>',
+    '# AGENTS.md instructions for /synthetic\n\nSynthetic instructions.',
+  ])('recovers Codex transcript-only artifacts after startup preamble %s', async preamble => {
+    session.cliId = 'codex';
+    session.cliSessionId = 'bbbbbbbb-bbbb-7bbb-8bbb-bbbbbbbbbbbb';
+    const codexHome = join(dir, 'codex');
+    vi.stubEnv('CODEX_HOME', codexHome);
+    transcript = join(codexHome, 'sessions', '2026', '12', '07', `rollout-2026-12-07T08-09-10-${session.cliSessionId}.jsonl`);
+    const path = prepare();
+    const response = (type: string, data: object) => ({ type: 'response_item', payload: { type, ...data } });
+    const userItem = (text: string) => response('message', { role: 'user', content: [{ type: 'input_text', text }] });
+    const prompt = 'Check the incident involving <environment_context> and # AGENTS.md instructions';
+    appendTranscript([
+      { type: 'session_meta', payload: { id: session.cliSessionId } },
+      userItem(preamble),
+      userItem(prompt),
+      response('function_call', { call_id: 'real-call', name: 'exec_command', arguments: '{}' }),
+      response('function_call_output', { call_id: 'real-call', output: 'real result' }),
+    ]);
+
+    await record('om_recovered_codex');
+    expect(artifact(path, 'inputs/om_recovered_codex.json')).toMatchObject({ text: prompt, source: 'transcript' });
+    expect(artifact(path, 'tools/om_recovered_codex-001.json')).toMatchObject({ callId: 'real-call', output: 'real result' });
+    expect(readEvents(path)[0]).not.toHaveProperty('toolFilesTruncated');
+  });
+
+  it.each(['same length', 'longer'])('rejects a native scan after a same-inode rewrite to %s', length => {
+    appendTranscript([user('original prompt'), ...claudeTool('original-call', {}, 'original result')]);
+    const fd = openSync(transcript, 'r');
+    try {
+      const boundary = traceTranscriptBoundary(transcript, fd);
+      const { end } = boundary;
+      const snapshot = traceTranscriptSnapshot(fd, boundary);
+      truncateSync(transcript, 0);
+      appendTranscript([
+        user('replaced prompt'), ...claudeTool('replaced-call', {}, length === 'longer' ? 'replaced result plus padding' : 'replaced result'),
+      ]);
+      const replacement = statSync(transcript);
+      expect(replacement.ino).toBe(end.ino);
+      if (length === 'longer') expect(replacement.size).toBeGreaterThan(end.offset);
+      else expect(replacement.size).toBe(end.offset);
+
+      const artifacts = readTranscriptArtifacts('claude', fd, snapshot, undefined, 'om_rewritten');
+      expect(artifacts).toMatchObject({ boundaryChanged: true, truncated: true, tools: [] });
+      expect(artifacts).not.toHaveProperty('prompt');
+    } finally { closeSync(fd); }
+  });
+
+  it('keeps the snapshotted native records when a later turn only appends to the file', () => {
+    appendTranscript([user('first prompt'), ...claudeTool('first-call', {}, 'first result')]);
+    const fd = openSync(transcript, 'r');
+    try {
+      const boundary = traceTranscriptBoundary(transcript, fd);
+      const { end } = boundary;
+      const snapshot = traceTranscriptSnapshot(fd, boundary);
+      appendTranscript([user('later prompt'), ...claudeTool('later-call', {}, 'later result')]);
+
+      const first = readTranscriptArtifacts('claude', fd, snapshot, undefined, 'om_first');
+      expect(first).toMatchObject({
+        prompt: 'first prompt', tools: [{ callId: 'first-call' }], truncated: false, cursor: { offset: end.offset },
+      });
+      expect(first.tools).toHaveLength(1);
+      const later = traceTranscriptSnapshot(fd, traceTranscriptBoundary(transcript, fd), first.cursor);
+      const next = readTranscriptArtifacts('claude', fd, later, first.cursor, 'om_later');
+      expect(next).toMatchObject({ prompt: 'later prompt', tools: [{ callId: 'later-call' }], truncated: false });
+      expect(next.tools).toHaveLength(1);
+    } finally { closeSync(fd); }
+  });
+
+  it('rejects a rewrite between sampling the native EOF and acquiring its byte window', () => {
+    appendTranscript([user('original prompt'), ...claudeTool('original-call', {}, 'original result')]);
+    utimesSync(transcript, 200, 200);
+    const fd = openSync(transcript, 'r');
+    try {
+      const boundary = traceTranscriptBoundary(transcript, fd);
+      truncateSync(transcript, 0);
+      appendTranscript([user('replaced prompt'), ...claudeTool('replaced-call', {}, 'replaced result')]);
+      const snapshot = traceTranscriptSnapshot(fd, boundary);
+      const artifacts = readTranscriptArtifacts('claude', fd, snapshot, undefined, 'om_snapshot_changed');
+      expect(artifacts).toMatchObject({ boundaryChanged: true, truncated: true, tools: [] });
+      expect(artifacts).not.toHaveProperty('prompt');
+    } finally { closeSync(fd); }
+  });
+
   it('rejects a native scan if the file shrinks after the validated EOF snapshot', () => {
     appendTranscript([user('original transcript ' + 'x'.repeat(1500))]);
     const fd = openSync(transcript, 'r');
     try {
       const checkpoint = traceTranscriptEnd(transcript, fd);
       appendTranscript([user('previously readable turn')]);
-      const end = traceTranscriptEnd(transcript, fd);
+      const snapshot = traceTranscriptSnapshot(fd, traceTranscriptBoundary(transcript, fd), checkpoint);
       truncateSync(transcript, 0);
       appendTranscript([user('replacement history'), ...claudeTool('replacement-call', {}, 'old')]);
 
-      const artifacts = readTranscriptArtifacts('claude', fd, end, checkpoint, 'om_during_shrink');
+      const artifacts = readTranscriptArtifacts('claude', fd, snapshot, checkpoint, 'om_during_shrink');
       expect(artifacts).toMatchObject({ boundaryChanged: true, truncated: true, tools: [] });
       expect(artifacts).not.toHaveProperty('prompt');
     } finally { closeSync(fd); }
@@ -833,13 +920,13 @@ describe('Oncall session trace files', () => {
     appendTranscript([user('old generation prompt'), ...claudeTool('old-generation-call', {}, 'old')]);
     const fd = openSync(transcript, 'r');
     try {
-      const end = traceTranscriptEnd(transcript, fd);
+      const snapshot = traceTranscriptSnapshot(fd, traceTranscriptBoundary(transcript, fd));
       if (change === 'hardlinked') linkSync(transcript, transcript + '.duplicate');
       else {
         renameSync(transcript, transcript + '.rotated');
         if (change === 'replaced') appendTranscript([user('new generation prompt')]);
       }
-      const artifacts = readTranscriptArtifacts('claude', fd, end, undefined, 'om_path_changed');
+      const artifacts = readTranscriptArtifacts('claude', fd, snapshot, undefined, 'om_path_changed');
       expect(artifacts).toMatchObject({ boundaryChanged: true, truncated: true, tools: [] });
       expect(artifacts).not.toHaveProperty('prompt');
     } finally { closeSync(fd); }
@@ -854,8 +941,8 @@ describe('Oncall session trace files', () => {
     ]);
     const fd = openSync(transcript, 'r');
     try {
-      const end = traceTranscriptEnd(transcript, fd);
-      const artifacts = readTranscriptArtifacts('codex', fd, end, undefined, 'om_codex_recover');
+      const snapshot = traceTranscriptSnapshot(fd, traceTranscriptBoundary(transcript, fd));
+      const artifacts = readTranscriptArtifacts('codex', fd, snapshot, undefined, 'om_codex_recover');
       expect(artifacts.truncated).toBe(false);
       expect(artifacts.prompt).toBe('real incident prompt');
       expect(artifacts.tools.map(t => t.callId)).toEqual(['c-real']);
@@ -869,21 +956,38 @@ describe('Oncall session trace files', () => {
     ]);
     const fd = openSync(transcript, 'r');
     try {
-      const end = traceTranscriptEnd(transcript, fd);
-      const artifacts = readTranscriptArtifacts('codex', fd, end, undefined, 'om_codex_prose');
+      const snapshot = traceTranscriptSnapshot(fd, traceTranscriptBoundary(transcript, fd));
+      const artifacts = readTranscriptArtifacts('codex', fd, snapshot, undefined, 'om_codex_prose');
       expect(artifacts.prompt).toContain('<environment_context>');
       expect(artifacts.tools.map(t => t.callId)).toEqual(['c1']);
     } finally { closeSync(fd); }
   });
 
-  it('R10 P2-2: detects a same-inode in-place rewrite after the EOF snapshot via timestamps', () => {
+  it.each(['event', 'wrapped response'])('retains a confirmed Codex prompt starting with a preamble label in a %s', dialect => {
+    const prompt = '<permissions> Summarize these tags for me';
+    const input = dialect === 'event'
+      ? { type: 'event_msg', payload: { type: 'user_message', message: prompt } }
+      : { type: 'response_item', payload: { type: 'message', role: 'user', content: [
+        { type: 'input_text', text: `<user_message>\n${prompt}\n</user_message>` },
+      ] } };
+    appendTranscript([input, { type: 'response_item', payload: { type: 'function_call', call_id: 'c1', name: 'shell', arguments: '{}' } }]);
+    const fd = openSync(transcript, 'r');
+    try {
+      const snapshot = traceTranscriptSnapshot(fd, traceTranscriptBoundary(transcript, fd));
+      expect(readTranscriptArtifacts('codex', fd, snapshot, undefined, 'om_confirmed')).toMatchObject({
+        prompt, truncated: false, tools: [{ callId: 'c1' }],
+      });
+    } finally { closeSync(fd); }
+  });
+
+  it('R10 P2-2: detects a same-inode in-place rewrite after the EOF snapshot', () => {
     appendTranscript([user('original prompt'), ...claudeTool('orig-call', {}, 'old')]);
     const fd = openSync(transcript, 'r');
     try {
-      const end = traceTranscriptEnd(transcript, fd);
+      const snapshot = traceTranscriptSnapshot(fd, traceTranscriptBoundary(transcript, fd));
       truncateSync(transcript, 0);
       appendTranscript([user('replacement prompt ' + 'x'.repeat(2000)), ...claudeTool('replacement-call', {}, 'new')]);
-      const artifacts = readTranscriptArtifacts('claude', fd, end, undefined, 'om_rewrite');
+      const artifacts = readTranscriptArtifacts('claude', fd, snapshot, undefined, 'om_rewrite');
       expect(artifacts).toMatchObject({ boundaryChanged: true, truncated: true, tools: [] });
     } finally { closeSync(fd); }
   });

@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readlinkSync, readSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
+import { isSyntheticRolloutPreamble } from './codex-rollout-preamble.js';
 import type { ResolvedTranscriptPath } from './transcript-resolver.js';
 
 const scanBytes = 16 * 1024 * 1024;
@@ -15,14 +15,12 @@ export type ArtifactCursor = {
   // offsets. Revisit the unresolved turns without republishing assigned ones.
   revisitFrom?: number;
   assigned?: number[];
-  /** Snapshot timestamps (ms, fractional) used to detect same-inode rewrites during a scan. */
-  mtimeMs?: number; ctimeMs?: number;
-  /** Content fingerprint of the snapshot, used to detect in-place rewrites regardless of timestamp resolution. */
-  contentSha256?: string;
 };
 type NativeCall = { callId: string; toolName: string; input: unknown; output?: unknown; status: 'ok' | 'error' | 'pending' };
 type NativePrompt = { id?: string; text: string };
 type NativeTurn = { from: number; prompt?: NativePrompt; calls: NativeCall[]; truncated?: boolean };
+type TraceBoundary = { end: ArtifactCursor; mtimeMs: number; ctimeMs: number };
+type TraceSnapshot = { end: ArtifactCursor; from: number; bytes?: Buffer };
 export type TranscriptArtifacts = {
   cursor: ArtifactCursor;
   prompt?: string;
@@ -52,30 +50,37 @@ export function withTraceTranscript<T>(
   } finally { closeSync(fd); }
 }
 
-/** SHA-256 over up to `length` bytes of an open fd via positional reads (does not move the fd offset). */
-function hashFdRange(fd: number, start: number, length: number): string {
-  const hash = createHash('sha256');
-  const buf = Buffer.allocUnsafe(64 * 1024);
-  let pos = start;
-  let remaining = length;
-  while (remaining > 0) {
-    const want = Math.min(buf.length, remaining);
-    const n = readSync(fd, buf, 0, want, pos);
-    if (!n) break;
-    hash.update(buf.subarray(0, n));
-    pos += n;
-    remaining -= n;
-  }
-  return hash.digest('hex');
+export function traceTranscriptEnd(path: string, fd: number): ArtifactCursor {
+  return traceTranscriptBoundary(path, fd).end;
 }
 
-export function traceTranscriptEnd(path: string, fd: number): ArtifactCursor {
-  const stat = fstatSync(fd);
-  const { dev, ino, size: offset, mtimeMs, ctimeMs } = stat;
+export function traceTranscriptBoundary(path: string, fd: number): TraceBoundary {
+  const { dev, ino, size: offset, mtimeMs, ctimeMs } = fstatSync(fd);
   const previous = Buffer.allocUnsafe(1);
   const skipLine = offset > 0 && readSync(fd, previous, 0, 1, offset - 1) === 1 && previous[0] !== 10;
-  const contentSha256 = hashFdRange(fd, 0, offset);
-  return { path, dev, ino, offset, mtimeMs, ctimeMs, contentSha256, ...(skipLine ? { skipLine: true } : {}) };
+  return { end: { path, dev, ino, offset, ...(skipLine ? { skipLine: true } : {}) }, mtimeMs, ctimeMs };
+}
+
+function continuesTranscript(previous: ArtifactCursor | undefined, end: ArtifactCursor): previous is ArtifactCursor {
+  return previous?.path === end.path && previous.dev === end.dev && previous.ino === end.ino
+    && previous.offset <= end.offset;
+}
+
+export function traceTranscriptSnapshot(fd: number, boundary: TraceBoundary, previous?: ArtifactCursor): TraceSnapshot {
+  const { end } = boundary;
+  const start = continuesTranscript(previous, end) ? previous.revisitFrom ?? previous.offset : 0;
+  const from = Math.max(start, end.offset - scanBytes);
+  const bytes = Buffer.allocUnsafe(end.offset - from);
+  for (let read = 0; read < bytes.length;) {
+    const count = readSync(fd, bytes, read, bytes.length - read, from + read);
+    if (!count) return { end, from };
+    read += count;
+  }
+  const current = fstatSync(fd);
+  if (current.size !== end.offset || current.mtimeMs !== boundary.mtimeMs || current.ctimeMs !== boundary.ctimeMs) {
+    return { end, from };
+  }
+  return { end, from, bytes };
 }
 
 function textBlocks(value: unknown): string | undefined {
@@ -94,53 +99,40 @@ function unwrappedPrompt(text: string): string {
   return from >= 0 && to >= from + open.length ? text.slice(from + open.length, to).replace(/^\r?\n|\r?\n$/g, '') : text;
 }
 
-// Line-anchored Codex startup preamble markers; same canonical set as
-// SYNTHETIC_PREAMBLE_PATTERNS in resumable-session-discovery.ts (verified
-// against real rollouts). Anchoring at line start avoids rejecting real prompts
-// that merely mention these tags in prose.
-const SYNTHETIC_CODEX_PREAMBLE = [
-  /^<environment_context\b/,
-  /^<recommended_plugins\b/,
-  /^<permissions\b/,
-  /^# AGENTS\.md instructions\b/,
-];
-function isSyntheticCodexPreamble(text: string): boolean {
-  return SYNTHETIC_CODEX_PREAMBLE.some(re => re.test(text.trimStart()));
-}
-
-function isCurrentTraceSnapshot(fd: number, end: ArtifactCursor): boolean {
+function isCurrentTraceSnapshot(fd: number, { end, from, bytes }: TraceSnapshot): boolean {
+  if (!bytes) return false;
   try {
+    // Timestamp resolution can hide a rewrite. Compare the exact bounded
+    // window we parsed, allowing later bytes to be appended beyond it.
+    const chunk = Buffer.allocUnsafe(Math.min(bytes.length, 64 * 1024));
+    for (let read = 0; read < bytes.length;) {
+      const count = readSync(fd, chunk, 0, Math.min(chunk.length, bytes.length - read), from + read);
+      if (!count || !chunk.subarray(0, count).equals(bytes.subarray(read, read + count))) return false;
+      read += count;
+    }
     const current = lstatSync(end.path);
-    if (!current.isFile() || current.nlink !== 1 || current.dev !== end.dev || current.ino !== end.ino) return false;
-    if (fstatSync(fd).size < end.offset) return false;
-    // A same-inode truncate+rewrite padded to the same/larger size keeps
-    // dev/ino/nlink and the size floor; mtime/ctime change detects the write.
-    if (end.mtimeMs !== undefined && current.mtimeMs !== end.mtimeMs) return false;
-    if (end.ctimeMs !== undefined && current.ctimeMs !== end.ctimeMs) return false;
-    // Filesystem timestamp resolution may be too coarse for a rapid rewrite;
-    // the content fingerprint is the authoritative same-inode change signal.
-    if (end.contentSha256 !== undefined && hashFdRange(fd, 0, end.offset) !== end.contentSha256) return false;
-    return true;
+    return current.isFile() && current.nlink === 1 && current.dev === end.dev && current.ino === end.ino
+      && fstatSync(fd).size >= end.offset;
   } catch {
     return false;
   }
 }
 
 export function readTranscriptArtifacts(
-  kind: string, fd: number, end: ArtifactCursor, previous: ArtifactCursor | undefined, turnId: string,
+  kind: string, fd: number, snapshot: TraceSnapshot, previous: ArtifactCursor | undefined, turnId: string,
   dispatch?: { text: string; truncated: boolean },
 ): TranscriptArtifacts {
+  const { end, from, bytes } = snapshot;
   const { path } = end;
-  const continuing = previous?.path === path && previous.dev === end.dev && previous.ino === end.ino
-    && previous.offset <= end.offset;
+  const continuing = continuesTranscript(previous, end);
   const start = continuing ? previous.revisitFrom ?? previous.offset : 0;
   const cursor: ArtifactCursor = { path, dev: end.dev, ino: end.ino, offset: start };
   const result: TranscriptArtifacts = { cursor, tools: [], truncated: false };
   if (kind !== 'claude' && kind !== 'codex') return result;
+  if (!bytes) return { ...result, truncated: true, boundaryChanged: true };
 
   // An over-budget backlog is a gap, not evidence for the next settlement.
   // Read only its tail and advance to the observed end of the batch.
-  const from = Math.max(start, end.offset - scanBytes);
   let skip = from !== start || (continuing && from === previous.offset && previous.skipLine === true);
   result.truncated = skip;
   const calls = new Map<string, NativeCall>();
@@ -163,12 +155,8 @@ export function readTranscriptArtifacts(
   }
   const notePrompt = (raw: unknown, id: unknown, dialect: string): void => {
     const text = textBlocks(raw);
-    if (!text) return;
+    if (!text || (dialect === 'response' && isSyntheticRolloutPreamble(text.trimStart()))) return;
     const prompt = { text: unwrappedPrompt(text), id: typeof id === 'string' ? id : undefined };
-    // The Codex startup preamble is a synthetic user-role item, not a real
-    // prompt; skipping it keeps transcript-only recovery (dispatch unavailable
-    // after a restart) to a single real turn group.
-    if (kind === 'codex' && isSyntheticCodexPreamble(prompt.text)) return;
     if (kind === 'codex' && mirror && !mirror.dialects.has(dialect) && mirror.text === prompt.text
       && (!mirror.id || !prompt.id || mirror.id === prompt.id)) {
       mirror.dialects.add(dialect);
@@ -224,38 +212,21 @@ export function readTranscriptArtifacts(
     }
   };
 
-  const chunk = Buffer.allocUnsafe(64 * 1024);
-  let pieces: Buffer[] = [];
-  let size = 0;
-  let pos = from;
-  while (pos < end.offset) {
-    const bytes = readSync(fd, chunk, 0, Math.min(chunk.length, end.offset - pos), pos);
-    if (!bytes) { result.truncated = true; break; }
-    const batch = chunk.subarray(0, bytes);
-    let i = 0;
-    while (i < bytes) {
-      const newline = batch.indexOf(10, i);
-      const boundary = newline === -1 ? bytes : newline;
-      size += boundary - i;
-      if (size > lineBytes) { skip = result.truncated = true; pieces = []; }
-      if (newline !== -1) {
-        lineStart = cursor.offset;
-        if (!skip) consume(pieces.length ? Buffer.concat([...pieces, batch.subarray(i, boundary)], size) : batch.subarray(i, boundary));
-        skip = false;
-        pieces = [];
-        size = 0;
-        cursor.offset = pos + newline + 1;
-      } else if (!skip) {
-        pieces.push(Buffer.from(batch.subarray(i, boundary)));
-      }
-      i = boundary + 1;
-    }
-    pos += bytes;
+  for (let pos = 0; pos < bytes.length;) {
+    const newline = bytes.indexOf(10, pos);
+    const boundary = newline === -1 ? bytes.length : newline;
+    if (boundary - pos > lineBytes) skip = result.truncated = true;
+    if (newline === -1) break;
+    lineStart = cursor.offset;
+    if (!skip) consume(bytes.subarray(pos, newline));
+    skip = false;
+    pos = newline + 1;
+    cursor.offset = from + pos;
   }
-  if (skip) { cursor.offset = pos; cursor.skipLine = true; }
-  // The validated descriptor may now belong to an old path generation.
+  if (skip) { cursor.offset = end.offset; cursor.skipLine = true; }
+  // The path may have changed or the same file may have been rewritten.
   // Recheck before assigning any records from this window.
-  if (!isCurrentTraceSnapshot(fd, end)) return { ...result, truncated: true, boundaryChanged: true };
+  if (!isCurrentTraceSnapshot(fd, snapshot)) return { ...result, truncated: true, boundaryChanged: true };
   const available = groups.filter(group => !assigned.has(group.from));
   const byId = available.filter(group => group.prompt?.id === turnId);
   const byText = expected === undefined ? [] : available.filter(group => group.prompt?.text === expected);
