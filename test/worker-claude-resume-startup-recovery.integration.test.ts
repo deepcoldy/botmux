@@ -37,11 +37,11 @@ import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import { killProcessTree } from './helpers/process-tree.js';
 import { readJsonLines } from './helpers/read-json-lines.js';
 import { createBracketedPasteDecoder } from './helpers/bracketed-paste-collector.js';
-import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
+import { useWorkerTestModulesCleanup, workerTestModules, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
 
 beforeAll(() => {
   workerTestModules({ forceSource: !!process.env.BOTMUX_TEST_WORKER_BINARY });
-}, 120_000);
+}, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
 useWorkerTestModulesCleanup();
 
 const activeCleanups = new Set<() => Promise<void>>();

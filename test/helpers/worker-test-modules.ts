@@ -3,7 +3,8 @@ import { existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll } from 'vitest';
 // @ts-expect-error Build metadata helper is shared with the JavaScript build entry.
-import { createWorkerSnapshot, workerSourceIdentity, workerArtifactIdentity, snapshotPermissions, UnsupportedWorkerInput } from './worker-module-snapshot.mjs';
+import { createWorkerSnapshot, workerSourceIdentity, workerArtifactIdentity, snapshotPermissions, UnsupportedWorkerInput, WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './worker-module-snapshot.mjs';
+export { WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS };
 import { resolveNodeExecutable, spawnNodeTsScript } from './ts-runner.js';
 
 const snapshots = new Map<string, { root: string; source: { id: string; revision: string }; artifact: { id: string; revision: string } }>();
