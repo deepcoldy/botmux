@@ -641,6 +641,19 @@ describe('postinstall-bin — writes the launcher ONLY for a real global install
     expect(existsSync(join(r.home, '.zshenv'))).toBe(false);
   });
 
+  it('ordinary npm global install under /tmp/image/packages/stable (without Volta .tmp segment or VOLTA_HOME) still writes launcher (#4833)', () => {
+    const r = runPostinstall({
+      global: 'true',
+      pkgRelPath: join('tmp', 'image', 'packages', 'stable', 'lib', 'node_modules', 'botmux'),
+      shell: '/usr/bin/zsh',
+    });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.wrote).toBe(true);
+    expect(r.stdout).not.toContain('Volta staging install detected');
+    expect(readFileSync(r.launcher, 'utf-8')).toBe(`#!/bin/sh\nexec "${realpathSync(r.binary)}" "$@"\n`);
+    expect(existsSync(join(r.home, '.zshenv'))).toBe(true);
+  });
+
   it('Volta staging install matched via custom VOLTA_HOME env prefix (including symlinked VOLTA_HOME) skips launcher (#4833)', () => {
     const r = runPostinstall({
       global: 'true',

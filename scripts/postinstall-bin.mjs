@@ -312,10 +312,13 @@ function normalizePosixPath(p) {
  * `$VOLTA_HOME/bin`) leaves bare `botmux` exiting 127 in every new shell.
  *
  * Match both `<VOLTA_HOME>/tmp/` (raw and realpath-resolved, plus `~/.volta/tmp/`)
- * and the Volta staging layout segment `/tmp/image/packages/` so custom
+ * and the Volta staging layout segment `/tmp/image/packages/.tmp<id>/` so custom
  * `VOLTA_HOME` locations are caught even when `VOLTA_HOME` is not forwarded into
- * the postinstall environment.
+ * the postinstall environment, without misclassifying ordinary npm global prefixes
+ * that merely contain `/tmp/image/packages/<name>/`.
  */
+const VOLTA_STAGING_LAYOUT_RE = /\/tmp\/image\/packages\/\.tmp[^/]+\//;
+
 function isVoltaStagingPath(targetPath) {
   if (!targetPath) return false;
   const raw = normalizePosixPath(targetPath);
@@ -338,7 +341,7 @@ function isVoltaStagingPath(targetPath) {
 
   return candidates.some(c =>
     c.includes('/.volta/tmp/')
-    || c.includes('/tmp/image/packages/')
+    || VOLTA_STAGING_LAYOUT_RE.test(c)
     || voltaTmpPrefixes.some(prefix => c.startsWith(prefix)),
   );
 }
