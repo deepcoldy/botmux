@@ -183,6 +183,10 @@ export interface SessionRow extends SessionMessagePreview {
   turnDeliveryBlocks?: Session['turnDeliveryBlocks'];
   /** Main turn ended but this many background tasks are still running (live rows only). */
   backgroundTaskCount?: number;
+  /** True only when the live busy status is held solely by background tasks after
+   *  the latest managed turn completed, with no newer managed turn or direct/wake
+   *  live-work episode open. */
+  backgroundOnly?: boolean;
   /** True only while a live busy turn is proven to be a silent scheduled run
    *  (no newer non-silent turn has opened on this session). */
   activeTurnSilentSchedule?: boolean;
@@ -602,6 +606,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     ...(ds.session.lastTurn ? { lastTurn: ds.session.lastTurn } : {}),
     ...(ds.session.turnDeliveryBlocks ? { turnDeliveryBlocks: ds.session.turnDeliveryBlocks } : {}),
     ...(ds.backgroundTaskCount !== undefined ? { backgroundTaskCount: ds.backgroundTaskCount } : {}),
+    ...(ds.backgroundOnly === true ? { backgroundOnly: true } : {}),
     ...(activeTurnSilentSchedule ? { activeTurnSilentSchedule: true } : {}),
     ...(ds.busySinceAt !== undefined ? { busySinceAt: ds.busySinceAt } : {}),
     ...maybeSessionRowUsage(ds.session, ds.workingDir, opts, undefined, ds),
