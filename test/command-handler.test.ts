@@ -1235,6 +1235,26 @@ describe('DAEMON_COMMANDS set', () => {
   });
 });
 
+describe('/list-slash-command config dir discovery', () => {
+  it('passes the frozen Codex cliConfigDir to the discovery adapter', async () => {
+    // R2 review finding: the lister constructed the adapter without the frozen
+    // config dir, so skill/command discovery fell back to the default Home and
+    // could list another account's commands. Go through the real handleCommand;
+    // command-discovery is mocked but receives the REAL codex adapter.
+    vi.mocked(discoverSlashCommandsForAdapter).mockClear();
+    const ds = makeDaemonSession({
+      session: makeSession({ cliId: 'codex', cliConfigDir: '/profiles/codex-a' }),
+    });
+    const deps = makeDeps(ds);
+    await handleCommand('/list-slash-command', ROOT_ID, makeLarkMessage('/list-slash-command'), deps, LARK_APP_ID);
+    expect(discoverSlashCommandsForAdapter).toHaveBeenCalledTimes(1);
+    const adapterArg = vi.mocked(discoverSlashCommandsForAdapter).mock.calls[0]![1] as
+      | { skillsDir?: string }
+      | undefined;
+    expect(adapterArg?.skillsDir).toBe(join('/profiles/codex-a', 'skills'));
+  });
+});
+
 describe('/cli session selection', () => {
   it('rejects unsupported CLIs using the frozen session policy before changing selection', async () => {
     const ds = makeDaemonSession({

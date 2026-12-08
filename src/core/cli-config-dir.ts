@@ -49,3 +49,38 @@ export function normalizeCliConfigDir(raw: unknown): string | undefined {
   }
   return value;
 }
+
+/** Facts about a session needed to resolve its effective config directory. */
+export interface SessionCliConfigDirInput {
+  cliId?: string;
+  /** `Session.cliConfigDir`: frozen at first launch/fork. */
+  sessionCliConfigDir?: string;
+  /** Codex named-profile home frozen at creation. */
+  codexProfileHome?: string;
+  /** Live `BotConfig.cliConfigDir` for sessions that have not frozen yet. */
+  botCliConfigDir?: string;
+  adoptedFrom?: unknown;
+  /** A per-session `/cli` selection gives the session its own launch shape. */
+  cliLaunchSnapshot?: unknown;
+  /** A pooled instance binding owns its own home. */
+  cliInstanceBinding?: unknown;
+}
+
+/**
+ * Resolve the effective config/profile directory for daemon-side auxiliary
+ * entries that build commands or discover files outside the worker spawn path
+ * (local terminal opener, `/list-slash-command` discovery).
+ *
+ * Precedence mirrors `sessionAgentConfig` in worker-pool: the frozen session
+ * dir wins; a frozen Codex profile home is the Codex fallback; a session that
+ * still inherits the Bot launch shape (no adopt, `/cli` snapshot or instance
+ * binding) inherits the live Bot config dir. Returns undefined for CLIs that do
+ * not honor `cliConfigDir` or when no directory is configured.
+ */
+export function resolveSessionCliConfigDir(input: SessionCliConfigDirInput): string | undefined {
+  if (!cliSupportsConfigDir(input.cliId)) return undefined;
+  if (input.adoptedFrom) return undefined;
+  return input.sessionCliConfigDir
+    ?? (input.cliId === 'codex' ? input.codexProfileHome : undefined)
+    ?? (!(input.cliLaunchSnapshot || input.cliInstanceBinding) ? input.botCliConfigDir : undefined);
+}
