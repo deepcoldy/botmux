@@ -632,6 +632,138 @@ describe('worker: expired structured heads', () => {
         }
       }
     });
+
+    it('does not carry a Cursor rescue candidate into a held sample once a successor is queued without a settled write', () => {
+      let now = 1_000;
+      const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      try {
+        const cursorAdapter = createCursorAdapter('/bin/cursor-agent');
+        const queue = new CodexBridgeQueue(() => now);
+
+        let screen = '  → Add a follow-up';
+        const h = harness([], undefined, {
+          codexBridgeQueue: queue,
+          codexBridgeFallbackActive: () => true,
+          structuredBridgeIs: (id: string) => id === 'cursor',
+          structuredBridgeRecoveryCursorAtMark: () => undefined,
+          checkpointCodexAdoptRecovery: vi.fn(),
+          checkpointStructuredBridgeRecovery: vi.fn(),
+          cliAdapter: cursorAdapter,
+          captureBackendScreen: () => screen,
+          lastInitConfig: { adoptMode: false, cliId: 'cursor' },
+          effectiveBackendType: 'pty',
+          activeTurnAuthority: { identity: () => ({ turnId: 'opening', dispatchAttempt: undefined }) },
+          queuedTypeAheadTurns: [],
+          preStartAttributionLeaseRemainingMs,
+          CLI_HELD_INPUT_MAX_MS: 30 * 60_000,
+          webTerminalInputGeneration: 0,
+          rawInputWriteGeneration: 0,
+          cliInterruptGeneration: 0,
+        });
+        const markPending = loadWorkerFunction<(
+          messageText: string,
+          preferredTurnId?: string,
+          dispatchAttempt?: number,
+          markTimeMs?: number,
+        ) => string | undefined>('codexBridgeMarkPendingTurn', h.scope);
+        const hold = h.scope.holdStructuredStartLeasesWhileCliHoldsInput as () => void;
+        const released = () => h.scope.cliHeldInputReleased as WeakSet<CodexPendingTurn>;
+        const probe = () => h.scope.cliHeldInputProbe as
+          | { cursorFreeReleasedSoleTurn?: unknown }
+          | undefined;
+
+        markPending('cold resume prompt', 'opening', undefined, 1_000);
+        const opening = queue.peek()[0]!;
+        opening.writeSettledAtMs = 1_000;
+        opening.submitConfirmedAtMs = 1_000;
+
+        now = 5_000;
+        hold();
+        now = 7_000;
+        hold();
+        expect(released().has(opening)).toBe(true);
+        expect(probe()?.cursorFreeReleasedSoleTurn).toBeDefined();
+
+        // A successor is admitted before its PTY write settles, so no newer
+        // writeSettledAtMs moves the episode anchor and the episode boundary
+        // alone would not drop the candidate. The sole-turn identity check at
+        // the held transition must still refuse the rescue.
+        queue.mark('successor', 'second prompt', 7_500);
+        now = 8_000;
+        screen = '  → Add a follow-up                                      ctrl+c to stop';
+        hold();
+        expect(released().has(opening)).toBe(true);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('clears the armed Cursor rescue candidate when a later receipt expires the released turn', () => {
+      let now = 1_000;
+      const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      try {
+        const cursorAdapter = createCursorAdapter('/bin/cursor-agent');
+        const queue = new CodexBridgeQueue(() => now);
+        const pruneAfterExpire = vi.fn();
+
+        let screen = '  → Add a follow-up';
+        const h = harness([], undefined, {
+          codexBridgeQueue: queue,
+          codexBridgeFallbackActive: () => true,
+          structuredBridgeIs: (id: string) => id === 'cursor',
+          structuredBridgeRecoveryCursorAtMark: () => undefined,
+          checkpointCodexAdoptRecovery: vi.fn(),
+          checkpointStructuredBridgeRecovery: vi.fn(),
+          cliAdapter: cursorAdapter,
+          captureBackendScreen: () => screen,
+          lastInitConfig: { adoptMode: false, cliId: 'cursor' },
+          effectiveBackendType: 'pty',
+          activeTurnAuthority: { identity: () => ({ turnId: 'opening', dispatchAttempt: undefined }) },
+          queuedTypeAheadTurns: [],
+          preStartAttributionLeaseRemainingMs,
+          CLI_HELD_INPUT_MAX_MS: 30 * 60_000,
+          webTerminalInputGeneration: 0,
+          rawInputWriteGeneration: 0,
+          cliInterruptGeneration: 0,
+          pruneExpiredStructuredHeadsAndEmit: pruneAfterExpire,
+        });
+        const markPending = loadWorkerFunction<(
+          messageText: string,
+          preferredTurnId?: string,
+          dispatchAttempt?: number,
+          markTimeMs?: number,
+        ) => string | undefined>('codexBridgeMarkPendingTurn', h.scope);
+        const hold = h.scope.holdStructuredStartLeasesWhileCliHoldsInput as () => void;
+        const expire = loadWorkerFunction<(turnId: string, dispatchAttempt?: number) => void>(
+          'expireHeldInputBeforeReceivedTurn', h.scope,
+        );
+        const probe = () => h.scope.cliHeldInputProbe as
+          | { cursorFreeReleasedSoleTurn?: unknown }
+          | undefined;
+
+        markPending('cold resume prompt', 'opening', undefined, 1_000);
+        const opening = queue.peek()[0]!;
+        opening.writeSettledAtMs = 1_000;
+        opening.submitConfirmedAtMs = 1_000;
+
+        now = 5_000;
+        hold();
+        now = 7_000;
+        hold();
+        expect(probe()?.cursorFreeReleasedSoleTurn).toBeDefined();
+
+        // The later turn's receipt expires the earlier released head; the probe
+        // must drop the candidate so a later busy sample cannot rescue a turn
+        // the queue already retired.
+        queue.mark('successor', 'second prompt', 7_500);
+        now = 8_000;
+        expire('successor');
+        expect(probe()?.cursorFreeReleasedSoleTurn).toBeUndefined();
+        expect(pruneAfterExpire).toHaveBeenCalledWith('later input received');
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
   });
 
   it('keeps only the next pending head while the transcript driver waits at its request row', () => {
