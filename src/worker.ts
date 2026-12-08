@@ -14993,14 +14993,35 @@ interface AntigravityFooterTurnBaseline {
   transcriptIno?: bigint;
   observedCurrentPending: boolean;
   sawIncrease: boolean;
+  /** Monotonic lower bound on raw footer task count since turn start; caps how
+   *  many pre-existing daemons can still be alive in the TUI footer. */
+  preExistingDaemonCap: number;
   /** Standing `IsDaemon: true` task IDs already recorded when this turn started. */
   daemonIdsAtStart?: readonly string[];
-  /** Standing `IsDaemon: true` task IDs observed in this turn's direct disk scan
-   *  (used in send mode when the structured bridge is not active). */
+  /** Subset of `daemonIdsAtStart` launched via `schedule(IsDaemon: true)`
+   *  (seeded into send-mode disk replay so custom cron prompts never retire them). */
+  scheduleDaemonIdsAtStart?: readonly string[];
+  /** Surviving subset of `daemonIdsAtStart` proven by send-mode disk replay. */
+  observedSurvivingStartDaemonIds?: readonly string[];
+  /** Standing `IsDaemon: true` task IDs proven launched during THIS turn
+   *  (from bridge `currentTurnDaemonTaskIds` once this turn started in the
+   *  bridge, or from send-mode direct disk replay). */
   observedTurnDaemonIds?: readonly string[];
+  /** Schedule-daemon IDs observed by send-mode disk replay (carried to next turn). */
+  observedScheduleDaemonIds?: readonly string[];
+  /** True once `codexBridgeQueue` has observed this exact turn as started. */
+  bridgeTurnObserved?: boolean;
+  /** Distinct same-turn daemon IDs already counted toward `newDaemonCap`. */
+  knownTurnDaemonIds?: readonly string[];
+  /** Tightened upper bound on surviving same-turn daemons after a footer drop. */
+  newDaemonCap?: number;
 }
 let antigravityFooterTurnBaseline: AntigravityFooterTurnBaseline | undefined;
 let antigravityFooterBackgroundTasks = 0;
+/** Raw (pre-daemon-subtraction) Antigravity TUI footer task count, kept
+ *  separate from effective `antigravityFooterBackgroundTasks` so a failed
+ *  turn-start capture never seeds `baseline.count` with the subtracted value. */
+let antigravityRawFooterTasks = 0;
 /** Antigravity 原生页脚报告的活跃子代理数；配合电平保持标记用于检测活跃子代理静默结束。 */
 let antigravityFooterSubagents = 0;
 /** 本轮因 Antigravity 页脚活跃子代理保持为非就绪/working；在真正回到空闲或会话切换前持续有效，
@@ -15036,8 +15057,14 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
     antigravityFooterTurnBaseline = undefined;
     return;
   }
-  let count = Math.max(0, antigravityFooterBackgroundTasks - (typeof antigravityFooterSubagents === 'number' ? antigravityFooterSubagents : 0));
-  let totalCount = antigravityFooterBackgroundTasks;
+  const subagentsAtStart = typeof antigravityFooterSubagents === 'number' ? antigravityFooterSubagents : 0;
+  const cachedRawTasks = typeof antigravityRawFooterTasks === 'number'
+    ? antigravityRawFooterTasks
+    : (previous && previous.cliSpawnGeneration === cliSpawnGeneration
+      ? previous.lastCount
+      : Math.max(0, antigravityFooterBackgroundTasks - subagentsAtStart));
+  let count = cachedRawTasks;
+  let totalCount = cachedRawTasks + subagentsAtStart;
   let parsedRawCount = false;
   if (backend && typeof backendScreenEvidenceIsAuthoritativeForMutation === 'function'
     && backendScreenEvidenceIsAuthoritativeForMutation()) {
@@ -15060,7 +15087,10 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
           parsedRawCount = true;
         }
       }
-    } catch { /* Use the latest display count when a one-shot capture fails. */ }
+    } catch { /* Fall back to cached raw task count when a one-shot capture fails. */ }
+  }
+  if (parsedRawCount) {
+    antigravityRawFooterTasks = count;
   }
   let transcriptPath: string | undefined;
   let transcriptOffset: number | undefined;
@@ -15077,21 +15107,30 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
     }
   } catch { /* Discovery may lag the write; absence of an anchor stays conservative. */ }
   const bridgeActive = typeof codexBridgeFallbackActive === 'function' && codexBridgeFallbackActive();
-  const bridgeActiveDaemons = typeof antigravityBridgeState === 'function'
-    ? (antigravityBridgeState()?.activeDaemonTaskIds ?? [])
+  const bridgeState = typeof antigravityBridgeState === 'function' ? antigravityBridgeState() : undefined;
+  const bridgeActiveDaemons = bridgeState?.activeDaemonTaskIds ?? [];
+  const bridgeScheduleDaemons = bridgeState?.scheduleDaemonTaskIds ?? [];
+  const previousSurvivingStart = previous
+    ? (previous.observedSurvivingStartDaemonIds !== undefined
+      ? previous.observedSurvivingStartDaemonIds
+      : (previous.daemonIdsAtStart ?? []))
     : [];
   const previousCarried = !bridgeActive
     && (!parsedRawCount || count > 0)
     && previous && previous.cliSpawnGeneration === cliSpawnGeneration
-    ? [...(previous.daemonIdsAtStart ?? []), ...(previous.observedTurnDaemonIds ?? [])]
+    ? [...previousSurvivingStart, ...(previous.observedTurnDaemonIds ?? [])]
     : [];
   const carriedDaemons = [...new Set([...bridgeActiveDaemons, ...previousCarried])];
+  const carriedScheduleDaemons = [...new Set([
+    ...bridgeScheduleDaemons,
+    ...(!bridgeActive && (!parsedRawCount || count > 0) && previous && previous.cliSpawnGeneration === cliSpawnGeneration
+      ? [...(previous.scheduleDaemonIdsAtStart ?? []), ...(previous.observedScheduleDaemonIds ?? [])]
+      : []),
+  ])].filter(id => carriedDaemons.includes(id));
   if (parsedRawCount) {
     const accountedAtStart = Math.min(count, carriedDaemons.length);
     antigravityFooterBackgroundTasks = Math.max(0, count - accountedAtStart)
       + Math.max(0, totalCount - count);
-  } else {
-    antigravityFooterBackgroundTasks = totalCount;
   }
   antigravityFooterTurnBaseline = {
     cliSpawnGeneration,
@@ -15099,6 +15138,7 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
     dispatchAttempt: active.dispatchAttempt,
     count,
     lastCount: count,
+    preExistingDaemonCap: count,
     transcriptPath,
     transcriptOffset,
     transcriptDev,
@@ -15106,10 +15146,59 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
     observedCurrentPending: false,
     sawIncrease: false,
     ...(carriedDaemons.length ? { daemonIdsAtStart: carriedDaemons } : {}),
+    ...(carriedScheduleDaemons.length ? { scheduleDaemonIdsAtStart: carriedScheduleDaemons } : {}),
   };
 }
 
+function recordAntigravityTurnDaemonsOnBaseline(
+  baseline: AntigravityFooterTurnBaseline,
+  activeTurnDaemonIds: readonly string[],
+): void {
+  const known = new Set(baseline.knownTurnDaemonIds ?? []);
+  let newlyAdded = 0;
+  for (const id of activeTurnDaemonIds) {
+    if (!known.has(id)) {
+      known.add(id);
+      newlyAdded++;
+    }
+  }
+  baseline.knownTurnDaemonIds = known.size > 0 ? [...known] : undefined;
+  baseline.observedTurnDaemonIds = activeTurnDaemonIds.length > 0 ? [...activeTurnDaemonIds] : undefined;
+  if (baseline.newDaemonCap !== undefined) {
+    baseline.newDaemonCap = Math.min(activeTurnDaemonIds.length, baseline.newDaemonCap + newlyAdded);
+  }
+}
+
+function syncAntigravityBaselineTurnDaemons(): void {
+  if (lastInitConfig?.cliId !== 'antigravity') return;
+  const baseline = antigravityFooterTurnBaseline;
+  if (!baseline || baseline.cliSpawnGeneration !== cliSpawnGeneration) return;
+  const active = activeTurnAuthority?.snapshot?.();
+  if (active?.started === true
+    && (baseline.turnId !== active.turnId || baseline.dispatchAttempt !== active.dispatchAttempt)) {
+    return;
+  }
+  const bridgeActive = typeof codexBridgeFallbackActive === 'function' && codexBridgeFallbackActive();
+  if (!bridgeActive) return;
+  const state = typeof antigravityBridgeState === 'function' ? antigravityBridgeState() : undefined;
+  if (!state) return;
+  const activeSet = new Set(state.activeDaemonTaskIds ?? []);
+  const queueOwnsTurn = typeof codexBridgeQueue?.peek === 'function'
+    && codexBridgeQueue.peek().some(turn =>
+      turn.started
+      && turn.turnId === baseline.turnId
+      && turn.dispatchAttempt === baseline.dispatchAttempt);
+  if (queueOwnsTurn) baseline.bridgeTurnObserved = true;
+  if (!baseline.bridgeTurnObserved) return;
+  const merged = new Set((baseline.observedTurnDaemonIds ?? []).filter(id => activeSet.has(id)));
+  for (const id of state.currentTurnDaemonTaskIds ?? []) {
+    if (activeSet.has(id)) merged.add(id);
+  }
+  recordAntigravityTurnDaemonsOnBaseline(baseline, [...merged]);
+}
+
 function noteAntigravityFooterTaskObservation(count: number): void {
+  antigravityRawFooterTasks = count;
   const baseline = antigravityFooterTurnBaseline;
   const active = activeTurnAuthority?.snapshot?.();
   if (!baseline || active?.started !== true
@@ -15119,7 +15208,20 @@ function noteAntigravityFooterTaskObservation(count: number): void {
   // Compare the latest valid samples, so 1→0→1 also proves new work. Once
   // this turn added work, keep evidence until all tasks drain; without native
   // task ids, a decrease alone must not guess which task finished.
-  if (count > baseline.lastCount) baseline.sawIncrease = true;
+  const prevCount = baseline.lastCount;
+  if (count > prevCount) baseline.sawIncrease = true;
+  baseline.preExistingDaemonCap = Math.min(baseline.preExistingDaemonCap ?? baseline.count, count);
+  if (count < prevCount && baseline.observedTurnDaemonIds?.length) {
+    const startCount = baseline.observedSurvivingStartDaemonIds?.length ?? baseline.daemonIdsAtStart?.length ?? 0;
+    const preCap = Math.min(baseline.preExistingDaemonCap, startCount);
+    const maxNewSurviving = Math.max(0, count - preCap);
+    if (maxNewSurviving < baseline.observedTurnDaemonIds.length) {
+      baseline.newDaemonCap = Math.min(
+        baseline.newDaemonCap ?? baseline.observedTurnDaemonIds.length,
+        maxNewSurviving,
+      );
+    }
+  }
   baseline.lastCount = count;
 }
 
@@ -15141,15 +15243,21 @@ function antigravityFooterTaskEvidenceForActiveTurn(): boolean {
  * for by standing `IsDaemon: true` tasks (dev servers / recurring crons) that
  * intentionally outlive the turn and must not block idle or trailing-final flush.
  *
- * Pre-existing daemons are bounded by `baseline.count` at turn start so a daemon
- * that silently exited before this turn cannot hide a newly launched ordinary
- * background task; daemons launched during the current turn are added on top.
+ * Pre-existing daemons are monotonically bounded by `preExistingDaemonCap`
+ * (initialized to `baseline.count` and tightened whenever raw footer drops) so
+ * a daemon that silently exited before or during this turn can never hide an
+ * ordinary background task. Same-turn daemons are credited only when proven
+ * launched in THIS turn (never historical late-attach replay). Reattach /
+ * unbaselined active turns stay fail-closed (return 0).
  */
 function accountedAntigravityFooterDaemons(rawFooterTasks: number): number {
   if (rawFooterTasks <= 0) return 0;
-  const currentBridgeDaemons = typeof antigravityBridgeState === 'function'
-    ? (antigravityBridgeState()?.activeDaemonTaskIds ?? [])
-    : [];
+  if ((backend as (SessionBackend & { isReattach?: boolean }) | undefined)?.isReattach === true) {
+    return 0;
+  }
+  const bridgeState = typeof antigravityBridgeState === 'function' ? antigravityBridgeState() : undefined;
+  const currentBridgeDaemons = bridgeState?.activeDaemonTaskIds ?? [];
+  const currentTurnBridgeDaemons = bridgeState?.currentTurnDaemonTaskIds ?? [];
   const baseline = antigravityFooterTurnBaseline;
   const active = activeTurnAuthority?.snapshot?.();
   const baselineMatchesCurrent = !!baseline
@@ -15157,19 +15265,36 @@ function accountedAntigravityFooterDaemons(rawFooterTasks: number): number {
     && (active?.started !== true
       || (baseline.turnId === active.turnId && baseline.dispatchAttempt === active.dispatchAttempt));
   if (baselineMatchesCurrent) {
-    const startIds = baseline.daemonIdsAtStart ?? [];
-    const startSet = new Set(startIds);
     const bridgeActive = typeof codexBridgeFallbackActive === 'function' && codexBridgeFallbackActive();
-    const survivingPreExisting = bridgeActive
-      ? currentBridgeDaemons.filter(id => startSet.has(id)).length
+    const preCap = baseline.preExistingDaemonCap ?? baseline.count;
+    if (bridgeActive) {
+      if (typeof syncAntigravityBaselineTurnDaemons === 'function') syncAntigravityBaselineTurnDaemons();
+      const activeSet = new Set(currentBridgeDaemons);
+      const newIds = new Set((baseline.observedTurnDaemonIds ?? []).filter(id => activeSet.has(id)));
+      const survivingNewRaw = newIds.size;
+      const survivingNew = baseline.newDaemonCap !== undefined
+        ? Math.min(baseline.newDaemonCap, survivingNewRaw)
+        : survivingNewRaw;
+      const preExistingLive = currentBridgeDaemons.filter(id => !newIds.has(id)).length;
+      const survivingPreExisting = Math.min(preCap, preExistingLive);
+      return Math.min(rawFooterTasks, survivingPreExisting + survivingNew);
+    }
+    const startIds = baseline.daemonIdsAtStart ?? [];
+    const survivingPreExistingRaw = baseline.observedSurvivingStartDaemonIds !== undefined
+      ? baseline.observedSurvivingStartDaemonIds.length
       : startIds.length;
-    const newBridgeDaemons = currentBridgeDaemons.filter(id => !startSet.has(id)).length;
-    const newDiskDaemons = baseline.observedTurnDaemonIds?.length ?? 0;
-    const accounted = Math.min(baseline.count, survivingPreExisting)
-      + Math.max(newBridgeDaemons, newDiskDaemons);
-    return Math.min(rawFooterTasks, accounted);
+    const survivingPreExisting = Math.min(preCap, survivingPreExistingRaw);
+    const survivingNewRaw = baseline.observedTurnDaemonIds?.length ?? 0;
+    const survivingNew = baseline.newDaemonCap !== undefined
+      ? Math.min(baseline.newDaemonCap, survivingNewRaw)
+      : survivingNewRaw;
+    return Math.min(rawFooterTasks, survivingPreExisting + survivingNew);
   }
-  return Math.min(rawFooterTasks, currentBridgeDaemons.length);
+  // Without a matching baseline: active turns (e.g. reattach) must fail closed.
+  // Non-active /adopt turns may credit only daemons proven launched in the
+  // current turn, never stale pre-existing IDs from prior turns.
+  if (active?.started === true) return 0;
+  return Math.min(rawFooterTasks, currentTurnBridgeDaemons.length);
 }
 
 function observeAntigravityFooterBackgroundTasks(screen: string | undefined): void {
@@ -22549,6 +22674,7 @@ function reanchorAntigravityTurnBaseline(
       : !uuid.startsWith(prefix)) return false;
     const offset = matches[0]!.rolloutOffset ?? Number(uuid.slice(uuid.lastIndexOf(':') + 1));
     if (offset === undefined || !Number.isSafeInteger(offset) || offset < 0) return false;
+    baseline.transcriptPath = transcriptPath;
     baseline.transcriptOffset = offset;
     baseline.transcriptDev = stat.dev;
     baseline.transcriptIno = stat.ino;
@@ -22632,8 +22758,9 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
       }
     }
     // In pure send mode (no structured bridge), inspect this turn's transcript
-    // tail before letting raw footer task counts veto idle so standing
-    // `IsDaemon: true` tasks launched in this turn are accounted for.
+    // tail (re-anchoring on inode/truncation replacement first) seeded with the
+    // turn's starting daemon state so both newly launched daemons and retired
+    // pre-existing daemons are accurately reconciled before footer vetoes run.
     if (!bridgeIngested && activeTurnStarted && ((footerTasksOnly ?? 0) > 0 || (inconclusiveFooterCounts?.tasks ?? 0) > 0)) {
       const probeBaseline = antigravityFooterTurnBaseline;
       const probeActive = activeTurnAuthority.snapshot();
@@ -22642,21 +22769,44 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
         && probeBaseline.cliSpawnGeneration === cliSpawnGeneration
         && probeBaseline.turnId === probeActive.turnId
         && probeBaseline.dispatchAttempt === probeActive.dispatchAttempt
-        && probeBaseline.transcriptPath && probeBaseline.transcriptPath === probePath
-        && probeBaseline.transcriptOffset !== undefined) {
+        && probePath) {
         try {
           const stat = statSync(probePath, { throwIfNoEntry: false, bigint: true });
           const size = stat ? Number(stat.size) : -1;
-          if (stat && Number.isSafeInteger(size)
-            && stat.dev === probeBaseline.transcriptDev
-            && stat.ino === probeBaseline.transcriptIno
-            && size >= probeBaseline.transcriptOffset) {
-            const replay = drainAntigravityTranscript(probePath, probeBaseline.transcriptOffset, {}, {});
-            if (replay.pendingTail.length === 0) {
-              probeBaseline.observedTurnDaemonIds = replay.state.activeDaemonTaskIds;
+          if (stat && Number.isSafeInteger(size)) {
+            let anchorValid = probeBaseline.transcriptPath === probePath
+              && probeBaseline.transcriptOffset !== undefined
+              && stat.dev === probeBaseline.transcriptDev
+              && stat.ino === probeBaseline.transcriptIno
+              && size >= probeBaseline.transcriptOffset;
+            if (!anchorValid && typeof reanchorAntigravityTurnBaseline === 'function') {
+              anchorValid = reanchorAntigravityTurnBaseline(probePath, stat);
+            }
+            if (anchorValid && probeBaseline.transcriptOffset !== undefined) {
+              const startIds = probeBaseline.daemonIdsAtStart ?? [];
+              const startScheduleIds = probeBaseline.scheduleDaemonIdsAtStart ?? [];
+              const initialReplayState: AntigravityTranscriptState = {
+                ...(startIds.length ? { ignoredDaemonTaskIds: [...startIds], activeDaemonTaskIds: [...startIds] } : {}),
+                ...(startScheduleIds.length ? { scheduleDaemonTaskIds: [...startScheduleIds] } : {}),
+              };
+              const replay = drainAntigravityTranscript(probePath, probeBaseline.transcriptOffset, initialReplayState, {});
+              if (replay.pendingTail.length === 0) {
+                const startSet = new Set(startIds);
+                const activeAfter = replay.state.activeDaemonTaskIds ?? [];
+                probeBaseline.observedSurvivingStartDaemonIds = activeAfter.filter(id => startSet.has(id));
+                const newTurnDaemons = activeAfter.filter(id => !startSet.has(id));
+                if (typeof recordAntigravityTurnDaemonsOnBaseline === 'function') {
+                  recordAntigravityTurnDaemonsOnBaseline(probeBaseline, newTurnDaemons);
+                } else {
+                  probeBaseline.observedTurnDaemonIds = newTurnDaemons.length > 0 ? newTurnDaemons : undefined;
+                }
+                probeBaseline.observedScheduleDaemonIds = replay.state.scheduleDaemonTaskIds?.length
+                  ? [...replay.state.scheduleDaemonTaskIds]
+                  : undefined;
+              }
             }
           }
-        } catch { /* Fail closed: keep observedTurnDaemonIds untouched. */ }
+        } catch { /* Fail closed: keep daemon observations untouched. */ }
       }
     }
     const effectiveFooterTasksOnly = footerTasksOnly !== undefined
@@ -23367,6 +23517,9 @@ function openCode2BridgeIngest(): void {
   openCode2BridgeOffset = result.newOffset;
   if (result.events.length > 0) lastStructuredBridgeActivityAtMs = Date.now();
   codexBridgeQueue.ingest(result.events);
+  if (structuredBridgeIs('antigravity') && typeof syncAntigravityBaselineTurnDaemons === 'function') {
+    syncAntigravityBaselineTurnDaemons();
+  }
   pruneExpiredStructuredHeadsAndEmit('OpenCode 2 ingest');
   if (result.events.some(event => event.kind === 'assistant_final')) {
     emitReadyCodexTurns();
@@ -23448,6 +23601,9 @@ function mtrBridgeIngest(): void {
   mtrBridgeOffset = result.newOffset;
   if (result.events.length > 0) lastStructuredBridgeActivityAtMs = Date.now();
   codexBridgeQueue.ingest(result.events);
+  if (structuredBridgeIs('antigravity') && typeof syncAntigravityBaselineTurnDaemons === 'function') {
+    syncAntigravityBaselineTurnDaemons();
+  }
   pruneExpiredStructuredHeadsAndEmit('MTR ingest');
   if (result.events.some(event => event.kind === 'assistant_final')) {
     idleDetector?.fireIdle();
@@ -25351,6 +25507,9 @@ function codexBridgeIngest(opts: {
     backend.appendWebHistory(renderOrcaTranscriptHistory(result.events));
   }
   codexBridgeQueue.ingest(result.events);
+  if (structuredBridgeIs('antigravity') && typeof syncAntigravityBaselineTurnDaemons === 'function') {
+    syncAntigravityBaselineTurnDaemons();
+  }
   let traexNativeContinuationObservation: TraexNativeContinuationObservation | undefined;
   if (structuredBridgeIs('traex') && !lastInitConfig?.adoptMode) {
     const traex = result as TraexDrainResult;
@@ -25708,6 +25867,7 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     const {
       ignoredDaemonTaskIds,
       activeDaemonTaskIds,
+      scheduleDaemonTaskIds,
       transcriptPath: cursorPath,
       transcriptFileIdentity,
       transcriptMaxStepIndex,
@@ -25720,6 +25880,7 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     structuredBridgeDriverState = {
       ...(ignoredDaemonTaskIds ? { ignoredDaemonTaskIds } : {}),
       ...(activeDaemonTaskIds ? { activeDaemonTaskIds } : {}),
+      ...(scheduleDaemonTaskIds ? { scheduleDaemonTaskIds } : {}),
       ...(cursorPath ? { transcriptPath: cursorPath } : {}),
       ...(transcriptFileIdentity ? { transcriptFileIdentity } : {}),
       ...(transcriptMaxStepIndex !== undefined ? { transcriptMaxStepIndex } : {}),
@@ -36143,6 +36304,7 @@ function persistCliSessionId(cliSessionId: string, owner = {
   inputDeliveryObservedCliSessionId = cliSessionId;
   if (lastInitConfig?.cliId === 'antigravity' && previousCliSessionId && previousCliSessionId !== cliSessionId) {
     antigravityFooterBackgroundTasks = 0;
+    antigravityRawFooterTasks = 0;
     antigravityFooterTurnBaseline = undefined;
     antigravityFooterSubagents = 0;
     antigravityHeldForFooterSubagents = false;
@@ -41389,6 +41551,7 @@ function stopScreenUpdates(): void {
   if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
   lastAnalyzerSnapshot = '';
   antigravityFooterBackgroundTasks = 0;
+  antigravityRawFooterTasks = 0;
   antigravityFooterTurnBaseline = undefined;
   antigravityFooterSubagents = 0;
   antigravityHeldForFooterSubagents = false;
@@ -43091,6 +43254,7 @@ async function spawnCliBody(
   daemonCotHoldMayBeActive = false;
   backgroundTasksTrackedForSiblings = false;
   antigravityFooterBackgroundTasks = 0;
+  antigravityRawFooterTasks = 0;
   antigravityFooterTurnBaseline = undefined;
   antigravityFooterSubagents = 0;
   antigravityHeldForFooterSubagents = false;

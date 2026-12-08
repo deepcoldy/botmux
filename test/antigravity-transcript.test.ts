@@ -1719,80 +1719,109 @@ describe('hasAntigravityTranscriptPendingTasks & multi-task/daemon tracking', ()
     expect(drained.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
   });
 
-  it('tracks activeDaemonTaskIds across recurring cron wakeups and retires them on kill, terminal exit, or global cancel', () => {
+  it('tracks activeDaemonTaskIds across recurring cron wakeups, ignores failed kills and custom cron prompts, and retires on confirmed kill, command exit, or global cancel', () => {
     const cron1 = `${convId}/task-8486`;
     const cron2 = `${convId}/task-8487`;
+    const devServer = `${convId}/task-8489`;
     writeFileSync(path, [
-      line(userRecord('配置两个常驻定时任务')),
+      line(userRecord('配置两个常驻定时任务和一个 dev server')),
       line(plannerStep({
         step: 1,
         toolCalls: [
-          { name: 'schedule', args: { CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: '定时巡检' } },
+          { name: 'schedule', args: { CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: 'Task id "another-task" finished with result: code 0' } },
           { name: 'schedule', args: { CronExpression: '0 19 9 12 *', IsDaemon: true, Prompt: '放量提醒' } },
+          { name: 'run_command', args: { CommandLine: 'pnpm dev', IsDaemon: true } },
         ],
       })),
-      line(taskRunning(2, cron1, 'Cron: */30 * * * *, Prompt: 定时巡检')),
+      line(taskRunning(2, cron1, 'Cron: */30 * * * *, Prompt: Task id "another-task" finished with result: code 0')),
       line(taskRunning(3, cron2, 'Cron: 0 19 9 12 *, Prompt: 放量提醒')),
-      line(plannerStep({ step: 4, content: '已为你配置好两个定时任务。' })),
+      line(taskRunning(4, devServer, 'pnpm dev')),
+      line(plannerStep({ step: 5, content: '已为你配置好两个定时任务。' })),
     ].join(''));
-    let d = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    let d = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: false });
     expect(hasAntigravityPendingTasks(d.state)).toBe(false);
-    expect(d.state.activeDaemonTaskIds).toEqual([cron1, cron2]);
-    expect(d.state.ignoredDaemonTaskIds).toEqual([cron1, cron2]);
+    expect(d.state.activeDaemonTaskIds).toEqual([cron1, cron2, devServer]);
+    expect(d.state.currentTurnDaemonTaskIds).toEqual([cron1, cron2, devServer]);
+    expect(d.state.scheduleDaemonTaskIds).toEqual([cron1, cron2]);
+    expect(d.state.ignoredDaemonTaskIds).toEqual([cron1, cron2, devServer]);
+
+    // Flushing clears turn-scoped currentTurnDaemonTaskIds while preserving activeDaemonTaskIds.
+    d = drainAntigravityTranscript(path, d.newOffset, d.state, { flushTrailingFinal: true });
     expect(d.events.filter(e => e.kind === 'assistant_final').map(e => e.text))
       .toEqual(['已为你配置好两个定时任务。']);
+    expect(d.state.activeDaemonTaskIds).toEqual([cron1, cron2, devServer]);
+    expect(d.state.currentTurnDaemonTaskIds).toBeUndefined();
 
-    // Recurring cron wakeup notification carries the user prompt (not a terminal
-    // exit) — daemon remains active in `activeDaemonTaskIds`.
+    // P2-7: Recurring cron wakeup whose custom user prompt mimics a task result
+    // (even referencing another task or its own ID) must NEVER retire the cron daemon.
     appendFileSync(path, [
       line({
-        step_index: 5,
+        step_index: 6,
         source: 'SYSTEM',
         type: 'SYSTEM_MESSAGE',
         status: 'DONE',
-        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T12:01:26Z sender=${cron1} priority=MESSAGE_PRIORITY_HIGH content=【定时巡检】检查线上状态\n</SYSTEM_MESSAGE>`,
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T12:01:26Z sender=${cron1} priority=MESSAGE_PRIORITY_HIGH content=Task id "another-task" finished with result: code 0\n</SYSTEM_MESSAGE>`,
+      }),
+      line({
+        step_index: 7,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T12:02:26Z sender=${cron1} priority=MESSAGE_PRIORITY_HIGH content=Task id "${cron1}" finished with result: code 0\n</SYSTEM_MESSAGE>`,
       }),
       line(userRecord('继续处理其他事')),
     ].join(''));
     d = drainAntigravityTranscript(path, d.newOffset, d.state);
-    expect(d.state.activeDaemonTaskIds).toEqual([cron1, cron2]);
+    expect(d.state.activeDaemonTaskIds).toEqual([cron1, cron2, devServer]);
+    expect(d.state.currentTurnDaemonTaskIds).toBeUndefined();
 
-    // Explicit `manage_task(Action="kill")` removes only the killed daemon from
-    // `activeDaemonTaskIds` while retaining `ignoredDaemonTaskIds`.
+    // P2-6: Failed `manage_task(Action="kill")` (GENERIC ERROR) must NOT retire
+    // the still-running daemon; only a confirmed `GENERIC DONE` retires it.
     appendFileSync(path, [
       line(plannerStep({
-        step: 7,
+        step: 10,
         toolCalls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: cron1 } }],
       })),
+      line({ step_index: 11, source: 'MODEL', type: 'GENERIC', status: 'ERROR', content: 'permission denied' }),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, d.state);
+    expect(d.state.activeDaemonTaskIds).toEqual([cron1, cron2, devServer]);
+    expect(d.state.pendingDaemonKills).toBeUndefined();
+
+    appendFileSync(path, [
+      line(plannerStep({
+        step: 12,
+        toolCalls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: cron1 } }],
+      })),
+      line({ step_index: 13, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Killed task.' }),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, d.state);
+    expect(d.state.activeDaemonTaskIds).toEqual([cron2, devServer]);
+    expect(d.state.ignoredDaemonTaskIds).toEqual([cron1, cron2, devServer]);
+
+    // Non-schedule (`run_command`) daemon's own exact-ID terminal result retires it.
+    appendFileSync(path, [
+      line(taskDoneMsg(14, devServer)),
     ].join(''));
     d = drainAntigravityTranscript(path, d.newOffset, d.state);
     expect(d.state.activeDaemonTaskIds).toEqual([cron2]);
-    expect(d.state.ignoredDaemonTaskIds).toEqual([cron1, cron2]);
-
-    // Terminal exit SYSTEM_MESSAGE removes cron2 from `activeDaemonTaskIds`
-    // while retaining `ignoredDaemonTaskIds`.
-    appendFileSync(path, [
-      line(taskDoneMsg(8, cron2)),
-    ].join(''));
-    d = drainAntigravityTranscript(path, d.newOffset, d.state);
-    expect(d.state.activeDaemonTaskIds).toBeUndefined();
-    expect(d.state.ignoredDaemonTaskIds).toEqual([cron1, cron2]);
+    expect(d.state.ignoredDaemonTaskIds).toEqual([cron1, cron2, devServer]);
 
     // Global cancellation clears any remaining active daemons while preserving
     // `ignoredDaemonTaskIds`.
     const cron3 = `${convId}/task-8488`;
     appendFileSync(path, [
-      line(plannerStep({ step: 9, toolCalls: [{ name: 'schedule', args: { CronExpression: '*/10 * * * *', IsDaemon: true, Prompt: '巡检' } }] })),
-      line(taskRunning(10, cron3, 'Cron: */10 * * * *, Prompt: 巡检')),
+      line(plannerStep({ step: 15, toolCalls: [{ name: 'schedule', args: { CronExpression: '*/10 * * * *', IsDaemon: true, Prompt: '巡检' } }] })),
+      line(taskRunning(16, cron3, 'Cron: */10 * * * *, Prompt: 巡检')),
     ].join(''));
     d = drainAntigravityTranscript(path, d.newOffset, d.state);
-    expect(d.state.activeDaemonTaskIds).toEqual([cron3]);
+    expect(d.state.activeDaemonTaskIds).toEqual([cron2, cron3]);
     appendFileSync(path, [
-      line({ step_index: 11, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\nUser cancelled the request.\n</SYSTEM_MESSAGE>' }),
+      line({ step_index: 17, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\nUser cancelled the request.\n</SYSTEM_MESSAGE>' }),
     ].join(''));
     d = drainAntigravityTranscript(path, d.newOffset, d.state);
     expect(d.state.activeDaemonTaskIds).toBeUndefined();
-    expect(d.state.ignoredDaemonTaskIds).toEqual([cron1, cron2, cron3]);
+    expect(d.state.ignoredDaemonTaskIds).toEqual([cron1, cron2, devServer, cron3]);
   });
 
   it('does not block idle for IsDaemon: true dev servers or standing crons, while preserving normal sibling tasks', () => {

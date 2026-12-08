@@ -779,6 +779,18 @@ describe('Antigravity replies while background work is still running', () => {
       // Mixed case: 2 standing daemons + 1 ordinary non-daemon task (footer = 3
       // tasks, transcript has no RUNNING yet or cleared): effective count = 1
       // still holds the turn until footer drops back to 2.
+      h.scope.cliSpawnGeneration = 1;
+      h.scope.codexBridgeFallbackActive = () => true;
+      h.scope.antigravityFooterTurnBaseline = {
+        cliSpawnGeneration: 1,
+        turnId: 'om_mixed_turn',
+        count: 2,
+        lastCount: 3,
+        preExistingDaemonCap: 2,
+        observedCurrentPending: false,
+        sawIncrease: true,
+        daemonIdsAtStart: ['conv/task-8486', 'conv/task-8487'],
+      };
       h.scope.screen = '>\n────────\n? for shortcuts · 3 task(s) · /tasks';
       h.queue.mark('om_mixed_turn', '再跑一个普通任务', Date.now());
       h.append(user('再跑一个普通任务'), answer('正在跑普通任务'));

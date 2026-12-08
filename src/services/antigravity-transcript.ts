@@ -520,11 +520,20 @@ export interface AntigravityTranscriptState {
   /** Daemon task IDs intentionally excluded from turn-blocking waits. Their
    *  completion/scheduled notifications must not settle an anonymous command. */
   ignoredDaemonTaskIds?: string[];
-  /** Subset of `ignoredDaemonTaskIds` still believed to be running in
-   *  Antigravity's TUI footer (removed on explicit `manage_task(kill)`,
-   *  terminal exit `SYSTEM_MESSAGE`, or global cancellation, but retained
-   *  across recurring cron wakeup notifications). */
+  /** Subset of `ignoredDaemonTaskIds` still live in Antigravity's TUI footer
+   *  (removed on confirmed kill, non-schedule terminal exit, or global cancel). */
   activeDaemonTaskIds?: string[];
+  /** Subset of `activeDaemonTaskIds` launched via `schedule(IsDaemon: true)`.
+   *  Their sender-bearing wakeups carry arbitrary user-defined prompts and must
+   *  never be mistaken for terminal task exits. */
+  scheduleDaemonTaskIds?: string[];
+  /** Turn-scoped subset of `activeDaemonTaskIds` launched since the latest
+   *  explicit `USER_INPUT`. Cleared on `USER_INPUT` and turn flush so late
+   *  attach replay never classifies pre-existing history daemons as new. */
+  currentTurnDaemonTaskIds?: string[];
+  /** Turn-scoped `manage_task(Action="kill")` calls for active daemons awaiting
+   *  their `GENERIC` `DONE` confirmation (a `GENERIC ERROR` leaves the daemon active). */
+  pendingDaemonKills?: { taskId: string; stepIndex?: number }[];
   /** Ephemeral launch hints for `IsDaemon: true` background calls in the latest
    *  tool_calls batch so standing daemons (dev servers / standing crons) are
    *  not latched as turn-blocking waits. Mixed batches retain ordinary
@@ -532,12 +541,14 @@ export interface AntigravityTranscriptState {
    *  exclude a RUNNING record; unresolved description collisions stay pending. */
   pendingDaemonHints?: {
     allDaemon?: boolean;
+    allScheduleDaemon?: boolean;
     descriptions?: string[];
+    scheduleDescriptions?: string[];
     nonDaemonDescriptions?: string[];
     /** GENERIC's logical step is the planner step plus the tool call's
      *  one-based ordinal. A matching step + description can disambiguate a
      *  mixed batch even when another candidate shares the description. */
-    stepHints?: { stepIndex: number; isDaemon: boolean; descriptions: string[] }[];
+    stepHints?: { stepIndex: number; isDaemon: boolean; isSchedule?: boolean; descriptions: string[] }[];
   };
   /** True when the latest substantive record in the current turn was an
    *  ERROR_MESSAGE, ERROR, or failed PLANNER_RESPONSE. Cleared only by a
@@ -1295,11 +1306,21 @@ function replaceCommandState(
   return { ...rest, ...command };
 }
 
+function turnDaemonState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
+  return {
+    ...(state?.currentTurnDaemonTaskIds?.length ? { currentTurnDaemonTaskIds: [...state.currentTurnDaemonTaskIds] } : {}),
+    ...(state?.pendingDaemonKills?.length
+      ? { pendingDaemonKills: state.pendingDaemonKills.map(entry => ({ ...entry })) }
+      : {}),
+  };
+}
+
 function pendingState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
   return {
     ...commandState(state),
     ...(state?.pendingSubagentIds?.length ? { pendingSubagentIds: [...state.pendingSubagentIds] } : {}),
     ...ignoredDaemonTaskState(state),
+    ...turnDaemonState(state),
   };
 }
 
@@ -1307,14 +1328,31 @@ function ignoredDaemonTaskState(state: AntigravityTranscriptState | undefined): 
   return {
     ...(state?.ignoredDaemonTaskIds?.length ? { ignoredDaemonTaskIds: [...state.ignoredDaemonTaskIds] } : {}),
     ...(state?.activeDaemonTaskIds?.length ? { activeDaemonTaskIds: [...state.activeDaemonTaskIds] } : {}),
+    ...(state?.scheduleDaemonTaskIds?.length ? { scheduleDaemonTaskIds: [...state.scheduleDaemonTaskIds] } : {}),
   };
 }
 
 function removeActiveDaemonTaskId(state: AntigravityTranscriptState, taskId: string | undefined): AntigravityTranscriptState {
-  if (!taskId || !state.activeDaemonTaskIds?.includes(taskId)) return state;
-  const remaining = state.activeDaemonTaskIds.filter(id => id !== taskId);
-  const { activeDaemonTaskIds: _prev, ...rest } = state;
-  return remaining.length ? { ...rest, activeDaemonTaskIds: remaining } : rest;
+  if (!taskId) return state;
+  const hadActive = state.activeDaemonTaskIds?.includes(taskId) === true;
+  const hadSchedule = state.scheduleDaemonTaskIds?.includes(taskId) === true;
+  const hadCurrent = state.currentTurnDaemonTaskIds?.includes(taskId) === true;
+  if (!hadActive && !hadSchedule && !hadCurrent) return state;
+  const nextActive = state.activeDaemonTaskIds?.filter(id => id !== taskId);
+  const nextSchedule = state.scheduleDaemonTaskIds?.filter(id => id !== taskId);
+  const nextCurrent = state.currentTurnDaemonTaskIds?.filter(id => id !== taskId);
+  const {
+    activeDaemonTaskIds: _prevActive,
+    scheduleDaemonTaskIds: _prevSchedule,
+    currentTurnDaemonTaskIds: _prevCurrent,
+    ...rest
+  } = state;
+  return {
+    ...rest,
+    ...(nextActive?.length ? { activeDaemonTaskIds: nextActive } : {}),
+    ...(nextSchedule?.length ? { scheduleDaemonTaskIds: nextSchedule } : {}),
+    ...(nextCurrent?.length ? { currentTurnDaemonTaskIds: nextCurrent } : {}),
+  };
 }
 
 function commandWaitCount(state: AntigravityTranscriptState | undefined): number {
@@ -1332,7 +1370,9 @@ function daemonHintState(state: AntigravityTranscriptState | undefined): Antigra
   return {
     pendingDaemonHints: {
       ...(hints.allDaemon ? { allDaemon: true } : {}),
+      ...(hints.allScheduleDaemon ? { allScheduleDaemon: true } : {}),
       ...(hints.descriptions?.length ? { descriptions: [...hints.descriptions] } : {}),
+      ...(hints.scheduleDescriptions?.length ? { scheduleDescriptions: [...hints.scheduleDescriptions] } : {}),
       ...(hints.nonDaemonDescriptions?.length ? { nonDaemonDescriptions: [...hints.nonDaemonDescriptions] } : {}),
       ...(hints.stepHints?.length ? {
         stepHints: hints.stepHints.map(hint => ({ ...hint, descriptions: [...hint.descriptions] })),
@@ -1346,17 +1386,24 @@ function daemonHintsFromToolCalls(
   plannerStepIndex?: number,
 ): AntigravityTranscriptState['pendingDaemonHints'] {
   let daemonCount = 0;
+  let scheduleDaemonCount = 0;
   let nonDaemonBgCapableCount = 0;
   const descriptions: string[] = [];
+  const scheduleDescriptions: string[] = [];
   const nonDaemonDescriptions: string[] = [];
-  const stepHints: { stepIndex: number; isDaemon: boolean; descriptions: string[] }[] = [];
+  const stepHints: { stepIndex: number; isDaemon: boolean; isSchedule?: boolean; descriptions: string[] }[] = [];
   for (const [callIndex, call] of toolCalls.entries()) {
     const name = call?.name ?? call?.function?.name;
     if (name !== 'run_command' && name !== 'schedule') continue;
     const args = toolCallArguments(call);
     const isDaemon = decodeArgumentValue(args?.IsDaemon) === true;
-    if (isDaemon) daemonCount++;
-    else nonDaemonBgCapableCount++;
+    const isSchedule = name === 'schedule';
+    if (isDaemon) {
+      daemonCount++;
+      if (isSchedule) scheduleDaemonCount++;
+    } else {
+      nonDaemonBgCapableCount++;
+    }
 
     const callDescriptions: string[] = [];
     for (const rawField of [args?.CommandLine, args?.Prompt, args?.CronExpression]) {
@@ -1370,10 +1417,12 @@ function daemonHintsFromToolCalls(
       callDescriptions.push(`Cron: ${cronExpression.trim()}`);
     }
     (isDaemon ? descriptions : nonDaemonDescriptions).push(...callDescriptions);
+    if (isDaemon && isSchedule) scheduleDescriptions.push(...callDescriptions);
     if (typeof plannerStepIndex === 'number' && Number.isInteger(plannerStepIndex)) {
       stepHints.push({
         stepIndex: plannerStepIndex + callIndex + 1,
         isDaemon,
+        ...(isSchedule ? { isSchedule: true } : {}),
         descriptions: callDescriptions,
       });
     }
@@ -1381,36 +1430,53 @@ function daemonHintsFromToolCalls(
   if (daemonCount === 0) return undefined;
   return {
     ...(nonDaemonBgCapableCount === 0 ? { allDaemon: true } : {}),
+    ...(nonDaemonBgCapableCount === 0 && scheduleDaemonCount === daemonCount ? { allScheduleDaemon: true } : {}),
     ...(descriptions.length > 0 ? { descriptions } : {}),
+    ...(scheduleDescriptions.length > 0 ? { scheduleDescriptions } : {}),
     ...(nonDaemonDescriptions.length > 0 ? { nonDaemonDescriptions } : {}),
     ...(stepHints.length > 0 ? { stepHints } : {}),
   };
+}
+
+function classifyDaemonBackgroundRecord(
+  obj: any,
+  hints: AntigravityTranscriptState['pendingDaemonHints'],
+): 'schedule' | 'command' | undefined {
+  if (!hints) return undefined;
+  const desc = backgroundTaskDescription(obj);
+  const matches = (candidate: string) => !!desc && (candidate.startsWith(desc) || desc.startsWith(candidate));
+  const timerKind = classifyTimerTaskKind(obj);
+  const descLooksScheduled = timerKind === 'cron' || timerKind === 'timer';
+  if (hints.allDaemon) {
+    // The latest batch being all-daemon says nothing about older/out-of-order
+    // records. Exact logical-step correlation alone is sufficient for its own
+    // launches, even when a compact RUNNING omits Task Description.
+    const matchedStep = hints.stepHints?.find(hint => hint.isDaemon && hint.stepIndex === obj.step_index);
+    if (!matchedStep) return undefined;
+    return (matchedStep.isSchedule || hints.allScheduleDaemon || descLooksScheduled) ? 'schedule' : 'command';
+  }
+  if (!desc) return undefined;
+  const stepHint = hints.stepHints?.find(hint =>
+    hint.stepIndex === obj.step_index && hint.descriptions.some(matches));
+  if (stepHint) {
+    if (!stepHint.isDaemon) return undefined;
+    return (stepHint.isSchedule || descLooksScheduled) ? 'schedule' : 'command';
+  }
+  if (!hints.descriptions?.length) return undefined;
+  if (!hints.descriptions.some(matches)) return undefined;
+  // A compact log may truncate either side of a description. If the same
+  // observation also matches an ordinary launch, its daemon provenance is
+  // ambiguous: keep the turn-blocking wait rather than releasing authority
+  // while an ordinary background command is still running.
+  if (hints.nonDaemonDescriptions?.some(matches)) return undefined;
+  return (descLooksScheduled || hints.scheduleDescriptions?.some(matches)) ? 'schedule' : 'command';
 }
 
 function isDaemonBackgroundRecord(
   obj: any,
   hints: AntigravityTranscriptState['pendingDaemonHints'],
 ): boolean {
-  if (!hints) return false;
-  if (hints.allDaemon) {
-    // The latest batch being all-daemon says nothing about older/out-of-order
-    // records. Exact logical-step correlation alone is sufficient for its own
-    // launches, even when a compact RUNNING omits Task Description.
-    return hints.stepHints?.some(hint => hint.isDaemon && hint.stepIndex === obj.step_index) === true;
-  }
-  const desc = backgroundTaskDescription(obj);
-  if (!desc) return false;
-  const matches = (candidate: string) => candidate.startsWith(desc) || desc.startsWith(candidate);
-  const stepHint = hints.stepHints?.find(hint =>
-    hint.stepIndex === obj.step_index && hint.descriptions.some(matches));
-  if (stepHint) return stepHint.isDaemon;
-  if (!hints.descriptions?.length) return false;
-  if (!hints.descriptions.some(matches)) return false;
-  // A compact log may truncate either side of a description. If the same
-  // observation also matches an ordinary launch, its daemon provenance is
-  // ambiguous: keep the turn-blocking wait rather than releasing authority
-  // while an ordinary background command is still running.
-  return !hints.nonDaemonDescriptions?.some(matches);
+  return classifyDaemonBackgroundRecord(obj, hints) !== undefined;
 }
 
 function classifyTimerTaskKind(obj: any): AntigravityTimerTaskKind | undefined {
@@ -1957,9 +2023,16 @@ function abandonSubagentWaits(state: AntigravityTranscriptState, toolCalls: any[
 }
 
 /** An explicit `manage_task(Action="kill", TaskId=...)` abandons that
- *  background task wait without clearing unrelated tasks or subagents. */
-function abandonCommandWaits(state: AntigravityTranscriptState, toolCalls: any[]): AntigravityTranscriptState {
-  for (const call of toolCalls) {
+ *  background task wait without clearing unrelated tasks or subagents.
+ *  Standing daemon kills are deferred until their `GENERIC DONE` result
+ *  confirms the kill succeeded (a failed kill leaves the daemon running in
+ *  the TUI footer). */
+function abandonCommandWaits(
+  state: AntigravityTranscriptState,
+  toolCalls: any[],
+  plannerStepIndex?: number,
+): AntigravityTranscriptState {
+  for (const [callIndex, call] of toolCalls.entries()) {
     if ((call?.name ?? call?.function?.name) !== 'manage_task') continue;
     const args = toolCallArguments(call);
     const action = decodeArgumentValue(args?.Action);
@@ -1970,7 +2043,25 @@ function abandonCommandWaits(state: AntigravityTranscriptState, toolCalls: any[]
     // explicit kill for another/unknown task must not erase that wait.
     const normalizedTaskId = taskId.trim();
     if (state.activeDaemonTaskIds?.includes(normalizedTaskId)) {
-      state = removeActiveDaemonTaskId(state, normalizedTaskId);
+      const killStep = typeof plannerStepIndex === 'number' && Number.isInteger(plannerStepIndex)
+        ? plannerStepIndex + callIndex + 1
+        : undefined;
+      if (killStep !== undefined && state.unmatchedDoneSteps?.includes(killStep)) {
+        state = removeActiveDaemonTaskId(state, normalizedTaskId);
+        const remainingDone = (state.unmatchedDoneSteps ?? []).filter(s => s !== killStep);
+        state = replaceCommandState(state, commandState({
+          ...state,
+          unmatchedDoneSteps: remainingDone.length ? remainingDone : undefined,
+        }));
+      } else {
+        state = {
+          ...state,
+          pendingDaemonKills: [
+            ...(state.pendingDaemonKills ?? []),
+            { taskId: normalizedTaskId, ...(killStep !== undefined ? { stepIndex: killStep } : {}) },
+          ],
+        };
+      }
       const trackedAsOrdinary = state.pendingTaskIds?.includes(normalizedTaskId) === true
         || state.taskRuns?.some(run => run.taskId === normalizedTaskId) === true;
       if (!trackedAsOrdinary) continue;
@@ -1985,8 +2076,12 @@ function abandonCommandWaits(state: AntigravityTranscriptState, toolCalls: any[]
 }
 
 /** 与原生等待折叠使用同一判定：只有针对实际待处理任务的显式 kill 才能放弃等待。 */
-function abandonBackgroundWaits(state: AntigravityTranscriptState, toolCalls: any[]): AntigravityTranscriptState {
-  return abandonCommandWaits(abandonSubagentWaits(state, toolCalls), toolCalls);
+function abandonBackgroundWaits(
+  state: AntigravityTranscriptState,
+  toolCalls: any[],
+  plannerStepIndex?: number,
+): AntigravityTranscriptState {
+  return abandonCommandWaits(abandonSubagentWaits(state, toolCalls), toolCalls, plannerStepIndex);
 }
 
 /** Tool calls that are part of the background-task mechanism itself —
@@ -2131,7 +2226,7 @@ function foldRecord(
       //    that wrapped up on its own (NO completion SYSTEM_MESSAGE, e.g.
       //    session 098f4ab3's 491-char release summary) still emit its real
       //    final instead of latching forever.
-      state = abandonBackgroundWaits(state, obj.tool_calls);
+      state = abandonBackgroundWaits(state, obj.tool_calls, step);
       const daemonHints = daemonHintsFromToolCalls(obj.tool_calls, obj.step_index);
       const timerHints = timerLaunchHintsFromToolCalls(obj.tool_calls, step);
       const batch = typeof obj.step_index === 'number' && Number.isInteger(obj.step_index)
@@ -2194,6 +2289,7 @@ function foldRecord(
         ...commandState(state),
         ...subagentState(state.pendingSubagentIds),
         ...ignoredDaemonTaskState(state),
+        ...turnDaemonState(state),
         ...errorLatchState(state, step),
         ...(daemonHints ? { pendingDaemonHints: daemonHints } : {}),
       };
@@ -2251,11 +2347,14 @@ function foldRecord(
   // outstanding-task state must survive it; the completion SYSTEM_MESSAGE is
   // the actual wake-up that clears it.
   if (isBackgroundTaskRunningRecord(obj)) {
-    if (isDaemonBackgroundRecord(obj, state.pendingDaemonHints)) {
+    const daemonKind = classifyDaemonBackgroundRecord(obj, state.pendingDaemonHints);
+    if (daemonKind) {
       // Standing daemon processes (`IsDaemon: true`, e.g. dev servers or
       // recurring crons meant to outlive the turn) must not block turn idle.
-      // Retain their IDs only to distinguish their notifications from an
-      // anonymous ordinary command completion.
+      // Retain their IDs both to distinguish their notifications from an
+      // anonymous ordinary command completion and to account for them in
+      // TUI footer task guards (separating pre-existing vs current-turn launches
+      // and schedule vs command daemons).
       const daemonTaskId = backgroundTaskId(obj);
       const nextOrphanSteps = recordOrphanGenericStep(state.observedOrphanGenericSteps, state.toolCallBatches, step);
       const withDaemonId = {
@@ -2263,6 +2362,10 @@ function foldRecord(
         ...(daemonTaskId ? {
           ignoredDaemonTaskIds: [...new Set([...(state.ignoredDaemonTaskIds ?? []), daemonTaskId])],
           activeDaemonTaskIds: [...new Set([...(state.activeDaemonTaskIds ?? []), daemonTaskId])],
+          currentTurnDaemonTaskIds: [...new Set([...(state.currentTurnDaemonTaskIds ?? []), daemonTaskId])],
+          ...(daemonKind === 'schedule'
+            ? { scheduleDaemonTaskIds: [...new Set([...(state.scheduleDaemonTaskIds ?? []), daemonTaskId])] }
+            : {}),
         } : {}),
         ...(nextOrphanSteps?.length ? { observedOrphanGenericSteps: nextOrphanSteps } : {}),
       };
@@ -2380,7 +2483,31 @@ function foldRecord(
         observedOrphanGenericSteps: nextOrphanSteps,
       }));
     }
-    if (obj.status === 'DONE' && ids.length === 0 && Number.isInteger(obj.step_index)) {
+    const isErrorGeneric = obj.status === 'ERROR' || obj.status === 'FAILED';
+    let consumedPendingKill = false;
+    if (withCommandResult.pendingDaemonKills?.length) {
+      const pendingKills = withCommandResult.pendingDaemonKills;
+      let killIdx = step !== undefined
+        ? pendingKills.findIndex(entry => entry.stepIndex === step)
+        : 0;
+      if (killIdx < 0 && step !== undefined) {
+        killIdx = pendingKills.findIndex(entry => entry.stepIndex === undefined);
+      }
+      if (killIdx >= 0) {
+        consumedPendingKill = true;
+        const matchedKill = pendingKills[killIdx]!;
+        const remainingKills = pendingKills.filter((_, idx) => idx !== killIdx);
+        const { pendingDaemonKills: _prevKills, ...withoutKills } = withCommandResult;
+        withCommandResult = {
+          ...withoutKills,
+          ...(remainingKills.length ? { pendingDaemonKills: remainingKills } : {}),
+        };
+        if (!isErrorGeneric) {
+          withCommandResult = removeActiveDaemonTaskId(withCommandResult, matchedKill.taskId);
+        }
+      }
+    }
+    if (!consumedPendingKill && obj.status === 'DONE' && ids.length === 0 && Number.isInteger(obj.step_index)) {
       const resultStep = obj.step_index as number;
       const runIndex = withCommandResult.taskRuns?.findIndex(run =>
         run.runningStep !== undefined && resultStep === run.runningStep + 1) ?? -1;
@@ -2413,7 +2540,6 @@ function foldRecord(
         );
       }
     }
-    const isErrorGeneric = obj.status === 'ERROR' || obj.status === 'FAILED';
     return {
       ...turn,
       ...pendingState(withCommandResult),
@@ -2491,13 +2617,21 @@ function foldRecord(
       return recordPendingWakeupSignal(state, wakingSender, step);
     }
     if (ignoredDaemonCompletion) {
-      // A recurring cron wakeup carries its user-defined prompt (not a terminal
-      // task result) and keeps the daemon running in the TUI footer. Only a
-      // terminal exit notice removes the daemon from `activeDaemonTaskIds`.
+      // Recurring `schedule(IsDaemon: true)` wakeups carry arbitrary user-defined
+      // prompts (never infer terminal exit from free-text cron prompt content).
+      // Only a legacy unheaded task result matching this daemon ID, or a
+      // non-schedule (`run_command`) daemon's own exact-ID terminal result,
+      // removes the daemon from `activeDaemonTaskIds`.
       const daemonId = taskSender && sender !== undefined && state.ignoredDaemonTaskIds?.includes(sender)
         ? sender
         : legacyTaskId;
-      const daemonState = LEGACY_TASK_RESULT_RE.test(payload.trim())
+      const isScheduleDaemon = !!daemonId && state.scheduleDaemonTaskIds?.includes(daemonId) === true;
+      const payloadResultMatch = LEGACY_TASK_RESULT_RE.exec(payload.trim());
+      const provenTerminalExit = !!daemonId && (
+        (!taskSender && legacyTaskResult && legacyTaskId === daemonId)
+        || (taskSender && !taskStillRunning && !isScheduleDaemon && payloadResultMatch?.[1] === daemonId)
+      );
+      const daemonState = provenTerminalExit
         ? removeActiveDaemonTaskId(state, daemonId)
         : state;
       const preempted = settlePreemptedTimers(daemonState, wakingSender, step);
@@ -2510,6 +2644,7 @@ function foldRecord(
         ...commandState(nextDaemonState),
         ...subagentState(daemonState.pendingSubagentIds),
         ...ignoredDaemonTaskState(daemonState),
+        ...turnDaemonState(daemonState),
         ...daemonHintState(daemonState),
         ...(adoptMode ? errorLatchState(daemonState, step) : errorLatchState(daemonState)),
       };
@@ -2524,6 +2659,7 @@ function foldRecord(
       ...commandState(nextState),
       ...subagentState(ids),
       ...ignoredDaemonTaskState(state),
+      ...turnDaemonState(state),
       ...daemonHintState(state),
       // Error-latch recovery across an async task/subagent callback is mode
       // dependent (merge of PR #4054 and PR #4133):
