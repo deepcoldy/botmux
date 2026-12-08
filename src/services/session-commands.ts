@@ -21,7 +21,7 @@
  *
  * Design: docs/design/2026-08-12-session-restage-store-first.md §1, §3 Stage 2.
  */
-import { isRealManagedSession, isWithinScratchPruneGrace } from '../cli/session-list-liveness.js';
+import { isPruneProtectedSession, isWithinScratchPruneGrace } from '../cli/session-list-liveness.js';
 import { hasProtectedSessionMutationOwnership } from '../core/session-mutation-guard.js';
 import type { LarkAttachment, Session } from '../types.js';
 
@@ -144,7 +144,7 @@ export function applySessionRowCommand(
       if (isWithinScratchPruneGrace(row, ctx.now.getTime())) {
         return { outcome: 'refused', reason: 'cold_start_grace' };
       }
-      if (isRealManagedSession(row) || row.suspendedColdResume === true) {
+      if (isPruneProtectedSession(row) || row.suspendedColdResume === true) {
         return { outcome: 'refused', reason: 'not_prunable_scratch' };
       }
       return applyClose(row, { type: 'close' }, ctx.now);

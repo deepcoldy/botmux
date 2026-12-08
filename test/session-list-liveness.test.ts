@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   isColdResumeDormant,
+  isPruneProtectedSession,
   isRealManagedSession,
   isWithinScratchPruneGrace,
   SCRATCH_PRUNE_GRACE_MS,
@@ -121,9 +122,25 @@ describe('botmux list session liveness', () => {
     expect(isRealManagedSession({ lastCliInput: 'hi' })).toBe(true);
     expect(isRealManagedSession({ adoptedFrom: { source: 'tmux' } })).toBe(true);
     expect(isRealManagedSession({ headless: { id: 'hl_1' } })).toBe(true);
-    // A persisted /cli launch selection is deferred user intent, not a picker scratch.
-    expect(isRealManagedSession({ cliLaunchSnapshot: { state: 'pending', cliId: 'codex' } })).toBe(true);
+    // The narrow transcript-backed predicate must NOT inherit the deferred
+    // launch intent: the interactive picker's wake/attach eligibility
+    // (canWakeDormantBackendForAttach via cli.ts buildRows) consumes this
+    // predicate, and a pending /cli snapshot has no backend target to wake.
+    expect(isRealManagedSession({ cliLaunchSnapshot: { state: 'pending', cliId: 'codex' } })).toBe(false);
     expect(isRealManagedSession({})).toBe(false);
+  });
+
+  it('isPruneProtectedSession covers transcript-backed rows AND pending launch selections', () => {
+    // Maintenance prune/sweep must protect both classes; this is the broad
+    // discriminator the offline guard, disposition, stopped sweep and
+    // `delete stopped` use — distinct from the narrow wake predicate.
+    expect(isPruneProtectedSession({ cliId: 'codex' })).toBe(true);
+    expect(isPruneProtectedSession({ lastCliInput: 'hi' })).toBe(true);
+    expect(isPruneProtectedSession({ adoptedFrom: { source: 'tmux' } })).toBe(true);
+    expect(isPruneProtectedSession({ headless: { id: 'hl_1' } })).toBe(true);
+    expect(isPruneProtectedSession({ cliLaunchSnapshot: { state: 'pending', cliId: 'codex' } })).toBe(true);
+    expect(isPruneProtectedSession({ cliLaunchSnapshot: { state: 'resolved', cliId: 'codex' } })).toBe(true);
+    expect(isPruneProtectedSession({})).toBe(false);
   });
 
   it('keeps a row carrying a pending cliLaunchSnapshot past the grace window (offline /cli selection)', () => {

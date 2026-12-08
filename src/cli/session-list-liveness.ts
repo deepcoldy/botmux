@@ -65,19 +65,40 @@ export function isWithinScratchPruneGrace(
 
 /**
  * A "real" managed session is one that ever ran a CLI (frozen `cliId`), took a
- * turn (`lastCliInput`), adopted a foreign process (`adoptedFrom`), or carries
- * a persisted CLI launch selection (`cliLaunchSnapshot`, e.g. a `/cli <id>`
- * chosen before the first business turn while the snapshot is still
- * `state: 'pending'` and the top-level `cliId` is not promoted yet). Its CLI
+ * turn (`lastCliInput`), or adopted a foreign process (`adoptedFrom`). Its CLI
  * transcript on disk is resumable, so the daemon can always cold-resume it and,
  * if the transcript is genuinely gone, fall back to a fresh session with a
  * user-visible notice — never a dead end. A row with none of these markers
- * never became a real CLI session or a committed launch intent (an unconfirmed
- * /adopt picker, /help, an abandoned /relay picker): it is a disposable
- * scratch, safe to prune silently.
+ * never became a real CLI session (an unconfirmed /adopt picker, /help, an
+ * abandoned /relay picker): it is a disposable scratch, safe to prune silently.
+ *
+ * This is the TRANSCRIPT-BACKED discriminator. The interactive picker's
+ * wake/attach eligibility (`canWakeDormantBackendForAttach`) consumes it: a
+ * pre-launch `/cli` selection (`cliLaunchSnapshot` pending) has no transcript
+ * and no backend target, so it must NOT count as wakeable here. Maintenance
+ * prune/sweep protection uses the broader {@link isPruneProtectedSession}.
  */
 export function isRealManagedSession(session: SessionListMarkers): boolean {
-  return !!(session.headless || session.cliId || session.lastCliInput || session.adoptedFrom || session.cliLaunchSnapshot);
+  return !!(session.headless || session.cliId || session.lastCliInput || session.adoptedFrom);
+}
+
+/**
+ * Rows an automatic scratch prune / stopped sweep must never close: the
+ * transcript-backed managed sessions above PLUS rows carrying a persisted but
+ * not-yet-launched CLI launch selection (`cliLaunchSnapshot`, e.g. a `/cli <id>`
+ * chosen before the first business turn while the snapshot is still
+ * `state: 'pending'` and the top-level `cliId` is not promoted). That snapshot
+ * is deferred user intent (the same class `isRelayableRealSession` /
+ * `isDisposableCommandScratch` in worker-pool already protect), not a disposable
+ * picker scaffold.
+ *
+ * Deliberately broader than {@link isRealManagedSession}: list disposition,
+ * the offline prune transaction, the host-overload stopped sweep and
+ * `botmux delete stopped` use this; the picker wake path keeps the narrow
+ * predicate.
+ */
+export function isPruneProtectedSession(session: SessionListMarkers): boolean {
+  return isRealManagedSession(session) || !!session.cliLaunchSnapshot;
 }
 
 /**
@@ -115,7 +136,7 @@ export function sessionListDisposition(
   // This is the host-reboot fix — `restoreActiveSessions` keeps these rows, and
   // a subsequent `botmux list` must not re-close them (the co-tenant-poisoned
   // "is the backing gone?" signal is no longer a close trigger anywhere).
-  if (isRealManagedSession(session)) return 'keep';
+  if (isPruneProtectedSession(session)) return 'keep';
   // Cold-start grace: a brand-new or recently active row may still be booting
   // its worker and CLI before pid/backing/cliId/lastCliInput are persisted.
   if (isWithinScratchPruneGrace(session, nowMs)) return 'keep';
