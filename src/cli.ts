@@ -358,6 +358,7 @@ import {
 } from './workflows/v3/session-relay-client.js';
 import { fetchDaemonIpc, loadDaemonIpcSecret } from './core/daemon-ipc-auth.js';
 import { postSessionScopedSignal } from './core/session-scoped-signal.js';
+import { findBotsInviteSessionContextLeak } from './cli/bots-invite-local.js';
 import {
   SANDBOX_STATUS_NOTE,
   detectSandboxContext,
@@ -23213,10 +23214,13 @@ botmux bots — 机器人协作花名册 / 团队补人
              --chat-id：以当前 bot 身份查询它所在的另一个群，open_id 仍是本 app 视角；需同样的会话/传输身份；
              --scope team：跨机列出同团队、已 opt-in 的 agent（按专长发现，供拉群 / 补人）。
              --scope federation：列出 federation 成员的公开执行信息，不含凭证，也不授予派单权限。
+  bots invite [--chat <chatId>] --bot <name|larkAppId>...
+             往「已存在的群」补 bot（本机 + 联邦模式，不需要绑定平台）：按 bot 名字或 larkAppId，
+             从本机 bots.json 与团队 / 联邦名册解析，走飞书原生加成员；会话内默认当前群。
   bots invite --chat <chatId> --team <id> --agent <appId>...
-             往「已存在的团队群」补人：把同团队、已 opt-in 的 agent + 各自 owner 一起拉进。
+             往「已存在的团队群」补人（平台模式）：把同团队、已 opt-in 的 agent + 各自 owner 一起拉进。
 
-补人（invite）的完整参数与 403 前置条件见 \`botmux bots invite --help\`。
+补人（invite）两种模式的完整参数、权限与前置条件见 \`botmux bots invite --help\`。
 `);
     return;
   }
@@ -23231,6 +23235,7 @@ botmux bots — 机器人协作花名册 / 团队补人
 
   if (sub !== 'list' && sub !== 'ls' && sub !== '') {
     console.error('用法: botmux bots list [--scope chat|team|federation] [--team <id>] [--session-id ID] [--chat-id <oc_...>]');
+    console.error('      botmux bots invite [--chat <chatId>] --bot <name|larkAppId>...');
     console.error('      botmux bots invite --chat <chatId> --team <id> --agent <appId>...');
     console.error('（完整说明见 botmux bots --help）');
     process.exit(1);
@@ -23447,6 +23452,373 @@ async function tryAutoAddPlatformBot(
 }
 
 /**
+ * Session-context marker classification for the host-terminal fallback lives in
+ * {@link findBotsInviteSessionContextLeak} (pure + unit-tested), including the
+ * frozen owner-identity markers.
+ */
+
+interface BotsInviteTurn {
+  sessionId: string;
+  larkAppId: string;
+  chatId: string;
+  chatType?: 'group' | 'p2p';
+  callerOpenId: string;
+  attested?: ManagedOriginAttestation;
+}
+
+/**
+ * Bridge the one-shot scheduled-task window for this command. A one-shot task
+ * is marked `enabled:false / disabledReason:'once_completed'` as soon as its
+ * model turn is dispatched, while that exact turn is still running; the strict
+ * provenance resolver then reports `task_disabled`. Mirror the schedule path in
+ * detectAuthenticatedCurrentSession: only the owning daemon's exact-turn liveness
+ * proof (`/api/current-actor` with expectedScheduledTurnId) may restore
+ * provenance for the marker's turn. Manual-disabled / historical turns and any
+ * proof failure return null so the caller fails closed with the original error.
+ */
+async function proveLiveScheduledTurn(
+  dataDir: string,
+  envSessionId?: string,
+): Promise<{ sessionId: string; turnId: string; callerOpenId: string; larkAppId: string } | null> {
+  try {
+    const marker = findLiveAncestorSessionContext(dataDir, process.ppid, envSessionId);
+    const scheduledSession = marker?.sessionId ? loadSessions().get(marker.sessionId) : undefined;
+    if (!marker?.turnId || !scheduledSession?.larkAppId) return null;
+    const daemonPort = (() => {
+      try {
+        return findDaemon(scheduledSession.larkAppId)?.ipcPort
+          ?? resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);
+      } catch {
+        return resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);
+      }
+    })();
+    if (!daemonPort) return null;
+    const { resolveCurrentActor } = await import('./cli/current-actor.js');
+    await resolveCurrentActor({
+      ipcPort: daemonPort,
+      sessionId: marker.sessionId,
+      expectedScheduledTurnId: marker.turnId,
+    });
+    return resolveCurrentTurnProvenance({
+      dataDir,
+      envSessionId,
+      isScheduledTurnLive: turnId => turnId === marker.turnId,
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The verified caller of THIS turn and the session it runs in. Unlike
+ * detectAuthenticatedCurrentSession (schedule ownership), it does not require
+ * caller === session owner: in a group the session owner can be whoever spoke
+ * first, and the bot's real owner must still be able to invite there. Who may
+ * invite is decided separately by {@link assertBotsInviteCallerIsOperator}.
+ * Returns null only when there is no botmux turn at all.
+ */
+async function authenticateBotsInviteTurn(): Promise<BotsInviteTurn | null> {
+  const dataDir = resolveDataDir();
+  let attested: ManagedOriginAttestation | undefined;
+  let provenance: { sessionId: string; turnId: string; callerOpenId: string; larkAppId: string } | null;
+  try {
+    provenance = resolveCurrentTurnProvenance({ dataDir, envSessionId: process.env.BOTMUX_SESSION_ID });
+  } catch (hostError) {
+    // Auto-completed one-shot scheduled tasks are disabled while their turn is
+    // still running; bridge via the daemon's exact-turn liveness proof before
+    // falling back to the managed-origin (bwrap) attestation.
+    if (hostError instanceof CurrentTurnProvenanceError
+      && hostError.scheduledTurnAuthError === 'task_disabled') {
+      const live = await proveLiveScheduledTurn(dataDir, process.env.BOTMUX_SESSION_ID);
+      if (live) {
+        provenance = live;
+      } else {
+        throw hostError;
+      }
+    } else {
+      // Linux bwrap hides host ancestry; exchange this turn's managed-origin
+      // capability for the daemon's proof instead.
+      attested = await attestCurrentManagedOrigin(dataDir);
+      if (!attested?.callerOpenId || !attested.larkAppId) throw hostError;
+      provenance = {
+        sessionId: attested.sessionId,
+        turnId: attested.turnId,
+        callerOpenId: attested.callerOpenId,
+        larkAppId: attested.larkAppId,
+      };
+    }
+  }
+  if (!provenance) {
+    attested = await attestCurrentManagedOrigin(dataDir).catch(() => undefined);
+    if (!attested) return null;
+    if (!attested.callerOpenId || !attested.larkAppId) throw new Error('current turn caller is unknown');
+    provenance = {
+      sessionId: attested.sessionId,
+      turnId: attested.turnId,
+      callerOpenId: attested.callerOpenId,
+      larkAppId: attested.larkAppId,
+    };
+  }
+  let s: { status?: string; larkAppId?: string; chatId?: string; chatType?: 'group' | 'p2p' } | undefined;
+  try { s = loadSessions().get(provenance.sessionId); } catch { /* confined store: use the proof */ }
+  if (!s) {
+    attested ??= await attestCurrentManagedOrigin(dataDir).catch(() => undefined);
+    const location = attested?.session;
+    if (location && attested!.sessionId === provenance.sessionId && attested!.turnId === provenance.turnId
+      && attested!.larkAppId === provenance.larkAppId && attested!.callerOpenId === provenance.callerOpenId) {
+      s = { larkAppId: provenance.larkAppId, ...location };
+    }
+  }
+  if (!s || s.status !== 'active') throw new Error('current session is not active');
+  if (s.larkAppId !== provenance.larkAppId) throw new Error('turn bot does not match the session');
+  if (!s.chatId) throw new Error('current session has no chat');
+  return {
+    sessionId: provenance.sessionId,
+    larkAppId: provenance.larkAppId,
+    chatId: s.chatId,
+    chatType: s.chatType,
+    callerOpenId: provenance.callerOpenId,
+    attested,
+  };
+}
+
+/** The verified caller must be an allowed operator of the session bot: the
+ *  daemon's attested verdict when it supplies one, otherwise the allowlist of
+ *  the SAME registry this command loaded its configs from (`loadBotConfigs()`,
+ *  which honours `BOTS_CONFIG` — never the hard-coded default
+ *  `~/.botmux/bots.json` reader, which would authorize against a different
+ *  deployment's registry in multi-checkout / custom-registry setups). Same
+ *  rule as schedule mutations. Fails closed; bot turns and non-allowlisted
+ *  members are refused. */
+async function assertBotsInviteCallerIsOperator(
+  turn: BotsInviteTurn,
+  configs: ReadonlyArray<{ larkAppId?: string; allowedUsers?: unknown }>,
+): Promise<void> {
+  const dataDir = resolveDataDir();
+  let attested = turn.attested;
+  if (!attested) {
+    try { attested = await attestCurrentManagedOrigin(dataDir); } catch { attested = undefined; }
+  }
+  if (attested) {
+    if (attested.sessionId !== turn.sessionId || attested.larkAppId !== turn.larkAppId
+      || attested.callerOpenId !== turn.callerOpenId) {
+      throw new Error('caller provenance changed during authorization');
+    }
+    requireScheduleOperatorAuthorization(attested.scheduleOperator);
+    return;
+  }
+  const configuredBot = configs.find(bot => bot?.larkAppId === turn.larkAppId);
+  requireScheduleOperatorAuthorization(authorizeScheduleOperator({
+    callerOpenId: turn.callerOpenId,
+    allowedUsers: configuredBot && (Array.isArray(configuredBot.allowedUsers)
+      ? configuredBot.allowedUsers.filter((entry: unknown): entry is string => typeof entry === 'string')
+      : []),
+    resolutionCache: readAllowedUsersResolveCache(dataDir, turn.larkAppId),
+  }));
+}
+
+/**
+ * `botmux bots invite --bot <name|larkAppId>...` — local + federation mode (no
+ * platform binding needed). Mirrors `create-group --bot` resolution and adds the
+ * bots to an EXISTING chat through Feishu's native add-member API.
+ *
+ * Who may run it:
+ *  - Inside a botmux turn: only when the daemon-verified caller of this turn is
+ *    an allowed operator of the session bot, so a non-owner in the group (or a
+ *    bot) cannot talk the agent into inviting bots. The proxy is the session's
+ *    own bot, the target is the session's chat, and that bot's credentials are
+ *    registered only after authorization succeeds.
+ *  - Host terminal: --chat is required and a local bot (from bots.json only) that
+ *    is already in that chat acts as proxy. A process inside a sandbox or carrying
+ *    any session-routing variable is refused instead of being treated as a
+ *    terminal.
+ */
+async function cmdBotsInviteLocal(mode: { chatId?: string; botRefs: string[]; jsonStatus: boolean }): Promise<void> {
+  assertTurnTransportOrExit('bots invite');
+  process.env.SESSION_DATA_DIR ??= resolveDataDir();
+  const dataDir = resolveDataDir();
+  const fail = (msg: string): never => {
+    console.error(msg);
+    process.exit(1);
+  };
+
+  const { loadBotConfigs, registerBot } = await import('./bot-registry.js');
+  let configs: ReturnType<typeof loadBotConfigs> = [];
+  try { configs = loadBotConfigs(); } catch { /* read-isolated */ }
+  // apiOnly bots have no Feishu transport: they can neither proxy nor be invited.
+  const apiOnlyIds = new Set(configs.filter(c => c.apiOnly === true).map(c => c.larkAppId));
+  configs = configs.filter(c => c.apiOnly !== true);
+
+  let proxyAppId: string;
+  let chatId: string;
+  let turn: BotsInviteTurn | null = null;
+  try {
+    turn = await authenticateBotsInviteTurn();
+  } catch (err: any) {
+    fail(`无法核验本轮的发起人，拒绝补人（${err?.message ?? err}）。`);
+  }
+  if (turn) {
+    try {
+      await assertBotsInviteCallerIsOperator(turn, configs);
+    } catch (err: any) {
+      fail(`会话内补人只允许由本 bot 的 owner / 授权用户发起的回合执行（${err?.message ?? err}）。`
+        + '\n请让 owner 本人在群里提出，或在宿主终端执行 botmux bots invite --chat <chatId> --bot ...');
+    }
+    assertSessionTransportOrExit({ chatId: turn.chatId, larkAppId: turn.larkAppId }, 'bots invite');
+    if (turn.chatType === 'p2p') fail('私聊里不能补人：bots invite 只能往群里补 bot。');
+    if (mode.chatId && mode.chatId !== turn.chatId) {
+      fail(`会话内只能往当前群补人（当前群 ${turn.chatId}，你传的是 ${mode.chatId}）。`
+        + '往别的群补人请在宿主终端执行 botmux bots invite --chat <chatId> --bot ...');
+    }
+    proxyAppId = turn.larkAppId;
+    chatId = turn.chatId;
+    // Credentials only after authorization, and only for the session's own bot.
+    const cfg = configs.find(c => c.larkAppId === proxyAppId);
+    if (cfg) {
+      try { registerBot(cfg); } catch { /* fall back to the cred file below */ }
+    }
+    if (process.env.BOTMUX_LARK_APP_ID === proxyAppId) await registerSelfFromCredFile();
+  } else {
+    const leaked = findBotsInviteSessionContextLeak(process.env);
+    if (leaked.length > 0 || detectSandboxContext().inSandbox) {
+      fail('当前进程带有 botmux 会话环境或运行在沙箱里，但核验不到本轮会话，拒绝补人。'
+        + '会话外请在宿主终端直接执行。');
+    }
+    if (!mode.chatId) fail(`会话外必须用 --chat <chatId> 指定目标群。\n${'用法: botmux bots invite [--chat <chatId>] --bot <name|larkAppId> [--bot ...] [--json-status]'}`);
+    chatId = mode.chatId!;
+    for (const cfg of configs) {
+      try { registerBot(cfg); } catch { /* broken entry: cannot act as proxy */ }
+    }
+    const { findLocalBotInChat } = await import('./im/lark/client.js');
+    const proxy = await findLocalBotInChat(chatId);
+    if (!proxy) fail(`本机没有已在群 ${chatId} 里的 bot，没法代为拉人（飞书要求拉人的 bot 自己在群里）。`);
+    proxyAppId = proxy!.larkAppId;
+  }
+
+  const { resolveInviteBotRefs, runLocalInvite, localInviteJsonStatus } = await import('./cli/bots-invite-local.js');
+  const { readBotsInfoEntries } = await import('./im/lark/invite-command.js');
+  const { fetchTeamBotDirectoryWithStatus } = await import('./services/team-bot-directory.js');
+  const directoryStatus = await fetchTeamBotDirectoryWithStatus(dataDir);
+  const teamDirectory = directoryStatus.entries;
+  const localBotInfo = readBotsInfoEntries().filter(b => !apiOnlyIds.has(b.larkAppId));
+  // A failed/malformed remote source makes the roster incomplete. In that state
+  // the only safe reference is an appId EXACTLY present in the available
+  // rosters: name resolution (including `cli_`-prefixed display names that miss
+  // exact appId and fall back to name matching) could silently pick a same-named
+  // local bot. With no remote failures the full merge + ambiguity rules apply.
+  if (directoryStatus.remoteFailures.length > 0) {
+    const knownAppIds = new Set<string>([
+      ...configs.map(c => c.larkAppId),
+      ...localBotInfo.map(b => b.larkAppId),
+      ...teamDirectory.map(d => d.larkAppId),
+    ]);
+    const unconfirmed = mode.botRefs.map(r => r.trim()).filter(ref => !knownAppIds.has(ref));
+    if (unconfirmed.length > 0) {
+      fail(`团队/联邦名册有 ${directoryStatus.remoteFailures.length} 个远端来源获取失败或返回畸形名册（${directoryStatus.remoteFailures.join('、')}），名册不完整：以下引用无法在当前名册中按精确 appId 确认（${unconfirmed.join(', ')}）。\n按名字解析（含 cli_ 开头但并非已知 appId 的显示名）在名册残缺时可能误选本机同名 bot；请稍后重试，或使用完整名册中可确认的 larkAppId。`);
+    }
+  }
+  const resolved = resolveInviteBotRefs(mode.botRefs, {
+    localConfigs: configs.map(c => ({ larkAppId: c.larkAppId, cliId: c.cliId })),
+    localBotInfo,
+    teamDirectory,
+    // apiOnly/local core-only apps must never be invite targets even if a stale
+    // platform/federation roster still advertises their appId.
+    excludedAppIds: apiOnlyIds,
+  });
+  if (resolved.ambiguous.length > 0 || resolved.invalid.length > 0) {
+    for (const a of resolved.ambiguous) {
+      console.error(`--bot ${a.ref} 对应多个 bot，请改用 larkAppId：`);
+      for (const c of a.candidates) console.error(`  - ${c.botName}  ${c.larkAppId}  (${c.source})`);
+    }
+    if (resolved.invalid.length > 0) {
+      console.error(`无法解析的 --bot 引用：${resolved.invalid.join(', ')}`);
+      console.error('只能补本机 bots.json 里的 bot，或团队 / 联邦名册里的 bot（botmux bots list --scope federation 可查）。');
+    }
+    process.exit(1);
+  }
+  if (resolved.targets.length === 0) fail('没有要补的 bot。');
+
+  const { getChatModeStrict, listChatBotMembersWithStatus } = await import('./im/lark/client.js');
+  const { isPlatformHallChat } = await import('./services/platform-team-store.js');
+  const { addBotToChat, getChatBotCount } = await import('./services/groups-store.js');
+  // Names that cannot support a unique name-based already-skip: shared by several
+  // roster apps, OR any target name while remote roster sources failed (the
+  // candidate universe is incomplete, so a collision on a failed hub is invisible).
+  const nameAmbiguous = directoryStatus.remoteFailures.length > 0
+    ? new Set(resolved.targets.map(t => t.botName.trim()))
+    : new Set(resolved.ambiguousNames);
+  // One pre-write member snapshot feeds BOTH the authoritative appId pre-skip
+  // and the unique-name idempotent skip, so the two views never disagree.
+  let memberSnapshot: Awaited<ReturnType<typeof listChatBotMembersWithStatus>> | undefined;
+  const loadMemberSnapshot = async (proxy: string, id: string) => {
+    if (!memberSnapshot) memberSnapshot = await listChatBotMembersWithStatus(proxy, id);
+    return memberSnapshot;
+  };
+  const result = await runLocalInvite({
+    proxyAppId: proxyAppId!, chatId: chatId!, targets: resolved.targets, ambiguousNames: nameAmbiguous,
+  }, {
+    chatMode: getChatModeStrict,
+    isHallChat: id => isPlatformHallChat(dataDir, id),
+    botAppIdsInChat: async (proxy, id) => new Set(
+      (await loadMemberSnapshot(proxy, id)).members.map(m => m.larkAppId).filter((x): x is string => !!x),
+    ),
+    // Count-based post-add shortfall detection (create-group pattern).
+    readBackBotCount: (proxy, id) => getChatBotCount(proxy, id),
+    // Reliable pre-write rows for unique-name idempotent skip of remote bots.
+    readExistingMembers: async (proxy, id) => {
+      const { members, reliable } = await loadMemberSnapshot(proxy, id);
+      return {
+        rows: members.map(m => ({ larkAppId: m.larkAppId || undefined, displayName: m.displayName })),
+        reliable,
+      };
+    },
+    addBots: addBotToChat,
+    warn: msg => console.error(`⚠️  ${msg}`),
+  });
+  if ('refused' in result) {
+    if (result.refused === 'p2p') fail('目标是私聊，不能补人：bots invite 只能往群里补 bot。');
+    if (result.refused === 'hall') fail('目标群是机器人大厅，不允许往里补人（大厅是 bot-only 身份登记群）。');
+    fail(`查不到群 ${result.chatId} 的类型（代理 bot ${proxyAppId!} 可能不在群里或没有权限），拒绝补人。`);
+    return;
+  }
+
+  console.log(result.chatId); // stdout 单行 chatId（与平台模式 / create-group 一致）
+  if (mode.jsonStatus) console.log(JSON.stringify(localInviteJsonStatus(result)));
+  const label = (t: { botName: string; larkAppId: string; source: string }) =>
+    t.source === 'local' ? t.botName : `${t.botName}（${t.source}）`;
+  // `added` is the ACK ledger (the add API accepted the ids); aggregate count
+  // corroboration cannot prove per-target membership under concurrent chat
+  // changes, so the wording stays at "request accepted" rather than claiming
+  // the bots are confirmed members.
+  if (result.added.length > 0) console.error(`✅ 加群请求已受理（飞书 ACK 成功）：${result.added.map(label).join('、')}`);
+  if (result.countCorroborated) {
+    console.error('   计数回读：群 bot 总数增量覆盖本次受理数（总量层面；增量可能包含同期其它入群，个别 bot 的实际入群可用 botmux bots list 核对）。');
+  }
+  if (result.already.length > 0) console.error(`ℹ️  已在群内：${result.already.map(label).join('、')}`);
+  for (const f of result.failed) {
+    // Structured outcome from addBotToChat / the shared classifier: an `unknown`
+    // failure means the add response was lost (timeout / network / 5xx / abort)
+    // and the server may have committed the join — never state it as absent.
+    if (f.outcome === 'unknown') {
+      console.error(`⚠️  ${label(f.target)} 的加群请求传输失败、结果未知（超时/网络/5xx/中断，服务端可能已生效），请用 botmux bots list 核对：${f.error}`);
+    } else {
+      console.error(`⚠️  ${label(f.target)} 没拉进来：${f.error}`);
+    }
+  }
+  if (result.failed.length > 0) {
+    console.error('   常见原因：被拉的应用没开「允许其他应用将机器人拉入群聊」（飞书错误码 230003），或群设置了仅群主可拉人。');
+    process.exitCode = 1;
+  } else if (result.added.length > 0) {
+    console.error('   被拉的 bot 入群后，由它所在机器的 daemon 自动把它的 owner 拉进群（需对方 daemon 在线）。');
+  }
+  // Count-based read-back detected a definite shortfall (the warn line already
+  // explains it); make the command exit non-zero even when per-id ACKs were ok.
+  if ('readback' in result && result.readback?.shortfall) {
+    process.exitCode = 1;
+  }
+}
+
+/**
  * `botmux bots invite --chat <chatId> --team <id> --agent <appId>...`
  * —— 往**已存在的团队群**补人（同 team、已 opt-in 的 agent + 各自 owner），打平台端点4。
  *
@@ -23461,9 +23833,28 @@ async function tryAutoAddPlatformBot(
 async function cmdBotsInvite(rest: string[]): Promise<void> {
   if (rest.includes('--help') || rest.includes('-h')) {
     console.log(`
-botmux bots invite — 往「已存在的团队群」补人（同团队、已 opt-in 的 agent + 各自 owner）
+botmux bots invite — 往「已存在的群」补人。两种模式，按参数区分（--bot 与 --team/--agent 互斥）：
 
-用法:
+本机 + 联邦模式（不需要绑定平台）:
+  botmux bots invite [--chat <chatId>] --bot <name|larkAppId> [--bot ...] [--json-status]
+
+  --bot <ref>      至少一个、可多次。bot 显示名或 larkAppId；按 create-group --bot / 群内 /invite
+                   同一套名册解析：本机 bots.json + bots-info.json，加上团队 / 联邦名册
+                   （botmux bots list --scope federation 可查）。本机和名册里同名的不同 bot 合并后
+                   判歧义，报错要求改用 larkAppId；两边都查不到的引用（包括陌生 cli_…）直接拒绝。
+  --chat <chatId>  目标群。在 botmux 会话内可省略（默认当前群），且只能是当前群；会话外必填。
+  --json-status    可选；stdout 单行 chatId 后追加 {ok, chatId, invalidBotIds, invalidOwnerUnionIds,
+                   teamId:null, mode:"local", added, already}；有没拉进来的 bot → 非零退出。
+
+  权限与边界:
+  - 会话内：只有本轮发起人是会话 bot 的 owner / 授权用户时才执行（daemon 核验发起人，
+    与 schedule 管理同一套），群里其他人诱导不了；代理固定是当前会话的 bot，不借用本机其他 bot。
+  - 会话外（宿主终端）：用本机已在目标群里的 bot 当代理（飞书要求拉人的 bot 自己在群里）。
+  - 拒绝私聊和机器人大厅；查不到群类型时也拒绝。
+  - 走飞书原生加成员（member_id_type=app_id），已在群内的跳过（幂等），批量失败逐个重试。
+  - 只拉 bot；被拉 bot 的 owner 由它所在机器的 daemon 在入群后自动补拉（默认开启，需对方 daemon 在线）。
+
+平台模式（需要 botmux bind）:
   botmux bots invite --chat <chatId> --team <teamId> --agent <appId> [--agent ...]
                      [--json-status]
 
@@ -23491,6 +23882,7 @@ botmux bots invite — 往「已存在的团队群」补人（同团队、已 op
 与相邻命令的区别（别混）:
   - create-group --team：把同团队、已 opt-in 的别人机器上的 agent + 各自 owner 新建成一个聚焦新群。
   - bots invite --chat：群已经在了、且平台机器人也在，往里补同团队的人（含各自 owner）。
+  - bots invite --bot：群已经在了，按名字 / appId 把本机或联邦名册里的 bot 补进来（不需要平台）。
   - /invite（飞书群内 slash）：把 bot 加进当前群，走飞书原生加成员，限同租户；命令本身只拉 bot，
     owner 由被拉 bot 的 daemon 在入群事件里补拉（默认开启，可 per-bot 关，且需其 daemon 在线）——
     区别于本命令/create-group 由平台原子带上 owner（不依赖对方 daemon 在线）。
@@ -23498,6 +23890,18 @@ botmux bots invite — 往「已存在的团队群」补人（同团队、已 op
 输出:
   - 成功 stdout 输出单行 chatId（与 create-group 一致）；失败 / 部分失败 stderr 打提示并非零退出。
 `);
+    return;
+  }
+
+  // --bot → 本机 + 联邦模式（不依赖平台绑定）；--team/--agent → 平台模式（原样保留）。
+  const { parseBotsInviteMode } = await import('./cli/bots-invite-local.js');
+  const inviteMode = parseBotsInviteMode(rest);
+  if (inviteMode.kind === 'error') {
+    console.error(inviteMode.error);
+    process.exit(1);
+  }
+  if (inviteMode.kind === 'local') {
+    await cmdBotsInviteLocal(inviteMode);
     return;
   }
 
