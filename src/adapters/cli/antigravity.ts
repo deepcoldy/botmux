@@ -959,6 +959,10 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
   // the on-disk binary (see antigravityLiveBinaryIsOnDisk). Undefined = no
   // proof pending.
   let reattachPasteProofVersion: string | undefined;
+  // A soft-newline write stopped part-way: the composer may hold the pieces
+  // that landed. Nothing is written until the composer is seen empty again,
+  // so the next input cannot be submitted glued to the fragment.
+  let composerMayHoldPartialInput = false;
   let knownCliSessionId: string | undefined;
   let submitSeq = 0;
   let confirmedSubmitSeq = 0;
@@ -1078,6 +1082,8 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       const effectivePasteVersion = reattach ? reattachCliVersion : cliVersion;
       bracketedPasteSupported = supportsAntigravityBracketedPaste(effectivePasteVersion);
       reattachPasteProofVersion = reattach && !reattachCliVersion ? cliVersion : undefined;
+      // A fresh process starts with an empty composer; a reattached one keeps it.
+      if (!reattach) composerMayHoldPartialInput = false;
       awaitNativeStreamLog = !reattach && !(resume && resumeSessionId);
       writesSinceLaunch = 0;
       lateLogGrace = undefined;
@@ -1193,6 +1199,14 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     },
 
     async writeInput(pty: PtyHandle, content: string) {
+      if (composerMayHoldPartialInput) {
+        let screen: string | undefined;
+        try { screen = pty.captureCurrentScreen?.(); } catch { screen = undefined; }
+        if (!screen || !isAntigravityIdleComposerScreen(screen)) {
+          return { submitted: false, failureReason: 'antigravity_composer_holds_partial_input' };
+        }
+        composerMayHoldPartialInput = false;
+      }
       if (!bracketedPasteSupported && reattachPasteProofVersion !== undefined && pty.cliPid) {
         // One answer per launch: the surviving process tree does not change.
         const diskVersion = reattachPasteProofVersion;
@@ -1307,6 +1321,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       // the key, so Enter may already have reached agy. That case must fall
       // through to the read-only history receipt poll / deferred recheck
       // instead of skipping them (and never sends a second Enter).
+      let enterUnconfirmed = false;
       const trySendEnter = (): 'entered' | 'rejected' | 'failed' => {
         try {
           if (pty.sendSpecialKeys) {
@@ -1332,6 +1347,11 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         // fragment to the model (it can neither match history nor the
         // consumption proof, so the next turn resends everything again).
         const rejected = (result: unknown): boolean => result === false;
+        // Even a rejected batch may have landed in part: always re-check.
+        const partialWriteRejected = () => {
+          composerMayHoldPartialInput = true;
+          return { submitted: false as const, failureReason: 'antigravity_input_write_rejected' };
+        };
         try {
           if (pty.sendText && pty.sendSpecialKeys) {
             const lines = content.split('\n');
@@ -1339,19 +1359,19 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
               const BATCH_SIZE = 40;
               for (let i = 0; i < lines.length; i += BATCH_SIZE) {
                 const chunk = lines.slice(i, i + BATCH_SIZE);
-                if (rejected(pty.sendLines(chunk, 'M-Enter'))) return { submitted: false, failureReason: 'antigravity_input_write_rejected' };
+                if (rejected(pty.sendLines(chunk, 'M-Enter'))) return partialWriteRejected();
                 if (i + BATCH_SIZE < lines.length) {
-                  if (rejected(pty.sendSpecialKeys('M-Enter'))) return { submitted: false, failureReason: 'antigravity_input_write_rejected' };
+                  if (rejected(pty.sendSpecialKeys('M-Enter'))) return partialWriteRejected();
                 }
                 await delay(10);
               }
             } else {
               for (let i = 0; i < lines.length; i++) {
                 if (lines[i].length > 0 && rejected(pty.sendText(lines[i]))) {
-                  return { submitted: false, failureReason: 'antigravity_input_write_rejected' };
+                  return partialWriteRejected();
                 }
                 if (i < lines.length - 1) {
-                  if (rejected(pty.sendSpecialKeys('M-Enter'))) return { submitted: false, failureReason: 'antigravity_input_write_rejected' };
+                  if (rejected(pty.sendSpecialKeys('M-Enter'))) return partialWriteRejected();
                 }
                 await delay(10);
               }
@@ -1367,13 +1387,20 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
             }
           }
         } catch {
+          composerMayHoldPartialInput = true;
           return { submitted: false };
         }
 
         await delay(300);
         // Only a thrown Enter write is a definitive bail. A backend `false` is
         // ambiguous and continues into the receipt/recheck path below.
-        if (trySendEnter() === 'failed') return { submitted: false };
+        const enterOutcome = trySendEnter();
+        if (enterOutcome === 'failed') {
+          // The whole input may sit typed in the composer, never submitted.
+          composerMayHoldPartialInput = true;
+          return { submitted: false };
+        }
+        enterUnconfirmed = enterOutcome === 'rejected';
       }
 
       // The input may now reach agy: from here on it can own a USER_INPUT, so a
@@ -1465,6 +1492,8 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         if (proveOwned(proofCid)) return confirmedResult(proofCid, true)!;
         return confirmedResult(cliSessionId, false) ?? true;
       };
+      // An unconfirmed Enter may have left the whole input in the composer.
+      if (enterUnconfirmed) composerMayHoldPartialInput = true;
       return { submitted: false, recheck, proveConsumed, settleConsumed };
     },
 

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { antigravityLiveBinaryIsOnDisk } from '../src/services/antigravity-live-binary.js';
@@ -63,6 +63,18 @@ describe('antigravityLiveBinaryIsOnDisk', () => {
     expect(antigravityLiveBinaryIsOnDisk(undefined, bin, proc)).toBe(false);
     expect(antigravityLiveBinaryIsOnDisk(99, bin, proc)).toBe(false);
     expect(antigravityLiveBinaryIsOnDisk(10, join(root, 'bin', 'missing'), proc)).toBe(false);
+  });
+
+  it.skipIf(process.getuid?.() === 0)('refuses when a process in the tree cannot be inspected', () => {
+    processAt(10, bin, [11]);
+    processAt(11, bin);
+    // Make the child's exe link unreadable (EACCES), as for a foreign process.
+    chmodSync(join(proc, '11'), 0o000);
+    try {
+      expect(antigravityLiveBinaryIsOnDisk(10, bin, proc)).toBe(false);
+    } finally {
+      chmodSync(join(proc, '11'), 0o755);
+    }
   });
 
   it('follows a symlinked install path to the same file', () => {

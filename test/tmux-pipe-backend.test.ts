@@ -4100,6 +4100,15 @@ describe('TmuxPipeBackend long input (tmux sends one command as one 16 KiB imsg)
     expect(deliveredInput(calls)).toBe(line);
   });
 
+  it('keeps text that fits one tmux command as one atomic send', () => {
+    const text = 'y'.repeat(12_000);
+    const be = new TmuxPipeBackend('0:3.1');
+    be.spawn('', [], spawnOpts());
+    mockedExecFileSync.mockClear();
+    expect(be.sendText(text)).toBe(true);
+    expect(sendKeyCalls()).toEqual([['send-keys', '-t', '0:3.1', '-l', '--', text]]);
+  });
+
   it('stops at the first rejected batch: nothing after it reaches the pane', () => {
     const be = new TmuxPipeBackend('0:3.1');
     be.spawn('', [], spawnOpts());

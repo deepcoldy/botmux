@@ -55,7 +55,52 @@ function legacyAdapter() {
 const longInput = Array.from({ length: 120 }, (_, i) => `line ${i} ${'群'.repeat(80)}`).join('\n');
 const isEnter = (op: Op) => op[0] === 'keys' && op[1].includes('Enter');
 
+const IDLE_EMPTY_COMPOSER = 'done\n────────\n>\n────────\n? for shortcuts\n';
+const IDLE_WITH_FRAGMENT = 'done\n────────\n> line 0 群群群\n────────\n? for shortcuts\n';
+
 describe('Antigravity soft-newline input stops at the first rejected write', () => {
+  it('writes nothing more until the composer holding the fragment is seen empty', async () => {
+    const adapter = legacyAdapter();
+    const failing = tmuxLikePty({ rejectAt: (op, index) => op[0] === 'lines' && index > 0 });
+    expect(await adapter.writeInput(failing.pty, longInput)).toMatchObject({ submitted: false });
+
+    // The pieces that landed are still in agy's composer: the next message
+    // must not be typed after them and submitted together.
+    let screen = IDLE_WITH_FRAGMENT;
+    const next = tmuxLikePty();
+    (next.pty as any).captureCurrentScreen = () => screen;
+    expect(await adapter.writeInput(next.pty, 'SECOND message')).toMatchObject({
+      submitted: false, failureReason: 'antigravity_composer_holds_partial_input',
+    });
+    expect(next.ops).toEqual([]);
+
+    // Once the composer is empty again (cleared by hand), writing resumes.
+    screen = IDLE_EMPTY_COMPOSER;
+    await adapter.writeInput(next.pty, 'SECOND message');
+    expect(next.ops[0]).toEqual(['lines', ['SECOND message'], 'M-Enter']);
+  });
+
+  it('also guards the composer after a write threw part-way', async () => {
+    const adapter = legacyAdapter();
+    let calls = 0;
+    const failing = tmuxLikePty();
+    (failing.pty as any).sendLines = () => { if (++calls === 2) throw new Error('tmux gone'); return true; };
+    expect(await adapter.writeInput(failing.pty, longInput)).toEqual({ submitted: false });
+    const next = tmuxLikePty();
+    expect(await adapter.writeInput(next.pty, 'next')).toMatchObject({ failureReason: 'antigravity_composer_holds_partial_input' });
+    expect(next.ops).toEqual([]);
+  });
+
+  it('also guards the composer after a rejected Enter left the typed input in it', async () => {
+    const adapter = legacyAdapter();
+    const failing = tmuxLikePty({ rejectAt: op => isEnter(op) });
+    // An unconfirmed Enter keeps the receipt path (see the test above) …
+    expect(await adapter.writeInput(failing.pty, 'typed but not submitted')).toMatchObject({ submitted: false });
+    const next = tmuxLikePty();
+    expect(await adapter.writeInput(next.pty, 'next')).toMatchObject({ failureReason: 'antigravity_composer_holds_partial_input' });
+    expect(next.ops).toEqual([]);
+  });
+
   it('does not send later line batches or Enter once a batch was rejected', async () => {
     const { pty, ops } = tmuxLikePty({ rejectAt: (op, index) => op[0] === 'lines' && index > 0 });
     const result = await legacyAdapter().writeInput(pty, longInput);

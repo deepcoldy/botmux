@@ -96,9 +96,10 @@ export function literalSendKeysArgs(target: string, text: string, version = getT
 }
 
 /** Byte budget for one tmux input batch (everything after tmux's global
- *  flags). Half of tmux's single-imsg cap leaves room for the target, flags,
- *  `;` separators and, for an exact-pane guarded batch, its identity guard. */
-export const TMUX_INPUT_BATCH_MAX_BYTES = Math.floor(TMUX_COMMAND_MAX_BYTES / 2);
+ *  flags), measured on the exact argv sent — exact-pane guard included — with
+ *  a margin under tmux's single-imsg cap. Input that fit one command before
+ *  still travels as that one atomic command; only longer input is split. */
+export const TMUX_INPUT_BATCH_MAX_BYTES = TMUX_COMMAND_MAX_BYTES - 256;
 /** Largest literal run in one `send-keys -l` argument. The exact-pane guard
  *  re-encodes every non-ASCII-word byte as a 4-byte octal escape, so a run
  *  this size still fits one batch with its guard. */
@@ -1638,17 +1639,22 @@ export class TmuxPipeBackend implements SessionBackend {
     return this.runInputCommands('send-lines', commands);
   }
 
-  /** Literal `send-keys` commands for `text`, chunked so no single argument
-   *  approaches tmux's command cap. */
+  /** Literal `send-keys` commands for `text`: unchanged when they fit one
+   *  tmux command (one atomic write, as before), else chunked so no single
+   *  argument approaches tmux's command cap. */
   private literalCommands(text: string): string[][] {
+    const whole = this.literalChunkCommands(text);
+    if (this.inputBatchBytes(whole) <= TMUX_INPUT_BATCH_MAX_BYTES) return whole;
     const commands: string[][] = [];
-    for (const chunk of splitLiteralTextChunks(text)) {
-      const args = literalSendKeysArgs(this.paneTarget, chunk);
-      const separator = args.indexOf(';');
-      if (separator < 0) commands.push(args);
-      else commands.push(args.slice(0, separator), args.slice(separator + 1));
-    }
+    for (const chunk of splitLiteralTextChunks(text)) commands.push(...this.literalChunkCommands(chunk));
     return commands;
+  }
+
+  /** literalSendKeysArgs emits a `;` separator only for trailing semicolons. */
+  private literalChunkCommands(chunk: string): string[][] {
+    const args = literalSendKeysArgs(this.paneTarget, chunk);
+    const separator = args.indexOf(';');
+    return separator < 0 ? [args] : [args.slice(0, separator), args.slice(separator + 1)];
   }
 
   /** Packed argv bytes tmux would send for one batch of input commands. */
