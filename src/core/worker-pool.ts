@@ -1011,7 +1011,17 @@ function readDaemonSessionUsageSnapshot(
             contextObservation?.measuredAtMs,
           );
         })()
-      : getSessionUsageSnapshot(usageQuery);
+      : resolvedCliId === 'atomcode' && ds.atomcodeLiveUsage
+        ? (() => {
+            const { snapshot: baseSnapshot, contextObservation } = getSessionUsageWithContext(usageQuery);
+            return mergeAtomcodeLiveUsageWithSnapshot(
+              baseSnapshot,
+              ds.atomcodeLiveUsage,
+              cliSessionId,
+              contextObservation?.measuredAtMs,
+            );
+          })()
+        : getSessionUsageSnapshot(usageQuery);
     // Claude Code / Antigravity statusline 快照（`botmux statusline` 落盘的 ctx / 5h / 7d 百分比）：
     // 回复卡页脚、流式卡用量行、IPC /usage 三个读取点都经本函数，只在这里合并一次。
     // 校验启动代际时间下界（statuslineNotBeforeMs）与当前期望模型兼容性，避免切换模型后
@@ -1400,6 +1410,10 @@ export function mergeModelFallbackObservation(
 import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { publishTurnFinished, turnFinishedSenderOpenId } from './turn-finished-event.js';
+import {
+  mergeAtomcodeLiveUsage,
+  mergeAtomcodeLiveUsageWithSnapshot,
+} from '../services/atomcode-live-notifications.js';
 import {
   publishSessionPreviewCleared,
   takeSessionPreviewTarget,
@@ -28786,6 +28800,7 @@ function setupWorkerHandlers(
     persistStreamCardState(ds);
   }
   ds.pendingActiveRuntimeCardRefresh = undefined;
+  ds.atomcodeLiveUsage = undefined;
   const sessionController = ds.initConfig?.sessionContract ? controllerForSession(ds) : undefined;
   const contractWorker = sessionController?.bindWorker(workerGeneration).worker;
   if (sessionController) {
@@ -33450,6 +33465,9 @@ function setupWorkerHandlers(
           && (ds.session.cliAutoTitle || ds.session.titleSource === 'cli')) {
           ds.session.cliTitleNativeSessionId = previousNativeId;
         }
+        if (nativeEpisodeChanged) {
+          ds.atomcodeLiveUsage = undefined;
+        }
         if (nativeEpisodeChanged && !ds.session.pendingForkSession) {
           ds.session.projectRouteRevision = (ds.session.projectRouteRevision ?? 1) + 1;
           // Native /clear or /resume is a new execution episode, not another
@@ -33573,6 +33591,73 @@ function setupWorkerHandlers(
         });
         goalStatusCard.update(msg.goal, msg.turnId);
         if (msg.signature) worker.send({ type: 'goal_update_ack', signature: msg.signature });
+        break;
+      }
+
+      case 'atomcode_usage_update': {
+        if (
+          ds.worker !== worker
+          || ds.workerGeneration !== workerGeneration
+          || ds.session.workerGeneration !== workerGeneration
+        ) {
+          logger.warn(`[${t}] Ignored atomcode_usage_update from stale worker generation`);
+          break;
+        }
+        if (effectiveCliId !== 'atomcode') break;
+        if (!ds.session.cliSessionId || ds.session.cliSessionId !== msg.nativeSessionId) break;
+        const merged = mergeAtomcodeLiveUsage(ds.atomcodeLiveUsage, msg.nativeSessionId, msg.usage);
+        if (!merged) break;
+        ds.atomcodeLiveUsage = merged;
+        try {
+          publishLiveSessionUsagePatch(ds, { fresh: false });
+        } catch { /* best-effort live SSE usage patch */ }
+        break;
+      }
+
+      case 'atomcode_session_info': {
+        if (
+          ds.worker !== worker
+          || ds.workerGeneration !== workerGeneration
+          || ds.session.workerGeneration !== workerGeneration
+        ) {
+          logger.warn(`[${t}] Ignored atomcode_session_info from stale worker generation`);
+          break;
+        }
+        if (effectiveCliId !== 'atomcode') break;
+        if (!ds.session.cliSessionId || ds.session.cliSessionId !== msg.nativeSessionId) break;
+        if (Object.hasOwn(msg.info, 'title')) {
+          if (msg.info.title === null) {
+            if (!hasManualSessionTitle(ds.session)) {
+              let changed = false;
+              const prevAutoTitle = ds.session.cliAutoTitle;
+              const prevNativeTitle = ds.session.nativeSessionTitle;
+              if (
+                ds.session.cliAutoTitle !== undefined
+                && (ds.session.cliTitleNativeSessionId === msg.nativeSessionId || ds.session.cliTitleNativeSessionId === undefined)
+              ) {
+                ds.session.cliAutoTitle = undefined;
+                changed = true;
+              }
+              if (ds.session.nativeSessionTitle !== undefined) {
+                ds.session.nativeSessionTitle = undefined;
+                changed = true;
+              }
+              if (changed) {
+                try {
+                  sessionStore.updateSession(ds.session);
+                  scheduleStreamingCardTitlePatch(ds);
+                } catch (error) {
+                  ds.session.cliAutoTitle = prevAutoTitle;
+                  ds.session.nativeSessionTitle = prevNativeTitle;
+                  logger.warn(`[${t}] AtomCode session_info title clear persistence failed: ${error instanceof Error ? error.message : String(error)}`);
+                }
+              }
+            }
+          } else if (typeof msg.info.title === 'string') {
+            const title = msg.info.title.trim();
+            if (title) applyNativeTitle(title);
+          }
+        }
         break;
       }
 
