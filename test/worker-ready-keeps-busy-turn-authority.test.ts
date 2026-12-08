@@ -1668,4 +1668,73 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
       expect(h.antigravityFooterBackgroundTasks).toBe(0);
     }
   });
+
+  // R6 regression (Kimi R5 review 6245724938, P2 LAG): a sticky excess floor
+  // latched while the second batch daemon's RUNNING is still on its way must be
+  // relaxed by that NEW stable daemon identity once its record lands, so two
+  // standing daemons never permanently block ready. Relaxation must never use
+  // UUID/raw-count changes and must not explain away a footer-only ordinary task.
+  it('R6: late second schedule daemon relaxes the latched floor by its new stable id and releases', () => {
+    const readyClean = '>\n────────\n? for shortcuts\n';
+    const readyTwo = '>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
+    let screen = readyClean;
+    const { h, cid, transcriptPath } = sendModeHarness({ screen: readyClean, records: [] });
+    h.captureBackendScreen = () => screen;
+    h.captureAntigravityFooterScreen = () => screen;
+    h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+    loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+    const d1 = `${cid}/task-d1`;
+    const d2 = `${cid}/task-d2`;
+    appendFileSync(transcriptPath, [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n起两个常驻定时任务\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+        { name: 'schedule', args: { CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: 'cron1' } },
+        { name: 'schedule', args: { CronExpression: '*/10 * * * *', IsDaemon: true, Prompt: 'cron2' } },
+      ] },
+      // Only d1's RUNNING has landed when the READY footer already paints 2.
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${d1}\nTask Description: Cron: */30 * * * *, Prompt: cron1\n` },
+    ].map(r => JSON.stringify(r) + '\n').join(''));
+    screen = readyTwo;
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+    expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+
+    // d2's RUNNING and the turn final land; replay now proves both daemon ids.
+    appendFileSync(transcriptPath, [
+      { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${d2}\nTask Description: Cron: */10 * * * *, Prompt: cron2\n` },
+      { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '两个定时任务已配置。' },
+    ].map(r => JSON.stringify(r) + '\n').join(''));
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(false);
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(false);
+    expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor ?? 0).toBe(0);
+    expect(h.antigravityFooterBackgroundTasks).toBe(0);
+  });
+
+  it('R6: floor is not relaxed by an already-credited daemon while a footer-only ordinary task remains (A1 prime reverse)', () => {
+    const readyClean = '>\n────────\n? for shortcuts\n';
+    const readyOne = '>\n────────\n? for shortcuts · 1 task(s) · /tasks\n';
+    const readyTwo = '>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
+    let screen = readyClean;
+    const { h, cid, transcriptPath } = sendModeHarness({ screen: readyClean, records: [] });
+    h.captureBackendScreen = () => screen;
+    h.captureAntigravityFooterScreen = () => screen;
+    h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+    loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+    const d = `${cid}/task-9101`;
+    appendFileSync(transcriptPath, [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n配定时任务再跑一个普通任务\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+        { name: 'schedule', args: { CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: '巡检' } },
+      ] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${d}\nTask Description: Cron: */30 * * * *` },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '好的' },
+    ].map(r => JSON.stringify(r) + '\n').join(''));
+    screen = readyTwo; // d + footer-only ordinary o
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+    expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+    // d silently exits (no transcript terminal); footer collapses to the ordinary task.
+    screen = readyOne;
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+    expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+    expect(h.antigravityFooterBackgroundTasks).toBe(1);
+  });
 });

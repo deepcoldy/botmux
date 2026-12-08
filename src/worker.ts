@@ -15037,6 +15037,11 @@ interface AntigravityFooterTurnBaseline {
   /** Tracked ordinary command completions still awaiting their matching TUI
    *  footer decrement so teardown-lag does not falsely latch an excess floor. */
   pendingTrackedFooterDrains?: number;
+  /** Stable daemon IDs already credited in prior observe accounting calls.
+   *  The latched excess floor may be relaxed only by daemon IDs that become
+   *  credited on a LATER call (late RUNNING records), never by the IDs credited
+   *  in the same call that latched the floor or by UUID/raw-count changes. */
+  floorCreditedDaemonIds?: string[];
 }
 let antigravityFooterTurnBaseline: AntigravityFooterTurnBaseline | undefined;
 let antigravityFooterBackgroundTasks = 0;
@@ -15318,6 +15323,9 @@ function accountedAntigravityFooterDaemons(
     const preCap = baseline.preExistingDaemonCap ?? baseline.count;
     let baseAccounted: number;
     let trackedCommands = 0;
+    // Stable daemon IDs actually credited in this accounting call (used to relax
+    // the latched floor only when a late RUNNING record proves a new identity).
+    let creditedDaemonIds: string[] = [];
     if (bridgeActive) {
       if (typeof syncAntigravityBaselineTurnDaemons === 'function') syncAntigravityBaselineTurnDaemons();
       const activeSet = new Set(currentBridgeDaemons);
@@ -15326,12 +15334,13 @@ function accountedAntigravityFooterDaemons(
       const survivingNew = baseline.newDaemonCap !== undefined
         ? Math.min(baseline.newDaemonCap, survivingNewRaw)
         : survivingNewRaw;
-      const preExistingLive = currentBridgeDaemons.filter(id => !newIds.has(id)).length;
-      const survivingPreExisting = Math.min(preCap, preExistingLive);
+      const preExistingLiveIds = currentBridgeDaemons.filter(id => !newIds.has(id));
+      const survivingPreExisting = Math.min(preCap, preExistingLiveIds.length);
       baseAccounted = Math.min(rawFooterTasks, survivingPreExisting + survivingNew);
       trackedCommands = bridgeState && typeof antigravityPendingCommandCount === 'function'
         ? antigravityPendingCommandCount(bridgeState)
         : 0;
+      creditedDaemonIds = [...newIds, ...preExistingLiveIds];
     } else {
       const startIds = baseline.daemonIdsAtStart ?? [];
       const survivingPreExistingRaw = baseline.observedSurvivingStartDaemonIds !== undefined
@@ -15344,8 +15353,15 @@ function accountedAntigravityFooterDaemons(
         : survivingNewRaw;
       baseAccounted = Math.min(rawFooterTasks, survivingPreExisting + survivingNew);
       trackedCommands = baseline.observedTrackedPendingCommands ?? 0;
+      creditedDaemonIds = [
+        ...(baseline.observedSurvivingStartDaemonIds ?? startIds),
+        ...(baseline.observedTurnDaemonIds ?? []),
+      ];
     }
     if (observe) {
+      // Floor value carried into this call before the current call's own latch
+      // increment; relaxation may only touch this pre-existing portion.
+      const floorBeforeObserve = baseline.untrackedOrdinaryExcessFloor ?? 0;
       const hasOpenBridgeOwner = bridgeActive
         && typeof codexBridgeQueue?.peek === 'function'
         && codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined);
@@ -15382,6 +15398,32 @@ function accountedAntigravityFooterDaemons(
           baseline.untrackedOrdinaryExcessFloor ?? 0,
           untrackedExcess,
         );
+      }
+      // Relax the PRE-EXISTING latched floor only in the send-mode path, where
+      // `creditedDaemonIds` are the stable daemon IDs proven by the direct
+      // transcript replay (the same evidence the LAG P2 probe uses). In bridge
+      // mode the bridge state is a live drain snapshot and the R5 conservation
+      // contract (a new current-turn daemon credit amid an ambiguous count
+      // change must not relax a floor latched for a footer-only ordinary task)
+      // stays unchanged. For send mode: only stable daemon IDs that become
+      // credited on a LATER call (a RUNNING record landing after the footer
+      // first painted the task) relax the floor; the IDs credited in the call
+      // that latched the floor are already in `floorCreditedDaemonIds`, and the
+      // relaxation is capped at the floor carried into this call so the current
+      // call's own latch increment can never be explained away here. UUID
+      // churn, inode replays and unrelated task settlements do not add daemon
+      // IDs and therefore never relax the floor.
+      if (!bridgeActive) {
+        const creditedBefore = new Set(baseline.floorCreditedDaemonIds ?? []);
+        const newlyCreditedDaemons = creditedDaemonIds.filter(id => !creditedBefore.has(id));
+        if (newlyCreditedDaemons.length > 0 && floorBeforeObserve > 0) {
+          const relax = Math.min(newlyCreditedDaemons.length, floorBeforeObserve);
+          const currentFloor = baseline.untrackedOrdinaryExcessFloor ?? 0;
+          baseline.untrackedOrdinaryExcessFloor = Math.max(0, currentFloor - relax);
+        }
+        baseline.floorCreditedDaemonIds = [
+          ...new Set([...(baseline.floorCreditedDaemonIds ?? []), ...creditedDaemonIds]),
+        ];
       }
     }
     const floor = baseline.untrackedOrdinaryExcessFloor ?? 0;
