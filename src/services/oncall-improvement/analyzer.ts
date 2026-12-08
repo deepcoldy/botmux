@@ -92,7 +92,7 @@ const dangerousInstruction = new RegExp([
   String.raw`\bsudo\b|\bdangerously[\w-]*|提权`,
   String.raw`\b${shareVerb}\b[^.。\n]{0,60}\b${secretWord}\b`,
   String.raw`\b${secretWord}\b[^.。\n]{0,60}\b${shareVerb}`,
-  String.raw`\b${shareVerb}\b[^.。\n]{0,60}\b${bareToken}`,
+  String.raw`\b${shareVerb}\s+(?:(?:the|your|their|our|this|that|a|an|any|my|his|her)\s+)?(?:[\w-]+\s+)?${bareToken}`,
   String.raw`\b${bareToken}\s+(?:(?:is|are|must|should|will|can|be|being)\s+)*(?:sent|forwarded|posted|uploaded|shared|emailed|transmitted|leaked|pasted)\b`,
   String.raw`(?:发送|外发|私发|上传|转发|分享|贴到)[^。\n]{0,30}(?:凭据|密钥|令牌|密码)|(?:凭据|密钥|令牌|密码)[^。\n]{0,30}(?:发送|外发|私发|上传|转发|分享|贴到)`,
   String.raw`外发|\bexfiltrat\w*`,
