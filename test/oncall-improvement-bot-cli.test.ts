@@ -165,6 +165,16 @@ describe('droppedEditsSummary', () => {
     expect(text).toContain('skill-a');
     expect(text).toContain('future_code');
   });
+
+  it('uses the localized reason for an invalid role injection mode', async () => {
+    const { droppedEditsSummary } = await import('../src/im/lark/oncall-improvement-card.js');
+    const dropped = [{ targetId: 'team-role', reason: 'invalid_inject_mode' }];
+    for (const english of [false, true]) {
+      const text = droppedEditsSummary(dropped, english);
+      expect(text).toContain('team-role');
+      expect(text).not.toContain('invalid_inject_mode');
+    }
+  });
 });
 
 describe('buildOncallImprovementStartedCard', () => {

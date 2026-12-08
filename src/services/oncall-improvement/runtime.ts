@@ -605,6 +605,11 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     processApplies,
     refreshCard,
     run: launch,
+    requestManualRun(key: string, owner: string): 'busy' | 'requested' {
+      if (running) return 'busy';
+      void launch(key, owner).catch(() => {});
+      return 'requested';
+    },
     configChanged: reconcile,
     stop() { closed = true; controller?.abort(); },
     async check() {
@@ -852,7 +857,7 @@ export function improvementDashboardUrl(appId: string,
   return base && /^https?:\/\//.test(base) ? base + path : undefined;
 }
 
-export async function switchOncallImprovementToBotCli(appId: string, operator: string): Promise<'switched' | 'unchanged'> {
+export async function switchOncallImprovementToBotCli(appId: string, operator: string): Promise<'switched' | 'switched_busy' | 'unchanged'> {
   if (getStrictOwnerOpenId(appId) !== operator) throw new Error('owner_required');
   const bot = getBot(appId);
   const result = await rmwBotEntry<OncallSelfImprovementConfig | undefined>(appId, entry => {
@@ -871,6 +876,5 @@ export async function switchOncallImprovementToBotCli(appId: string, operator: s
   bot.config.oncallSelfImprovement = result.result;
   const runtime = getOncallImprovementRuntime(appId);
   runtime?.configChanged();
-  void runtime?.run(randomUUID(), operator).catch(() => {});
-  return 'switched';
+  return runtime?.requestManualRun(randomUUID(), operator) === 'busy' ? 'switched_busy' : 'switched';
 }

@@ -1816,8 +1816,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (!larkAppId || !operatorOpenId) return { toast: { type: 'warning', content: english ? 'Owner required' : '仅主人可操作' } };
     try {
       const result = await switchOncallImprovementToBotCli(larkAppId, operatorOpenId);
+      if (result === 'switched_busy') {
+        return { toast: { type: 'info', content: english
+          ? 'Switched to Review with CLI. Try again in the Dashboard after the current run ends.'
+          : '已改用 CLI 复盘。请等当前复盘结束，再到 Dashboard 试跑。' } };
+      }
       return { toast: result === 'switched'
-        ? { type: 'success', content: english ? 'Switched to Review with CLI. Running now.' : '已改用 CLI 复盘，正在重跑' }
+        ? { type: 'success', content: english ? 'Switched to Review with CLI. Rerun requested.' : '已改用 CLI 复盘，已请求重跑' }
         : { type: 'info', content: english ? 'Analyzer was already changed' : '分析方式已经改过了' } };
     } catch (error) {
       const owner = error instanceof Error && error.message === 'owner_required';

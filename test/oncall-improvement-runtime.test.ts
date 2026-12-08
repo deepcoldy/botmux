@@ -481,6 +481,21 @@ it('allows a manual rerun while the switch card delivery awaits its receipt', as
   } finally { f.dispose(); }
 });
 
+it('reports busy synchronously when the switch card encounters a run still unwinding', async () => {
+  const f = fixture();
+  try {
+    const analysis = f.blockAnalyzer();
+    await claimRun(f.runtime, 'before-switch');
+    await analysis.entered;
+    f.bot.oncallSelfImprovement = { ...f.config, analyzer: { kind: 'bot-cli' } };
+    f.runtime.configChanged();
+    expect(f.runtime.requestManualRun('after-switch', owner)).toBe('busy');
+    analysis.complete();
+    await waitForRunToSettle(f.runtime);
+    expect(f.store.manualRun('after-switch')).toBeUndefined();
+  } finally { f.dispose(); }
+});
+
 it('uses consecutive scheduled cutoffs even when a weekly run starts late', async () => {
   const f = fixture();
   try {

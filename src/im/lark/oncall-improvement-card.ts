@@ -26,6 +26,7 @@ const droppedReasons: Record<string, [zh: string, en: string]> = {
   invalid_analyzer_edit_hidden_characters: ['含有不可见字符', 'contained invisible characters'],
   invalid_analyzer_edit_evidence: ['引用的证据都无效', 'cited no valid evidence'],
   invalid_analyzer_edit_context_only: ['只引用了旧记录', 'cited only earlier context'],
+  invalid_inject_mode: ['角色注入频率无效', 'specified an invalid role injection frequency'],
 };
 
 /** One line per dropped edit: which file and why, so a partial proposal is not mistaken for the whole answer. */
