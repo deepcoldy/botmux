@@ -54,6 +54,8 @@ import * as larkClient from '../src/im/lark/client.js';
 import * as oncallStore from '../src/services/oncall-store.js';
 import { initSessionGroups, registerSessionGroup } from '../src/services/session-groups-store.js';
 import * as sessionStore from '../src/services/session-store.js';
+import type { Session } from '../src/types.js';
+import { sessionContractStore } from '../src/services/session-contract-store.js';
 import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
 import * as sandboxStore from '../src/services/sandbox-store.js';
 import * as workerPool from '../src/core/worker-pool.js';
@@ -14944,6 +14946,60 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
   afterEach(async () => {
     __testOnly_resetCoreOnlyReadiness();
     if (handle) { await handle.close(); handle = null; }
+  });
+
+  it('recovers a committed final answer on a cold trigger-result poll', async () => {
+    const previousDataDir = config.session.dataDir;
+    const dataDir = mkdtempSync(join(tmpdir(), 'async-result-repair-'));
+    config.session.dataDir = dataDir;
+    const ref = { appId: 'cli_repair', sessionId: 'repair-session' };
+    setLarkAppId(ref.appId);
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    const session = vi.spyOn(sessionStore, 'getSession').mockReturnValue({
+      sessionId: ref.sessionId, larkAppId: ref.appId, status: 'active',
+    } as Session);
+    try {
+      const contracts = sessionContractStore(dataDir, ref.appId);
+      contracts.ensure(ref);
+      const admit = (turnId: string, attempt?: number) => {
+        asyncTriggerStore.recordPending(ref.sessionId, turnId, 1000, ref.appId);
+        return contracts.admitExecution(ref, turnId, attempt).ref;
+      };
+      const done = admit('done', 1);
+      const ambiguous = admit('retry', 1);
+      contracts.admitExecution(ref, 'retry', 2);
+      asyncTriggerStore.recordPending(ref.sessionId, 'parked', 1000, ref.appId);
+      asyncTriggerStore.recordSteerParked(ref.sessionId, 'parked', 'done', 1100, ref.appId);
+      const partial = admit('partial');
+      for (const execution of [done, ambiguous, partial]) {
+        contracts.apply(ref, { type: 'execution_output', execution,
+          output: { availability: 'available', content: execution.turnId + ' answer',
+            completeness: execution === partial ? 'partial' : 'final' } });
+        contracts.apply(ref, { type: 'execution_terminal', execution, status: 'succeeded', evidence: 'native_terminal' });
+      }
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      const path = '/api/sessions/repair-session/trigger-result';
+      const poll = async (turnId: string) => {
+        const response = await fetch(`http://127.0.0.1:${handle!.port}${path}?triggerId=${turnId}`, {
+          headers: trustedHostHeaders('GET', path, handle!.port),
+        });
+        expect(response.status).toBe(200);
+        return response.json();
+      };
+      for (const turnId of ['retry', 'partial']) expect(await poll(turnId)).toMatchObject({ state: 'running' });
+      expect(await poll('parked')).toMatchObject({ state: 'completed', output: { content: 'done answer' } });
+      const result = await poll('done');
+      expect(result).toMatchObject({ state: 'completed', triggerId: 'done', output: { content: 'done answer' } });
+      expect(asyncTriggerStore.lookupStrict(ref.sessionId, 'done')?.result).toMatchObject({
+        status: 'completed', content: 'done answer', createdAt: 1000,
+      });
+      expect(await poll('done')).toEqual(result);
+      expect(asyncTriggerStore.lookupStrict(ref.sessionId)?.triggerId).toBe('partial');
+    } finally {
+      session.mockRestore();
+      config.session.dataDir = previousDataDir;
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   it('supersedes exact pending triggers through authenticated IPC and converges the next poll', async () => {

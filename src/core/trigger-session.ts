@@ -21,6 +21,7 @@ import { zeroPromptInjectionForBot, sessionPromptInjection } from './prompt-inje
 import { assertEntryAgentBackend, plannedOpeningBackendType } from './opening-backend.js';
 import { withLarkTurnIdempotency } from './lark-turn-idempotency.js';
 import * as sessionStore from '../services/session-store.js';
+import { recoverAsyncCompletion } from './async-completion-recovery.js';
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
 import { HOST_MEMORY_ADMISSION_REJECTED, resolveAsyncTriggerState } from '../services/async-trigger-state.js';
 import * as idempotencyStore from '../services/idempotency-store.js';
@@ -639,13 +640,18 @@ export async function reconcileIdempotencyLeasesOnBoot(
   // (decideAsyncOwnership positive-proof gate). Aborting startup there would be
   // the same cross-bot DoS shape as finding #4. So skip the durable write for a
   // foreign slot; the caller still quarantines + closes OUR orphan session.
-  const terminalizeAttempting = (rec: idempotencyStore.IdempotencyRecord): void => {
-    const dest = asyncTriggerStore.lookup(rec.sessionId, rec.triggerId);
+  const recoverReceipt = (record: idempotencyStore.IdempotencyRecord) => recoverAsyncCompletion(
+    record.sessionId, ownerLarkAppId, asyncTriggerStore.lookup(record.sessionId, record.triggerId),
+    () => sessionStore.getOwnedSession(record.sessionId),
+  );
+  const terminalizeAttempting = (rec: idempotencyStore.IdempotencyRecord): boolean => {
+    const dest = recoverReceipt(rec);
+    if (dest?.ownerLarkAppId === ownerLarkAppId && dest.result.status === 'completed') return true;
     if (dest?.ownerLarkAppId && dest.ownerLarkAppId !== ownerLarkAppId) {
       logger.warn(`[idempotency] reconcile NOT terminalizing ${rec.sessionId}/${rec.triggerId}: async slot owned by ${dest.ownerLarkAppId} (foreign) — at-most-once held via lease + poll owner-gate, not aborting startup`);
-      return;
+      return false;
     }
-    asyncTriggerStore.recordFailedStrict(rec.sessionId, rec.triggerId, now, ownerLarkAppId, 'dispatch_unknown');
+    return asyncTriggerStore.recordFailedStrict(rec.sessionId, rec.triggerId, now, ownerLarkAppId, 'dispatch_unknown') === 'already_completed';
   };
   // Phase 1 — settle TURN leases BEFORE any fresh-session quarantine decision.
   // Turn leases govern a follow-up turn on a SHARED, long-lived session (reconcile
@@ -668,7 +674,7 @@ export async function reconcileIdempotencyLeasesOnBoot(
       return;
     }
     try {
-      const asyncRec = asyncTriggerStore.lookup(record.sessionId, record.triggerId);
+      const asyncRec = recoverReceipt(record);
       const outcome = (asyncRec && asyncRec.ownerLarkAppId === ownerLarkAppId) ? asyncRec.result.status : undefined;
       if (outcome === 'completed' || outcome === 'failed' || outcome === 'interrupted') return; // already durable-terminal
       if (record.state === 'attempting') {
@@ -715,7 +721,7 @@ export async function reconcileIdempotencyLeasesOnBoot(
       // foreign completed/failed on the same sessionId/triggerId must NOT let us
       // declare this owner's lease converged (codex #776 round-4 finding #3):
       // ignore it and fall through to lease-state handling.
-      const asyncRec = asyncTriggerStore.lookup(record.sessionId, record.triggerId);
+      const asyncRec = recoverReceipt(record);
       const outcome = (asyncRec && asyncRec.ownerLarkAppId === ownerLarkAppId) ? asyncRec.result.status : undefined;
       if (asyncRec && asyncRec.ownerLarkAppId !== ownerLarkAppId) {
         logger.warn(`[idempotency] reconcile ignoring foreign async evidence for ${record.sessionId}/${record.triggerId}: record owner=${asyncRec.ownerLarkAppId ?? '(unstamped)'} != ${ownerLarkAppId}`);
@@ -740,7 +746,7 @@ export async function reconcileIdempotencyLeasesOnBoot(
       if (record.state === 'attempting') {
         // Write the authoritative terminal FIRST (throws on I/O failure), THEN
         // quarantine + close only if no other owned turn used this session.
-        terminalizeAttempting(record);
+        if (terminalizeAttempting(record)) continue;
         if (sessionUsedByAnotherOwnedTurn(record.sessionId, record.triggerId)) continue;
         quarantined.add(record.sessionId);
         if (getSession(record.sessionId)) await closeSessionForBackgroundCleanup(record.sessionId, 'trigger-session cleanup');
@@ -783,7 +789,7 @@ export async function reconcileIdempotencyLeasesOnBoot(
           // crossed fence → terminalize + quarantine/close by the CURRENT record.
           if (cur.ownerBootId === currentBootId) continue;
           if (cur.state === 'attempting') {
-            terminalizeAttempting(cur);
+            if (terminalizeAttempting(cur)) continue;
             quarantined.add(cur.sessionId);
             if (getSession(cur.sessionId)) await closeSessionForBackgroundCleanup(cur.sessionId, 'trigger-session cleanup');
             continue;
@@ -802,7 +808,7 @@ export async function reconcileIdempotencyLeasesOnBoot(
         const liveWinner = !!getSession(cur.sessionId); // session row present → may be restored/live
         if (cur.state === 'attempting') {
           // Old-boot crossed fence with no live owner → durable failed + quarantine.
-          terminalizeAttempting(cur);
+          if (terminalizeAttempting(cur)) continue;
           quarantined.add(cur.sessionId);
           if (getSession(cur.sessionId)) await closeSessionForBackgroundCleanup(cur.sessionId, 'trigger-session cleanup');
           continue;

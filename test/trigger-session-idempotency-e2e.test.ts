@@ -87,7 +87,8 @@ vi.mock('../src/core/worker-pool.js', async () => ({
   hasQueuedActivationAdmissionGate: () => false,
 }));
 
-import { triggerSessionTurn, convergeIdempotentAsyncTurnOnWorkerExit, buildExternalEventDataContext } from '../src/core/trigger-session.js';
+import { sessionContractStore } from '../src/services/session-contract-store.js';
+import { reconcileIdempotencyLeasesOnBoot, triggerSessionTurn, convergeIdempotentAsyncTurnOnWorkerExit, buildExternalEventDataContext } from '../src/core/trigger-session.js';
 import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
 import * as idempotencyStore from '../src/services/idempotency-store.js';
 import { acquireDeviceIsolationFreeze, releaseDeviceIsolationFreeze, resetDeviceIsolationActivationForTest } from '../src/core/device-isolation-activation.js';
@@ -118,6 +119,30 @@ afterEach(() => {
 });
 
 describe('triggerSessionTurn — idempotency dispatch (real stores)', () => {
+  it.each(['turn', 'fresh'] as const)('restores a committed %s result before boot can quarantine it', async kind => {
+    const turnId = 'trg_interrupted_write';
+    const sessionId = 'session-with-output';
+    createdSessions.push({ sessionId, larkAppId: APP, status: 'active' });
+    const ref = { appId: APP, sessionId };
+    const store = sessionContractStore(tempDir, APP);
+    store.ensure(ref);
+    const execution = store.admitExecution(ref, turnId).ref;
+    const lease = idempotencyStore.claim({ kind, ownerLarkAppId: APP, sessionId, triggerId: turnId,
+      requestHash: 'request', ownerBootId: 'old', key: 'key', now: 1000 });
+    idempotencyStore.transition(APP, 'key', lease.record, { state: 'attempting', now: 1001 }, kind);
+    asyncTriggerStore.recordPending(sessionId, turnId, 1000, APP);
+    if (kind === 'turn') asyncTriggerStore.recordFailedStrict(sessionId, turnId, 1010, APP);
+    store.apply(ref, { type: 'execution_output', execution,
+      output: { availability: 'available', completeness: 'final', content: 'saved answer' } });
+    store.apply(ref, { type: 'execution_terminal', execution, status: 'succeeded', evidence: 'native_terminal' });
+
+    expect(await reconcileIdempotencyLeasesOnBoot(APP, 'new')).not.toContain(sessionId);
+    expect(asyncTriggerStore.lookupStrict(sessionId, turnId)?.result).toMatchObject({
+      status: 'completed', content: 'saved answer', createdAt: 1000,
+    });
+    expect(mockCloseSession).not.toHaveBeenCalled();
+  });
+
   it('first call: forks once, writes a reserved→attempting lease, returns idempotent:false', async () => {
     const res = await triggerSessionTurn(freshAsyncReq('k-1'), { larkAppId: APP, activeSessions: new Map() });
     expect(res.ok).toBe(true);

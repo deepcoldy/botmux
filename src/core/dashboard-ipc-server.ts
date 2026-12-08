@@ -165,6 +165,7 @@ import {
   sessionEnvSessions,
   tmuxServersEnvView,
 } from './session-env-host.js';
+import { recoverAsyncCompletion } from './async-completion-recovery.js';
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
 import { projectCoreOnlyProgress } from './core-only-progress.js';
 import { resolveAsyncTriggerState, decideAsyncOwnership } from '../services/async-trigger-state.js';
@@ -8715,6 +8716,17 @@ function buildAsyncTriggerLookupResponse(
     }
   }
 
+  const recoverReceipt = (receipt: ReturnType<typeof asyncTriggerStore.lookup>) => {
+    const liveResult = receipt && ds?.asyncTriggerResults?.get(receipt.triggerId);
+    if (liveResult && liveResult.status !== 'pending') return receipt;
+    try {
+      return recoverAsyncCompletion(sessionId, cachedLarkAppId, receipt, () => stored);
+    } catch (err) {
+      logger.warn(`[dashboard-ipc] async result repair deferred for session=${sessionId}: ${ipcErrorText(err)}`);
+      return receipt;
+    }
+  };
+
   // HTTP steer-group restart insurance (options.steer; codex-app turn/steer): a
   // superseded member parked behind its successor carries a durable
   // `steerParkedBy` chain. Normally the live daemon fans the group's real final
@@ -8724,8 +8736,9 @@ function buildAsyncTriggerLookupResponse(
   // terminal evidence). A chain that still ends pending keeps the turn `running`.
   if (persisted?.result.status === 'pending' && persisted.result.steerParkedBy) {
     const owner = persisted.ownerLarkAppId ?? cachedLarkAppId ?? '';
-    const terminal = asyncTriggerStore.followSteerParkedChain(sessionId, persisted.result.steerParkedBy);
-    if (terminal && owner) {
+    const terminal = asyncTriggerStore.followSteerParkedChain(sessionId, persisted.result.steerParkedBy,
+      (id, turn) => recoverReceipt(asyncTriggerStore.lookup(id, turn)));
+    if (terminal && owner && (!terminal.ownerLarkAppId || terminal.ownerLarkAppId === owner)) {
       const r = terminal.result;
       const at = (r.status === 'completed' ? r.completedAt : r.status === 'interrupted' ? r.interruptedAt : r.failedAt) ?? Date.now();
       try {
@@ -8755,6 +8768,8 @@ function buildAsyncTriggerLookupResponse(
 
   const memTriggerId = triggerId || ds?.latestAsyncTriggerId;
   const memResult = ds && memTriggerId ? ds.asyncTriggerResults?.get(memTriggerId) : undefined;
+
+  if (!memTriggerId || memTriggerId === persisted?.triggerId) persisted = recoverReceipt(persisted);
 
   // Best-effort poll-side convergence for the double-fault turn (codex #818 P1-8):
   // the CONTRACT is that a double-fault returns 5xx and the caller retries with the
