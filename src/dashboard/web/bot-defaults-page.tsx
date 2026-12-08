@@ -3227,7 +3227,6 @@ function FeedbackSection(props: {
   const wecom = isWecomSource(props.bot);
   const appId = providerBotKey(props.bot);
   const url = `/api/bots/${encodeURIComponent(appId)}/feedback`;
-  const title = tr(oncall ? 'botDefaults.oncallFeedbackTitle' : 'botDefaults.sectionFeedback');
   const audienceName = useId();
   const audienceLabel = useId();
   const reviewerErrorId = useId();
@@ -3342,7 +3341,11 @@ function FeedbackSection(props: {
     <section className="bd-feedback-editor" aria-busy={busy}>
       <div className="bd-feedback-head">
         <div>
-          <h3 className="bd-section-title"><FieldTitle help={tr('botDefaults.sectionFeedbackHelp')}>{title}</FieldTitle></h3>
+          {oncall ? (
+            <h3 className="bd-section-title"><FieldTitle help={tr('botDefaults.sectionFeedbackHelp')}>{tr('botDefaults.oncallFeedbackTitle')}</FieldTitle></h3>
+          ) : (
+            <h3 className="bd-section-title"><FieldTitle help={tr('botDefaults.sectionFeedbackHelp')}>{tr('botDefaults.sectionFeedback')}</FieldTitle></h3>
+          )}
           <p>{tr('botDefaults.sectionFeedbackDesc')}</p>
         </div>
         {oncall && <button type="button" className="bd-feedback-preset-action" data-action="apply-oncall-feedback-preset"
@@ -3353,7 +3356,7 @@ function FeedbackSection(props: {
       {!draft.enabled && <p className="bd-feedback-note">{tr(oncall ? 'botDefaults.feedbackOncallDisabledPreview' : 'botDefaults.feedbackDisabledPreview')}</p>}
       <div className={draft.enabled ? 'bd-feedback-fields' : 'bd-feedback-fields is-disabled-preview'}>
         <div className="bd-feedback-field">
-          <h4 id={audienceLabel}>{tr('botDefaults.feedbackAudience')}</h4>
+          <h4 id={audienceLabel}><FieldTitle>{tr('botDefaults.feedbackAudience')}</FieldTitle></h4>
           <div className="bd-feedback-segmented" role="radiogroup" aria-labelledby={audienceLabel} data-field="feedback-audience">
             {FEEDBACK_AUDIENCES.map(audience => <label key={audience}>
               <input type="radio" name={audienceName} value={audience} checked={draft.audience === audience} disabled={busy}
@@ -3366,7 +3369,7 @@ function FeedbackSection(props: {
             <p className="bd-feedback-note">{tr('botDefaults.feedbackOncallAudienceHint')}</p>}
         </div>
         {draft.audience === 'reviewers' && <div className="bd-feedback-field">
-          <h4>{tr('botDefaults.feedbackAudience.reviewers')}</h4>
+          <h4><FieldTitle>{tr('botDefaults.feedbackAudience.reviewers')}</FieldTitle></h4>
           {draft.reviewers.length > 0 && <ul className="bd-feedback-chips">
             {draft.reviewers.map(reviewer => {
               const unresolved = warnings?.unresolved.includes(reviewer);
@@ -3410,7 +3413,7 @@ function FeedbackSection(props: {
         </div>}
         <div className="bd-feedback-field">
           <div className="bd-feedback-field-head">
-            <h4>{tr('botDefaults.feedbackReasons')}</h4>
+            <h4><FieldTitle>{tr('botDefaults.feedbackReasons')}</FieldTitle></h4>
             <span className="bd-feedback-count">{tr('botDefaults.feedbackReasonCount', { count: draft.reasons.length, max: MAX_FEEDBACK_REASONS })}</span>
           </div>
           <div className="bd-feedback-presets">
@@ -3484,7 +3487,7 @@ function ChatFeedbackOverrides({ appId, active, savedJson }: { appId: string; ac
   const [chatId, setChatId] = useState('');
   const headingId = useId();
   return <section className="bd-feedback-advanced bd-feedback-chat-overrides" aria-labelledby={headingId}>
-    <h4 id={headingId}>{tr('botDefaults.feedbackChatOverrides')}</h4>
+    <h4 id={headingId}><FieldTitle>{tr('botDefaults.feedbackChatOverrides')}</FieldTitle></h4>
     <div className="bd-feedback-advanced-body">
       <p className="bd-feedback-note">{tr('botDefaults.feedbackChatHelp')}</p>
       <label className="bd-feedback-field">

@@ -11,6 +11,7 @@ import type { TraexAutoModelConfig } from '../../services/traex-auto-model.js';
 import type { TriggerUserAuthCredentialSourceConfig } from '../../services/trigger-user-auth.js';
 import type { ScratchCapability } from '../../adapters/backend/scratch-capability.js';
 import type { ProviderId } from './providers/types.js';
+import { FEEDBACK_CHAT_OVERRIDE_FIELD_KEYS } from './providers/profile.js';
 import { REPLY_FOOTER_KEYS } from '../../services/reply-footer.js';
 import { DEFAULT_LONG_TASK_REMINDER } from '../../services/long-task-reminder-policy.js';
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../../core/session-owner-reminder-config.js';
@@ -78,6 +79,11 @@ export function wecomNativeSectionId(block: WecomNativeBlock, tab: BotDefaultsTa
 /** 企业微信「对话权限用户可用的命令」的区块 id：它合放在共用的「Slash 命令」格里（登记里的 `tile`）。 */
 export const WECOM_TALK_COMMANDS_SECTION_ID = 'wecom-talk-commands';
 
+const FEEDBACK_FIELD_KEYS = [
+  'botDefaults.feedbackEnable', 'botDefaults.feedbackAudience', 'botDefaults.feedbackAudience.reviewers',
+  'botDefaults.feedbackReasons', 'botDefaults.feedbackComment', 'botDefaults.feedbackCommentRequired', 'botDefaults.feedbackReselect',
+];
+
 export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
   {
     id: 'agent',
@@ -137,10 +143,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.groupJoinCommandSave',
     ],
   },
-  { id: 'oncall-feedback', tab: 'oncall', titleKey: 'botDefaults.oncallFeedbackTitle', fieldKeys: [
-    'botDefaults.feedbackEnable', 'botDefaults.feedbackAudience', 'botDefaults.feedbackAudience.reviewers',
-    'botDefaults.feedbackReasons', 'botDefaults.feedbackComment', 'botDefaults.feedbackReselect',
-  ] },
+  { id: 'oncall-feedback', tab: 'oncall', titleKey: 'botDefaults.oncallFeedbackTitle', fieldKeys: FEEDBACK_FIELD_KEYS },
   { id: 'oncall-self-improve', tab: 'oncall', titleKey: 'botDefaults.oncallV2Daily', fieldKeys: [
     'botDefaults.oncallImproveEnabled', 'botDefaults.oncallV2Time', 'botDefaults.oncallImproveTimezone',
     'botDefaults.oncallV2Scope', 'botDefaults.oncallV2Targets', 'botDefaults.oncallV2SkillName',
@@ -284,7 +287,8 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'quietPreset.title', 'quietPreset.switch',
     ],
   },
-  { id: 'feedback', tab: 'cards', titleKey: 'botDefaults.sectionFeedback' },
+  { id: 'feedback', tab: 'cards', titleKey: 'botDefaults.sectionFeedback',
+    fieldKeys: [...FEEDBACK_FIELD_KEYS, ...FEEDBACK_CHAT_OVERRIDE_FIELD_KEYS] },
   {
     id: 'reply-style',
     tab: 'cards',
