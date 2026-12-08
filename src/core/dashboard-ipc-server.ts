@@ -6474,6 +6474,11 @@ async function handleProviderAuthRequest(
   } : undefined;
   // The continuation is admitted as the turn principal, so only their own authorization resumes the turn.
   const autoContinue = provider === 'meego' && openId === callerOpenId;
+  // Freeze the human-activity baseline and the request window BEFORE the async
+  // login/delivery await: a steer arriving inside it must supersede the wait,
+  // and a completion event firing before registration must be reconciled.
+  const humanAtBaseline = ds.lastHumanMessageAt;
+  const authRequestStartedAt = Date.now();
   const result = await requestProviderAuth({
     provider: provider as AuthProvider, openId, locale: loc, chatId: ds.chatId,
     ...(tenant ? { tenant: tenant as MeegoTenant } : {}),
@@ -6507,8 +6512,19 @@ async function handleProviderAuthRequest(
     return refuse('auth_policy_changed', 'the ByteCloud credential route changed; retry under the current policy');
   }
   if (autoContinue && (result.status === 'delivered' || result.status === 'pending')) {
-    meegoAuthorizationContinuation.register(ds, { openId, tenant: tenant as MeegoTenant | undefined, turnId: origin.turnId });
-    result.message = `${result.message}\n${t('provider_auth.meego_auto_continue', undefined, loc)}`;
+    const armed = meegoAuthorizationContinuation.register(ds, {
+      openId,
+      tenant: tenant as MeegoTenant | undefined,
+      turnId: origin.turnId,
+      humanAt: humanAtBaseline,
+      since: authRequestStartedAt,
+      channel: result.continuationChannel === 'shared-consent-click' ? 'shared-consent-click' : 'meego-login-event',
+    });
+    // If a newer human input landed during the request window the wait is not
+    // armed; do not tell the agent the turn continues by itself.
+    if (armed) {
+      result.message = `${result.message}\n${t('provider_auth.meego_auto_continue', undefined, loc)}`;
+    }
   }
   return jsonRes(res, 200, { ok: true, provider, ...result });
 }

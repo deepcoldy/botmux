@@ -220,4 +220,71 @@ describe('Meego authorization continuation', () => {
     await settle();
     expect(mocks.send).toHaveBeenCalledOnce();
   });
+
+  it('reconciles a login completion that arrived inside the request window before registration', async () => {
+    const ds = session();
+    // The completion event fires while the auth request/delivery await is in
+    // flight, when no wait exists yet (R2 P2-1).
+    waits.loginCompleted('ou_actor', undefined);
+    const armed = waits.register(ds, {
+      openId: 'ou_actor', turnId: 'turn_one', since: clock - 1, channel: 'meego-login-event',
+    });
+    expect(armed).toBe(true);
+    await settle();
+    expect(mocks.send).toHaveBeenCalledOnce();
+    expect(mocks.send.mock.calls[0][2]).toMatch(/^bmx-authorized-[0-9a-f-]{36}:turn_one$/);
+  });
+
+  it('does not reconcile a completion older than the request window, but a later event still resumes', async () => {
+    const ds = session();
+    clock -= 10_000;
+    waits.loginCompleted('ou_actor', undefined); // watermark far before the request start
+    clock += 10_000;
+    const armed = waits.register(ds, {
+      openId: 'ou_actor', turnId: 'turn_one', since: clock - 1, channel: 'meego-login-event',
+    });
+    expect(armed).toBe(true);
+    await settle();
+    expect(mocks.send).not.toHaveBeenCalled();
+    waits.loginCompleted('ou_actor', undefined);
+    await settle();
+    expect(mocks.send).toHaveBeenCalledOnce();
+  });
+
+  it('freezes the caller human baseline: a same-turn steer during the request window prevents arming', async () => {
+    const ds = session();
+    markSessionActivity(ds, clock, { human: true }); // human clock at request entry
+    const baseline = ds.lastHumanMessageAt;
+    markSessionActivity(ds, clock + 1, { human: true }); // steer consumed inside the auth await
+    const armed = waits.register(ds, { openId: 'ou_actor', turnId: 'turn_one', humanAt: baseline });
+    expect(armed).toBe(false);
+    expect(waits.loginCompleted('ou_actor', undefined)).toBe(0);
+    await settle();
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
+
+  it('a consent-channel wait does not reconcile an early login completion; the consent click resumes', async () => {
+    const ds = session();
+    waits.loginCompleted('ou_actor', undefined); // login already complete while the consent offer is in flight
+    const armed = waits.register(ds, {
+      openId: 'ou_actor', turnId: 'turn_one', since: clock - 1, channel: 'shared-consent-click',
+    });
+    expect(armed).toBe(true);
+    await settle();
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(waits.consentGranted('cli_app', 'ou_actor')).toBe(1);
+    await settle();
+    expect(mocks.send).toHaveBeenCalledOnce();
+  });
+
+  it('reconciles a consent grant that arrived inside the request window before registration', async () => {
+    const ds = session();
+    waits.consentGranted('cli_app', 'ou_actor'); // very fast card click during the offer await
+    const armed = waits.register(ds, {
+      openId: 'ou_actor', turnId: 'turn_one', since: clock - 1, channel: 'shared-consent-click',
+    });
+    expect(armed).toBe(true);
+    await settle();
+    expect(mocks.send).toHaveBeenCalledOnce();
+  });
 });

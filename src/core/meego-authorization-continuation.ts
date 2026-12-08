@@ -53,6 +53,18 @@ export function createMeegoAuthorizationContinuation(deps: {
   const now = deps.now ?? Date.now;
   const retryMs = deps.retryMs ?? RETRY_MS;
   const waits = new Map<string, Wait>();
+  // Completion/grant watermarks retain events that fired inside the async
+  // auth/delivery window BEFORE register() created the wait (the event listener
+  // had no wait to deliver to). register() reconciles a watermark at/after the
+  // request start so that window cannot lose the continuation.
+  const loginWatermarks = new Map<string, number>();
+  const consentWatermarks = new Map<string, number>();
+  const loginWatermarkKey = (openId: string, tenant: string) => `${openId}\0${tenant}`;
+  const consentWatermarkKey = (larkAppId: string, openId: string) => `${larkAppId}\0${openId}`;
+  const pruneWatermarks = (map: Map<string, number>, nowMs: number): void => {
+    const cutoff = nowMs - MEEGO_AUTHORIZATION_CONTINUATION_MS;
+    for (const [key, at] of map) if (at < cutoff) map.delete(key);
+  };
   const keyOf = (ds: DaemonSession, openId: string) => JSON.stringify([ds.larkAppId, ds.session.sessionId, openId]);
   const current = (wait: Wait) => waits.get(keyOf(wait.ds, wait.openId)) === wait;
   // Anything the session received after the blocked turn takes precedence over it.
@@ -106,27 +118,69 @@ export function createMeegoAuthorizationContinuation(deps: {
   }
 
   return {
-    /** The turn stopped because `openId` has not authorized Meego yet. A newer
-     *  turn of the same person in the same session replaces it. */
-    register(ds: DaemonSession, input: { openId: string; tenant?: MeegoTenant; turnId: string }): void {
-      for (const wait of [...waits.values()]) if (now() >= wait.until) drop(wait);
+    /**
+     * Arm the wait for the blocked turn. `humanAt` is the human-activity clock
+     * frozen by the caller BEFORE the async auth request/delivery, so a steer
+     * that lands inside that window is detected instead of becoming the new
+     * baseline. `since` is the request start used to reconcile an event that
+     * fired before this wait existed. `channel` selects which completion may
+     * reconcile the window: the Meego login event (link route) or the consent
+     * click (shared-login route; an already-ready login must not bypass consent).
+     * Returns false when the frozen baseline is already stale (a newer human
+     * input arrived during the request window); in that case no wait is armed.
+     */
+    register(ds: DaemonSession, input: {
+      openId: string;
+      tenant?: MeegoTenant;
+      turnId: string;
+      humanAt?: number;
+      since?: number;
+      channel?: 'meego-login-event' | 'shared-consent-click';
+    }): boolean {
+      const nowMs = now();
+      for (const wait of [...waits.values()]) if (nowMs >= wait.until) drop(wait);
+      pruneWatermarks(loginWatermarks, nowMs);
+      pruneWatermarks(consentWatermarks, nowMs);
       const tenant = input.tenant ?? '';
-      const existing = waits.get(keyOf(ds, input.openId));
-      if (existing?.ds === ds && existing.turnId === input.turnId && existing.tenant === tenant) return;
-      waits.set(keyOf(ds, input.openId), {
-        ds, openId: input.openId, tenant, turnId: input.turnId, humanAt: ds.lastHumanMessageAt,
-        until: now() + MEEGO_AUTHORIZATION_CONTINUATION_MS,
-      });
+      const key = keyOf(ds, input.openId);
+      const existing = waits.get(key);
+      if (existing?.ds === ds && existing.turnId === input.turnId && existing.tenant === tenant) return true;
+      // A newer human message/steer landed while the auth request was in
+      // flight: the blocked turn is no longer the latest human input.
+      if (input.humanAt !== undefined && ds.lastHumanMessageAt !== input.humanAt) return false;
+      const wait: Wait = {
+        ds, openId: input.openId, tenant, turnId: input.turnId,
+        humanAt: input.humanAt ?? ds.lastHumanMessageAt,
+        until: nowMs + MEEGO_AUTHORIZATION_CONTINUATION_MS,
+      };
+      waits.set(key, wait);
+      const since = input.since ?? nowMs;
+      const reconcileAt = input.channel === 'shared-consent-click'
+        ? consentWatermarks.get(consentWatermarkKey(ds.larkAppId, input.openId))
+        : input.channel === 'meego-login-event'
+          ? loginWatermarks.get(loginWatermarkKey(input.openId, tenant))
+          : undefined;
+      if (reconcileAt !== undefined && reconcileAt >= since) {
+        // The completion/grant already happened inside this request's window.
+        wait.authorized = true;
+        void run(wait);
+      }
+      return true;
     },
     loginCompleted(openId: string, tenant: MeegoTenant | undefined): number {
-      return authorize(wait => wait.openId === openId && wait.tenant === (tenant ?? ''));
+      const t = tenant ?? '';
+      loginWatermarks.set(loginWatermarkKey(openId, t), now());
+      return authorize(wait => wait.openId === openId && wait.tenant === t);
     },
     consentGranted(larkAppId: string, openId: string): number {
+      consentWatermarks.set(consentWatermarkKey(larkAppId, openId), now());
       return authorize(wait => wait.ds.larkAppId === larkAppId && wait.openId === openId);
     },
     dispose(): void {
       for (const wait of waits.values()) if (wait.timer) clearTimeout(wait.timer);
       waits.clear();
+      loginWatermarks.clear();
+      consentWatermarks.clear();
     },
   };
 }

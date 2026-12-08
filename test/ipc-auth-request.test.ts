@@ -901,6 +901,25 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
     expect(meegoAuthorizationContinuation.loginCompleted('ou_sender', undefined)).toBe(1);
   });
 
+  it('a human steer during the auth window freezes the baseline: no wait armed and no auto-continue promise (R2 P2-3)', async () => {
+    meegoAuthorizationContinuation.dispose();
+    const registerSpy = vi.spyOn(meegoAuthorizationContinuation, 'register');
+    session.lastHumanMessageAt = 1_000_000; // human clock at request entry
+    vi.spyOn(larkClient, 'sendUserMessage').mockImplementation(async () => {
+      session.lastHumanMessageAt = 2_000_000; // same-turn steer consumed while delivery is in flight
+      return 'om_dm';
+    });
+    const body = await (await ask()).json() as Record<string, unknown>;
+    expect(body).toMatchObject({ status: 'delivered', delivery: 'dm' });
+    expect(body.message).not.toContain(t('provider_auth.meego_auto_continue'));
+    expect(registerSpy).toHaveBeenCalledOnce();
+    const armInput = registerSpy.mock.calls[0][1] as Record<string, unknown>;
+    expect(armInput).toMatchObject({ turnId: 'om_turn', humanAt: 1_000_000, channel: 'meego-login-event' });
+    expect(armInput.since).toEqual(expect.any(Number));
+    expect(meegoAuthorizationContinuation.loginCompleted('ou_sender', undefined)).toBe(0);
+    registerSpy.mockRestore();
+  });
+
   it('a link for another speaker of the turn promises and arms no continuation', async () => {
     meegoAuthorizationContinuation.dispose();
     vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
