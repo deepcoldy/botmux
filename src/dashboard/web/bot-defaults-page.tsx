@@ -6653,6 +6653,16 @@ const improvementRunErrorLabels = {
   authority_changed: 'botDefaults.oncallImproveRunError.authority_changed',
 } as const;
 
+const isolatedCliRunErrors = new Set([
+  'isolated_cli_unsupported',
+  'isolated_cli_native_required',
+  'isolated_cli_no_tool_mode_unverified',
+  'isolated_cli_unavailable',
+  'isolated_cli_login_required',
+  'isolated_cli_failed',
+  'isolated_cli_file_unsupported',
+]);
+
 function formatImprovementRunStatus(tr: ReturnType<typeof useT>, status: string): string {
   const key = improvementRunStatusLabels[status as keyof typeof improvementRunStatusLabels];
   return key ? tr(key) : tr('botDefaults.oncallImproveRunResult', { state: status });
@@ -7031,6 +7041,12 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   ] as const;
   const analyzerLabel = tr(draft.analyzer.kind === 'isolated-cli' ? 'botDefaults.oncallV2LocalAnalyzer'
     : draft.analyzer.kind === 'unsupported' ? 'botDefaults.oncallImproveUnsupportedAnalyzer' : 'botDefaults.oncallImproveHttp');
+  const switchToHttpAnalyzer = () => {
+    setDraft(current => (current.analyzer.kind === 'openai-compatible'
+      ? current
+      : { ...current, analyzer: { kind: 'openai-compatible', endpoint: '', model: '' } }));
+    setAdvancedOpen(true);
+  };
   const latestRun = working ? view?.run ?? null : null;
   const runHasProposal = view?.runHasProposal ?? (!before && view
     ? view.proposals.some(proposal => !latestRun?.id || proposal.id === latestRun.id) : undefined);
@@ -7045,6 +7061,11 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const runTimeLabel = latestRun?.startedAt
     ? new Date(latestRun.startedAt).toLocaleString()
     : latestRun?.date ?? '';
+  const canSwitchToHttp = Boolean(
+    latestRun?.state === 'failed'
+    && isolatedCliRunErrors.has(latestRun.error ?? '')
+    && draft.analyzer.kind === 'isolated-cli',
+  );
   const run = () => { const key = manualKey ?? oncallRequestId(); setManualKey(key); void action('run', { key }); };
   const authorize = () => void action('authorize', { config: draft });
   const editName = (name: string) => setDraft(current => ({ ...current, playbookSkillName: name,
@@ -7323,6 +7344,10 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
             </div>
             <p>{formatImprovementRunError(tr, latestRun.error)}</p>
           </div>
+          {canSwitchToHttp && <div className="oncall-v2-actions">
+            <button type="button" className="btn-sm oncall-v2-amber" data-action="switch-oncall-http-analyzer"
+              disabled={disabled} onClick={switchToHttpAnalyzer}>{tr('botDefaults.oncallImproveRunSwitchHttp')}</button>
+          </div>}
         </div>
       </section>
     ) : latestRun.state === 'running' ? (

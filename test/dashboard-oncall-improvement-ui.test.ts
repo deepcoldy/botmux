@@ -401,7 +401,7 @@ it('shows target file and line number when save is blocked by sensitive_target_c
   expect(root.findAllByProps({ role: 'status' }).some(node => node.children.join('') === expected)).toBe(true);
 });
 
-it('localizes claimed run status, surfaces background isolated_cli_unsupported failure', async () => {
+it('localizes claimed run status, surfaces background isolated_cli_unsupported failure, and switches to HTTP analyzer', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const enabledConfig = {
     enabled: true, time: '22:00', timezone: 'Asia/Shanghai', teamRole: true,
@@ -448,9 +448,15 @@ it('localizes claimed run status, surfaces background isolated_cli_unsupported f
   expect(failureCard.findAllByType('code').some(node => node.children.includes('isolated_cli_unsupported'))).toBe(true);
   expect(failureCard.findAllByType('p').some(node => node.children.includes(t('botDefaults.oncallImproveRunError.isolated_cli_unsupported')))).toBe(true);
 
+  // Clicking the switch button opens Advanced settings and switches the draft analyzer to openai-compatible.
+  const switchBtn = root.findByProps({ 'data-action': 'switch-oncall-http-analyzer' });
+  await act(async () => { switchBtn.props.onClick(); });
+  expect(root.findByProps({ className: 'oncall-v2-advanced' }).props.open).toBe(true);
+  expect(root.findAllByType('select').some(sel => sel.props.value === 'openai-compatible')).toBe(true);
+  expect(root.findAllByProps({ 'data-action': 'switch-oncall-http-analyzer' })).toHaveLength(0);
 });
 
-it('shows completed run coverage summary when a run finishes with no proposals and handles unknown errors', async () => {
+it('shows completed run coverage summary when a run finishes with no proposals and handles unknown errors without HTTP switch', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const enabledConfig = {
     enabled: true, time: '22:00', timezone: 'Asia/Shanghai', teamRole: true,
@@ -479,6 +485,7 @@ it('shows completed run coverage summary when a run finishes with no proposals a
   await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: enabledBot, active: true, patchBot: vi.fn() })); });
   const failedCard = mounted!.root.findByProps({ 'data-oncall-run-status': 'failed' });
   expect(failedCard.findAllByType('p').some(node => node.children.includes(t('botDefaults.oncallImproveRunErrorFallback', { code: 'custom_future_error' })))).toBe(true);
+  expect(mounted!.root.findAllByProps({ 'data-action': 'switch-oncall-http-analyzer' })).toHaveLength(0);
 });
 
 it('shows how far a running review got instead of the generic started notice', async () => {
