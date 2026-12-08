@@ -260,7 +260,7 @@ import {
   type ClaudeOpenTurnObservation,
   type ClaudeOpenTurnEvaluateAction,
 } from './services/claude-open-turn-watchdog.js';
-import { attributableBridgeReplyMarkers, attributableSupersededFinalMarkers, bridgeGateInputForTurn, bridgePostText, composeFailedBridgeFallbackContent, finalBridgeSendMarkerCoversOwnThread, hasDeliveredFinalBridgeMarker, hasTrailingBridgeSentinelLine, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, resolveAntigravityFoldedHostDeliveredFinalMarkers, shouldDeferAntigravitySupersededHostEmit, shouldSuppressBridgeEmit, shouldSuppressStructuredFallback, structuredFallbackKind, stripTrailingBridgeSentinelLine, type BridgeSendMarker } from './services/bridge-fallback-gate.js';
+import { antigravitySupersededHostDeferIndex, attributableBridgeReplyMarkers, attributableSupersededFinalMarkers, bridgeGateInputForTurn, bridgePostText, composeFailedBridgeFallbackContent, finalBridgeSendMarkerCoversOwnThread, hasDeliveredFinalBridgeMarker, hasTrailingBridgeSentinelLine, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, resolveAntigravityFoldedHostDeliveredFinalMarkers, shouldDeferAntigravitySupersededHostEmit, shouldSuppressBridgeEmit, shouldSuppressStructuredFallback, structuredFallbackKind, stripTrailingBridgeSentinelLine, type BridgeSendMarker } from './services/bridge-fallback-gate.js';
 import { resolveAbsorbedTurnCoverage, type AbsorbedTurnCoverage } from './core/turn-absorption.js';
 import { buildSubmitMessagePreview } from './services/submit-notification.js';
 import {
@@ -26837,7 +26837,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     }
   }
   const terminalAdoptMode = lastInitConfig?.adoptMode === true;
-  const remaining = codexBridgeQueue.peek();
+  let remaining = codexBridgeQueue.peek();
   // Adopt mode: model is the user's external Codex, no botmux send to
   // gate against — every assistant turn (Lark-driven OR locally typed)
   // should reach the thread. Skip marker IO entirely.
@@ -26845,30 +26845,52 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
   // PR #4161 renamed this parameter to `selectedTurns` (pre-selected FIFO
   // prefix from the Pi busy-screen path); #4133's Antigravity deferral gate
   // below keys off "a pre-selected turn array was passed", so follow the rename.
-  if (!selectedTurns
-    && ready.length > 0
-    && typeof shouldDeferAntigravitySupersededHostEmit === 'function'
-    && shouldDeferAntigravitySupersededHostEmit({
-      cliId: lastInitConfig?.cliId,
-      adoptMode: terminalAdoptMode,
-      endedWithError: (typeof antigravityBridgeState === 'function'
-        && antigravityBridgeState().endedWithError === true)
-        || ready.slice(1).some(turn => !turn.isLocal
-          && (turn.terminalStatus === 'failed'
-            || (turn.terminalStatus === 'ambiguous' && turn.terminalErrorCode === 'structured_turn_aborted'))),
-      ready: ready.map(turn => bridgeGateInputForTurn(sessionId, turn, {
-        markTimeMs: turn.markTimeMs,
-        isLocal: turn.isLocal,
-        forwardLocalFinal: zeroPromptTerminalSync(),
-        finalText: turn.finalText,
-        terminalStatus: turn.terminalStatus,
-        terminalErrorCode: turn.terminalErrorCode,
-      }, lastInitConfig?.chatId, lastInitConfig?.rootMessageId)),
-      remaining,
-      markers,
-    })) {
-    codexBridgeQueue.restoreDrained(ready);
-    return;
+  if (!selectedTurns && ready.length > 0) {
+    const gateReady = ready.map(turn => bridgeGateInputForTurn(sessionId, turn, {
+      markTimeMs: turn.markTimeMs,
+      isLocal: turn.isLocal,
+      forwardLocalFinal: zeroPromptTerminalSync(),
+      finalText: turn.finalText,
+      terminalStatus: turn.terminalStatus,
+      terminalErrorCode: turn.terminalErrorCode,
+    }, lastInitConfig?.chatId, lastInitConfig?.rootMessageId));
+    const bridgeEndedWithError = typeof antigravityBridgeState === 'function'
+      && antigravityBridgeState().endedWithError === true;
+    let deferIndex = -1;
+    if (typeof antigravitySupersededHostDeferIndex === 'function') {
+      deferIndex = antigravitySupersededHostDeferIndex({
+        cliId: lastInitConfig?.cliId,
+        adoptMode: terminalAdoptMode,
+        endedWithError: bridgeEndedWithError,
+        ready: gateReady,
+        remaining,
+        markers,
+      });
+    } else if (typeof shouldDeferAntigravitySupersededHostEmit === 'function') {
+      const deferred = shouldDeferAntigravitySupersededHostEmit({
+        cliId: lastInitConfig?.cliId,
+        adoptMode: terminalAdoptMode,
+        endedWithError: bridgeEndedWithError
+          || ready.slice(1).some(turn => !turn.isLocal
+            && (turn.terminalStatus === 'failed'
+              || (turn.terminalStatus === 'ambiguous' && turn.terminalErrorCode === 'structured_turn_aborted'))),
+        ready: gateReady,
+        remaining,
+        markers,
+      });
+      if (deferred) deferIndex = 0;
+    }
+    if (deferIndex === 0) {
+      codexBridgeQueue.restoreDrained(ready);
+      return;
+    }
+    if (deferIndex > 0) {
+      // Emit only the safe prefix ahead of the held superseded host so strict
+      // FIFO ordering and exact-final-receipt deferral are both preserved.
+      codexBridgeQueue.restoreDrained(ready.slice(deferIndex));
+      ready = ready.slice(0, deferIndex);
+      remaining = codexBridgeQueue.peek();
+    }
   }
   if (!universalOutputHandoff) { checkpointCodexAdoptRecovery(); checkpointStructuredBridgeRecovery(); }
   if (ready.length === 0) return;

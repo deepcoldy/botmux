@@ -8,21 +8,26 @@ type BackgroundReply = Extract<WorkerToDaemon, { type: 'absorbed_reply' }>;
 export class AntigravityBackgroundReplyPreview {
   private ownerKey: string | undefined;
   private seen = new Set<string>();
-  private pending = new Map<string, number>();
+  /** In-flight (unacknowledged) deliveries by uuid, with last send timestamp
+   *  and post-render visible text so cross-uuid replays stay throttled only
+   *  inside the 5s retry window while preserving recovery if delivery fails. */
+  private pending = new Map<string, { at: number; text: string }>();
   /**
-   * Per-owner fingerprints of visible texts already handed to delivery, keyed
-   * by the post-render text. Transcript event uuids are path-qualified
-   * (`<log path>:<lineStart>`): an authoritative rebind that replays the same
-   * live interval from the corrected path (or a compact→full log upgrade)
-   * re-emits the same held answer under a NEW uuid, which the uuid `seen` /
-   * `pending` maps cannot recognize and which also defeats the daemon's
-   * uuid-based Lark idempotency (the derived uuid includes replyUuid). Coalesce
-   * that cross-uuid replay for the same owner within the same window Lark
-   * deduplicates message uuids. Same-uuid unacked retries keep the existing
-   * 5s re-delivery contract and bypass this guard (they have a `pending` entry).
+   * Per-owner fingerprints of visible texts whose delivery has been
+   * ACKNOWLEDGED (`absorbed_reply_delivered`), keyed by the post-render text.
+   * Transcript event uuids are path-qualified (`<log path>:<lineStart>`): an
+   * authoritative rebind that replays the same live interval from the
+   * corrected path (or a compact→full log upgrade) re-emits the same held
+   * answer under a NEW uuid, which the uuid `seen` / `pending` maps cannot
+   * recognize and which also defeats the daemon's uuid-based Lark idempotency
+   * (the derived uuid includes replyUuid). Coalesce that cross-uuid replay
+   * for the same owner within the 1h Lark dedup window ONLY after delivery is
+   * confirmed; unacknowledged attempts remain retryable after 5s even under a
+   * new path-qualified uuid.
    */
-  private recentTextAt = new Map<string, number>();
-  private static readonly RECENT_TEXT_TTL_MS = 60 * 60_000;
+  private acknowledgedTextAt = new Map<string, number>();
+  private static readonly RETRY_THROTTLE_MS = 5_000;
+  private static readonly ACKNOWLEDGED_TEXT_TTL_MS = 60 * 60_000;
 
   take(owner: { turnId: string; dispatchAttempt?: number; isLocal?: boolean; markTimeMs?: number;
     supersededTurns?: ReadonlyArray<{ turnId: string; dispatchAttempt?: number }> }, candidate: CodexBridgeEvent,
@@ -35,7 +40,7 @@ export class AntigravityBackgroundReplyPreview {
       this.ownerKey = key;
       this.seen.clear();
       this.pending.clear();
-      this.recentTextAt.clear();
+      this.acknowledgedTextAt.clear();
     }
     if (this.seen.has(candidate.uuid)) return;
     const adoptMode = delivery.adoptMode === true;
@@ -49,15 +54,22 @@ export class AntigravityBackgroundReplyPreview {
     const text = bridgePostText(candidate.text, adoptMode);
     if (!text.trim()) return;
     const now = Date.now();
+    // If an identical visible text was already acknowledged for this owner
+    // within the idempotency window, suppress both cross-uuid rebind replays
+    // and any stale pre-rebind pending uuid carrying that same text.
+    if (this.acknowledgedTextHas(text, now)) {
+      this.pending.delete(candidate.uuid);
+      this.seen.add(candidate.uuid);
+      return;
+    }
     const previous = this.pending.get(candidate.uuid);
-    if (previous !== undefined && now - previous < 5_000) return;
-    // A uuid never taken before means this is a cross-uuid re-emission (rebind
-    // path switch / log upgrade / a second record carrying the same answer).
-    // Suppress it when the identical visible text was already emitted for this
-    // owner inside the idempotency window.
-    if (previous === undefined && this.recentTextHas(text, now)) return;
-    this.pending.set(candidate.uuid, now);
-    this.recentTextAt.set(text, now);
+    if (previous !== undefined && now - previous.at < AntigravityBackgroundReplyPreview.RETRY_THROTTLE_MS) return;
+    // Another uuid is currently in flight for the exact same visible text:
+    // throttle during the 5s in-flight window to avoid racing a concurrent
+    // duplicate card on immediate rebind, but allow recovery under the new
+    // uuid once the 5s unacked retry window elapses without an ack.
+    if (previous === undefined && this.hasFreshPendingText(text, now)) return;
+    this.pending.set(candidate.uuid, { at: now, text });
     return {
       type: 'absorbed_reply', turnId: owner.turnId,
       ...(owner.dispatchAttempt !== undefined ? { dispatchAttempt: owner.dispatchAttempt } : {}),
@@ -67,22 +79,44 @@ export class AntigravityBackgroundReplyPreview {
     };
   }
 
-  /** Whether this exact visible text was already emitted for the current owner
-   *  within the cross-uuid replay window; expired entries are dropped lazily. */
-  private recentTextHas(text: string, now: number): boolean {
-    const at = this.recentTextAt.get(text);
+  /** Whether this exact visible text was already acknowledged for the current
+   *  owner within the cross-uuid replay window; expired entries drop lazily. */
+  private acknowledgedTextHas(text: string, now: number): boolean {
+    const at = this.acknowledgedTextAt.get(text);
     if (at === undefined) return false;
-    if (now - at > AntigravityBackgroundReplyPreview.RECENT_TEXT_TTL_MS) {
-      this.recentTextAt.delete(text);
+    if (now - at > AntigravityBackgroundReplyPreview.ACKNOWLEDGED_TEXT_TTL_MS) {
+      this.acknowledgedTextAt.delete(text);
       return false;
     }
     return true;
   }
 
+  /** Whether any unacknowledged delivery for this owner is still inside the 5s
+   *  in-flight window for the exact same post-render text. */
+  private hasFreshPendingText(text: string, now: number): boolean {
+    for (const entry of this.pending.values()) {
+      if (entry.text === text && now - entry.at < AntigravityBackgroundReplyPreview.RETRY_THROTTLE_MS) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   acknowledge(turnId: string, dispatchAttempt: number | undefined, uuid: string): void {
-    if (`${turnId}:${dispatchAttempt ?? 0}` !== this.ownerKey || !this.pending.has(uuid)) return;
+    if (`${turnId}:${dispatchAttempt ?? 0}` !== this.ownerKey) return;
+    const entry = this.pending.get(uuid);
+    if (!entry) return;
     this.pending.delete(uuid);
     this.seen.add(uuid);
+    this.acknowledgedTextAt.set(entry.text, Date.now());
+    // Retire any sibling unacked uuid carrying the exact same text (e.g. an
+    // older pre-rebind uuid whose retry was superseded by this acked uuid).
+    for (const [otherUuid, other] of this.pending) {
+      if (other.text === entry.text) {
+        this.pending.delete(otherUuid);
+        this.seen.add(otherUuid);
+      }
+    }
   }
 }
 

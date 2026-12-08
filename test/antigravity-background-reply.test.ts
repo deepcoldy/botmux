@@ -13,6 +13,21 @@ import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { createAntigravityAdapter, isAntigravityInterruptedScreen, parseAntigravityFooterCounts, parseAntigravityFooterEvidence, parseAntigravityFooterSubagents } from '../src/adapters/cli/antigravity.js';
 import { shouldDeferAntigravityQuietFinalForProgramStatus } from '../src/core/program-status-gate.js';
 import { STALE_PROGRAM_STATUS_QUIET_MS } from '../src/utils/stale-program-status.js';
+import {
+  antigravitySupersededHostDeferIndex,
+  attributableBridgeReplyMarkers,
+  attributableSupersededFinalMarkers,
+  bridgeGateInputForTurn,
+  bridgePostText,
+  composeFailedBridgeFallbackContent,
+  isBridgeNothingToSendFinal,
+  isFinalBridgeSendMarker,
+  resolveAntigravityFoldedHostDeliveredFinalMarkers,
+  shouldDeferAntigravitySupersededHostEmit,
+  shouldSuppressStructuredFallback,
+  structuredFallbackKind,
+  type BridgeSendMarker,
+} from '../src/services/bridge-fallback-gate.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 afterEach(() => vi.useRealTimers());
@@ -334,13 +349,71 @@ describe('Antigravity replies while background work is still running', () => {
     const body = '跨路径重放去重窗口正文。'.repeat(8);
     const candidate = (uuid: string) =>
       ({ kind: 'assistant_final' as const, uuid, timestampMs: Date.now(), text: body });
-    expect(previews.take(owner, candidate('/brain/old/transcript.jsonl:10'))).toBeDefined();
+    const oldUuid = '/brain/old/transcript.jsonl:10';
+    expect(previews.take(owner, candidate(oldUuid))).toBeDefined();
+    previews.acknowledge(owner.turnId, owner.dispatchAttempt, oldUuid);
     // Inside the window a new path-qualified uuid with the same text is suppressed.
     vi.advanceTimersByTime(59 * 60_000);
     expect(previews.take(owner, candidate('/brain/real/transcript.jsonl:20'))).toBeUndefined();
     // Past the 1h window the fingerprint expires and the cross-uuid emit is allowed.
     vi.advanceTimersByTime(2 * 60_000);
     expect(previews.take(owner, candidate('/brain/real/transcript.jsonl:30'))).toBeDefined();
+  });
+
+  it('retries an unacknowledged cross-uuid rebind replay after the 5s window while throttling within 5s', () => {
+    vi.useFakeTimers({ now: 1_796_000_000_000 });
+    const root = mkdtempSync(join(tmpdir(), 'agy-rebind-unacked-'));
+    try {
+      const oldPath = join(root, 'old-transcript.jsonl');
+      const realPath = join(root, 'real-transcript.jsonl');
+      const body = '未确认投递的排查结论，rebind 后必须允许超时重试。'.repeat(6);
+      const records = [
+        { step_index: 0, created_at: new Date().toISOString(), ...user('排查一下') },
+        { step_index: 1, created_at: new Date().toISOString(), ...running },
+        { step_index: 2, created_at: new Date().toISOString(), ...answer(body) },
+        {
+          step_index: 3,
+          created_at: new Date().toISOString(),
+          type: 'SYSTEM_MESSAGE',
+          content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>',
+        },
+      ].map(r => JSON.stringify(r) + '\n').join('');
+      writeFileSync(oldPath, records);
+      writeFileSync(realPath, records);
+
+      const oldPreserved = drainAntigravityTranscript(oldPath, 0).events.find(e => e.antigravityBackgroundProgress);
+      const realPreserved = drainAntigravityTranscript(realPath, 0).events.find(e => e.antigravityBackgroundProgress);
+      expect(oldPreserved?.assistantMessage).toBe(body);
+      expect(realPreserved?.assistantMessage).toBe(body);
+      expect(oldPreserved!.uuid).not.toBe(realPreserved!.uuid);
+
+      const previews = new AntigravityBackgroundReplyPreview();
+      const owner = { turnId: 'om_rebind_unacked', dispatchAttempt: 1 };
+      const oldCandidate = { ...oldPreserved!, text: oldPreserved!.assistantMessage! };
+      const realCandidate = { ...realPreserved!, text: realPreserved!.assistantMessage! };
+
+      // First attempt on old path is handed to IPC but NEVER acknowledged.
+      const first = previews.take(owner, oldCandidate);
+      expect(first).toMatchObject({ turnId: 'om_rebind_unacked', answer: body, replyUuid: oldCandidate.uuid });
+
+      // Immediate rebind inside the 5s in-flight window stays throttled to
+      // avoid racing a concurrent duplicate card.
+      vi.advanceTimersByTime(2_000);
+      expect(previews.take(owner, realCandidate)).toBeUndefined();
+
+      // Past the 5s unacked retry window, rebind replay under the new path uuid
+      // MUST be allowed to recover delivery.
+      vi.advanceTimersByTime(4_000);
+      const retried = previews.take(owner, realCandidate);
+      expect(retried).toMatchObject({ turnId: 'om_rebind_unacked', answer: body, replyUuid: realCandidate.uuid });
+
+      // Once the retried uuid is acknowledged, both the older pre-rebind uuid
+      // and any subsequent path replay are suppressed within the 1h window.
+      previews.acknowledge(owner.turnId, owner.dispatchAttempt, realCandidate.uuid);
+      vi.advanceTimersByTime(10_000);
+      expect(previews.take(owner, oldCandidate)).toBeUndefined();
+      expect(previews.take(owner, { ...realCandidate, uuid: '/brain/third/transcript.jsonl:99' })).toBeUndefined();
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
   it('does not preview on screen-only footer evidence; the held answer flushes once after the footer clears', () => {
@@ -1001,6 +1074,147 @@ describe('Antigravity replies while background work is still running', () => {
       ].map(r => JSON.stringify(r) + '\n').join(''));
       ingest({ flushAntigravityTrailingFinal: true });
       expect(emitReadyCodexTurns).not.toHaveBeenCalled();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('eager predecessor emit delivers A while keeping a trailing superseded host B deferred behind active C', () => {
+    const root = mkdtempSync(join(tmpdir(), 'agy-eager-abc-'));
+    const path = join(root, 'transcript.jsonl');
+    const queue = new CodexBridgeQueue();
+    const markers: BridgeSendMarker[] = [];
+    const sentFinals: Array<{ turnId: string; content: string }> = [];
+    const terminals: Array<{ turnId: string; status: string; errorCode?: string }> = [];
+    let step = 0;
+    const baseMs = 1_796_000_000_000;
+    const scope: Record<string, any> = {
+      sessionId: 'sid-eager-abc',
+      cliSpawnGeneration: 1,
+      structuredBridgeIs: (id: string) => id === 'antigravity',
+      bridgeSpecFor: (id?: string) => (id === 'antigravity' ? { stateCommit: 'ingest' } : undefined),
+      codexBridgeFallbackActive: () => true,
+      codexBridgeBaselineDone: true,
+      codexBridgeRolloutPath: path,
+      codexBridgeOffset: 0,
+      codexBridgePendingTail: '',
+      structuredBridgeDriverState: {},
+      antigravityBridgeState: () => scope.structuredBridgeDriverState,
+      codexBridgeQueue: queue,
+      rpcTurnsAwaitingActivation: new Map(),
+      rpcTranscriptIngestBlockedByAwaitingActivation: () => false,
+      lastInitConfig: { cliId: 'antigravity', adoptMode: false, chatId: 'oc_test', rootMessageId: 'om_root' },
+      cliAdapter: { id: 'antigravity', postTerminalPromptFence: false },
+      replyDeliveryMode: () => 'send',
+      zeroPromptTerminalSync: () => false,
+      isExistingAppServerSharedBridge: () => false,
+      universalOutputHandoff: false,
+      workerSessionEventScope: undefined,
+      recoverTraexQuotaTurn: () => false,
+      traexNativeContinuation: { hasTranscriptContinuation: () => false },
+      modelRemovalReceipts: new Map(),
+      deliveredFinalFailureNoticeSuppressed: () => false,
+      usageLimitTracker: { noteTurnCompleted: () => {} },
+      ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE: 'antigravity_turn_superseded',
+      frozenImReplyTurn: () => false,
+      readSendMarkers: () => markers,
+      bridgeGateInputForTurn,
+      structuredFallbackKind,
+      attributableBridgeReplyMarkers,
+      attributableSupersededFinalMarkers,
+      composeFailedBridgeFallbackContent,
+      failedBridgeFailureText: (code?: string, summary?: string) => summary ?? code ?? 'failed',
+      emptyCompletedBridgeFallbackContent: () => 'empty',
+      bridgeTurnOutcome: (turn: { terminalStatus?: string }) =>
+        !turn.terminalStatus || turn.terminalStatus === 'completed' ? 'answered' : 'none',
+      isFinalBridgeSendMarker,
+      resolveAntigravityFoldedHostDeliveredFinalMarkers,
+      antigravitySupersededHostDeferIndex,
+      shouldDeferAntigravitySupersededHostEmit,
+      shouldSuppressStructuredFallback,
+      isBridgeNothingToSendFinal,
+      bridgePostText,
+      formatLocalTurnFields: (u: string, c: string) => ({ userText: u, content: c }),
+      attributableExplicitReplyMarkersForTurnWindow: loadWorkerFunction('attributableExplicitReplyMarkersForTurnWindow', {}),
+      notifyExplicitRepliesObserved: () => {},
+      armPostTerminalInputFence: vi.fn(),
+      checkpointCodexAdoptRecovery: vi.fn(),
+      checkpointStructuredBridgeRecovery: vi.fn(),
+      releaseInputDeliveryQuarantineForStructuredTerminal: vi.fn(),
+      retireRpcLifecycleFromStructuredTerminal: vi.fn(),
+      retireStructuredTurnAttribution: vi.fn(),
+      emitTurnTerminal: (turnId: string, status: string, errorCode?: string) => {
+        terminals.push({ turnId, status, ...(errorCode ? { errorCode } : {}) });
+      },
+      send: (msg: any) => {
+        if (msg?.type === 'final_output') sentFinals.push({ turnId: msg.turnId, content: msg.content });
+      },
+      structuredBridgeIngestPath: (p: string, offset: number, opts?: { flushAntigravityTrailingFinal?: boolean }) =>
+        drainAntigravityTranscript(p, offset, scope.structuredBridgeDriverState ?? {}, {
+          flushTrailingFinal: opts?.flushAntigravityTrailingFinal,
+          adoptMode: scope.lastInitConfig?.adoptMode === true,
+        }),
+      observeStructuredBackgroundTasks: () => {},
+      noteSpawnArgvTurnStartTranscriptEvidence: () => {},
+      pruneExpiredStructuredHeadsAndEmit: () => {},
+      refreshBackgroundWait: () => {},
+      idleDetector: undefined,
+      OrcaBackend: class {},
+      backend: null,
+      isPromptReady: false,
+      log: () => {},
+    };
+    try {
+      scope.emitReadyCodexTurns = loadWorkerFunction('emitReadyCodexTurns', scope);
+      const ingest = loadWorkerFunction<(opts?: any) => void>('codexBridgeIngest', scope);
+
+      queue.mark('om_A', '第一轮问题', baseMs);
+      queue.mark('om_B', '第二轮后台任务', baseMs + 1_000);
+      queue.mark('om_C', '第三轮追问', baseMs + 2_000);
+
+      // Single batch: A answered cleanly, B launched a background task and was
+      // superseded by C (no exact final receipt for B yet), while C is running.
+      appendFileSync(path, [
+        { step_index: step++, created_at: new Date(baseMs + 100).toISOString(), ...user('第一轮问题') },
+        { step_index: step++, created_at: new Date(baseMs + 200).toISOString(), ...answer('A 的完整回复') },
+        { step_index: step++, created_at: new Date(baseMs + 1_100).toISOString(), ...user('第二轮后台任务') },
+        { step_index: step++, created_at: new Date(baseMs + 1_200).toISOString(), ...running },
+        { step_index: step++, created_at: new Date(baseMs + 1_300).toISOString(), ...answer('B 的后台等待正文') },
+        { step_index: step++, created_at: new Date(baseMs + 2_100).toISOString(), ...user('第三轮追问') },
+      ].map(r => JSON.stringify(r) + '\n').join(''));
+
+      ingest();
+
+      // A must be emitted immediately, while B must NOT settle prematurely as
+      // `ambiguous / antigravity_turn_superseded` while C is still live.
+      expect(sentFinals).toEqual([{ turnId: 'om_A', content: 'A 的完整回复' }]);
+      expect(terminals).toEqual([{ turnId: 'om_A', status: 'completed' }]);
+      expect(queue.peek().map(t => ({
+        turnId: t.turnId,
+        started: t.started,
+        terminalStatus: t.terminalStatus,
+        terminalErrorCode: t.terminalErrorCode,
+      }))).toEqual([
+        { turnId: 'om_B', started: true, terminalStatus: 'ambiguous', terminalErrorCode: 'antigravity_turn_superseded' },
+        { turnId: 'om_C', started: true, terminalStatus: undefined, terminalErrorCode: undefined },
+      ]);
+
+      // Once B's exact final send receipt arrives, B settles cleanly as
+      // completed without emitting an ambiguous terminal or duplicate text.
+      markers.push({
+        sessionId: 'sid-eager-abc',
+        chatId: 'oc_test',
+        rootMessageId: 'om_root',
+        turnId: 'om_B',
+        messageId: 'om_reply_B',
+        responseKind: 'final',
+        sentAtMs: baseMs + 2_500,
+      });
+      scope.emitReadyCodexTurns();
+      expect(sentFinals).toEqual([{ turnId: 'om_A', content: 'A 的完整回复' }]);
+      expect(terminals).toEqual([
+        { turnId: 'om_A', status: 'completed' },
+        { turnId: 'om_B', status: 'completed' },
+      ]);
+      expect(queue.peek().map(t => t.turnId)).toEqual(['om_C']);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
