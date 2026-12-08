@@ -1,11 +1,13 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
-import { isLinuxZombie, readFleetDurableProcessIdentity } from '../../utils/process-identity.js';
+import {
+  isLinuxZombie, readFleetDurableProcessIdentity, readLinuxBootIdentity, readProcessStartIdentity,
+} from '../../utils/process-identity.js';
 import { scrubExternalMemberEnv } from '../../utils/child-env.js';
 import { scrubSessionTempEnv } from '../session-temp.js';
 import { pidNotProvablyGone } from '../../utils/process-alive.js';
@@ -17,6 +19,7 @@ import { botmuxHome } from './paths.js';
 import {
   pluginServiceName, pluginSupervisorDir, readPluginSupervisorState,
   pluginSupervisorDesiredPath, readPluginSupervisorDesired, readPluginSupervisorResult,
+  PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE, PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
   type PluginServiceSpec, type PluginSupervisorResult,
 } from './supervisor-store.js';
 
@@ -103,10 +106,101 @@ export function readPluginProcesses(): PluginProcessInfo[] {
   return [...processes.values()];
 }
 
-function supervisorAlive(): boolean {
-  const result = readPluginSupervisorResult();
+export function shouldLaunchPluginSupervisor(hasCurrent: boolean, alive: boolean, provenActive: boolean): boolean {
+  return !hasCurrent && !alive && !provenActive;
+}
+
+export function pluginSupervisorAlive(result = readPluginSupervisorResult()): boolean {
   return !!result && pidAlive(result.pid) && !!result.processStart
     && readFleetDurableProcessIdentity(result.pid, result.processStart) === result.processStart;
+}
+
+function supportsExternalService(result: PluginSupervisorResult, spec: PluginServiceSpec): boolean {
+  if (result.capabilities?.includes(PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE) !== true) return false;
+  return !spec.external.runtime
+    || result.capabilities.includes(PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION);
+}
+
+function liveOrUnverified(pid: number, recorded: string | undefined, current: string | undefined): boolean {
+  if (!pidAlive(pid)) return false;
+  if (!recorded || !current) return true;
+  return recorded === current;
+}
+
+interface OwnerLockHolder { pid: number; procStart?: string; bootId?: string }
+
+function readOwnerLockEvidence(): { present: boolean; holder?: OwnerLockHolder } {
+  const path = join(pluginSupervisorDir(), 'owner.lock');
+  if (!existsSync(path)) return { present: false };
+  let raw: string;
+  try { raw = readFileSync(path, 'utf8').trim(); } catch { return { present: true }; }
+  try {
+    if (/^\d+$/.test(raw)) {
+      const pid = Number(raw);
+      return Number.isSafeInteger(pid) && pid > 1 ? { present: true, holder: { pid } } : { present: true };
+    }
+    const value = JSON.parse(raw) as { pid?: unknown; procStart?: unknown; bootId?: unknown };
+    if (value && Number.isSafeInteger(value.pid) && (value.pid as number) > 1
+      && (value.procStart === undefined || typeof value.procStart === 'string')
+      && (value.bootId === undefined || typeof value.bootId === 'string')) {
+      return { present: true, holder: value as OwnerLockHolder };
+    }
+  } catch { /* unreadable/invalid owner evidence is uncertain below */ }
+  return { present: true };
+}
+
+function staleOwnerBoot(holder: OwnerLockHolder): boolean {
+  if (!holder.bootId) return false;
+  const boot = readLinuxBootIdentity();
+  return !!boot && boot !== holder.bootId;
+}
+
+function ownerLockMayBeActive(): boolean {
+  const { present, holder } = readOwnerLockEvidence();
+  if (!present) return false;
+  // Empty/unreadable evidence is an initialization window or unknown owner,
+  // never proof that a legacy host is absent.
+  if (!holder) return true;
+  if (staleOwnerBoot(holder)) return false;
+  return liveOrUnverified(holder.pid, holder.procStart, readProcessStartIdentity(holder.pid));
+}
+
+function supervisorProvenActive(): boolean {
+  const state = readPluginSupervisorState();
+  if (state?.supervisorProcessStart && pidAlive(state.supervisorPid)
+    && readFleetDurableProcessIdentity(state.supervisorPid, state.supervisorProcessStart) === state.supervisorProcessStart) {
+    return true;
+  }
+  const { holder } = readOwnerLockEvidence();
+  if (!holder?.procStart || staleOwnerBoot(holder)) return false;
+  return pidAlive(holder.pid) && readProcessStartIdentity(holder.pid) === holder.procStart;
+}
+
+function supervisorMayBeActive(result: PluginSupervisorResult | undefined): boolean {
+  if (result && liveOrUnverified(
+    result.pid, result.processStart, readFleetDurableProcessIdentity(result.pid, result.processStart),
+  )) return true;
+  const state = readPluginSupervisorState();
+  if (state && liveOrUnverified(
+    state.supervisorPid, state.supervisorProcessStart,
+    readFleetDurableProcessIdentity(state.supervisorPid, state.supervisorProcessStart),
+  )) return true;
+  return ownerLockMayBeActive();
+}
+
+export function supervisorIdentityConflict(result: PluginSupervisorResult | undefined): boolean {
+  if (supervisorProvenActive()) return false;
+  const state = readPluginSupervisorState();
+  if (state && pidAlive(state.supervisorPid)) return true;
+  if (!result || supervisorProcessExited(result.pid)) return false;
+  // A live but unverified or contradictory identity is never a recovery host.
+  return true;
+}
+
+function externalEnvInheritanceHostRequired(): Error {
+  return new Error('plugin_supervisor_env_inheritance_unsupported: '
+    + 'a legacy or unverified plugin supervisor may be active; '
+    + 'run "botmux plugin service stop --all" to replace it, then retry');
 }
 
 function supervisorProcessExited(pid: number): boolean {
@@ -241,9 +335,9 @@ function launchSupervisor(): void {
  * exec succeeds or the old child exits. Desired state survives a CLI crash. */
 export async function changePluginService(
   pluginId: string,
-  operation: 'start' | 'stop' | 'remove',
+  operation: 'start' | 'stop' | 'remove' | 'stop-all',
   spec?: PluginServiceSpec,
-  options: { existingSupervisorOnly?: boolean } = {},
+  options: { existingSupervisorOnly?: boolean; allowSupervisorLaunch?: boolean } = {},
 ): Promise<void> {
   assertNoLegacyPluginPm2();
   const current = options.existingSupervisorOnly ? readPluginSupervisorResult() : undefined;
@@ -252,23 +346,43 @@ export async function changePluginService(
     assertSupervisorOwner(current);
   }
   const desired = readPluginSupervisorDesired();
-  const killTimeoutMs = spec?.external.killTimeoutMs ?? desired.services[pluginId]?.spec.external.killTimeoutMs ?? 8_000;
-  const name = pluginServiceName(pluginId);
+  const killTimeoutMs = operation === 'stop-all'
+    ? Math.max(8_000, ...Object.values(desired.services).map(item => item.spec.external.killTimeoutMs ?? 8_000))
+    : spec?.external.killTimeoutMs ?? desired.services[pluginId]?.spec.external.killTimeoutMs ?? 8_000;
+  const name = operation === 'stop-all' ? '' : pluginServiceName(pluginId);
   if (operation === 'start') {
     if (!spec || spec.name !== name) throw new Error('plugin_supervisor_spec_required');
+    if (spec.external.envInheritance === 'system') {
+      const result = readPluginSupervisorResult();
+      // A legacy host would ignore the new field and ACK a full-environment
+      // spawn. Reject BEFORE publishing the desired spec; stop/remove remain
+      // available so the operator can replace that host with stop --all.
+      const alive = pluginSupervisorAlive(result);
+      if ((alive && !supportsExternalService(result!, spec))
+        || (!alive && supervisorMayBeActive(result))) {
+        throw externalEnvInheritanceHostRequired();
+      }
+    }
     desired.services[pluginId] = { spec, running: true };
   } else if (operation === 'stop') {
     if (desired.services[pluginId]) desired.services[pluginId].running = false;
-  } else {
+  } else if (operation === 'remove') {
     // Its durable process row remains the source of liveness evidence until
     // the supervisor has stopped the child and acknowledged removal.
     delete desired.services[pluginId];
+  } else {
+    // stop-all is a single atomic revision: a recovering host must never see
+    // another member marked running and resurrect it during global shutdown.
+    for (const item of Object.values(desired.services)) item.running = false;
   }
   desired.revision = randomUUID();
-  desired.target = pluginId;
+  desired.target = operation === 'stop-all' ? '' : pluginId;
   mkdirSync(pluginSupervisorDir(), { recursive: true, mode: 0o700 });
   atomicWriteFileSync(pluginSupervisorDesiredPath(), JSON.stringify(desired), { mode: 0o600, durable: true, followTargetSymlink: false });
-  if (!current && !supervisorAlive()) launchSupervisor();
+  if (options.allowSupervisorLaunch !== false
+    && shouldLaunchPluginSupervisor(!!current, pluginSupervisorAlive(), supervisorProvenActive())) {
+    launchSupervisor();
+  }
   const timeoutMs = Math.max(30_000, killTimeoutMs + 10_000);
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -277,10 +391,29 @@ export async function changePluginService(
       if (current && (result.pid !== current.pid || result.processStart !== current.processStart)) {
         throw new Error('plugin_supervisor_identity_mismatch');
       }
+      // A legacy ACK arrives AFTER upsertExternal. Do not merely reject the
+      // response: cancel autorestart and stop any child that was just admitted.
+      if (operation === 'start' && spec?.external.envInheritance === 'system'
+        && !supportsExternalService(result, spec)) {
+        const capabilityError = externalEnvInheritanceHostRequired();
+        try {
+          await changePluginService(pluginId, 'stop', undefined, { allowSupervisorLaunch: false });
+        } catch (cleanupError) {
+          throw new Error(`${capabilityError.message}; plugin_supervisor_env_inheritance_cleanup_failed:`
+            + `${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);
+        }
+        throw capabilityError;
+      }
       if (result.error) throw new Error(result.error);
       return;
     }
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   throw new Error(`plugin_supervisor_timeout:${pluginId}: see ${join(pluginSupervisorDir(), 'supervisor.log')}`);
+}
+
+/** Atomically mark every desired member stopped before a recovery launch or
+ * shutdown, then use the ordinary ACK protocol to confirm the revision. */
+export async function changeAllPluginServicesStopped(): Promise<void> {
+  await changePluginService('', 'stop-all');
 }
