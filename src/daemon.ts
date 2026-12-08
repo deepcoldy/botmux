@@ -424,7 +424,7 @@ import { buildTopicThreadContext } from './im/lark/topic-root-context.js';
 import { logger } from './utils/logger.js';
 import { errorMessage } from './utils/error-message.js';
 import { gracefulProcessExitCode } from './pm2-graceful-exit.js';
-import { applyAllowedUsersResolve, shouldSilenceAllowedUsersOwnerDm, classifyAllowedUsersTerminalNotice } from './utils/allowed-users-apply.js';
+import { applyAllowedUsersResolve, shouldSilenceAllowedUsersOwnerDm, classifyAllowedUsersTerminalNotice, shouldOfferUserIdLookupGuidance } from './utils/allowed-users-apply.js';
 import { withFileLock, withFileLockSync } from './utils/file-lock.js';
 import {
   hasUnsettledCodexAppDispatch,
@@ -7214,7 +7214,7 @@ function sendStartupWelcomeMessages(coordinationMode: DurableCoordinationMode): 
   }
 }
 
-function scheduleAllowedUsersResolveRetry(larkAppId: string, attempt = 1): void {
+function scheduleAllowedUsersResolveRetry(larkAppId: string, attempt = 1, hasPermanentBatchError = false): void {
   if (attempt > 3) {
     // Retries exhausted (startup + 3 retries all degraded). Don't just fall
     // silent — the owner has been locked out or degraded for ~7.5 min and auto-recovery
@@ -7227,18 +7227,27 @@ function scheduleAllowedUsersResolveRetry(larkAppId: string, attempt = 1): void 
         configuredCount: (bot.config.allowedUsers ?? []).length,
         resolvedCount: bot.resolvedAllowedUsers?.length ?? 0,
       });
+      const offerUserIdLookupGuidance = shouldOfferUserIdLookupGuidance(
+        bot.config.allowedUsers ?? [], hasPermanentBatchError,
+      );
       if (terminalKind === 'allowlist-empty') {
         notifyAllowedUsersResolveFailure(
           larkAppId,
           `allowedUsers 自动解析在启动后重试 3 次仍失败，运行时白名单为空 —— 期间包括你在内的所有人都会被拒。` +
-          `请检查网络 / 飞书 contact API 后执行 \`botmux restart\` 重新解析。`,
+          `请检查网络 / 飞书 contact API 后执行 \`botmux restart\` 重新解析。` +
+          (offerUserIdLookupGuidance
+            ? `邮箱/手机号条目需要通讯录权限 contact:user.id:readonly；也可以改用该用户的 union_id（on_…），它只需要 contact:user.base:readonly。`
+            : ''),
           bot.resolvedAllowedUsers ?? [],
         );
       } else if (terminalKind === 'cache-degraded') {
         notifyAllowedUsersResolveFailure(
           larkAppId,
           `allowedUsers 自动解析在启动后重试 3 次仍失败，当前仍依赖本地缓存兜底运行（对话暂未受阻，但无法同步最新人员变更）。` +
-          `请检查飞书通讯录权限（如 contact:user.id:readonly 权限）或网络后执行 \`botmux restart\` 重新解析。`,
+          `请检查飞书通讯录权限或网络后执行 \`botmux restart\` 重新解析。` +
+          (offerUserIdLookupGuidance
+            ? `邮箱/手机号条目需要通讯录权限 contact:user.id:readonly；也可以改用该用户的 union_id（on_…），它只需要 contact:user.base:readonly。`
+            : ''),
           bot.resolvedAllowedUsers ?? [],
         );
       }
@@ -7302,12 +7311,12 @@ function scheduleAllowedUsersResolveRetry(larkAppId: string, attempt = 1): void 
           `[${larkAppId}] allowedUsers resolve retry #${attempt} still degraded` +
           `${applied.usedFallback ? ' (on cache)' : applied.resolved.length ? '' : ' (allowlist empty)'}`,
         );
-        scheduleAllowedUsersResolveRetry(larkAppId, attempt + 1);
+        scheduleAllowedUsersResolveRetry(larkAppId, attempt + 1, applied.hasPermanentBatchError === true);
       } catch (err: any) {
         logger.warn(
           `[${larkAppId}] allowedUsers resolve retry #${attempt} threw: ${err?.message ?? err}`,
         );
-        scheduleAllowedUsersResolveRetry(larkAppId, attempt + 1);
+        scheduleAllowedUsersResolveRetry(larkAppId, attempt + 1, false);
       }
     })();
   }, delayMs);
@@ -38525,7 +38534,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                 republishResolvedAllowedUsers(cfg.larkAppId, live.resolvedAllowedUsers);
                 if (allowed.applied.failed) {
                   logger.warn(`[durable-config:${cfg.larkAppId}] hot reload resolved allowedUsers in degraded mode; scheduling retry`);
-                  scheduleAllowedUsersResolveRetry(cfg.larkAppId);
+                  scheduleAllowedUsersResolveRetry(cfg.larkAppId, 1, allowed.applied.hasPermanentBatchError === true);
                 }
                 if (blocked.applied.failed) {
                   logger.warn(`[durable-config:${cfg.larkAppId}] hot reload resolved blockedUsers in degraded mode`);
@@ -40706,7 +40715,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             } else {
               notifyAllowedUsersResolveFailure(cfg.larkAppId, applied.notice, applied.resolved);
             }
-            scheduleAllowedUsersResolveRetry(cfg.larkAppId);
+            scheduleAllowedUsersResolveRetry(cfg.larkAppId, 1, applied.hasPermanentBatchError === true);
           }
         } catch (err: any) {
           // A full throw is a transient outage: mark every contact-resolvable
