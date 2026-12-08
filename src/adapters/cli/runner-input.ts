@@ -41,6 +41,14 @@ export const RUNNER_INPUT_CHUNK_BYTES = 1024;
  *  pane pty between writes. */
 export const RUNNER_INPUT_THROTTLE_MS = 20;
 
+/** Sender-side line cap for framed runner control lines. Must stay in sync with
+ *  the receiving runner's stdin line cap (atomcode-runner `MAX_INPUT_FRAME_BYTES`
+ *  and the qoder runner equivalent). A line over this is rejected BEFORE any
+ *  write so the caller settles the turn as a proven non-write with its turn
+ *  identity intact; the runner-side discard is only a backstop for writers that
+ *  bypass this path. */
+export const RUNNER_INPUT_MAX_LINE_BYTES = 4 * 1024 * 1024;
+
 export function encodeRunnerInput(
   content: string,
   codexAppInput?: CodexAppTurnInput,
@@ -101,8 +109,17 @@ export async function writeRunnerInput(
   codexAppSteerable?: boolean,
   trustedCaller?: TrustedCaller,
   replyDispatchAttempt?: number,
+  maxLineBytes?: number,
 ): Promise<{ submitted: boolean; submissionDisposition: RunnerSubmissionDisposition }> {
   const line = `${markerPrefix}${encodeRunnerInput(content, codexAppInput, replyTurnId, codexAppSteerable, trustedCaller, replyDispatchAttempt)}`;
+
+  // Reject an over-cap frame at the write boundary, where the turn identity is
+  // known, before the pre-flush Enter or any chunk reaches the runner. Returning
+  // `untouched` lets the worker's submission-failure path settle the exact turn
+  // instead of the runner discarding the committed line without a final.
+  if (maxLineBytes !== undefined && Buffer.byteLength(line, 'utf8') > maxLineBytes) {
+    return { submitted: false, submissionDisposition: 'untouched' };
+  }
 
   // Non-tmux fallback (raw PTY): a single write is fine — there's no send-keys
   // process to time out, and the PTY write isn't bounded the same way.

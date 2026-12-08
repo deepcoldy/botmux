@@ -176,6 +176,17 @@ export const QODER_BUILTIN_MODELS: readonly QoderBuiltinModel[] = [
  *  (canonical `modelId` slugs in verified catalog order). */
 export const QODER_MODEL_CHOICES: readonly string[] = QODER_BUILTIN_MODELS.map(model => model.modelId);
 
+/**
+ * Non-enumerable marker attached to a Qoder model catalog result when live
+ * discovery (`qodercli --list-models` / ACP `dynamicModels`) was unavailable
+ * and `buildQoderModelCapabilities` fell back to `QODER_BUILTIN_MODELS`.
+ * `model-catalog.ts` uses this marker to skip the 10-minute TTL cache so
+ * transient offline/auth failures never poison subsequent live probes, and
+ * `dispatch-launch-spec.ts` / `dispatch-model-probe.ts` refuse to treat a
+ * degraded static fallback as a confirmed live runtime catalog.
+ */
+export const QODER_STATIC_FALLBACK_MARKER = '__qoderStaticFallback';
+
 export const BUILTIN_BY_ID_LOWER = new Map<string, QoderBuiltinModel>(
   QODER_BUILTIN_MODELS.map(model => [model.modelId.toLowerCase(), model]),
 );

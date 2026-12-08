@@ -36,6 +36,7 @@ import { cleanupPrivateTmuxRoot } from './helpers/private-tmux-cleanup.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import { killProcessTree } from './helpers/process-tree.js';
 import { readJsonLines } from './helpers/read-json-lines.js';
+import { createBracketedPasteDecoder } from './helpers/bracketed-paste-collector.js';
 import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
 
 beforeAll(() => {
@@ -160,7 +161,8 @@ const onData = buf => {
   composer += s;
   render();
 };
-process.stdin.on('data', onData);
+const decodeBracketedPaste = (${createBracketedPasteDecoder.toString()})(text => onData(Buffer.from(text)));
+process.stdin.on('data', decodeBracketedPaste);
 if (cfg.startBlocked) {
   // Draw a prompt glyph with no busy footer (reproducing --resume mid-load)
   // while authoritatively reporting OSC 7501 state=blocked.

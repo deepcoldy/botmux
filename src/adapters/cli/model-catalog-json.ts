@@ -1,4 +1,5 @@
 import { isCodexReasoningEffort } from '../../services/codex-reasoning-effort.js';
+import { QODER_STATIC_FALLBACK_MARKER } from '../../services/qoder-model-catalog.js';
 
 /**
  * 共享的 `xxx debug models` JSON 目录解析。
@@ -203,5 +204,10 @@ export async function detectModelCapabilitiesViaExec(
 export function capabilitySlugs(
   catalog: readonly DebugModelCapabilities[] | null | undefined,
 ): readonly string[] | null {
-  return catalog?.map(model => model.slug) ?? null;
+  if (!catalog) return null;
+  const slugs = catalog.map(model => model.slug);
+  if ((catalog as unknown as Record<string, unknown>)[QODER_STATIC_FALLBACK_MARKER] === true) {
+    Object.defineProperty(slugs, QODER_STATIC_FALLBACK_MARKER, { value: true, enumerable: false });
+  }
+  return slugs;
 }

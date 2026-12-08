@@ -11,7 +11,8 @@ import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
 import { contractTerminalStatus, executionObserverSupported, sameExecution, sameRuntime } from '../../src/services/session-contract.js';
 import { decideCodexAppSettlementActivationToken } from '../../src/services/queued-activation-reconcile.js';
 import { hasConfirmedNativeGrokEffort, noteExplicitEffortPreferenceEdit } from '../../src/core/terminal-effort-writeback.js';
-import { assertSessionLaunchModelChoiceAllowed } from '../../src/core/session-model.js';
+import { assertSessionLaunchModelChoiceAllowed, resolveQoderEffortIntent } from '../../src/core/session-model.js';
+import { applyRespawnConfigPatch } from '../../src/core/respawn-config-patch.js';
 import { resolveNextForkLaunchFacts } from '../../src/core/assistant-mode.js';
 import { cliModelMayKeepReasoningEffort } from '../../src/services/codex-reasoning-effort.js';
 import { runtimeStartRefusal } from '../../src/services/runtime-reservation.js';
@@ -29,6 +30,7 @@ import { notifySessionClose } from '../../src/features/preview-card/lifecycle-ho
 import { acceptQueuedRecoveryReplyCardHandoff } from '../../src/core/reply-card-turn-start.js';
 import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
 import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuidanceFinal, recordSteeredGuidanceFailure, recordSteeredGuidanceFinal } from '../../src/services/private-guidance.js';
+import { resolveStaleWindowLaunchModel } from '../../src/core/card-runtime-identity.js';
 
 /** deliverFinalOutput's protected final gate reads `config.session.dataDir` and
  * constructs ProtectedResultStore. Sliced closures do not load module imports,
@@ -132,6 +134,15 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'hasConfirmedNativeGrokEffort') return hasConfirmedNativeGrokEffort;
   if (key === 'noteExplicitEffortPreferenceEdit') return noteExplicitEffortPreferenceEdit;
   if (key === 'assertSessionLaunchModelChoiceAllowed') return assertSessionLaunchModelChoiceAllowed;
+  if (key === 'applyRespawnConfigPatch') return applyRespawnConfigPatch;
+  // PR #4740: sessionAgentConfig/latestPinEffortForRespawn call the Qoder
+  // intent resolver; sliced worker-pool functions lose the import, so provide
+  // the real binding for harness scopes (terminal-effort-writeback cold launch).
+  if (key === 'resolveQoderEffortIntent') return resolveQoderEffortIntent;
+  // The local_process_attestation clause shares the card launch-model resolver
+  // (PR #4784); sliced pool closures erase the module import, so provide the
+  // real pure binding through the dependency proxy.
+  if (key === 'resolveStaleWindowLaunchModel') return resolveStaleWindowLaunchModel;
   if (key === 'resolveNextForkLaunchFacts') return resolveNextForkLaunchFacts;
   if (key === 'cliModelMayKeepReasoningEffort') return cliModelMayKeepReasoningEffort;
   if (key === 'config') return { terminalEffortWriteback: false, session: { dataDir: getHarnessDataDir() } };

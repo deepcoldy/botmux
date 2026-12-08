@@ -2,6 +2,7 @@ import { parseAgentAliases, parseAlias, type ConnectorAgent } from './agent-temp
 import { ensurePlaybookSkill, inspectPlaybookSkill } from '../services/oncall-improvement/playbook-skill.js';
 import { resolveEntryAgent, validateEntryAgent } from './resolve-entry-agent.js';
 import { getOncallImprovementRuntime, saveOncallImprovementConfig } from '../services/oncall-improvement/runtime.js';
+import { SensitiveTargetContentError } from '../services/oncall-improvement/analyzer.js';
 import { normalizeOncallSelfImprovementConfig } from '../services/oncall-improvement/policy.js';
 import { getStrictOwnerOpenId, ownerUnionIdVerdict } from '../bot-registry.js';
 import { modelRemovalObservation, shouldInterruptRemovedModel, type ModelRemovalTarget } from './model-removal-interrupt.js';
@@ -199,6 +200,7 @@ import {
 import { GROUP_SEND_BODY_MAX_BYTES, parseGroupSendBody, readRequestBoundGroupMessage, sendRequestBoundGroupMessage, sendRequestBoundMessage, type GroupSendInput } from '../services/request-bound-group-send.js';
 import { createGroupWithBots, transferGroupOwner } from '../services/group-creator.js';
 import * as oncallStore from '../services/oncall-store.js';
+import { validateOncallTraceDir } from '../services/oncall-trace.js';
 import * as brandStore from '../services/brand-store.js';
 import * as sandboxStore from '../services/sandbox-store.js';
 import { findForbiddenReadWritePaths, findReadOnlyLauncherMountCovers } from '../services/sandbox-path-guard.js';
@@ -232,7 +234,7 @@ import * as substituteModeStore from '../services/substitute-mode-store.js';
 import { claimPromptContextAmongTurns } from '../services/prompt-context-store.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import { normalizeCliRuntimeConfig, type CliRuntimeConfig } from '../adapters/cli/runtime.js';
-import { evaluateReadIsolationGate } from '../adapters/cli/read-isolation.js';
+import { evaluateReadIsolationGate, qoderReadIsolationRedirectSupported } from '../adapters/cli/read-isolation.js';
 import {
   CURRENT_ACTOR_ROUTE,
 } from '../cli/current-actor.js';
@@ -267,16 +269,21 @@ import {
  *  The dashboard uses it to disable the toggle and to reject persisting an
  *  unenforceable flag, so flipping it on can never brick the bot's next session
  *  (the worker would otherwise refuse to start). Turning it OFF is always allowed. */
-function readIsolationEnforceableFor(cfg: { cliId?: string; cliPathOverride?: string; wrapperCli?: string; cliLaunchMode?: string }): boolean {
+export function readIsolationEnforceableFor(
+  cfg: { cliId?: string; cliPathOverride?: string; wrapperCli?: string; cliLaunchMode?: string },
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   let adapterSupports = false;
   try {
-    adapterSupports = createCliAdapterSync(cfg.cliId as never, cfg.cliPathOverride).supportsReadIsolation === true;
+    const adapter = createCliAdapterSync(cfg.cliId as never, cfg.cliPathOverride);
+    adapterSupports = adapter.supportsReadIsolation === true
+      && qoderReadIsolationRedirectSupported(adapter.id, platform);
   } catch { /* CLI missing / unknown adapter → treat as unenforceable */ }
   return evaluateReadIsolationGate({
     configured: true,
     adapterSupports,
     wrapperCliSet: !!cfg.wrapperCli || !!cfg.cliLaunchMode,
-    platform: process.platform,
+    platform,
     sessionDataDirSet: true,
   }).enabled;
 }
@@ -562,6 +569,7 @@ import {
 } from '../dashboard/session-history-structured.js';
 import {
   handleImUserBridgeStatusRequest,
+  handleImUserBridgeMembersRequest,
   handleReactAsUserRequest,
   handleSendAsUserRequest,
 } from '../dashboard/im-user-bridge-api.js';
@@ -748,6 +756,7 @@ import {
   getBotName,
   type SessionRow,
 } from './dashboard-rows.js';
+import { projectRememberedSessionUsage } from './dashboard-usage-patch.js';
 import { getBotBrand, getBot, getBotClient, getBotOpenId, getOwnerOpenId, getLoadedConfigProvenance, loadBotConfigs, findOncallChat, listOncallChats, effectiveDefaultWorkingDir, readBotSkillPolicy, getBotTuiSlashAllow, reloadBotOpenApiBaseUrl, updateBotNativeSubagentRuntime, MAX_TURN_TIMEOUT_MS, normalizeDshProfile, LarkTransportDisabledError, type BotConfig, type NativeSubagentRuntimeConfigState, type UsageDisplayMode, type MessageListenerConfig } from '../bot-registry.js';
 import { generateAuthUrl, tryHandleCallbackUrl, getFeedGroupAuthStatus, isUsableOpenId, listAuthorizedUsers, FEED_GROUP_OAUTH_SCOPES, requestUserAuthorization, type UserAuthorizationPollResult } from '../utils/user-token.js';
 import { describeMissingUserScopes, type AppVersionReviewLookup } from '../utils/lark-app-version.js';
@@ -2569,6 +2578,16 @@ export { composeRowFromActive, composeRowFromClosed, composeRowFromPersistedActi
 // holder.
 export function setBotName(name: string): void { setRowsBotName(name); }
 
+function composeActiveDashboardRow(ds: DaemonSession, opts?: DashboardRowOptions): SessionRow {
+  const row = composeRowFromActive(ds, opts);
+  // Bulk snapshots deliberately skip native transcript reads. Merge only the
+  // remembered last-published usage so GET hydration and SSE replay cannot
+  // erase live values; an empty/restarted baseline keeps the empty bulk row.
+  return opts?.includeTokenUsage === false
+    ? projectRememberedSessionUsage(ds, row)
+    : row;
+}
+
 function composeDashboardSessionRows(
   opts?: DashboardRowOptions,
   canonicalSessions?: Session[],
@@ -2580,13 +2599,13 @@ function composeDashboardSessionRows(
     return canonicalSessions.map(session => {
       const live = activeById.get(session.sessionId);
       return live && session.status === 'active'
-        ? composeRowFromActive(live, opts)
+        ? composeActiveDashboardRow(live, opts)
         : session.status === 'active'
           ? composeRowFromPersistedActive(session, opts)
           : composeRowFromClosed(session, opts);
     });
   }
-  const active = listActiveSessions().map((ds) => composeRowFromActive(ds, opts));
+  const active = listActiveSessions().map((ds) => composeActiveDashboardRow(ds, opts));
   const activeIds = new Set(active.map(row => row.sessionId));
   const persisted = sessionStore.listSessions();
   const unregisteredActive = persisted
@@ -7835,10 +7854,15 @@ decisionBoardRoute('POST', '/api/decision-board/items/:seq/close-in-chat', async
   const seq = decisionBoardSeq(params.seq);
   const body = await readJsonBody<Record<string, unknown>>(req, 4096).catch(() => undefined);
   const submitter = decisionBoardAuthor(body?.submitter);
-  if (seq === null || !submitter || body?.confirmed !== true || !Number.isSafeInteger(body.baseRev)) {
+  if (seq === null || !submitter || body?.confirmed !== true || !Number.isSafeInteger(body.baseRev)
+    || (body.reason !== undefined && (typeof body.reason !== 'string' || body.reason.trim().length > 200))
+    || (body.closeChildren !== undefined && typeof body.closeChildren !== 'boolean')) {
     return jsonRes(res, 400, { ok: false, error: 'bad_request' });
   }
-  const result = service.closeInChat(seq, body.baseRev as number, submitter);
+  const result = service.closeInChat(seq, body.baseRev as number, submitter, {
+    ...(typeof body.reason === 'string' ? { reason: body.reason } : {}),
+    ...(typeof body.closeChildren === 'boolean' ? { closeChildren: body.closeChildren } : {}),
+  });
   await service.cardsIdle();
   jsonRes(res, 200, { ok: true, ...result });
 });
@@ -9224,6 +9248,14 @@ const daemonImUserBridgeForbiddenPorts = (req: IncomingMessage): Set<number> => 
 ipcRoute('GET', '/api/im-user-bridge/status', async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://localhost');
   await handleImUserBridgeStatusRequest(req, res, url, {
+    findSessionRecord: findOwnedSessionRecord,
+    defaultLarkAppId: () => cachedLarkAppId,
+    forbiddenPorts: () => daemonImUserBridgeForbiddenPorts(req),
+  });
+});
+
+ipcRoute('POST', '/api/im-user-bridge/members', async (req, res) => {
+  await handleImUserBridgeMembersRequest(req, res, {
     findSessionRecord: findOwnedSessionRecord,
     defaultLarkAppId: () => cachedLarkAppId,
     forbiddenPorts: () => daemonImUserBridgeForbiddenPorts(req),
@@ -13609,6 +13641,11 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     hideLocalAddresses: cardPrefs.hideLocalAddresses,
     overloadAlert: cardPrefs.overloadAlert,
     botToBotSameDir: cardPrefs.botToBotSameDir,
+    // Tri-state bot-to-bot serial queue override must round-trip through the
+    // online oncall projection too: the dashboard aggregates this response into
+    // the Bot Defaults row, and a missing field would make a saved true/false
+    // snap back to "follow global" after every refetch.
+    botToBotSerialInput: cardPrefs.botToBotSerialInput,
     autoInviteOwnerOnGroupAdd: cardPrefs.autoInviteOwnerOnGroupAdd,
     autoStartOnGroupJoin: cardPrefs.autoStartOnGroupJoin,
     autoStartOnGroupJoinPrompt: cardPrefs.autoStartOnGroupJoinPrompt,
@@ -13844,6 +13881,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     receivedReactionEmoji?: unknown;
     doneReactionEmoji?: unknown;
     disableStreamingCard?: unknown; streamingCardFoldedLayout?: unknown; claudeEffortApplyNow?: unknown; claudeAdvisorButton?: unknown; streamingCardAutoTitle?: unknown; hiddenStreamingCardButtons?: unknown; pinStreamingCard?: unknown; silentTurnReactions?: unknown; suppressResumeSuccessNotice?: unknown; hideClosedCardWorkingDir?: unknown; hideClosedCardResumeCommand?: unknown; codexAppCleanInput?: unknown; codexBrowser?: unknown; codexBrowserAutoApproveOrigins?: unknown; writableTerminalLinkInCard?: unknown; goalStatusCard?: unknown; followUpReply?: unknown; foldBackgroundUpdates?: unknown; privateCard?: unknown; replyCardActions?: unknown; replyCardNextStep?: unknown; replyCardRecap?: unknown; taskProgressInCard?: unknown; taskProgressMinSteps?: unknown; cotEnabled?: unknown; thinkingCard?: unknown;
+    botToBotSerialInput?: unknown;
     botToBotSameDir?: unknown;
     autoStartOnGroupJoin?: unknown; autoStartOnGroupJoinPrompt?: unknown; autoStartOnGroupJoinSeed?: unknown; autoStartOnGroupJoinSeedDefault?: unknown; autoStartOnNewTopic?: unknown; autoStartExcludedChats?: unknown; autoInviteOwnerOnGroupAdd?: unknown;
     groupJoinCommandEnabled?: unknown; groupJoinCommand?: unknown;
@@ -13868,6 +13906,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     receivedReactionEmoji?: string | null;
     doneReactionEmoji?: string | null;
     disableStreamingCard?: boolean; streamingCardFoldedLayout?: boolean; claudeEffortApplyNow?: boolean; claudeAdvisorButton?: boolean; streamingCardAutoTitle?: boolean; hiddenStreamingCardButtons?: StreamingCardButtonId[]; pinStreamingCard?: boolean; silentTurnReactions?: boolean; suppressResumeSuccessNotice?: boolean; hideClosedCardWorkingDir?: boolean; hideClosedCardResumeCommand?: boolean; codexAppCleanInput?: boolean; codexBrowser?: boolean; codexBrowserAutoApproveOrigins?: boolean; writableTerminalLinkInCard?: boolean; goalStatusCard?: boolean; followUpReply?: boolean; foldBackgroundUpdates?: boolean; privateCard?: boolean; replyCardActions?: boolean; replyCardNextStep?: boolean; replyCardRecap?: boolean; taskProgressInCard?: boolean | null; taskProgressMinSteps?: number | null; cotEnabled?: boolean;
+    botToBotSerialInput?: boolean | null;
     botToBotSameDir?: boolean;
     autoStartOnGroupJoin?: boolean; autoStartOnGroupJoinPrompt?: string; autoStartOnGroupJoinSeed?: string; autoStartOnNewTopic?: boolean; autoStartExcludedChats?: string[]; autoInviteOwnerOnGroupAdd?: boolean;
     groupJoinCommandEnabled?: boolean; groupJoinCommand?: string;
@@ -13987,6 +14026,14 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
       return jsonRes(res, 400, { ok: false, error: 'invalid_taskProgressInCard' });
     }
     patch.taskProgressInCard = body.taskProgressInCard;
+  }
+  if (body.botToBotSerialInput !== undefined) {
+    // Tri-state: true/false pin the per-bot override; null clears it to inherit
+    // the global botToBotSerialInput (default ON).
+    if (body.botToBotSerialInput !== null && typeof body.botToBotSerialInput !== 'boolean') {
+      return jsonRes(res, 400, { ok: false, error: 'invalid_botToBotSerialInput' });
+    }
+    patch.botToBotSerialInput = body.botToBotSerialInput;
   }
   if (body.taskProgressMinSteps !== undefined) {
     if (body.taskProgressMinSteps !== null
@@ -15748,6 +15795,9 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
     }
     return jsonRes(res, 404, { ok: false, error: 'unknown_action' });
   } catch (error) {
+    if (error instanceof SensitiveTargetContentError) {
+      return jsonRes(res, 400, { ok: false, error: 'sensitive_target_content', detail: error.detail });
+    }
     const code = error instanceof Error && /^[a-z_]+$/.test(error.message) ? error.message : 'oncall_improvement_unavailable';
     return jsonRes(res, code === 'owner_required' ? 403 : code === 'configuration_changed' ? 409 : 400, { ok: false, error: code });
   }
@@ -17004,7 +17054,10 @@ ipcRoute('POST', '/api/bot-config/reload', requireBoundBot(async (_req, res) => 
 // effectiveDefaultWorkingDir 优先用 defaultWorkingDir → UI 与实际目录背离；PR #311 Codex 评审）。
 // next-session 生效（运行中会话需 /restart）。
 ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) => {
-  const body = await readJsonBodyOrBadJson<{ mode?: unknown; workingDir?: unknown; autoWorktree?: unknown; autoWorktreeNotify?: unknown }>(req, res);
+  const body = await readJsonBodyOrBadJson<{
+    mode?: unknown; workingDir?: unknown; autoWorktree?: unknown; autoWorktreeNotify?: unknown;
+    traceDir?: unknown; createTraceDir?: unknown;
+  }>(req, res);
   if (body === BAD_JSON) return;
 
   const mode = body.mode;
@@ -17017,6 +17070,12 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
   if (body.autoWorktreeNotify !== undefined && typeof body.autoWorktreeNotify !== 'boolean') {
     return jsonRes(res, 400, { ok: false, error: 'invalid_auto_worktree_notify' });
   }
+  if (body.traceDir !== undefined && typeof body.traceDir !== 'string') {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_trace_dir' });
+  }
+  if (body.createTraceDir !== undefined && typeof body.createTraceDir !== 'boolean') {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_create_trace_dir' });
+  }
 
   // 非「关闭」模式必须给一个真实存在的目录。
   let resolvedPath = '';
@@ -17027,7 +17086,14 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
     resolvedPath = v.resolvedPath;
   }
 
-  const r = await oncallStore.setWorkingDirMode(cachedLarkAppId, mode, workingDir, autoWorktree, body.autoWorktreeNotify);
+  const traceDir = body.traceDir?.trim();
+  let resolvedTraceDir: string | undefined;
+  if (mode === 'oncall' && traceDir) {
+    const v = validateOncallTraceDir(traceDir, { createIfMissing: body.createTraceDir === true });
+    if (!v.ok) return jsonRes(res, 400, { ok: false, error: v.error });
+    resolvedTraceDir = v.resolvedPath;
+  }
+  const r = await oncallStore.setWorkingDirMode(cachedLarkAppId, mode, workingDir, autoWorktree, body.autoWorktreeNotify, traceDir);
   if (!r.ok) return jsonRes(res, 400, r);
   return jsonRes(res, 200, {
     ok: true, mode,
@@ -17036,6 +17102,7 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
     defaultWorkingDirAutoWorktreeNotify: r.defaultWorkingDirAutoWorktreeNotify,
     defaultOncall: r.defaultOncall,
     resolvedPath: resolvedPath || undefined,
+    resolvedTraceDir,
   });
 }));
 
@@ -17289,7 +17356,10 @@ ipcRoute('GET', '/api/events', (_req, res) => {
     const activeIds = new Set<string>();
     for (const ds of listActiveSessions()) {
       activeIds.add(ds.session.sessionId);
-      res.write(`event: session.spawned\ndata: ${JSON.stringify({ session: composeRowFromActive(ds, bulkDashboardRowOptions) })}\n\n`);
+      // The same no-I/O remembered-usage projection feeds both this replay and
+      // GET /api/sessions. No extra update frame is needed, and other SSE
+      // connections receive nothing when a new subscriber attaches.
+      res.write(`event: session.spawned\ndata: ${JSON.stringify({ session: composeActiveDashboardRow(ds, bulkDashboardRowOptions) })}\n\n`);
     }
     // Persisted active rows may be intentionally absent from the runtime Map
     // after an inconclusive exact-backend teardown. Replay them as dormant

@@ -343,6 +343,33 @@ describe('resolveOneShotCommand (PR review: full buildWrappedLaunch parity)', ()
       argv: ['/custom/bin/omp', '-p'],
     });
   });
+
+  it('supports qodercli in ONE_SHOT_ARGV with tools disabled, no persistence, dont_ask, and -- separator before prompt', () => {
+    const argv = ONE_SHOT_ARGV.qodercli;
+    expect(argv).toEqual([
+      'qodercli', '--permission-mode', 'dont_ask', '--tools', '', '--no-session-persistence', '-p', '--',
+    ]);
+    // Variadic `--tools <tools...>` must be separated from the appended prompt by `-p` / `--`.
+    expect(argv.indexOf('--tools')).toBeLessThan(argv.indexOf('-p'));
+    expect(argv.at(-1)).toBe('--');
+    expect(resolveOneShotCommand({}, argv)).toEqual({ argv });
+    expect(resolveOneShotCommand({ cliPathOverride: '/custom/bin/qodercli' }, argv)).toEqual({
+      argv: ['/custom/bin/qodercli', '--permission-mode', 'dont_ask', '--tools', '', '--no-session-persistence', '-p', '--'],
+    });
+  });
+
+  it('supports atomcode in ONE_SHOT_ARGV with ephemeral, no-tools, no-telemetry, dev, and trailing -p for prompt value', () => {
+    const argv = ONE_SHOT_ARGV.atomcode;
+    expect(argv).toEqual([
+      'atomcode', '--ephemeral', '--no-tools', '--no-telemetry', '--dev', '-p',
+    ]);
+    // `-p, --prompt <PROMPT>` consumes the next arg, so `-p` must be last in the template.
+    expect(argv.at(-1)).toBe('-p');
+    expect(resolveOneShotCommand({}, argv)).toEqual({ argv });
+    expect(resolveOneShotCommand({ cliPathOverride: '/custom/bin/atomcode' }, argv)).toEqual({
+      argv: ['/custom/bin/atomcode', '--ephemeral', '--no-tools', '--no-telemetry', '--dev', '-p'],
+    });
+  });
 });
 
 describe('buildTitlePrompt', () => {

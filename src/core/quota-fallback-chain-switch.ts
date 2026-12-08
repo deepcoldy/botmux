@@ -176,8 +176,12 @@ function planSwitch(ds: DaemonSession, trigger: QuotaFallbackChainTrigger): Plan
  *  Keep handoff on an allowlist so a future usage-only kind degrades to topic
  *  history instead of being presented to the next agent as a raw transcript. */
 const CONVERSATION_TRANSCRIPT_KINDS: ReadonlySet<TranscriptKind> = new Set([
-  'claude', 'codex', 'coco', 'cursor', 'traex', 'pi', 'grok', 'kimi', 'antigravity',
+  'claude', 'codex', 'coco', 'cursor', 'traex', 'pi', 'grok', 'kimi', 'antigravity', 'qoder-jsonl',
 ]);
+
+export function isConversationTranscriptKind(kind: TranscriptKind): boolean {
+  return CONVERSATION_TRANSCRIPT_KINDS.has(kind);
+}
 
 function previousTranscriptPath(ds: DaemonSession, cliId: CliId): string | undefined {
   try {
@@ -189,7 +193,7 @@ function previousTranscriptPath(ds: DaemonSession, cliId: CliId): string | undef
       larkAppId: ds.larkAppId,
       fresh: true,
     });
-    return resolved && CONVERSATION_TRANSCRIPT_KINDS.has(resolved.kind) ? resolved.path : undefined;
+    return resolved && isConversationTranscriptKind(resolved.kind) ? resolved.path : undefined;
   } catch {
     return undefined;
   }
@@ -212,6 +216,7 @@ function applyFreshCliLaunch(ds: DaemonSession, snapshot: SessionCliLaunchSnapsh
   s.traexNativeContextReceipt = undefined;
   s.terminalEffortPreferenceEdit = undefined;
   s.topicReasoningEffort = undefined;
+  s.qoderEffortIntent = undefined;
   s.modelFallback = undefined;
   ds.hasHistory = false;
 }
@@ -251,7 +256,7 @@ type SwitchOutcome = 'switched' | 'declined' | 'gone' | 'failed';
 /** Launch decisions and native ids the switch rewrites; restored if the new CLI never starts. */
 const SWITCHED_SESSION_FIELDS = [
   'cliId', 'cliRuntime', 'cliPathOverride', 'cliConfigDir', 'wrapperCli', 'cliLaunchMode', 'agentFrozen',
-  'cliLaunchSnapshot', 'model', 'modelBackendVariant', 'reasoningEffort', 'serviceTier', 'quotaFallback', 'cliSessionId',
+  'cliLaunchSnapshot', 'model', 'modelBackendVariant', 'reasoningEffort', 'qoderEffortIntent', 'serviceTier', 'quotaFallback', 'cliSessionId',
   'pendingForkSession', 'pendingSharedResumeImport', 'pendingSharedResumeImportGeneration', 'pendingSharedResumeImportPrevious', 'codexModelSelection', 'traexAutoModelRuntime', 'traexNativeContextReceipt',
   'terminalEffortPreferenceEdit', 'topicReasoningEffort', 'modelFallback', 'lastFailedTurn',
 ] as const satisfies readonly (keyof Session)[];

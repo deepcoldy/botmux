@@ -2230,6 +2230,15 @@ function persistRow(session: Session, options: {
     else delete session.entryAgentHit;
     if (durable.bytecloudBrokerStrict) session = { ...session, bytecloudBrokerStrict: true };
     if (durable.bytecloudBrokerColdStart) session = { ...session, bytecloudBrokerColdStart: true };
+    // A worker may have allocated the trace after another writer read this row.
+    if (durable.oncallTraceDir) {
+      session = {
+        ...session,
+        oncallTraceDir: durable.oncallTraceDir,
+        oncallTraceRoot: durable.oncallTraceRoot
+          ?? (session.oncallTraceDir === durable.oncallTraceDir ? session.oncallTraceRoot : undefined),
+      };
+    }
     // Late metadata must not rewind creation or erase a received identity.
     const opening = durable.sharedThreadOpening;
     if (opening?.phase && !sharedThreadOpeningWrite) {
@@ -4607,7 +4616,7 @@ function shadowRoutingAnchor(sourceSessionId: string, laneId: string): string {
 
 const PRINCIPAL_LANE_RUNTIME_KEYS = [
   'cliId', 'promptInjection', 'cliLaunchSnapshot', 'cliInstanceBinding', 'cliRuntime', 'cliPathOverride',
-  'codexProfile', 'codexProfileHome', 'cliConfigDir', 'wrapperCli', 'agentFrozen', 'model', 'modelPin', 'reasoningEffort', 'modelBackendVariant',
+  'codexProfile', 'codexProfileHome', 'cliConfigDir', 'wrapperCli', 'agentFrozen', 'model', 'modelPin', 'reasoningEffort', 'qoderEffortIntent', 'modelBackendVariant',
   'backendType', 'mojoIdentity', 'mojoIdentityHostDefault',
   'sandbox', 'sandboxPaths', 'sandboxHidePaths',
   'sandboxReadonlyPaths', 'sandboxNetwork', 'sandboxNetworkPolicy', 'sandboxWithholdBotSecret', 'protectedResults', 'protectedResultTools',

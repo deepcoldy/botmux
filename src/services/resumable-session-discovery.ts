@@ -23,7 +23,7 @@ import { assertOpenedInsideTree } from '../core/context-rewind.js';
 import type { ResumableSession } from '../adapters/cli/types.js';
 import { isInternalCodexSessionMeta } from './codex-session-meta.js';
 import { isBotmuxGoalObjective } from '../workflows/v3/contract.js';
-import { stripBotmuxDisplayBlocks } from '../utils/prompt-display-strip.js';
+import { stripBotmuxDisplayBlocks, unwrapClaudePastedContent } from '../utils/prompt-display-strip.js';
 
 const TITLE_MAX = 80;
 
@@ -464,19 +464,22 @@ export function claudeFirstUserTurn(
   if (rec.isSidechain === true || rec.type !== 'user') return undefined;
   const raw = rawClaudeUserText(rec.message);
   if (!raw) return undefined;
-  if (isBotmuxInjected(raw)) return { botmux: true };
+  // Claude's paste shell is transport framing, not the session's first prompt.
+  // Remove one matching layer before both origin classification and title cleanup.
+  const unwrapped = unwrapClaudePastedContent(raw);
+  if (isBotmuxInjected(unwrapped)) return { botmux: true };
   // isMeta turns are written by Claude itself (skill body expansion,
   // local-command caveat, hook output), not typed by the user: they still
   // go through the origin check above, but never become the title.
   if (rec.isMeta === true) return undefined;
-  const clean = cleanUserPromptForTitle(raw);
+  const clean = cleanUserPromptForTitle(unwrapped);
   return clean ? { botmux: false, prompt: clean } : undefined;
 }
 
 /** Pull plain user text out of a Claude `message` field (string content or the
  *  first text part of array content), trimmed. Returns null for tool-result /
- *  non-text messages. No filtering — used both for botmux-origin detection
- *  (which must see the raw wrapper) and as the source for the title. */
+ *  non-text messages. No filtering at extraction: the caller applies validated
+ *  transport unwrapping before origin detection and title cleanup. */
 function rawClaudeUserText(message: unknown): string | null {
   const msg = asRecord(message);
   if (!msg || msg.role !== 'user') return null;

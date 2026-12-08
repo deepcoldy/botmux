@@ -2,6 +2,7 @@ import type { OncallSelfImprovementConfig } from '../../services/oncall-improvem
 import type { AuthorizationDiagnostics } from '../../services/oncall-improvement/authorization-diagnostics.js';
 import type { ImprovementReadiness } from '../../services/oncall-improvement/runtime.js';
 import type { EvidenceRef, ImprovementCoverage, ImprovementProposal } from '../../services/oncall-improvement/store.js';
+import { suggestOncallTraceDir } from '../../utils/oncall-trace-path.js';
 import { DingtalkBotDefaultsCard, dingtalkConnectionLabel, dingtalkErrorText, dingtalkStatusKey } from './dingtalk-bot-defaults-card.js';
 import { useDingtalkConnections } from './dingtalk-connections-section.js';
 import type { AvailableBytedcliOperationPreset, PluginBytedcliOperationPresetsSnapshot } from '../../core/plugins/bytedcli-operation-presets-protocol.js';
@@ -866,6 +867,7 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     replyCardRecap: body.replyCardRecap,
     taskProgressInCard: body.taskProgressInCard,
     taskProgressMinSteps: body.taskProgressMinSteps,
+    botToBotSerialInput: body.botToBotSerialInput,
     cotEnabled: body.cotEnabled,
     replyCardShowTools: body.replyCardShowTools,
     replyCardNativeCot: body.replyCardNativeCot,
@@ -3578,6 +3580,7 @@ export function QuotaFallbackChainSection(props: { bot: BotDefaultsRow; cliState
                 value={step.model}
                 onChange={model => updateStep(index, { model })}
                 options={modelOptions(step.cliId)}
+                modelLabels={catalogModelLabels(modelOptions(step.cliId), undefined, step.cliId)}
                 disabled={busy || !enabled || !step.cliId}
                 dataInput={`quotaFallbackChainModel${index}`}
                 ariaLabel={`${index + 1}. ${tr('botDefaults.quotaFallbackChainStepModel')}`}
@@ -4866,7 +4869,7 @@ export function BotAgentSection(props: {
     : mergeModelCandidates(suggestions, detectedModels?.models ?? null);
   const catalogCapabilities = detectedModels?.modelCapabilities
     ?.filter(entry => modelCandidates.includes(entry.slug));
-  const modelLabels = catalogModelLabels(modelCandidates, catalogCapabilities);
+  const modelLabels = catalogModelLabels(modelCandidates, catalogCapabilities, cliKey);
   const detectedLiveCount = (!customLauncherMode || launcherCatalogReady) && detectedModels?.source === 'live' ? detectedModels.models.length : 0;
   const modelName = model.trim().toLowerCase();
   const modelCapabilities = detectedModels?.modelCapabilities
@@ -6063,6 +6066,7 @@ export function BotAgentSection(props: {
                     }
                   }}
                   options={modelCandidates}
+                  modelLabels={modelLabels}
                   disabled={agentBusy}
                   busy={detectingModels}
                   dataInput="nativeSubagentModel"
@@ -6300,7 +6304,7 @@ function invalidDraftForPermission(draft: OncallSelfImprovementConfig, bot: BotD
     || draft.playbookSkillName !== undefined && !/^[a-z0-9][a-z0-9-]{0,47}$/.test(draft.playbookSkillName);
 }
 
-function OncallWorkspaceOverview({ bot, onAdjustDirectory, onOpenImprovement }: {
+export function OncallWorkspaceOverview({ bot, onAdjustDirectory, onOpenImprovement }: {
   bot: BotDefaultsRow; onAdjustDirectory(): void; onOpenImprovement(): void;
 }) {
   const tr = useT();
@@ -6312,6 +6316,9 @@ function OncallWorkspaceOverview({ bot, onAdjustDirectory, onOpenImprovement }: 
           {tr(working ? 'botDefaults.oncallV2ModeOn' : 'botDefaults.oncallV2ModeOff')}</span>
         {working ? <>
           <span className="oncall-v2-divider oncall-v2-directory"><span>{tr('botDefaults.oncallV2Directory')}</span> <code title={bot.defaultOncall?.workingDir}>{bot.defaultOncall?.workingDir}</code></span>
+          {bot.defaultOncall?.traceDir && <span className="oncall-v2-divider oncall-v2-directory">
+            <span>{tr('botDefaults.oncallTraceDirectory')}</span> <code title={bot.defaultOncall.traceDir}>{bot.defaultOncall.traceDir}</code>
+          </span>}
           <span className="oncall-v2-divider">{tr('botDefaults.oncallV2Groups')} <strong>{tr('botDefaults.oncallV2GroupCount', { count: bot.oncallChatCount ?? 0 })}</strong></span>
         </> : <span>{tr('botDefaults.oncallV2ModeHelp')}</span>}
       </div>
@@ -6418,6 +6425,13 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
           setNotice(rawMessage);
         } else if (command === 'oauth-callback' && result.body?.error === 'invalid_callback_url') {
           setNotice(tr('botDefaults.oncallV2CallbackInvalid'));
+        } else if (result.body?.error === 'sensitive_target_content'
+          && typeof result.body?.detail?.targetLabel === 'string'
+          && typeof result.body?.detail?.line === 'number') {
+          setNotice(tr('botDefaults.oncallImproveSensitiveTarget', {
+            target: result.body.detail.targetLabel,
+            line: result.body.detail.line,
+          }));
         } else {
           setNotice(tr('botDefaults.oncallImproveActionFailed', { reason: String(result.body?.error ?? result.status) }));
         }
@@ -6913,6 +6927,7 @@ export function WorkingDirSection(props: {
   const initial = workingDirState(bot);
   const [mode, setMode] = useState(initial.mode);
   const [workingDir, setWorkingDir] = useState(initial.workingDir);
+  const [oncallTraceDir, setOncallTraceDir] = useState(bot.defaultOncall?.traceDir ?? '');
   const [autoWorktree, setAutoWorktree] = useState(bot.defaultWorkingDirAutoWorktree === true);
   const [autoWorktreeNotify, setAutoWorktreeNotify] = useState(bot.defaultWorkingDirAutoWorktreeNotify !== false);
   const [status, setStatus] = useState<StatusMessage>(null);
@@ -6931,6 +6946,9 @@ export function WorkingDirSection(props: {
     bot.defaultWorkingDirAutoWorktree,
     bot.defaultWorkingDirAutoWorktreeNotify,
   ]);
+  useEffect(() => {
+    setOncallTraceDir(bot.defaultOncall?.traceDir ?? '');
+  }, [bot.larkAppId, bot.defaultOncall?.traceDir]);
 
   async function save(): Promise<void> {
     setStatus(null);
@@ -6946,6 +6964,7 @@ export function WorkingDirSection(props: {
         workingDir: dir,
         autoWorktree: nextAutoWorktree,
         autoWorktreeNotify,
+        ...(mode === 'oncall' ? { traceDir: oncallTraceDir.trim(), createTraceDir: true } : {}),
       }),
       setStatus,
       setBusy,
@@ -6977,12 +6996,14 @@ export function WorkingDirSection(props: {
         supportsAutoWorktree={props.capabilities?.worktree}
         mode={mode}
         workingDir={workingDir}
+        oncallTraceDir={oncallTraceDir}
         autoWorktree={autoWorktree}
         autoWorktreeNotify={autoWorktreeNotify}
         disabled={busy}
         onChange={patch => {
           if (patch.mode !== undefined) setMode(patch.mode);
           if (patch.workingDir !== undefined) setWorkingDir(patch.workingDir);
+          if (patch.oncallTraceDir !== undefined) setOncallTraceDir(patch.oncallTraceDir);
           if (patch.autoWorktree !== undefined) setAutoWorktree(patch.autoWorktree);
           if (patch.autoWorktreeNotify !== undefined) setAutoWorktreeNotify(patch.autoWorktreeNotify);
         }}
@@ -7015,10 +7036,12 @@ export function WorkingDirModeFields(props: {
   supportsAutoWorktree?:boolean;
   mode: WorkingDirMode;
   workingDir: string;
+  /** Bot-only field. Agent workspace profiles do not manage trace roots. */
+  oncallTraceDir?: string;
   autoWorktree: boolean;
   autoWorktreeNotify?: boolean;
   disabled?: boolean;
-  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; autoWorktree?: boolean; autoWorktreeNotify?: boolean }): void;
+  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; oncallTraceDir?: string; autoWorktree?: boolean; autoWorktreeNotify?: boolean }): void;
   /** 模式组标题行右侧的附加内容（如保存状态）。 */
   children?: ReactNode;
 }) {
@@ -7067,6 +7090,22 @@ export function WorkingDirModeFields(props: {
           <input type="text" data-input="workingDir" placeholder="e.g. /root/iserver/botmux" value={workingDir} disabled={disabled} onChange={event => props.onChange({ workingDir: event.currentTarget.value })} />
         </label>
       </div>
+      {mode === 'oncall' && props.oncallTraceDir !== undefined && <div className="bd-row">
+        <div className="bd-field bd-oncall-trace-field">
+          <label>
+            <span>{tr('botDefaults.oncallTraceDirField')}</span>
+            <input type="text" data-input="oncallTraceDir" placeholder="~/project-oncall-trace"
+              value={props.oncallTraceDir} disabled={disabled}
+              onChange={event => props.onChange({ oncallTraceDir: event.currentTarget.value })} />
+          </label>
+          <button type="button" className="btn-sm" data-action="suggest-oncall-trace-dir"
+            disabled={disabled || !workingDir.trim()}
+            onClick={() => props.onChange({ oncallTraceDir: suggestOncallTraceDir(workingDir) })}>
+            {tr('botDefaults.oncallTraceDirSuggest')}
+          </button>
+          <small>{tr('botDefaults.oncallTraceDirHelp')}</small>
+        </div>
+      </div>}
       {props.supportsAutoWorktree!==false?<label className="toggle-row" data-wd-worktree-row hidden={mode !== 'default'}>
         <input type="checkbox" data-input="autoWorktree" checked={autoWorktree} disabled={disabled} onChange={event => props.onChange({ autoWorktree: event.currentTarget.checked })} />
         <span className="switch" aria-hidden="true" />
@@ -10646,10 +10685,16 @@ export function LocalAddressSection(props: { bot: BotDefaultsRow; patchBot: Patc
 function CrossBotSection(props: { bot: BotDefaultsRow; putCardPref(patch: CardPrefPatch): Promise<JsonResponse> }) {
   const tr = useT();
   const [sameDir, setSameDir] = useState(props.bot.botToBotSameDir !== false);
+  const toSerialChoice = (v: boolean | null | undefined): 'inherit' | 'on' | 'off' =>
+    v === true ? 'on' : v === false ? 'off' : 'inherit';
+  const [serialChoice, setSerialChoice] = useState<'inherit' | 'on' | 'off'>(
+    () => toSerialChoice(props.bot.botToBotSerialInput),
+  );
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => setSameDir(props.bot.botToBotSameDir !== false), [props.bot.botToBotSameDir]);
+  useEffect(() => setSerialChoice(toSerialChoice(props.bot.botToBotSerialInput)), [props.bot.botToBotSerialInput]);
 
   async function save(next: boolean): Promise<void> {
     setSameDir(next);
@@ -10662,6 +10707,15 @@ function CrossBotSection(props: { bot: BotDefaultsRow; putCardPref(patch: CardPr
     });
   }
 
+  const globalSerialState = tr(props.bot.botToBotSerialInputDefault === false
+    ? 'botDefaults.botToBotSerialStateOff'
+    : 'botDefaults.botToBotSerialStateOn');
+  const serialOptions: DropdownFieldOption<'inherit' | 'on' | 'off'>[] = [
+    { value: 'inherit', label: tr('botDefaults.botToBotSerialInherit', { state: globalSerialState }) },
+    { value: 'on', label: tr('botDefaults.botToBotSerialOn') },
+    { value: 'off', label: tr('botDefaults.botToBotSerialOff') },
+  ];
+
   return (
     <section className="bd-section">
       <h3 className="bd-section-title">{tr('botDefaults.sectionCrossBot')}</h3>
@@ -10673,6 +10727,31 @@ function CrossBotSection(props: { bot: BotDefaultsRow; putCardPref(patch: CardPr
         help={tr('botDefaults.botToBotSameDirHelp')}
         onChange={checked => void save(checked)}
       />
+      <div className="bd-row" style={{ marginTop: 10 }}>
+        <div className="bd-field">
+          <FieldTitle help={tr('botDefaults.botToBotSerialInputHelp')}>{tr('botDefaults.botToBotSerialInput')}</FieldTitle>
+          <DropdownField
+            dataInput="botToBotSerialInput"
+            ariaLabel={tr('botDefaults.botToBotSerialInput')}
+            value={serialChoice}
+            disabled={busy}
+            options={serialOptions}
+            onChange={next => {
+              const previous = serialChoice;
+              setSerialChoice(next);
+              const wireValue = next === 'on' ? true : next === 'off' ? false : null;
+              void saveBotField({
+                request: () => props.putCardPref({ botToBotSerialInput: wireValue }),
+                strict: false,
+                setStatus,
+                setBusy,
+                saved: tr('botDefaults.cardPrefSaved'),
+                rollback: () => setSerialChoice(previous),
+              });
+            }}
+          />
+        </div>
+      </div>
       <div className="actions"><StatusSpan status={status} attr={{ 'data-crossbot-status': '' }} /></div>
     </section>
   );

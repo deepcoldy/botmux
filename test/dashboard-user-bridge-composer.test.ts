@@ -264,18 +264,18 @@ describe('UserBridgeComposer (HistoryModal bottom user-identity composer)', () =
     });
     await flush();
 
-    // Identity label + multi-bridge dropdown + @HelperBot default checked.
+    // Identity stays inside the single compact shell; the textarea carries the target.
     expect(renderer!.root.findAllByProps({ className: 'user-bridge-attachment-toolbar' })).toHaveLength(0);
     const identity = renderer!.root.findByProps({ 'data-testid': 'user-bridge-identity' });
-    expect(textOf(identity)).toContain('以真人身份 Alice 发送到当前飞书群');
+    expect(textOf(identity)).toContain('Alice');
+    expect(renderer!.root.findByProps({ 'data-testid': 'user-bridge-input' }).props.placeholder).toContain('当前群 · 以 Alice');
 
     const select = renderer!.root.findByProps({ 'data-testid': 'user-bridge-select' });
     await act(async () => {
       select.props.onChange({ currentTarget: { value: 'bridge-two' } });
     });
-    expect(textOf(renderer!.root.findByProps({ 'data-testid': 'user-bridge-identity' }))).toContain(
-      '以真人身份 Bob 发送到当前飞书群',
-    );
+    expect(textOf(renderer!.root.findByProps({ 'data-testid': 'user-bridge-identity' }))).toContain('Bob');
+    expect(renderer!.root.findByProps({ 'data-testid': 'user-bridge-input' }).props.placeholder).toContain('当前群 · 以 Bob');
 
     const mentionCheckbox = renderer!.root.findByProps({ 'data-testid': 'user-bridge-mention-toggle' });
     expect(mentionCheckbox.props.checked).toBe(true);
@@ -414,9 +414,8 @@ describe('UserBridgeComposer (HistoryModal bottom user-identity composer)', () =
     await flush();
 
     expect(renderer!.root.findAllByProps({ 'data-testid': 'user-bridge-mention-toggle' })).toHaveLength(0);
-    expect(textOf(renderer!.root.findByProps({ 'data-testid': 'user-bridge-identity' }))).toContain(
-      '以真人身份 Alice 发送到当前飞书话题',
-    );
+    expect(textOf(renderer!.root.findByProps({ 'data-testid': 'user-bridge-identity' }))).toContain('Alice');
+    expect(renderer!.root.findByProps({ 'data-testid': 'user-bridge-input' }).props.placeholder).toContain('当前话题 · 以 Alice');
 
     const textarea = renderer!.root.findByProps({ 'data-testid': 'user-bridge-input' });
     await act(async () => {

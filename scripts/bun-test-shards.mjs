@@ -193,6 +193,14 @@ export const BUN_ISOLATED_FILES = new Set([
   // waitFor timeouts and stdout framing flakes in shard 1/3 while isolated runs
   // passed (#4654). Keep its process boundary like the other real-CLI suites.
   'test/qoder-runner.test.ts',
+  // Spawns multiple real atomcode-runner processes with nested ACP subprocesses,
+  // SIGHUP/EPIPE teardown, 6.5s lease-close timeout recovery, and OSC 7501/777
+  // framing assertions; keep its process boundary like test/qoder-runner.test.ts (#4714).
+  'test/atomcode-runner.test.ts',
+  // Drives a 3-process chain (worker -> atomcode-runner -> fake-atomcode-acp)
+  // asserting OSC 7501 fast idle latency and bounded recovery timing; explicitly
+  // pin it out of shared batches alongside the other real-CLI process suites.
+  'test/worker-atomcode-program-status.integration.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([

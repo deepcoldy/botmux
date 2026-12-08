@@ -699,9 +699,9 @@ export class SessionController {
     // describe this CLI now, so they land on the runtime it continued into.
     // Without this, every `working` frame of that turn is refused as a stale
     // runtime's, and the daemon keeps the turn looking idle until it ends.
-    const liveRuntime = runtime && (message.type === 'prompt_ready' || message.type === 'screen_update')
+    const liveRuntime = runtime && ['prompt_ready', 'screen_update', 'active_runtime', 'native_reasoning', 'claude_effort', 'model_fallback', 'codex_service_tier'].includes(message.type)
       ? this.continuedInto(runtime, channel) : runtime;
-    if (liveRuntime && ['prompt_ready', 'screen_update', 'active_runtime', 'claude_effort', 'native_reasoning', 'remote_backend_state', 'remote_usage', 'usage_update', 'cli_session_id'].includes(message.type)
+    if (liveRuntime && ['prompt_ready', 'screen_update', 'active_runtime', 'claude_effort', 'native_reasoning', 'model_fallback', 'codex_service_tier', 'remote_backend_state', 'remote_usage', 'usage_update', 'cli_session_id'].includes(message.type)
       && !this.store.acceptObservation(this.ref, channel, liveRuntime, context.sequence)) return { kind: 'reject', reason: 'stale_observation_sequence' };
     let event: ContractEvent | undefined;
     if (message.type === 'ready') event = { type: 'worker_online', worker: channel };

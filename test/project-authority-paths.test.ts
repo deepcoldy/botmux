@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { join } from 'node:path';
-import { hostAuthorityPaths } from '../src/services/project-authority-paths.js';
+import { hostAuthorityPaths, oncallTraceLockDirectory } from '../src/services/project-authority-paths.js';
 import {
   buildCredentialIsolationRules, buildSeatbeltProfile,
 } from '../src/adapters/cli/read-isolation.js';
@@ -38,6 +38,7 @@ describe('project authority directory isolation', () => {
         join(dataDir, '.dashboard-secret.project-imports'),
         join(dataDir, '.dashboard-secret.dispatch-task-decisions'),
         join(dataDir, '.dashboard-secret.cross-chat-follow-thread'),
+        oncallTraceLockDirectory(dataDir),
         join(dataDir, 'session-turns'),
       ]);
     },

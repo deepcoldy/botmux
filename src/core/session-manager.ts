@@ -139,7 +139,7 @@ import { evaluateVcMeetingManagedSend } from '../services/vc-meeting-send-policy
 import { findVcMeetingDeliveryByKey } from '../services/vc-meeting-delivery-store.js';
 import { stagePendingRepoSetup, persistPendingRepoCardMessageId, restorePendingRepoRuntime, restoreQueuedActivationRawInput } from './pending-repo-journal.js';
 import { announceSessionRow, clearAgentAttention, markSessionActivity, stampHumanActivity, announcePendingRepoSession } from './session-activity.js';
-import { noteTurnDispatched, noteTurnStarted } from './turn-outcome.js';
+import { noteTurnDispatched, noteTurnStarted, recoverTurnDeliveryBlocksFromMarkers } from './turn-outcome.js';
 import { applyFollowActive, followActiveOpenedFreshTopic, recordFollowActiveFreshTopic } from './schedule-follow-active.js';
 import { resolveScheduleModelOverride } from './schedule-model-override.js';
 import { scanMultipleProjects } from '../services/project-scanner.js';
@@ -3499,6 +3499,16 @@ export async function restoreActiveSessions(
 ): Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice> | undefined> {
   const sessions = sessionStore.listSessions();
   for (const session of sessions) setDashboardRestoreFailure(session.sessionId, false);
+  for (const session of sessions) {
+    if (session.status !== 'active') continue;
+    try {
+      if (recoverTurnDeliveryBlocksFromMarkers(session, config.session.dataDir)) {
+        sessionStore.updateSession(session);
+      }
+    } catch (error) {
+      logger.warn(`Failed to recover task blocker markers for ${session.sessionId}: ${String(error)}`);
+    }
+  }
   try {
     reconcileClosedSessionTurns(config.session.dataDir,
       new Set(sessions.filter(session => session.status === 'closed').map(session => session.sessionId)));

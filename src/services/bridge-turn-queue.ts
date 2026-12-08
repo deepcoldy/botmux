@@ -30,7 +30,7 @@
  */
 import {
   normaliseForFingerprint,
-  normaliseTranscriptFingerprintCandidates,
+  normaliseTranscriptFingerprintCandidateSet,
   isClaudeApiRequestBlob,
   isClaudeMainTurnStart,
   isMeaningfulUserEvent,
@@ -103,8 +103,9 @@ export interface BridgePendingTurn {
    *  (never prefix-only, residue-only, truncation, or unfingerprinted binds). */
   fullContentMatch?: boolean;
   /** Strict whole-string equality against the normalised marked content (or its
-   *  sanitized/submitted exact variants). Unlike fullContentMatch (substring),
-   *  prevents short prompts like "ok" from matching unrelated longer inputs. */
+   *  sanitized/submitted exact variants), before or after removing one validated
+   *  Claude paste shell. Unlike fullContentMatch (substring), prevents short
+   *  prompts like "ok" from matching unrelated longer inputs. */
   exactContentMatch?: boolean;
   /** Additional normalised exact-match targets (e.g. sanitized Claude input or
    *  catalog-appended submitted text) checked with strict whole-string equality. */
@@ -550,8 +551,8 @@ interface TranscriptMarkMatch {
   truncationMatch: boolean;
   /** Only the untouched legacy candidate can prove native consumption. */
   legacyFullContentMatch: boolean;
-  /** Strict whole-string equality on the untouched legacy candidate against the
-   *  normalised mark (or its exact submitted/sanitized variants). */
+  /** Only raw legacy or validated transport-unwrapped complete values can prove
+   *  exact native consumption; residue variants cannot. */
   legacyExactContentMatch: boolean;
   /** A bind that exists only because the residue candidate was considered. */
   residueOnlyMatch: boolean;
@@ -560,16 +561,16 @@ interface TranscriptMarkMatch {
 }
 
 /** Compare transcript text against a legacy mark without weakening mark identity.
- * Candidate zero is the legacy value returned by
- * normaliseTranscriptFingerprintCandidates; the optional residue-tolerant
- * candidate may bind a turn, but can never upgrade that bind to durable
- * full-content consumption evidence. */
+ * Candidate zero remains the raw legacy value for full-content classification.
+ * The candidate set separately carries raw/validated-unwrapped exact values;
+ * residue-tolerant candidates may bind a turn but never upgrade its evidence. */
 function matchTranscriptAgainstMark(
-  candidates: readonly string[],
+  candidateSet: ReturnType<typeof normaliseTranscriptFingerprintCandidateSet>,
   contentFingerprint?: string,
   contentNormalized?: string,
   extraExactContents?: readonly string[],
 ): TranscriptMarkMatch {
+  const candidates = candidateSet.candidates;
   const legacy = candidates.slice(0, 1);
   const residue = candidates.slice(1);
   const fingerprint = (texts: readonly string[]) => !!contentFingerprint
@@ -582,7 +583,7 @@ function matchTranscriptAgainstMark(
   const truncated = (texts: readonly string[]) => texts.some(text => isTruncatedMatch(text, contentNormalized));
   const legacyFingerprintMatch = fingerprint(legacy);
   const legacyFull = full(legacy);
-  const legacyExact = exact(legacy);
+  const legacyExact = exact(candidateSet.exactCandidates);
   const legacyTruncationMatch = truncated(legacy);
   const residueFingerprintMatch = fingerprint(residue);
   const residueFull = full(residue);
@@ -612,12 +613,12 @@ interface ResidueConflictGroup {
 
 function evaluateMarksAgainstTranscript(
   turns: readonly BridgePendingTurn[],
-  candidates: readonly string[],
+  candidateSet: ReturnType<typeof normaliseTranscriptFingerprintCandidateSet>,
 ): MarkMatchEvaluation[] {
   return turns.map(turn => ({
     turn,
     match: matchTranscriptAgainstMark(
-      candidates,
+      candidateSet,
       turn.contentFingerprint,
       turn.contentNormalized,
       turn.extraExactContents,
@@ -1643,7 +1644,7 @@ export class BridgeTurnQueue {
       const ordered = orderManagedHttpAppend(window, byUuid, event => {
         const evaluations = evaluateMarksAgainstTranscript(
           this.attributionMatchTurns(pending),
-          normaliseTranscriptFingerprintCandidates(extractTurnStartText(event)),
+          normaliseTranscriptFingerprintCandidateSet(extractTurnStartText(event)),
         );
         const head = evaluations[0]!;
         return head.match.legacyExactContentMatch && head.match.fingerprintMatch
@@ -2919,7 +2920,10 @@ export class BridgeTurnQueue {
   private observeCliQueueOperation(ev: TranscriptEvent): void {
     const atMs = typeof ev.timestamp === 'string' ? Date.parse(ev.timestamp) : NaN;
     if (!Number.isFinite(atMs)) return;
-    const candidates = typeof ev.content === 'string' ? normaliseTranscriptFingerprintCandidates(ev.content) : [''];
+    const candidateSet = typeof ev.content === 'string'
+      ? normaliseTranscriptFingerprintCandidateSet(ev.content)
+      : { candidates: [''], exactCandidates: [''] };
+    const candidates = candidateSet.candidates;
     const text = candidates[0]!;
     // Several dequeues can share one millisecond; replaying them is harmless
     // because a transcript switch empties the mirror first.
@@ -2937,7 +2941,7 @@ export class BridgeTurnQueue {
       const eligible = this.queue.filter(t => !(t.started || t.cliQueuedAtMs !== undefined
         || t.markTimeMs === undefined || atMs < t.markTimeMs - CLI_QUEUE_MARK_SKEW_MS
         || !t.contentNormalized || t.contentNormalized.length < TRUNCATION_MATCH_MIN_CHARS));
-      const evaluations = evaluateMarksAgainstTranscript(this.attributionMatchTurns(eligible), candidates);
+      const evaluations = evaluateMarksAgainstTranscript(this.attributionMatchTurns(eligible), candidateSet);
       const eligibleSet = new Set(eligible);
       const first = evaluations.find(evaluation => eligibleSet.has(evaluation.turn)
         && (evaluation.match.anyFullContentMatch || evaluation.match.truncationMatch));
@@ -2990,7 +2994,7 @@ export class BridgeTurnQueue {
     if (!next?.contentFingerprint) return false;
     const evaluations = evaluateMarksAgainstTranscript(
       this.attributionMatchTurns(this.queue.filter(turn => !turn.started)),
-      normaliseTranscriptFingerprintCandidates(extractTurnStartText(ev)),
+      normaliseTranscriptFingerprintCandidateSet(extractTurnStartText(ev)),
     );
     const evaluation = evaluations.find(item => item.turn === next)!;
     const tsParsed = ev.timestamp ? Date.parse(ev.timestamp) : NaN;
@@ -3148,7 +3152,7 @@ export class BridgeTurnQueue {
         // can prove full-content consumption.
         const evaluations = evaluateMarksAgainstTranscript(
           this.attributionMatchTurns(this.queue.filter(turn => !turn.started)),
-          normaliseTranscriptFingerprintCandidates(extractTurnStartText(ev)),
+          normaliseTranscriptFingerprintCandidateSet(extractTurnStartText(ev)),
         );
         const evaluation = evaluations.find(item => item.turn === next)!;
         const match = evaluation.match;

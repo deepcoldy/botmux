@@ -795,6 +795,81 @@ describe('empty-started session — first real business turn must use the new-to
     expect(opts?.codexAppSteerable).toBeUndefined();
   });
 
+  it('live worker: bot-to-bot serial switch OFF admits a plain foreign-bot message as steerable via production wiring', async () => {
+    const anchor = 'om_b2b_off_steer_root';
+    registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'codex-app',
+      botToBotSerialInput: false,
+      allowedUsers: [OWNER],
+      oncallChats: [{ chatId: CHAT, workingDir: '/tmp' }],
+    }).resolvedAllowedUsers = [OWNER];
+    expect(getBot(APP).config.botToBotSerialInput).toBe(false);
+    seedEmptyStarted(anchor, { cliId: 'codex-app' });
+
+    await handleThreadReply(
+      makeEventData('om_b2b_off_steer_msg', '普通跨 Bot 协作消息，没有 steer 指令', anchor, { senderType: 'bot' }),
+      makeCtx(anchor, 'om_b2b_off_steer_msg'),
+    );
+
+    // The daemon reads the per-bot tri-state (false) and passes
+    // allowForeignBotSteer through the REAL call site; the test never injects
+    // the flag. Forcing the call-site argument to false must bite this case.
+    const opts = mocks.sendWorkerInput.mock.calls[0]?.[3];
+    expect(opts?.codexAppSteerable).toBe(true);
+  });
+
+  it('live worker: per-group serial ON blocks the relaxed foreign-bot steer even when the bot-to-bot switch is OFF', async () => {
+    const anchor = 'om_group_serial_b2b_off_root';
+    registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'codex-app',
+      botToBotSerialInput: false,
+      groupSerialInput: { [CHAT]: true },
+      allowedUsers: [OWNER],
+      oncallChats: [{ chatId: CHAT, workingDir: '/tmp' }],
+    }).resolvedAllowedUsers = [OWNER];
+    expect(getBot(APP).config.groupSerialInput?.[CHAT]).toBe(true);
+    seedEmptyStarted(anchor, { cliId: 'codex-app' });
+
+    await handleThreadReply(
+      makeEventData('om_group_serial_b2b_off_msg', '群串行开启时的普通跨 Bot 消息', anchor, { senderType: 'bot' }),
+      makeCtx(anchor, 'om_group_serial_b2b_off_msg'),
+    );
+
+    // The group FIFO rule overrides the relaxed bot-to-bot lane: the steer
+    // authorization must not reach the Codex App runner.
+    const opts = mocks.sendWorkerInput.mock.calls[0]?.[3];
+    expect(opts?.codexAppSteerable).toBeUndefined();
+  });
+
+  it('live worker: per-group serial ON keeps an explicit steer foreign-bot message out of the steer lane', async () => {
+    const anchor = 'om_group_serial_steer_root';
+    registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'codex-app',
+      groupSerialInput: { [CHAT]: true },
+      allowedUsers: [OWNER],
+      oncallChats: [{ chatId: CHAT, workingDir: '/tmp' }],
+    }).resolvedAllowedUsers = [OWNER];
+    seedEmptyStarted(anchor, { cliId: 'codex-app' });
+
+    await handleThreadReply(
+      makeEventData('om_group_serial_steer_msg', '@steer\n群串行开启时显式插队也应排队', anchor, { senderType: 'bot' }),
+      makeCtx(anchor, 'om_group_serial_steer_msg'),
+    );
+
+    const opts = mocks.sendWorkerInput.mock.calls[0]?.[3];
+    expect(opts?.codexAppSteerable).toBeUndefined();
+    // The directive is still parsed and stripped even though the queue wins.
+    const payload = liveInputs()[0]!;
+    expect(payload.content).toContain('群串行开启时显式插队也应排队');
+    expect(payload.content).not.toContain('@steer');
+  });
+
   it('worker-null refork: a plain human Codex App opening carries the frozen steerable flag on the fork payload (R4-B1)', async () => {
     const anchor = 'om_steer_cold_root';
     registerBot({
@@ -814,6 +889,32 @@ describe('empty-started session — first real business turn must use the new-to
     // The worker-null re-fork opening must carry the frozen steer authorization
     // on the CliTurnPayload handed to forkWorker (the gap codex flagged: the
     // production init path never set it, only the hand-injected test did).
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    const openingPayload = mocks.forkWorker.mock.calls[0]?.[1] as any;
+    expect(openingPayload?.codexAppSteerable).toBe(true);
+  });
+
+  it('auto-create with no existing session: a plain human Codex App opening keeps the frozen steerable flag', async () => {
+    // Regression for the PR #4762 group gate: the empty-session auto-create path
+    // has ds === undefined and no active turn to queue behind, so the group-serial
+    // gate must NOT force codexAppSteerable=false there (the inverted
+    // `!ds || ...` condition did exactly that and dropped the opening flag).
+    const anchor = 'om_autocreate_codex_app_root';
+    registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'codex-app',
+      allowedUsers: [OWNER],
+      oncallChats: [{ chatId: CHAT, workingDir: '/tmp' }],
+    }).resolvedAllowedUsers = [OWNER];
+    // Deliberately do NOT seed activeSessions: handleThreadReply takes the
+    // auto-create branch with no pre-existing DaemonSession.
+
+    await handleThreadReply(
+      makeEventData('om_autocreate_codex_app_msg', '新话题里的第一条真人消息', anchor),
+      makeCtx(anchor, 'om_autocreate_codex_app_msg'),
+    );
+
     expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
     const openingPayload = mocks.forkWorker.mock.calls[0]?.[1] as any;
     expect(openingPayload?.codexAppSteerable).toBe(true);

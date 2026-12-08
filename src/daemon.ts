@@ -30,6 +30,7 @@ import { recordDeploymentContinuation, cancelDeploymentContinuation } from './se
 import { deploymentContinuationAuthority } from './core/deployment-continuation-authority.js';
 import { shareVcMeetingSummary } from './services/vc-meeting-summary-share.js';
 import { getChatRoutingFacts, isCurrentBotInChat, resolveUnionIdFromOpenIdStrict } from './im/lark/client.js';
+import { seedVisibleThreadMessagesFromSession } from './im/lark/visible-thread-fallback.js';
 import { handleSandboxSendRouteRequest, SANDBOX_SEND_ROUTE_AUTHORIZE_ROUTE } from './core/sandbox-send-route.js';
 import { currentGatewayCallerOpenId } from './core/gateway-turn-caller.js';
 import { buildSessionChatContext, handleSessionChatTool, SESSION_CHAT_TOOLS_ROUTE } from './core/session-chat-tools.js';
@@ -964,6 +965,7 @@ import { beginReplyTargetTurn, buildTurnParticipantsFrom, chatSessionAnsweredRoo
 import { sameTrustedPrincipal } from './core/active-turn-authority.js';
 import { resolveStreamingCardTitle } from './core/cli-auto-title.js';
 import { isSerialGroupInput, trustedSessionController } from './core/trusted-session-controller.js';
+import { resolveBotToBotSerialInput } from './core/bot-to-bot-serial-input.js';
 import {
   cancelCrossPrincipalInterruptionsForFeatureDisable,
   continueCrossPrincipalOwnerWait,
@@ -1375,7 +1377,8 @@ import {
   markPassthroughActivity,
   stampHumanActivity,
 } from './core/session-activity.js';
-import { nextTurnInputOrder, noteTurnInputActivity, noteTurnStarted, turnDispatchedAt } from './core/turn-outcome.js';
+import { isTurnOutcomeExcluded, nextTurnInputOrder, noteHumanTurnBlockResolved, noteTurnBlockedAndSettle, noteTurnInputActivity, noteTurnStarted, turnDispatchedAt } from './core/turn-outcome.js';
+import { hasBlockingTurnDeliveryBlock } from './core/session-task-status.js';
 import { emitSessionLifecycleHook } from './services/session-lifecycle-hooks.js';
 import { botAutoWorktreeEnabled } from './services/default-worktree.js';
 import { createRepoWorktree, isGitWorkTree } from './services/git-worktree.js';
@@ -1415,6 +1418,8 @@ import { resolveDocumentAskDelivery } from './core/doc-comment-ask.js';
 import { isHumanOpenId } from './im/lark/client.js';
 import { submitDocumentAskReply } from './core/ask-broker.js';
 import { shouldReturnAskStartupNotReady, isNativeAsyncAskOrigin, NATIVE_STANDALONE_ASK_ORIGIN } from './core/ask-types.js';
+import { isHookPermissionAsk } from './core/ask-hook/types.js';
+import { getHookAdapter } from './core/ask-hook/registry.js';
 import { computeCocoPickerKeys } from './core/coco-picker-keys.js';
 import { createLarkAskCardDispatcher } from './im/lark/ask-card.js';
 import { replyCardAskTarget } from './core/turn-reply-ask.js';
@@ -1696,6 +1701,11 @@ async function restoreSessionsAndScheduleStartupRecovery(opts: {
   driveRestoredPrincipalLane: (ds: DaemonSession) => void;
 }): Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice>> {
   const restoredQuarantineNotices = await opts.restoreSessions();
+  for (const ds of activeSessions.values()) {
+    if (ds.larkAppId === opts.larkAppId) {
+      seedVisibleThreadMessagesFromSession(opts.larkAppId, ds.session);
+    }
+  }
   const restoredAt = Date.now();
   const quarantineNotices = restoredQuarantineNotices ?? [];
   scheduleRestoredStreamingCardPinRecovery(opts.larkAppId);
@@ -7759,7 +7769,13 @@ function autoCompactSnapshot(ds: DaemonSession): AutoCompactEligibilitySnapshot 
     queuedActivationCount: ds.session.queuedActivationTail?.length ?? 0,
     cascadeInFlight: !!ds.cascadeInFlight,
     usageLimited: !!ds.usageLimit,
-    agentAttention: !!ds.agentAttention,
+    agentAttention: !!ds.agentAttention || hasBlockingTurnDeliveryBlock({
+      status: ds.lastScreenStatus ?? 'idle',
+      lastMessageAt: ds.lastMessageAt,
+      lastTurn: ds.session.lastTurn,
+      turnDeliveryBlocks: ds.session.turnDeliveryBlocks,
+      busySinceAt: ds.busySinceAt,
+    }),
     finalDeliveriesInFlight: ds.finalOutputDeliveriesInFlight?.size ?? 0,
     backgroundTaskCount: ds.backgroundTaskCount ?? 0,
     awaySummaryPending: ds.awaySummaryPending === true,
@@ -8151,7 +8167,9 @@ async function submitQueuedMessage(
   beginReplyTargetTurn(ds, root, message.messageId, new Date().toISOString(), {
     quoteOnly: replyTarget?.mode === 'quote',
     senderOpenId: message.senderId,
-    participants: [{ openId: message.senderId, isBot: senderIsBot === true }],
+    participants: [{
+      openId: message.senderId, ...(senderIsBot !== undefined ? { isBot: senderIsBot } : {}),
+    }],
     inThread: !!message.threadId,
     sourceMessageId: message.messageId,
   });
@@ -13609,6 +13627,15 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
     ? askSession.session.cliLaunchSnapshot?.cliId
       ?? askSession.session.cliId ?? getBot(askSession.larkAppId).config.cliId
     : undefined;
+  if (boundAsk.originKind === 'hook') {
+    const hookAdapter = asyncCliId ? getHookAdapter(asyncCliId) : undefined;
+    // Only an adapter that can actually emit PermissionRequest may mint the
+    // permission identity. Unknown/missing adapters keep the legacy shape
+    // fail-closed; known ordinary-question adapters (notably CoCo) do not.
+    const permissionRequest = isHookPermissionAsk(boundAsk)
+      && (!hookAdapter || !!hookAdapter.parsePermissionRequest);
+    boundAsk = { ...boundAsk, permissionRequest };
+  }
   // A TUI Codex session has no app-server input channel, but it still writes
   // the question to its rollout and consumes the native reply envelope as a
   // normal user message. The hybrid RPC mode keeps the existing app-server
@@ -13624,6 +13651,37 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
   const askWorker = askSession?.worker;
   const askOrigin = askSession?.managedTurnOrigin;
   const askWorkerGeneration = askSession?.workerGeneration;
+  // A hook permission card approves one tool call of one live execution. Bind
+  // it to the session, routing generation, worker and turn seen here: a card
+  // left by an earlier worker, restart or turn must not be registered, and its
+  // answer must not reach the hook once any of them changed while it waited.
+  const permissionAsk = isHookPermissionAsk(boundAsk);
+  const permissionOwner = askSession?.session.ownerOpenId;
+  const permissionTurnId = askOrigin?.turnId;
+  const permissionAttempt = askOrigin?.dispatchAttempt;
+  const currentTerminalLocalTurnId = () => {
+    if (!askSession) return undefined;
+    const local = askSession.activeTerminalLocalTurn;
+    return local && local.workerGeneration === askSession.workerGeneration ? local.turnId : undefined;
+  };
+  const permissionTerminalTurnId = currentTerminalLocalTurnId();
+  const permissionAskIsCurrent = () => !!askSession && !!askGeneration
+    && findActiveBySessionId(boundAsk.sessionId) === askSession
+    && isCurrentRoutingGeneration(askGeneration)
+    && askSession.larkAppId === boundAsk.larkAppId && askSession.chatId === boundAsk.chatId
+    && (askSession.session.scope === 'chat' ? null : askSession.session.rootMessageId) === boundAsk.rootMessageId
+    && askSession.session.ownerOpenId === permissionOwner
+    && !!askWorker && !askWorker.killed && askSession.worker === askWorker
+    && askSession.workerGeneration === askWorkerGeneration
+    // A claimed turn must equal the exact live managed or terminal-local turn.
+    // No-origin legacy terminal requests remain supported, but once registered
+    // their captured terminal identity may not advance or disappear either.
+    && (typeof body.originTurnId !== 'string'
+      || body.originTurnId === (permissionTurnId ?? permissionTerminalTurnId))
+    && (body.originDispatchAttempt === undefined || body.originDispatchAttempt === permissionAttempt)
+    && askSession.managedTurnOrigin?.turnId === permissionTurnId
+    && askSession.managedTurnOrigin?.dispatchAttempt === permissionAttempt
+    && currentTerminalLocalTurnId() === permissionTerminalTurnId;
   try {
     documentDelivery = askSession
       ? await resolveDocumentAskDelivery(askSession, body.originTurnId,
@@ -13691,6 +13749,7 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
     // Invocation identity (from the hook; enables cross-restart re-attach).
     requestId: boundAsk.requestId,
     originKind: boundAsk.originKind,
+    ...(boundAsk.permissionRequest !== undefined ? { permissionRequest: boundAsk.permissionRequest } : {}),
     ...((documentDelivery?.openId ?? asyncCaller ?? boundAsk.answererOpenId)
       ? { answererOpenId: documentDelivery?.openId ?? asyncCaller ?? boundAsk.answererOpenId } : {}),
     // Authoritative persistence gate (codex P1-4): derive resumability from the
@@ -13699,6 +13758,9 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
     // a restart-surviving mux backend (tmux/herdr/zellij/zmx) is resumable.
     backendSurvivesRestart:
       !!askSession && getSessionPersistentBackendType(askSession) !== undefined,
+    // The broker must reject a stale click itself, before allow_always can
+    // persist auto-approval. The post-answer fence below still guards delivery.
+    ...(permissionAsk ? { permissionOriginIsCurrent: permissionAskIsCurrent } : {}),
   };
   // chat-scope 的调用身份仍是 root=null；冻结提问话题供发卡与文字隔离使用。
   // 内嵌 ask 也保留该位置，避免回复卡尚无 messageId 时首发到群外层或共用会话时吞掉其它话题的输入。
@@ -13721,6 +13783,9 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
     logger.warn(`[ask:${boundAsk.sessionId.slice(0, 8)}] --mention ${requestedMention.slice(0, 12)} is not a human of this app; card sent without the mention`);
   }
   const presentation = { ...cardRoot, ...(mentionedOpenId ? { mentionedOpenId } : {}) };
+  if (permissionAsk && !permissionAskIsCurrent()) {
+    return jsonRes(res, 409, { ok: false, error: 'permission_origin_changed' });
+  }
   const managedExplicit = askInput.originKind === 'explicit' && !!askInput.requestId && !!askSession;
   const explicitInput = { ...askInput, originKind: 'host_explicit', requestId: askInput.requestId! };
   if (body.acknowledge === true) {
@@ -13745,6 +13810,10 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
       : undefined, presentation)
     : await registerAskForResponse({ ...askInput, ...presentation }, res);
   if (res.destroyed) return;
+  if (permissionAsk && result.kind === 'answered' && !permissionAskIsCurrent()) {
+    return jsonRes(res, 200, { kind: 'invalidated', reason: 'permission origin changed',
+      failureCode: 'permission_origin_changed', selected: null, by: null, comment: null, timedOut: false });
+  }
 
   if (boundAsk.originKind === NATIVE_STANDALONE_ASK_ORIGIN && askSession && result.kind === 'answered') {
     const actor = askAnswerActorFor(result);
@@ -14152,8 +14221,10 @@ ipcRoute('POST', '/api/asks/cli-resolved', async (req, res) => {
 // NOT an agent-facing command. `botmux send --attention` posts the message
 // (direct to Lark) and then calls this to flip ds.agentAttention so the
 // dashboard needs-you column lights up with the reason. Raise-only — clearing
-// happens on the user's next reply (clearAgentAttentionForHumanInbound) or on
-// session close. No thread ping here: `send` already delivered the message.
+// happens on the user's next reply (clearAgentAttentionForHumanInbound), on a
+// later auxiliary result of the same turn, or on session close. The turn's
+// blocker is persisted too, so a restarted daemon does not show it delivered.
+// No thread ping here: `send` already delivered the message.
 ipcRoute('POST', '/api/attention', async (req, res) => {
   let raw: {
     sessionId?: unknown;
@@ -14162,6 +14233,8 @@ ipcRoute('POST', '/api/attention', async (req, res) => {
     originTurnId?: unknown;
     originDispatchAttempt?: unknown;
     originCapability?: unknown;
+    messageId?: unknown;
+    sentAtMs?: unknown;
   };
   try {
     raw = await readJsonBody(req);
@@ -14175,12 +14248,11 @@ ipcRoute('POST', '/api/attention', async (req, res) => {
   for (const s of activeSessions.values()) {
     if (s.session.sessionId === sessionId) { ds = s; break; }
   }
+  const originDispatchAttempt = typeof raw.originDispatchAttempt === 'number'
+    && Number.isSafeInteger(raw.originDispatchAttempt) && raw.originDispatchAttempt > 0
+    ? raw.originDispatchAttempt : undefined;
   if (!isTrustedHostIpcRequest(req)) {
-    const claimedAttempt = typeof raw.originDispatchAttempt === 'number'
-      && Number.isSafeInteger(raw.originDispatchAttempt)
-      && raw.originDispatchAttempt > 0
-      ? raw.originDispatchAttempt
-      : undefined;
+    const claimedAttempt = originDispatchAttempt;
     const verified = authorizeSessionScopedIpc({
       trustedHost: false,
       sessionExists: !!ds,
@@ -14221,10 +14293,25 @@ ipcRoute('POST', '/api/attention', async (req, res) => {
   const rawKind = typeof raw.kind === 'string' ? raw.kind.trim().toLowerCase() : '';
   const kind = ['authz', 'decision', 'blocked', 'help'].includes(rawKind) ? rawKind : 'blocked';
 
-  ds.agentAttention = { kind, reason, at: Date.now(), source: 'agent' };
+  const turnId = typeof raw.originTurnId === 'string' && raw.originTurnId ? raw.originTurnId : undefined;
+  // A replay of an already-resolved blocker (or an older one) raises nothing.
+  if (turnId && !isTurnOutcomeExcluded(ds, turnId) && !noteTurnBlockedAndSettle(
+    ds,
+    turnId,
+    typeof raw.messageId === 'string' && raw.messageId ? raw.messageId : undefined,
+    typeof raw.sentAtMs === 'number' && Number.isFinite(raw.sentAtMs) ? raw.sentAtMs : Date.now(),
+    { ...(originDispatchAttempt !== undefined ? { dispatchAttempt: originDispatchAttempt } : {}), reason },
+  )) {
+    return jsonRes(res, 200, { ok: true, attentionRaised: false });
+  }
+  ds.agentAttention = {
+    kind, reason, at: Date.now(), source: 'agent',
+    ...(turnId ? { turnId } : {}),
+    ...(originDispatchAttempt !== undefined ? { dispatchAttempt: originDispatchAttempt } : {}),
+  };
   publishAttentionPatch(ds);
   emitSessionLifecycleHook(ds, 'session.requires_attention', { reason: 'agent_request', kind, message: reason });
-  return jsonRes(res, 200, { ok: true });
+  return jsonRes(res, 200, { ok: true, attentionRaised: true });
 });
 
 // ─── session-ready IPC route (internal: Claude-family 真就绪信号) ─────────────
@@ -29695,16 +29782,27 @@ function activeTurnInputCommitted(ds: DaemonSession, turnId: string): boolean {
 /** A Remote Runner steer requires the live provider to have negotiated
  * `turn_steer` (reported by `active_turn_controls`). The active principal
  * steers as itself; another authenticated human of the same bot may steer an
- * interactive human turn under the turn owner's identity when XPI is off. */
+ * interactive human turn under the turn owner's identity when XPI is off.
+ *
+ * A bot caller reaches the steer lane only with the explicit `@steer`
+ * directive (`explicitBotSteer`) or when the effective
+ * `botToBotSerialInput` policy for this bot is OFF — the call site resolves
+ * the tri-state value and passes `allowForeignBotSteer: true` in that case,
+ * so ordinary peer-bot messages are admitted through the same active-turn steer
+ * channel as human messages. Every other gate (negotiated steer control,
+ * committed turn input, handed-back steer id, principal identity, and the
+ * call-site adopted / principalLane / substitute / listener / VC guards) is
+ * unchanged. */
 function durablePrimaryActiveTurnSteerCaller(
   ds: DaemonSession,
   caller: TrustedCaller | undefined,
-  opts: { explicitBotSteer?: boolean; turnId?: string } = {},
+  opts: { explicitBotSteer?: boolean; turnId?: string; allowForeignBotSteer?: boolean } = {},
 ): TrustedCaller | undefined {
   const active = ds.activeInteractiveTurn;
   const backendType = ds.initConfig?.backendType ?? ds.session.backendType;
   const callerRequestedSteer = caller?.senderType === 'user'
-    || (caller?.senderType === 'bot' && opts.explicitBotSteer === true);
+    || (caller?.senderType === 'bot'
+      && (opts.explicitBotSteer === true || opts.allowForeignBotSteer === true));
   if (backendType !== 'remote-runner'
     || !caller
     || !ds.worker
@@ -31327,6 +31425,10 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
         || isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenId),
       isBotSenderType,
       explicitBotSteer: botSteerDirective.requested,
+      // Operator switch OFF (per-bot override > global default-on): ordinary
+      // foreign-bot messages may steer the brand-new Codex App opening turn,
+      // mirroring the thread-reply twin; all safety gates below still apply.
+      allowForeignBotSteer: !resolveBotToBotSerialInput(botCfg, readGlobalConfig()),
       substituteTrigger: !!substituteTrigger,
       controlRewrite: !!newTopicGrill,
       messageListener: !!messageListener,
@@ -33713,6 +33815,15 @@ async function handleThreadReplyAdmittedInner(
       if (ds.session.reportReplyInputId !== undefined && markReportReplyInput(ds.session, parsed.messageId)) {
         sessionStore.updateSession(ds.session);
       }
+      if (!ctx.completionProposalContinuation && !ctx.cascadeBodyReentry && !ctx.effortTaskReentry) {
+        const parsedAt = Number(parsed.createTime);
+        noteHumanTurnBlockResolved(
+          ds,
+          parsed.messageId,
+          Number.isFinite(parsedAt) && parsedAt > 0 ? parsedAt : Date.now(),
+          ds.agentAttention?.source === 'agent' ? ds.agentAttention.turnId : undefined,
+        );
+      }
       clearAgentAttention(ds);
     }
   };
@@ -34045,6 +34156,13 @@ async function handleThreadReplyAdmittedInner(
   }
   let durablePrimaryActiveTurnSteer = false;
   let steerTrustedCaller: TrustedCaller | undefined;
+  // Effective bot-to-bot serial policy for THIS bot (per-bot tri-state > global
+  // default-on > built-in true), read live. When it is false the three ingress
+  // paths treat a foreign bot like a human on steer-capable runtimes: the
+  // Remote Runner durable steer lane and the Codex App steerable fact both
+  // receive the relaxed foreign-bot lane; the PTY/TUI Queue gate resolves the
+  // same value inside trusted-session-controller.
+  const botToBotSerialInputEnabled = resolveBotToBotSerialInput(getBot(larkAppId).config, readGlobalConfig());
   // Durable-primary rows remain the authoritative FIFO while another turn is
   // active. Do this before native-topic mutation, quota/resource awaits,
   // dashboard preview, reply-target mutation, reactions or worker IPC: a busy
@@ -34054,7 +34172,11 @@ async function handleThreadReplyAdmittedInner(
     steerTrustedCaller = durablePrimaryActiveTurnSteerCaller(
       dsPre,
       threadTrustedCaller,
-      { explicitBotSteer: botSteerRequested, turnId: parsed.messageId },
+      {
+        explicitBotSteer: botSteerRequested,
+        turnId: parsed.messageId,
+        allowForeignBotSteer: !botToBotSerialInputEnabled,
+      },
     );
     durablePrimaryActiveTurnSteer = !!steerTrustedCaller
       && !dsPre.adoptedFrom
@@ -34065,7 +34187,14 @@ async function handleThreadReplyAdmittedInner(
       && !ctx.completionProposalContinuation
       && !ctx.messageListener
       && !dsPre.session.vcMeetingReceiver
-      && !ctx.vcMeetingImTurnOrigin;
+      && !ctx.vcMeetingImTurnOrigin
+      // The per-group serial rule is an operator-chosen FIFO for EVERY caller
+      // in the chat (humans included), so it also closes the durable steer lane:
+      // a steer cut-in (explicit @steer or the relaxed bot-to-bot lane when the
+      // global/per-bot switch is off) must not bypass groupSerialInput. This
+      // matches the PTY/TUI composition isSerialGroupInput ||
+      // foreignBotInputWaitsForActiveTurn in shouldQueueAfterActiveTurn.
+      && !isSerialGroupInput(dsPre, threadTrustedCaller);
     const disposition = durablePrimaryExistingTurnDisposition({
       session: dsPre.session,
       worker: dsPre.worker,
@@ -34504,14 +34633,25 @@ async function handleThreadReplyAdmittedInner(
   // and new-topic auto-create paths all need the same frozen value, and several
   // of them return before the later existing-owner branch. Explicit positive
   // only for a plain-human-interactive turn or a foreign bot carrying an
-  // explicit `@steer` directive. Plain @mentions, reports, other bot traffic,
-  // substitute-rewrite, v3-grill, message-listener, VC and adopt stay serial.
+  // explicit `@steer` directive. When the effective botToBotSerialInput is OFF,
+  // the foreign-bot lane is relaxed to ordinary bot messages too
+  // (allowForeignBotSteer); all special-source safety gates below still deny.
+  // Plain @mentions, reports, other bot traffic, substitute-rewrite, v3-grill,
+  // message-listener, VC and adopt stay serial when the switch is at its
+  // default ON.
   // Never inferred from the delivery sink;
   // ignored by acceptCodexAppDispatch for non-codex-app CLIs. A new-topic root
   // must FREEZE this into its opening payload — forkReservedInitialSession is
   // shared by bot-added / scheduler / system bootstrap and only COPIES an
   // explicit upstream true, never defaults it.
-  const codexAppSteerable = computeCodexAppSteerable({
+  // The per-group serial rule overrides every steer lane for an EXISTING
+  // session in this chat: when groupSerialInput is on, even a plain human or
+  // an explicit steer must wait behind the active turn (same composition as
+  // the PTY/TUI queue gate). The thread-reply auto-create branch has
+  // ds === undefined (the opening turn is being born, no active turn to cut
+  // into), so the group gate must not suppress its opening steer fact.
+  const groupSerialBlocksCodexSteer = ds !== undefined && isSerialGroupInput(ds, threadTrustedCaller);
+  const codexAppSteerable = !groupSerialBlocksCodexSteer && computeCodexAppSteerable({
     // Positive real-human gate (R7-B1 fail-closed): senderType must be 'user'.
     // isForeignBot already folds in the isKnownPeerBot cross-ref fallback.
     humanSender: parsed.senderType === 'user',
@@ -34519,6 +34659,7 @@ async function handleThreadReplyAdmittedInner(
     isForeignBot,
     isBotSenderType,
     explicitBotSteer: botSteerRequested,
+    allowForeignBotSteer: !botToBotSerialInputEnabled,
     substituteTrigger: !!substituteTrigger,
     controlRewrite: !!threadGrill || !!ctx.completionProposalContinuation,
     messageListener: !!ctx.messageListener,

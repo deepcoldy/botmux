@@ -13,7 +13,7 @@
  */
 // @ts-nocheck
 import { prepareMacScratchSandbox, prepareMacScratchSandboxDetailed } from '../dist/adapters/backend/scratch-sandbox-darwin.js';
-import { mkdtempSync, rmSync, existsSync, writeFileSync, readFileSync, readdirSync, mkdirSync, realpathSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, writeFileSync, readFileSync, readdirSync, mkdirSync, realpathSync, symlinkSync } from 'node:fs';
 import { homedir, tmpdir as osTmpdir } from 'node:os';
 import { join, basename } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -314,6 +314,222 @@ try {
   if (r11 && r11.ok) r11.spawn.cleanup();
   rmSync(r5WorkDir, { recursive: true, force: true });
   rmSync(r5Home, { recursive: true, force: true });
+}
+
+// 12. AtomCode custom `--data-dir` outside $HOME: must get a session-owned
+//     required COW clone at <sessionRoot>/atomcode-config, and BOTH
+//     env.ATOMCODE_HOME and final `--data-dir` argv must point at that clone
+//     (never diverge onto the host path).
+const atomExtDataDir = mkdtempSync(join(osTmpdir(), 'botmux-scratch-mac-atom-ext-data-'));
+const atomExtWorkDir = mkdtempSync(join(osTmpdir(), 'botmux-scratch-mac-atom-ext-cwd-'));
+const atomExtDataDirReal = realpathSync(atomExtDataDir);
+const atomExtCfgHost = join(osTmpdir(), `botmux-probe-atomcode-ext-${sid}`);
+mkdirSync(atomExtCfgHost, { recursive: true });
+writeFileSync(join(atomExtCfgHost, 'STATE'), 'atomcode-ext-state\n');
+const sidAtomExt = `${sid}-atom-ext`;
+const expectedAtomExtClone = join(atomExtDataDirReal, 'sandboxes', sidAtomExt, 'atomcode-config');
+let sbxAtomExt = null;
+try {
+  sbxAtomExt = prepareMacScratchSandbox({
+    sessionId: sidAtomExt,
+    dataDir: atomExtDataDir,
+    chdir: atomExtWorkDir,
+    home: homedir(),
+    cliBin: '/bin/sh',
+    cliArgs: ['atomcode-runner.js', '--atomcode-bin', '/bin/true', '--data-dir', atomExtCfgHost],
+    net: true,
+  });
+  check('atomcode prepare ok with external --data-dir outside $HOME', !!sbxAtomExt);
+  if (sbxAtomExt) {
+    check('atomcode ATOMCODE_HOME points at dedicated session clone (external)',
+      sbxAtomExt.env.ATOMCODE_HOME === expectedAtomExtClone,
+      `got ${sbxAtomExt.env.ATOMCODE_HOME} expected ${expectedAtomExtClone}`);
+    const dataIdx = sbxAtomExt.args.indexOf('--data-dir');
+    check('atomcode final argv rewrites --data-dir to dedicated session clone (external)',
+      dataIdx >= 0 && sbxAtomExt.args[dataIdx + 1] === expectedAtomExtClone,
+      `dataIdx=${dataIdx} value=${dataIdx >= 0 ? sbxAtomExt.args[dataIdx + 1] : 'missing'}`);
+    check('atomcode clone carries host state (external)', existsSync(join(expectedAtomExtClone, 'STATE')));
+    const runA = (script) => spawnSync(sbxAtomExt.bin, [...sbxAtomExt.args.slice(0, 2), '/bin/sh', '-c', script],
+      { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', cwd: sbxAtomExt.chdirInSandbox, env: sbxAtomExt.env, timeout: 30_000 });
+    const ra = runA('echo awrite > "$ATOMCODE_HOME/probe-write" && echo OK');
+    check('atomcode external config clone is writable inside sandbox', ra.stdout.includes('OK'), ra.stderr?.slice(0, 150));
+    check('atomcode external write lands in session clone', existsSync(join(expectedAtomExtClone, 'probe-write')));
+    check('atomcode external host root stays untouched', !existsSync(join(atomExtCfgHost, 'probe-write')));
+  }
+} finally {
+  if (sbxAtomExt) sbxAtomExt.cleanup();
+  check('atomcode external session tree cleaned up', !existsSync(join(atomExtDataDirReal, 'sandboxes', sidAtomExt)));
+  rmSync(atomExtCfgHost, { recursive: true, force: true });
+  rmSync(atomExtWorkDir, { recursive: true, force: true });
+  rmSync(atomExtDataDir, { recursive: true, force: true });
+}
+
+// 13. AtomCode custom ATOMCODE_HOME under $HOME (~/my-atomcode, env-driven):
+//     uses a FAKE home so the real $HOME is untouched. Must COW-clone
+//     ~/my-atomcode to <sessionRoot>/atomcode-config (not land on a write-sealed
+//     farm symlink or alias onto ~/.atomcode).
+const atomHomeRoot = mkdtempSync(join(osTmpdir(), 'botmux-scratch-mac-atom-home-'));
+const atomHomeDataDir = mkdtempSync(join(osTmpdir(), 'botmux-scratch-mac-atom-hdata-'));
+const atomHomeWorkDir = mkdtempSync(join(osTmpdir(), 'botmux-scratch-mac-atom-hcwd-'));
+const atomHomeDataDirReal = realpathSync(atomHomeDataDir);
+const atomDefaultDir = join(atomHomeRoot, '.atomcode');
+const atomCustomUnderHome = join(atomHomeRoot, 'my-atomcode');
+mkdirSync(atomDefaultDir, { recursive: true });
+writeFileSync(join(atomDefaultDir, 'DEFAULT_ONLY'), 'default\n');
+mkdirSync(atomCustomUnderHome, { recursive: true });
+writeFileSync(join(atomCustomUnderHome, 'STATE'), 'atomcode-custom-home-state\n');
+const sidAtomHome = `${sid}-atom-home`;
+const expectedAtomHomeClone = join(atomHomeDataDirReal, 'sandboxes', sidAtomHome, 'atomcode-config');
+let sbxAtomHome = null;
+try {
+  sbxAtomHome = prepareMacScratchSandbox({
+    sessionId: sidAtomHome,
+    dataDir: atomHomeDataDir,
+    chdir: atomHomeWorkDir,
+    home: atomHomeRoot,
+    cliBin: '/bin/sh',
+    cliArgs: ['atomcode-runner.js', '--atomcode-bin', '/bin/true'],
+    hostEnv: { ...process.env, ATOMCODE_HOME: '~/my-atomcode' },
+    net: true,
+  });
+  check('atomcode prepare ok with custom ATOMCODE_HOME under $HOME (~ expansion)', !!sbxAtomHome);
+  if (sbxAtomHome) {
+    check('atomcode ATOMCODE_HOME points at dedicated session clone (under $HOME)',
+      sbxAtomHome.env.ATOMCODE_HOME === expectedAtomHomeClone,
+      `got ${sbxAtomHome.env.ATOMCODE_HOME} expected ${expectedAtomHomeClone}`);
+    check('atomcode clone carries custom ~/my-atomcode state (not default ~/.atomcode)',
+      existsSync(join(expectedAtomHomeClone, 'STATE')) && !existsSync(join(expectedAtomHomeClone, 'DEFAULT_ONLY')));
+    const runAH = (script) => spawnSync(sbxAtomHome.bin, [...sbxAtomHome.args.slice(0, 2), '/bin/sh', '-c', script],
+      { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', cwd: sbxAtomHome.chdirInSandbox, env: sbxAtomHome.env, timeout: 30_000 });
+    const rah = runAH('echo ahwrite > "$ATOMCODE_HOME/probe-write" && echo OK');
+    check('atomcode custom under-$HOME clone is writable inside sandbox', rah.stdout.includes('OK'), rah.stderr?.slice(0, 150));
+    check('atomcode custom under-$HOME write lands in session clone', existsSync(join(expectedAtomHomeClone, 'probe-write')));
+    check('atomcode custom under-$HOME host dir stays untouched', !existsSync(join(atomCustomUnderHome, 'probe-write')));
+  }
+} finally {
+  if (sbxAtomHome) sbxAtomHome.cleanup();
+  check('atomcode under-$HOME session tree cleaned up', !existsSync(join(atomHomeDataDirReal, 'sandboxes', sidAtomHome)));
+  rmSync(atomHomeWorkDir, { recursive: true, force: true });
+  rmSync(atomHomeDataDir, { recursive: true, force: true });
+  rmSync(atomHomeRoot, { recursive: true, force: true });
+}
+
+// 14. AtomCode symlinked ~/.atomcode: uses a FAKE home where ~/.atomcode is a
+//     symlink to ~/.atomcode-store. The symlink-farm keeps ~/.atomcode as a
+//     symlink, so prepare must detect farmAtomcodeCoreCloneReady=false, COW-clone
+//     the canonical target into <sessionRoot>/atomcode-config, and synchronize
+//     both ATOMCODE_HOME and --data-dir to that dedicated clone.
+const atomSymHome = mkdtempSync(join(osTmpdir(), 'botmux-scratch-mac-atom-symhome-'));
+const atomSymDataDir = mkdtempSync(join(osTmpdir(), 'botmux-scratch-mac-atom-symdata-'));
+const atomSymWorkDir = mkdtempSync(join(osTmpdir(), 'botmux-scratch-mac-atom-symcwd-'));
+const atomSymDataDirReal = realpathSync(atomSymDataDir);
+const atomSymStore = join(atomSymHome, '.atomcode-store');
+const atomSymLink = join(atomSymHome, '.atomcode');
+mkdirSync(atomSymStore, { recursive: true });
+writeFileSync(join(atomSymStore, 'STATE'), 'atomcode-symlink-state\n');
+symlinkSync(atomSymStore, atomSymLink);
+const sidAtomSym = `${sid}-atom-sym`;
+const expectedAtomSymClone = join(atomSymDataDirReal, 'sandboxes', sidAtomSym, 'atomcode-config');
+let sbxAtomSym = null;
+try {
+  sbxAtomSym = prepareMacScratchSandbox({
+    sessionId: sidAtomSym,
+    dataDir: atomSymDataDir,
+    chdir: atomSymWorkDir,
+    home: atomSymHome,
+    cliBin: '/bin/sh',
+    cliArgs: ['atomcode-runner.js', '--atomcode-bin', '/bin/true', '--data-dir', atomSymLink],
+    net: true,
+  });
+  check('atomcode prepare ok with symlinked ~/.atomcode', !!sbxAtomSym);
+  if (sbxAtomSym) {
+    check('atomcode symlinked ~/.atomcode sets ATOMCODE_HOME to dedicated session clone',
+      sbxAtomSym.env.ATOMCODE_HOME === expectedAtomSymClone,
+      `got ${sbxAtomSym.env.ATOMCODE_HOME} expected ${expectedAtomSymClone}`);
+    const dataIdx = sbxAtomSym.args.indexOf('--data-dir');
+    check('atomcode symlinked ~/.atomcode rewrites --data-dir to dedicated session clone',
+      dataIdx >= 0 && sbxAtomSym.args[dataIdx + 1] === expectedAtomSymClone,
+      `dataIdx=${dataIdx} value=${dataIdx >= 0 ? sbxAtomSym.args[dataIdx + 1] : 'missing'}`);
+    check('atomcode symlinked clone carries target store state', existsSync(join(expectedAtomSymClone, 'STATE')));
+    const runAS = (script) => spawnSync(sbxAtomSym.bin, [...sbxAtomSym.args.slice(0, 2), '/bin/sh', '-c', script],
+      { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', cwd: sbxAtomSym.chdirInSandbox, env: sbxAtomSym.env, timeout: 30_000 });
+    const ras = runAS('echo aswrite > "$ATOMCODE_HOME/probe-write" && echo OK');
+    check('atomcode symlinked clone is writable inside sandbox', ras.stdout.includes('OK'), ras.stderr?.slice(0, 150));
+    check('atomcode symlinked write lands in session clone', existsSync(join(expectedAtomSymClone, 'probe-write')));
+    check('atomcode symlinked host store stays untouched', !existsSync(join(atomSymStore, 'probe-write')));
+  }
+} finally {
+  if (sbxAtomSym) sbxAtomSym.cleanup();
+  check('atomcode symlinked session tree cleaned up', !existsSync(join(atomSymDataDirReal, 'sandboxes', sidAtomSym)));
+  rmSync(atomSymWorkDir, { recursive: true, force: true });
+  rmSync(atomSymDataDir, { recursive: true, force: true });
+  rmSync(atomSymHome, { recursive: true, force: true });
+}
+
+// 15. AtomCode sealed-overlap refusal: an AtomCode data root overlapping a
+//     sealed deny/authority root must FAIL CLOSED with reason
+//     'mac-atomcode-root-sealed' rather than clone sealed secrets into a
+//     reopened atomcode-config tree.
+const atomSealedDataDir = mkdtempSync(join(osTmpdir(), 'botmux-scratch-mac-atom-sealed-data-'));
+const atomSealedWorkDir = mkdtempSync(join(osTmpdir(), 'botmux-scratch-mac-atom-sealed-cwd-'));
+const sealedAtomRoot = join(homedir(), `.botmux-probe-atomcode-sealed-${sid}`);
+mkdirSync(sealedAtomRoot, { recursive: true });
+writeFileSync(join(sealedAtomRoot, 'SECRET'), 'fake-atomcode-secret\n');
+const sidAtomSealed = `${sid}-atom-sealed`;
+let r15 = null;
+try {
+  r15 = prepareMacScratchSandboxDetailed({
+    sessionId: sidAtomSealed,
+    dataDir: atomSealedDataDir,
+    chdir: atomSealedWorkDir,
+    home: homedir(),
+    cliBin: '/bin/sh',
+    cliArgs: ['atomcode-runner.js', '--atomcode-bin', '/bin/true', '--data-dir', sealedAtomRoot],
+    denyPaths: [sealedAtomRoot],
+    net: true,
+  });
+  check('atomcode sealed-overlap prepare fails closed', r15 && r15.ok === false,
+    r15 ? (r15.ok ? 'unexpected spawn' : `reason=${r15.failure.reason}`) : 'null result');
+  check('atomcode refusal reason is mac-atomcode-root-sealed',
+    !!r15 && r15.ok === false && r15.failure.reason === 'mac-atomcode-root-sealed',
+    r15 && !r15.ok ? `reason=${r15.failure.reason} detail=${r15.failure.detail ?? ''}` : '');
+  check('atomcode sealed host root content was not cloned into atomcode-config',
+    !existsSync(join(atomSealedDataDir, 'sandboxes', sidAtomSealed, 'atomcode-config', 'SECRET')));
+  check('atomcode sealed host root still present after refusal', existsSync(join(sealedAtomRoot, 'SECRET')));
+} finally {
+  if (r15 && r15.ok) r15.spawn.cleanup();
+  rmSync(sealedAtomRoot, { recursive: true, force: true });
+  rmSync(atomSealedWorkDir, { recursive: true, force: true });
+  rmSync(atomSealedDataDir, { recursive: true, force: true });
+}
+
+// 16. AtomCode self-referential clone refusal: when --data-dir points at the
+//     dataDir itself (containing <dataDir>/sandboxes/<sid>/atomcode-config),
+//     prepare must refuse with mac-clone-failed instead of recursing cp -cR.
+const atomSelfDataDir = mkdtempSync(join(osTmpdir(), 'botmux-scratch-mac-atom-self-data-'));
+const atomSelfWorkDir = mkdtempSync(join(osTmpdir(), 'botmux-scratch-mac-atom-self-cwd-'));
+const sidAtomSelf = `${sid}-atom-self`;
+let r16 = null;
+try {
+  r16 = prepareMacScratchSandboxDetailed({
+    sessionId: sidAtomSelf,
+    dataDir: atomSelfDataDir,
+    chdir: atomSelfWorkDir,
+    home: homedir(),
+    cliBin: '/bin/sh',
+    cliArgs: ['atomcode-runner.js', '--atomcode-bin', '/bin/true', '--data-dir', atomSelfDataDir],
+    net: true,
+  });
+  check('atomcode source containing clone destination is refused', r16 && r16.ok === false,
+    r16 ? (r16.ok ? 'unexpected spawn' : `reason=${r16.failure.reason}`) : 'null result');
+  check('atomcode self-refusal is mac-clone-failed with containment detail',
+    !!r16 && r16.ok === false && r16.failure.reason === 'mac-clone-failed'
+      && /contains the clone destination/.test(r16.failure.detail ?? ''),
+    r16 && !r16.ok ? `reason=${r16.failure.reason} detail=${r16.failure.detail ?? ''}` : '');
+} finally {
+  if (r16 && r16.ok) r16.spawn.cleanup();
+  rmSync(atomSelfWorkDir, { recursive: true, force: true });
+  rmSync(atomSelfDataDir, { recursive: true, force: true });
 }
 
 console.log(failures.length ? `\n${failures.length} FAILURE(S): ${failures.join('; ')}` : '\nALL CHECKS PASSED');
