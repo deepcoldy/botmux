@@ -28941,7 +28941,8 @@ function setupWorkerHandlers(
       ds.lastScreenStatus === 'limited'
       && !!ds.usageLimit
       && usageLimitStateKey(ds.usageLimit) === limitKey);
-    if (ds.rateLimitNotifiedKey !== notifyKey) {
+    // The signed Codex App final already owns the user-facing notice and its delivery receipt.
+    if (limit.source !== 'codex-app-terminal' && ds.rateLimitNotifiedKey !== notifyKey) {
       ds.rateLimitNotifiedKey = notifyKey;
       const notifyBody = tr(
         limit.kind === 'usage' ? 'worker.rate_limit_notify.usage' : 'worker.rate_limit_notify.rate',
@@ -29426,6 +29427,15 @@ function setupWorkerHandlers(
     const admittedExecution = sessionController?.admittedExecution();
     const currentTurn = admittedExecution?.turnId ?? ds.currentTurnId ?? fallbackTurnId(ds, undefined);
     const turnId = sessionController ? provenTurn ?? currentTurn : currentTurn ?? provenTurn;
+    if (limit.source === 'codex-app-terminal') {
+      // Keep the cooldown visible, but never hand private/older work to a bot in this chat.
+      if (!frameTurnId || turnId !== frameTurnId || ds.session.vcMeetingReceiver) return;
+      const entry = ds.session.codexAppDispatchLedger?.find(item =>
+        item.turnId === frameTurnId && item.dispatchAttempt === dispatchAttempt);
+      const sink = entry?.deliverySink ?? virtualDeliverySinkForChatId(ds.chatId)
+        ?? codexAppDeliverySinkForTurn(ds, frameTurnId, dispatchAttempt);
+      if (sink !== 'lark') return;
+    }
     if (turnId && turnId !== frameTurnId) {
       const latestAttempt = ds.turnDispatchAttemptHighWater;
       const attempt = admittedExecution?.turnId === turnId ? admittedExecution.dispatchAttempt
@@ -41296,7 +41306,11 @@ function deliverFinalOutput(
             targetChatId: ds.chatId,
           }
         : undefined;
-      let visibleAssistantText = msg.content;
+      let visibleAssistantText = msg.turnFailed && msg.codexAppRateLimitRetryLabel && !managedReceiver
+        ? tr('worker.rate_limit_notify.rate', {
+            cliName: storedSessionCliDisplayName(ds), retryLabel: msg.codexAppRateLimitRetryLabel,
+          }, localeForBot(ds.larkAppId))
+        : msg.content;
       // A listener-chat @mention is a direct human IM turn. Its normal sink is
       // already plain text, but an existing receiver context may have taught
       // the model the automatic delivery's decision envelope. Do not expose

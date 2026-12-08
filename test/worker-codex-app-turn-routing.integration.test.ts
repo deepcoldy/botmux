@@ -710,6 +710,40 @@ describe('Codex App worker queued-turn attribution', () => {
     }
   }, 25_000);
 
+  it.each(['retry-exhausted-429', 'quoted-429'])('projects only a proven native rate limit: %s', async behavior => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-worker-rate-'));
+    tempDirs.add(dir);
+    const fakeCodex = join(dir, 'fake-codex');
+    copyFileSync(resolve('test/fixtures/fake-codex-app-server.mjs'), fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const sessionId = replacementSessionId('rate');
+    const messages: WorkerToDaemon[] = [], logs: string[] = [];
+    const child = spawnWorker(dir, sessionId, fakeCodex, join(dir, 'requests.jsonl'), behavior, logs, messages, (msg, worker) => {
+      const requestId = msg.type === 'codex_app_dispatch_transition' ? msg.requestId
+        : msg.type === 'final_output' ? msg.codexAppSettlement?.requestId : undefined;
+      if (requestId) worker.send({ type: 'codex_app_dispatch_persisted', requestId, ok: true } satisfies DaemonToWorker);
+    }, { BOTMUX_TEST_CODEX_APP_RUNNER_PATH: resolve('src/codex-app-runner.ts') });
+    try {
+      child.send(replacementInit(sessionId, fakeCodex, 'check', {
+        backendType: 'pty', turnId: 'om_rate', codexAppDispatchId: 'dispatch-rate',
+      }));
+      await waitFor(child, logs, () => messages.some(msg => msg.type === 'turn_terminal' && msg.turnId === 'om_rate'));
+      const frames = messages.filter(msg => msg.type === 'screen_update' && msg.structuredNativeGatewayLimit);
+      const finals = messages.filter(msg => msg.type === 'final_output');
+      expect(finals).toHaveLength(1);
+      expect(finals[0]).toMatchObject({ turnId: 'om_rate', turnFailed: true, turnFailureCode: 'codex_app_turn_failed' });
+      if (behavior === 'retry-exhausted-429') {
+        expect(frames).toMatchObject([{ turnId: 'om_rate', status: 'limited', usageLimit: { kind: 'rate', retryLabel: '5-10 min' } }]);
+        expect(finals[0]?.codexAppRateLimitRetryLabel).toBe('5-10 min');
+      } else {
+        expect(frames).toHaveLength(0);
+        expect(finals[0]?.codexAppRateLimitRetryLabel).toBeUndefined();
+      }
+    } finally {
+      await stopChild(child);
+    }
+  }, 25_000);
+
   it('steers the public messages and keeps the private attachment in its own reply', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-worker-duty-'));
     tempDirs.add(dir);

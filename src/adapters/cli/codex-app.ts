@@ -35,6 +35,7 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
   };
   return {
     id: 'codex-app',
+    emitsStructuredRateLimit: true,
     // Whole ~/.codex kept REAL (see codex.ts): under the deny-by-default file
     // sandbox a path not in authPaths doesn't exist, so codex can't open its
     // SQLite state/log DBs and hangs ~57s then exits 1. Binding the dir real

@@ -162,6 +162,15 @@ function completeTurn(request) {
   // Exercise duplicate pre-response lifecycle notifications: the runner must
   // buffer one edge and must not misclassify a duplicate as autonomous work.
   if (responseLast) notify('turn/started', { threadId, turn: { id: turnId } });
+  if (behavior === 'retry-exhausted-429' || behavior === 'quoted-429') {
+    const completion = { threadId, turn: { id: turnId, status: 'failed',
+      error: { message: 'exceeded retry limit, last status: 429 Too Many Requests',
+        codexErrorInfo: behavior === 'quoted-429' ? 'badRequest'
+          : { responseTooManyFailedAttempts: { httpStatusCode: 429 } } } } };
+    notify('turn/completed', completion);
+    notify('turn/completed', completion);
+    return;
+  }
   if (behavior === 'capacity-error') {
     notify('turn/completed', { threadId, turn: { id: turnId, status: 'failed',
       error: { message: 'Selected model is at capacity. Please try a different model.', codexErrorInfo: 'ServerOverloaded' } } });

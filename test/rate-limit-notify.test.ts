@@ -182,6 +182,19 @@ describe('rate-limit proactive notification', () => {
     expect(ds.rateLimitNotifiedKey).toBe(usageLimitStateKey(limit));
   });
 
+  it('keeps the signed Codex App cooldown without a second owner notice', async () => {
+    const reply = vi.fn(async () => 'om_reply');
+    setupPool(reply);
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker, workerPort: 9999 });
+    __testOnly_setupWorkerHandlers(ds, worker);
+    const usageLimit = rateLimitState({ source: 'codex-app-terminal' });
+    worker.emit('message', { type: 'screen_update', status: 'limited', content: '', usageLimit });
+    await flush();
+    expect(ds.usageLimit).toMatchObject({ retryAtMs: usageLimit.retryAtMs, kind: 'rate' });
+    expect(textReplies(reply)).toEqual([]);
+  });
+
   it('usage 类限额通知正文区分「使用限额」', async () => {
     const sessionReply = vi.fn(async () => 'om_reply');
     setupPool(sessionReply);

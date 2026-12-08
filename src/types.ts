@@ -3035,6 +3035,8 @@ export interface WorkerFinalOutput {
   turnFailureNotice?: string;
   /** A signed Codex App final whose native terminal was interrupted. */
   codexAppCancelled?: true;
+  /** Confirmed by the signed native final; only the IM renderer uses the retry hint. */
+  codexAppRateLimitRetryLabel?: string;
   /** True when `content` is the worker's "completed but no final text matched"
    *  diagnostic, not a model answer: it must not count as the turn's delivered
    *  final reply. Presentation is unchanged. */

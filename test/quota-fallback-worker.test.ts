@@ -188,6 +188,24 @@ describe('daemon quota fallback handoff', () => {
     mocks.deleteMessage.mockResolvedValue('ok');
   });
 
+  it.each(['lark', 'http_wait', 'http_async', 'doc_comment'] as const)(
+    'routes Codex App terminal fallback according to the accepted %s sink', async deliverySink => {
+      const sessionReply = vi.fn(async () => 'om_out');
+      setup(sessionReply);
+      const worker = fakeWorker();
+      const ds = makeDs({ worker, workerPort: 9999, lastCliInputTurnId: TURN });
+      ds.session.cliId = 'codex-app';
+      ds.session.codexAppDispatchLedger = [
+        { dispatchId: 'dispatch-rate', turnId: TURN, content: 'check', state: 'prepared', deliverySink },
+      ];
+      __testOnly_setupWorkerHandlers(ds, worker);
+      worker.emit('message', { type: 'screen_update', content: '', status: 'limited', turnId: TURN,
+        structuredNativeGatewayLimit: true, usageLimit: { ...limit(), source: 'codex-app-terminal' } });
+      await flush();
+      expect(fallbackReplies(sessionReply)).toHaveLength(deliverySink === 'lark' ? 1 : 0);
+    },
+  );
+
   it.each([
     { scope: 'chat' as const, backendType: 'pty' as const, disableStreamingCard: true },
     { scope: 'thread' as const, backendType: 'tmux' as const, disableStreamingCard: false },
