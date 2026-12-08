@@ -118,62 +118,84 @@ describe('plugin card action gateway', () => {
     expect(fallback).toHaveBeenCalledWith(b, 'cli_b');
   });
 
-  it('uses action.name as the selector without deriving operator identity from action values', async () => {
+  it('does not route name-only events via action.name; explicit value.action keeps operator identity', async () => {
+    // R6 P2 closure: a bare component `name` is a schema identifier and may be
+    // late-bound to a plugin enabled after the card was sent, so name-only
+    // events (no value.action) fall through to the built-in handler. The
+    // explicit value.action channel remains the plugin selector.
     const record = makeRecord('name-actions', { actions: ['example.name.submit'] });
     const request = vi.fn(async () => successResponse());
+    const fallback = vi.fn(async () => ({ toast: { type: 'info', content: 'builtin' } }));
     const gateway = createPluginCardActionGateway({
       resolvePluginIds: () => [record.id],
       readRegistry: () => registryOf(record),
       readServiceState: pluginId => onlineState(pluginId),
       readToken: () => 'secret',
       request,
+      fallback,
     });
 
-    await expect(gateway.dispatch({
+    await gateway.dispatch({
       operator: { open_id: 'ou_verified' },
       action: {
         name: 'example.name.submit',
         value: { open_id: 'ou_untrusted', user_id: 'ou_also_untrusted' },
       },
-    }, 'cli_current')).resolves.toMatchObject({ toast: { type: 'success' } });
+    }, 'cli_current');
+    expect(request).not.toHaveBeenCalled();
+    expect(fallback).toHaveBeenCalledOnce();
+
+    // Explicit selector channel still routes and trusts the verified event
+    // operator rather than identity fields inside the callback payload.
+    await gateway.dispatch({
+      operator: { open_id: 'ou_verified' },
+      action: {
+        tag: 'button',
+        value: { action: 'example.name.submit', open_id: 'ou_untrusted', user_id: 'ou_also_untrusted' },
+      },
+    }, 'cli_current');
+    expect(request).toHaveBeenCalledOnce();
     const body = JSON.parse(String(request.mock.calls[0][1].body));
     expect(body).toMatchObject({
       operator: { open_id: 'ou_verified' },
       actionName: 'example.name.submit',
-      action: {
-        name: 'example.name.submit',
-        value: { open_id: 'ou_untrusted', user_id: 'ou_also_untrusted' },
-      },
     });
     expect(body.operator).not.toHaveProperty('user_id');
   });
 
-  it('routes a name-only reset event to the plugin owning that selector', async () => {
-    // Positive control for the R2 P2-1 chain: a valueless reset click carries
-    // only the button `name`; the gateway routes by that selector across all
-    // enabled plugins. The send-time policy must therefore bind reset names to
-    // the card's sending plugin (regression cases in card-callback-policy and
-    // cli-send-dispatch cover the rejection side).
-    const sender = makeRecord('demo', { actions: ['demo.submit'] });
+  it('closes the unmatched reset name late-plugin-routing TOCTOU', async () => {
+    // Kimi R6 P2 end-to-end timing regression: at send time only `demo` is
+    // enabled and the reset name `victim.reboot` is unmatched (the send policy
+    // accepts the schema-required plain name). Before the click, `victim` is
+    // enabled and declares the colliding selector. The old name-fallback path
+    // re-resolved the registry at click time and dialed victim; the runtime
+    // closure must instead send the name-only event to the built-in fallback.
+    const demo = makeRecord('demo', { actions: ['demo.submit'] });
     const victim = makeRecord('victim', { actions: ['victim.reboot'] });
+    const currentRecords: InstalledPluginRecord[] = [demo];
     const request = vi.fn(async () => successResponse());
     const fallback = vi.fn(async () => ({ toast: { type: 'info', content: 'builtin' } }));
     const gateway = createPluginCardActionGateway({
-      resolvePluginIds: () => ['demo', 'victim'],
-      readRegistry: () => registryOf(sender, victim),
+      resolvePluginIds: () => currentRecords.map(record => record.id),
+      readRegistry: () => registryOf(...currentRecords),
       readServiceState: pluginId => onlineState(pluginId, pluginId === 'victim' ? 43211 : 43210),
       readToken: () => 'secret',
       request,
       fallback,
     });
 
-    await gateway.dispatch({ action: { name: 'victim.reboot' } }, 'cli_a');
+    // Registry changes after the card was sent: victim now owns the name.
+    currentRecords.push(victim);
 
-    expect(fallback).not.toHaveBeenCalled();
+    await gateway.dispatch({ action: { tag: 'button', name: 'victim.reboot' } }, 'cli_a');
+    expect(request).not.toHaveBeenCalled();
+    expect(fallback).toHaveBeenCalledOnce();
+
+    // The explicit value.action channel still routes to the enabled plugin.
+    await gateway.dispatch({ action: { value: { action: 'victim.reboot' } } }, 'cli_a');
     expect(request).toHaveBeenCalledOnce();
     expect(String(request.mock.calls[0][0])).toBe('http://127.0.0.1:43211/botmux/card-actions/v1');
-    const body = JSON.parse(String(request.mock.calls[0][1].body));
-    expect(body.actionName).toBe('victim.reboot');
+    expect(JSON.parse(String(request.mock.calls[0][1].body)).actionName).toBe('victim.reboot');
   });
 
   it('does not route form-control name events through the action.name fallback', async () => {
@@ -231,7 +253,7 @@ describe('plugin card action gateway', () => {
       resolvePrivileges,
     }).dispatch({
       operator: { open_id: 'ou_verified' },
-      action: { name: 'example.priv.submit', value: { canOperate: true } },
+      action: { value: { action: 'example.priv.submit', canOperate: true } },
     }, 'cli_current');
 
     await dispatch(async () => ({ canOperate: true, canTalk: true }));

@@ -1,6 +1,5 @@
 import type { CardActionData } from '../../../im/lark/card-handler.js';
 import {
-  CARD_CALLBACK_CONTROL_TAGS,
   findDisallowedCardCallback,
   type InteractiveCardCallbackPolicy,
 } from '../../card-callback-policy.js';
@@ -60,19 +59,24 @@ export const pluginCardActionEventId = (data: CardActionData): string | undefine
     ?? optionalNonEmptyString(data.event?.event_id);
 };
 
+/**
+ * Resolve the plugin action selector from a card action event. The only
+ * supported selector channel is the explicit callback payload
+ * (`action.value.action`; `normalizeCardActionData` also populates `action.value`
+ * from a Card 2.0 `behaviors` callback).
+ *
+ * The legacy `action.name` fallback is intentionally NOT used for plugin
+ * routing: a component's `name` is a schema-required identifier (Card 2.0
+ * requires every form button, including reset, to carry a globally unique
+ * name) and can be late-bound to a plugin enabled after the card was sent
+ * (the gateway re-reads the registry on every click). Routing name-only
+ * events to plugins would break the card-to-plugin boundary. Such events
+ * return undefined here and the gateway falls through to the built-in card
+ * handler. Explicit `value.action` callbacks are unaffected.
+ */
 export const pluginCardActionName = (data: CardActionData): string | undefined => {
   const valueAction = data.action?.value?.action;
-  if (typeof valueAction === 'string' && valueAction.trim()) return valueAction.trim();
-  // Form controls (input/select/date-picker/...) use `name` as the form field
-  // key, not as a plugin action selector; their events must not reach plugin
-  // dispatch through the name fallback. Buttons and legacy events without a
-  // component tag keep the name fallback for Card 1.0 name-addressed actions.
-  const actionTag = data.action?.tag;
-  if (typeof actionTag === 'string' && CARD_CALLBACK_CONTROL_TAGS.has(actionTag)) {
-    return undefined;
-  }
-  const name = data.action?.name;
-  return typeof name === 'string' && name.trim() ? name.trim() : undefined;
+  return typeof valueAction === 'string' && valueAction.trim() ? valueAction.trim() : undefined;
 };
 
 export const buildPluginCardActionRequest = (
