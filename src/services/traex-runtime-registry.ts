@@ -27,9 +27,11 @@ import { logger } from '../utils/logger.js';
 import { pidNotProvablyGone } from '../utils/process-alive.js';
 import {
   findProcessesRunningUnder,
+  findProcessesRunningUnderSharedRoots,
   isLinuxZombie,
   readLinuxBootIdentity,
   readProcessStartIdentity,
+  type TraexWriterScanRootInput,
 } from '../utils/process-identity.js';
 import {
   TRAEX_RUNTIME_LOCK_TIMEOUT_MS,
@@ -168,7 +170,7 @@ export interface TraexStartRequest {
    * pass temp publish roots. Omitted/empty means no usable scan path, so such
    * residues keep blocking conservatively.
    */
-  mirrorResidueScanPaths?: readonly string[];
+  mirrorResidueScanPaths?: readonly TraexWriterScanRootInput[];
 }
 
 export interface TraexRuntimeBlocker {
@@ -749,11 +751,16 @@ export function tagLegacyMirrorResidueRows(
 export function reconcileMirrorOnlyResidues(
   occupants: readonly TraexRuntimeOccupant[],
   now: number,
-  scanRoots: readonly string[] = [],
-  scanWriters: (dir: string) => number[] | undefined = findProcessesRunningUnder,
+  scanRoots: readonly TraexWriterScanRootInput[] = [],
+  scanWriters?: (dir: string) => number[] | undefined,
 ): { occupants: TraexRuntimeOccupant[]; reclaimed: string[] } {
   const reclaimed: string[] = [];
   const next: TraexRuntimeOccupant[] = [];
+  // The production Darwin scanner shares one complete process inventory and
+  // the snapshot-source layout evidence across all roots. Cache its union for
+  // every eligible residue in this reconciliation pass; injected per-root
+  // scanners retain the original policy-test seam.
+  let sharedScan: { writers: number[] | undefined } | undefined;
   for (const occupant of occupants) {
     // Only seed-synthesized mirror residues use this exit. Rows that gained a
     // real CLI identity (or any ordinary occupant) stay on the liveness/prune
@@ -778,12 +785,17 @@ export function reconcileMirrorOnlyResidues(
       continue;
     }
     let provablyEmpty = true;
-    for (const root of scanRoots) {
-      const writers = scanWriters(root);
-      if (writers === undefined || writers.length > 0) {
-        provablyEmpty = false;
-        break;
+    if (scanWriters) {
+      for (const root of scanRoots) {
+        const writers = scanWriters(typeof root === 'string' ? root : root.path);
+        if (writers === undefined || writers.length > 0) {
+          provablyEmpty = false;
+          break;
+        }
       }
+    } else {
+      sharedScan ??= { writers: findProcessesRunningUnderSharedRoots(scanRoots) };
+      provablyEmpty = sharedScan.writers !== undefined && sharedScan.writers.length === 0;
     }
     if (!provablyEmpty) {
       next.push(occupant);
@@ -946,7 +958,8 @@ export async function acquireTraexRuntimeStart(
           logger.info('[traex-runtime] reclaimed mirror-only crash residues', {
             occupantIds: mirrorReclaimed,
             now,
-            scanRoots: request.mirrorResidueScanPaths ?? [],
+            scanRoots: (request.mirrorResidueScanPaths ?? [])
+              .map(root => typeof root === 'string' ? root : root.path),
           });
         }
         const registryChanged = reconciled.changed || mirrorReclaimed.length > 0;

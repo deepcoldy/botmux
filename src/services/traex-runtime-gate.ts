@@ -21,7 +21,7 @@ import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, stat
 import { dirname, join } from 'node:path';
 import { TRAEX_DOMAIN_KEY_ENV_KEY, TRAEX_OCCUPANT_ID_ENV_KEY } from '../utils/child-env.js';
 
-import { readProcessStartIdentity } from '../utils/process-identity.js';
+import { readProcessStartIdentity, type TraexWriterScanRoot } from '../utils/process-identity.js';
 import { darwinReadExecutableImage } from '../utils/darwin-libproc.js';
 import { isPrivateDarwinRuntimeFile } from '../utils/darwin-runtime-directory.js';
 import {
@@ -281,6 +281,9 @@ export interface TraexRuntimeLease {
   snapshot: TraexRuntimeContent;
   /** Capture-time source identity registered with this exact occupant. */
   installSignature?: string;
+  /** Shared snapshot root used by mirror-residue recovery, retained so peer
+   *  leases (including fixed-path parents) scan the same publish tree. */
+  snapshotsRoot?: string;
   /** This lease only reserves the domain for a runtime this worker did not
    *  exec (adopt/reattach). Its content identity is unknown until backfilled,
    *  so it blocks incompatible starts and must never authorize one. */
@@ -401,7 +404,7 @@ function errorText(err: unknown): string {
  * The registry reclaims a residue only when every root scans definitively
  * empty; an unprovable scan or no roots keeps the barrier.
  */
-export function traexMirrorResidueScanPaths(input: {
+export function traexMirrorResidueScanRoots(input: {
   snapshotDir?: string;
   /** Shared content-addressed snapshot root (the parent of per-combo dirs).
    *  Required by call paths that do not materialise a snapshot themselves
@@ -409,16 +412,18 @@ export function traexMirrorResidueScanPaths(input: {
    *  `defaultTraexSnapshotRoot()`, tests pass private temp roots. */
   snapshotsRoot?: string;
   releaseDir: string;
-}): string[] {
-  const roots: string[] = [];
-  const add = (root: string | undefined): void => {
+}): TraexWriterScanRoot[] {
+  const roots: TraexWriterScanRoot[] = [];
+  const add = (root: string | undefined, layout: TraexWriterScanRoot['layout']): void => {
     if (!root) return;
-    if (!roots.includes(root)) roots.push(root);
+    if (!roots.some(existing => existing.path === root && existing.layout === layout)) {
+      roots.push({ path: root, layout });
+    }
   };
-  add(input.snapshotsRoot);
-  if (input.snapshotDir) add(dirname(input.snapshotDir));
-  add(input.releaseDir);
-  add(dirname(input.releaseDir));
+  add(input.snapshotsRoot, 'publish');
+  if (input.snapshotDir) add(dirname(input.snapshotDir), 'publish');
+  add(input.releaseDir, 'release');
+  add(dirname(input.releaseDir), 'publish');
   return roots;
 }
 
@@ -439,6 +444,7 @@ function leaseFor(
   occupantId: string,
   occupancyOnly = false,
   coordinated = true,
+  snapshotsRoot?: string,
 ): TraexRuntimeLease {
   let releaseCalled = false;
   let abandonCalled = false;
@@ -447,6 +453,7 @@ function leaseFor(
     domain,
     snapshot,
     coordinate: coordinated,
+    ...(snapshotsRoot ? { snapshotsRoot } : {}),
     ...(occupancyOnly ? { occupancyOnly: true } : {}),
     async markRunning(
       cliPid: number,
@@ -689,8 +696,9 @@ export async function acquireTraexRuntimeLease(
       ownershipDomainKey: domain.domainKey,
       ...(installSignature ? { installSignature } : {}),
       ...(snapshot.snapshot ? { snapshotDir: snapshot.dir } : {}),
-      mirrorResidueScanPaths: traexMirrorResidueScanPaths({
+      mirrorResidueScanPaths: traexMirrorResidueScanRoots({
         snapshotDir: snapshot.dir,
+        snapshotsRoot,
         releaseDir: target.releaseDir,
       }),
       workerPid: input.workerPid,
@@ -701,7 +709,7 @@ export async function acquireTraexRuntimeLease(
       now: now(),
     });
     if (decision.decision === 'start') {
-      const lease = leaseFor(domain, snapshot, occupantId, false, input.coordinate !== false);
+      const lease = leaseFor(domain, snapshot, occupantId, false, input.coordinate !== false, snapshotsRoot);
       lease.installSignature = installSignature;
       return { kind: 'granted', lease };
     }
@@ -838,8 +846,10 @@ export async function acquireTraexRuntimePeerLease(
       ownershipDomainKey: parent.domain.domainKey,
       ...(installSignature ? { installSignature } : {}),
       ...(parent.snapshot.snapshot ? { snapshotDir: parent.snapshot.dir } : {}),
-      mirrorResidueScanPaths: traexMirrorResidueScanPaths({
+      mirrorResidueScanPaths: traexMirrorResidueScanRoots({
         snapshotDir: parent.snapshot.dir,
+        snapshotsRoot: parent.snapshotsRoot
+          ?? (parent.snapshot.snapshot ? dirname(parent.snapshot.dir) : defaultTraexSnapshotRoot()),
         releaseDir: parent.snapshot.dir || releaseDirForExecutable(parent.snapshot.traexPath),
       }),
       workerPid: input.workerPid,
@@ -850,7 +860,7 @@ export async function acquireTraexRuntimePeerLease(
       now: now(),
     });
     if (decision.decision === 'start') {
-      const lease = leaseFor(parent.domain, parent.snapshot, occupantId);
+      const lease = leaseFor(parent.domain, parent.snapshot, occupantId, false, true, parent.snapshotsRoot);
       lease.installSignature = installSignature;
       return { kind: 'granted', lease };
     }
@@ -921,7 +931,7 @@ export async function acquireTraexRuntimeOccupancy(
       force: input.existingRuntime === true,
       occupancyOnly: input.existingRuntime === true,
       ...(input.releaseDir ? { traexPath: input.releaseDir } : {}),
-      mirrorResidueScanPaths: traexMirrorResidueScanPaths({
+      mirrorResidueScanPaths: traexMirrorResidueScanRoots({
         releaseDir: input.releaseDir,
         // The adopted runtime may itself exec from a content-addressed snapshot;
         // the residue scan must cover the same shared snapshot root as the main
@@ -1028,7 +1038,7 @@ export function precheckTraexRuntime(input: {
   const mirrorReconciled = reconcileMirrorOnlyResidues(
     reconciled.occupants,
     now,
-    traexMirrorResidueScanPaths({
+    traexMirrorResidueScanRoots({
       releaseDir,
       snapshotsRoot: input.snapshotsRoot ?? defaultTraexSnapshotRoot(),
     }),

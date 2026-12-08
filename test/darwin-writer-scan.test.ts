@@ -1,6 +1,6 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -14,12 +14,28 @@ import {
   type DarwinLibprocProvider,
   type DarwinProcessBsdInfo,
 } from '../src/utils/darwin-libproc.js';
-import { findProcessesRunningUnder, readProcessStartIdentity } from '../src/utils/process-identity.js';
+import {
+  findProcessesRunningUnder,
+  findProcessesRunningUnderSharedRoots,
+  readProcessStartIdentity,
+} from '../src/utils/process-identity.js';
 import * as processIdentity from '../src/utils/process-identity.js';
 import { isPrivateDarwinRuntimeDirectory } from '../src/utils/darwin-runtime-directory.js';
 import * as darwinRuntimeDirectory from '../src/utils/darwin-runtime-directory.js';
 import { resolveTraexRuntimeDomain } from '../src/services/traex-runtime-domain.js';
-import { acquireTraexRuntimeStart, occupantLiveness, readTraexRuntimeOccupants, releaseTraexRuntime } from '../src/services/traex-runtime-registry.js';
+import {
+  computeTraexInstallSignature,
+  precheckTraexRuntime,
+  traexMirrorResidueScanRoots,
+} from '../src/services/traex-runtime-gate.js';
+import {
+  acquireTraexRuntimeStart,
+  occupantLiveness,
+  readTraexRuntimeOccupants,
+  reconcileMirrorOnlyResidues,
+  releaseTraexRuntime,
+  TRAEX_OCCUPANCY_ORPHAN_GRACE_MS,
+} from '../src/services/traex-runtime-registry.js';
 import { materializeTraexSnapshot } from '../src/services/traex-runtime-snapshot.js';
 
 const uid = process.geteuid?.() ?? 501;
@@ -247,13 +263,20 @@ describe('Darwin filesystem scope fail-closed behavior', () => {
     return vi.spyOn(darwinRuntimeDirectory, 'isPrivateDarwinRuntimeFile').mockReturnValue(filePrivate);
   }
 
-  function writeManifest(root: string, traexDevIno: string, helperDevIno?: string): void {
+  function writeManifest(
+    root: string,
+    traexDevIno: string,
+    helperDevIno?: string,
+    source?: { releaseDir: string; signature: string },
+  ): void {
     writeFileSync(join(root, 'manifest.json'), JSON.stringify({
       version: 1,
       verified: true,
       comboKey: 'fixture',
+      createdAt: new Date().toISOString(),
       traex: { sha256: 'main', size: 0, devIno: traexDevIno },
       ...(helperDevIno ? { helper: { sha256: 'helper', size: 0, devIno: helperDevIno } } : {}),
+      ...(source ? { sourceReleaseDir: source.releaseDir, sourceSignature: source.signature } : {}),
     }));
   }
 
@@ -379,6 +402,303 @@ describe('Darwin filesystem scope fail-closed behavior', () => {
     p.listUserPids = () => [process.pid];
     __setDarwinLibprocProviderForTest(p);
     expect(findProcessesRunningUnder(root)).toBeUndefined();
+  });
+
+  it('scans an empty publish root but still refuses a vanished shared root', () => {
+    mockPrivateScope();
+    const root = temp();
+    const p = provider();
+    p.listUserPids = vi.fn(() => [process.pid]);
+    __setDarwinLibprocProviderForTest(p);
+    expect(findProcessesRunningUnderSharedRoots([{ path: root, layout: 'publish' }])).toEqual([]);
+    expect(p.listUserPids).toHaveBeenCalledTimes(1);
+    // Untyped inputs keep the original leaf-only fail-closed behavior.
+    expect(findProcessesRunningUnderSharedRoots([root])).toBeUndefined();
+    expect(findProcessesRunningUnderSharedRoots([{ path: join(root, 'missing'), layout: 'publish' }])).toBeUndefined();
+    // The missing root fails before any process evidence can be mistaken for empty.
+    expect(p.listUserPids).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['path', 'hardlink'] as const)(
+    'finds a live writer in a nested snapshot leaf by %s with one inventory',
+    kind => {
+      mockPrivateScope();
+      const snapshotsRoot = temp(), outside = temp();
+      const first = join(snapshotsRoot, 'combo-a'), second = join(snapshotsRoot, 'combo-b');
+      for (const leaf of [first, second]) {
+        mkdirSync(leaf);
+        writeFileSync(join(leaf, 'traex'), `main-${leaf}`);
+        writeFileSync(join(leaf, 'traex-code-mode-host'), 'helper');
+      }
+      const main = join(second, 'traex');
+      const imagePath = kind === 'hardlink' ? join(outside, 'renamed-alias') : main;
+      if (kind === 'hardlink') linkSync(main, imagePath);
+      const st = statSync(imagePath, { bigint: true });
+      const p = provider();
+      p.listUserPids = vi.fn(() => [process.pid, 101]);
+      p.readProcessPath = () => imagePath;
+      p.readExecutableVnode = () => ({
+        path: imagePath,
+        dev: String(BigInt.asUintN(32, st.dev)),
+        ino: String(st.ino),
+      });
+      __setDarwinLibprocProviderForTest(p);
+      expect(findProcessesRunningUnderSharedRoots([
+        { path: snapshotsRoot, layout: 'publish' },
+      ])).toEqual([101]);
+      expect(p.listUserPids).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('resolves DT_UNKNOWN combo entries instead of dropping hardlink evidence', () => {
+    mockPrivateScope();
+    const snapshotsRoot = temp(), outside = temp(), combo = join(snapshotsRoot, 'combo');
+    mkdirSync(combo);
+    const main = join(combo, 'traex'), alias = join(outside, 'alias');
+    writeFileSync(main, 'main');
+    writeFileSync(join(combo, 'traex-code-mode-host'), 'helper');
+    linkSync(main, alias);
+    const st = statSync(alias, { bigint: true });
+    const p = provider();
+    p.listUserPids = vi.fn(() => [process.pid, 101]);
+    p.readProcessPath = () => alias;
+    p.readExecutableVnode = () => ({
+      path: alias,
+      dev: String(BigInt.asUintN(32, st.dev)),
+      ino: String(st.ino),
+    });
+    __setDarwinLibprocProviderForTest(p);
+    const roots = [{ path: snapshotsRoot, layout: 'publish' as const }];
+    expect(findProcessesRunningUnderSharedRoots(roots)).toEqual([101]);
+
+    const canonicalRoot = realpathSync(snapshotsRoot);
+    let unknownReads = 0;
+    const readDir = (path: string) => {
+      const entries = readdirSync(path, { withFileTypes: true });
+      if (path !== canonicalRoot) return entries;
+      unknownReads += 1;
+      return entries.map(entry => {
+        if (entry.name !== 'combo') return entry;
+        const unknown = Object.create(Object.getPrototypeOf(entry));
+        return Object.assign(unknown, entry, {
+          isDirectory: () => false,
+          isFile: () => false,
+          isSymbolicLink: () => false,
+        });
+      });
+    };
+    expect(findProcessesRunningUnderSharedRoots(roots, {
+      __testOnlyReadDir: readDir,
+    })).toEqual([101]);
+    expect(unknownReads).toBeGreaterThan(0);
+  });
+
+  it('does not treat an empty per-combo child as a structurally empty publish root', () => {
+    mockPrivateScope();
+    const snapshotsRoot = temp();
+    mkdirSync(join(snapshotsRoot, 'combo-without-layout-evidence'));
+    const p = provider();
+    p.listUserPids = vi.fn(() => [process.pid]);
+    __setDarwinLibprocProviderForTest(p);
+    expect(findProcessesRunningUnderSharedRoots([
+      { path: snapshotsRoot, layout: 'publish' },
+    ])).toBeUndefined();
+    expect(p.listUserPids).not.toHaveBeenCalled();
+  });
+
+  it('does not lend a snapshot helper-absence manifest to a mutable install', () => {
+    mockPrivateScope();
+    const root = temp();
+    const snapshotsRoot = join(root, 'snapshots'), releasesRoot = join(root, 'releases');
+    const snapshotDir = join(snapshotsRoot, 'combo'), releaseDir = join(releasesRoot, '1.0.0');
+    mkdirSync(snapshotDir, { recursive: true });
+    mkdirSync(releaseDir, { recursive: true });
+    writeFileSync(join(snapshotDir, 'traex'), 'snapshot-main');
+    writeFileSync(join(releaseDir, 'traex'), 'install-main');
+    const signature = computeTraexInstallSignature(releaseDir);
+    expect(signature).toBeDefined();
+    const snapshotMain = statSync(join(snapshotDir, 'traex'), { bigint: true });
+    writeManifest(snapshotDir, `${snapshotMain.dev}:${snapshotMain.ino}`, undefined, {
+      releaseDir,
+      signature: signature!,
+    });
+    const p = provider();
+    p.listUserPids = vi.fn(() => [process.pid]);
+    __setDarwinLibprocProviderForTest(p);
+    const roots = [
+      { path: snapshotsRoot, layout: 'publish' as const },
+      { path: releaseDir, layout: 'release' as const },
+      { path: releasesRoot, layout: 'publish' as const },
+    ];
+    // The snapshot itself has valid helper-less evidence, but it cannot prove
+    // the install's continuous history. Both shared and original leaf scans
+    // therefore retain the missing-helper barrier.
+    expect(findProcessesRunningUnderSharedRoots(roots)).toBeUndefined();
+    expect(findProcessesRunningUnder(releaseDir)).toBeUndefined();
+    expect(p.listUserPids).not.toHaveBeenCalled();
+  });
+
+  it('rejects helper absence after a post-snapshot helper hardlink is unlinked', async () => {
+    mockPrivateScope();
+    const root = temp(), outside = temp();
+    const snapshotsRoot = join(root, 'snapshots'), releasesRoot = join(root, 'releases');
+    const releaseDir = join(releasesRoot, '1.0.0');
+    mkdirSync(releaseDir, { recursive: true });
+    writeFileSync(join(releaseDir, 'traex'), 'install-main');
+    const snapshot = await materializeTraexSnapshot({ releaseDir, snapshotsRoot });
+    const helper = join(releaseDir, 'traex-code-mode-host'), alias = join(outside, 'helper-alias');
+    writeFileSync(helper, 'transient-helper');
+    linkSync(helper, alias);
+    const st = statSync(alias, { bigint: true });
+    const p = provider();
+    p.listUserPids = vi.fn(() => [process.pid, 101]);
+    p.readProcessPath = () => alias;
+    p.readExecutableVnode = () => ({
+      path: alias,
+      dev: String(BigInt.asUintN(32, st.dev)),
+      ino: String(st.ino),
+    });
+    __setDarwinLibprocProviderForTest(p);
+    const roots = [
+      { path: snapshotsRoot, layout: 'publish' as const },
+      { path: releaseDir, layout: 'release' as const },
+      { path: releasesRoot, layout: 'publish' as const },
+    ];
+    expect(findProcessesRunningUnderSharedRoots(roots)).toEqual([101]);
+
+    unlinkSync(helper);
+    // The mutable install has the same file signature as at capture, but that
+    // still cannot prove no helper existed during or after the capture window.
+    expect(computeTraexInstallSignature(releaseDir)).toBe(snapshot.manifest.sourceSignature);
+    expect(findProcessesRunningUnderSharedRoots(roots)).toBeUndefined();
+    const residue = {
+      occupantId: 'orphan-runtime',
+      comboKey: '',
+      phase: 'running' as const,
+      occupancyOnly: true as const,
+      mirrorOnly: true as const,
+      workerPid: 2_000_000_000,
+      daemonPid: 2_000_000_000,
+      createdAt: 0,
+      heartbeatAt: 0,
+      leaseUntil: 0,
+    };
+    expect(reconcileMirrorOnlyResidues(
+      [residue],
+      TRAEX_OCCUPANCY_ORPHAN_GRACE_MS + 1,
+      roots,
+    ).reclaimed).toEqual([]);
+  });
+
+  it('keeps shared scans fail-closed on child privacy loss and target drift', () => {
+    mockPrivateScope();
+    const snapshotsRoot = temp(), combo = join(snapshotsRoot, 'combo');
+    mkdirSync(combo);
+    const main = join(combo, 'traex');
+    writeFileSync(main, 'before');
+    writeFileSync(join(combo, 'traex-code-mode-host'), 'helper');
+    const p = provider();
+    p.listUserPids = vi.fn(() => [process.pid]);
+    __setDarwinLibprocProviderForTest(p);
+    const canonicalRoot = realpathSync(snapshotsRoot), canonicalCombo = realpathSync(combo);
+    const directoryPrivacy = vi.spyOn(darwinRuntimeDirectory, 'isPrivateDarwinRuntimeDirectory')
+      .mockImplementation(path => path !== canonicalRoot);
+    expect(findProcessesRunningUnderSharedRoots([
+      { path: snapshotsRoot, layout: 'publish' },
+    ])).toBeUndefined();
+    expect(p.listUserPids).not.toHaveBeenCalled();
+
+    directoryPrivacy.mockImplementation(path => path !== canonicalCombo);
+    expect(findProcessesRunningUnderSharedRoots([
+      { path: snapshotsRoot, layout: 'publish' },
+    ])).toBeUndefined();
+    expect(p.listUserPids).not.toHaveBeenCalled();
+
+    directoryPrivacy.mockReturnValue(true);
+    p.listUserPids = vi.fn(() => {
+      // Replace bytes in place but leave a valid main executable. The second
+      // plan must reach the stamp comparison rather than failing on a missing file.
+      writeFileSync(main, 'after-with-a-different-size');
+      return [process.pid];
+    });
+    expect(findProcessesRunningUnderSharedRoots([
+      { path: snapshotsRoot, layout: 'publish' },
+    ])).toBeUndefined();
+  });
+
+  it('reclaims seventeen expired dead-worker residues through precheck and acquire on Darwin', async () => {
+    mockPrivateScope();
+    const home = temp(), snapshotsRoot = temp(), publishBase = temp();
+    const releaseDir = join(publishBase, 'releases', '1.0.0');
+    mkdirSync(releaseDir, { recursive: true });
+    writeFileSync(join(releaseDir, 'traex'), 'main');
+    writeFileSync(join(releaseDir, 'traex-code-mode-host'), 'helper');
+    const resolved = resolveTraexRuntimeDomain(home);
+    expect(resolved.kind).toBe('ready');
+    if (resolved.kind !== 'ready') return;
+    const domain = resolved.domain;
+    const now = Date.now(), deadWorkerPid = 2_000_000_000;
+    const rows = Array.from({ length: 17 }, (_, index) => ({
+      occupantId: `residue-${index}`,
+      comboKey: '',
+      phase: 'running' as const,
+      occupancyOnly: true as const,
+      mirrorOnly: true as const,
+      workerPid: deadWorkerPid,
+      daemonPid: deadWorkerPid,
+      createdAt: now - 60 * 60_000,
+      heartbeatAt: now - 60 * 60_000,
+      leaseUntil: now - 59 * 60_000,
+    }));
+    const legacyRows = rows.map(row => {
+      const copy: Record<string, unknown> = {
+        ...row,
+        occupantId: `.botmux-relocated:${row.occupantId}`,
+      };
+      delete copy.mirrorOnly;
+      return copy;
+    });
+    writeFileSync(domain.registryPath, JSON.stringify({ version: 1, occupants: rows }));
+    writeFileSync(domain.legacyRegistryPath, JSON.stringify({ version: 1, occupants: legacyRows }));
+    const p = provider();
+    p.listUserPids = vi.fn(() => [process.pid]);
+    __setDarwinLibprocProviderForTest(p);
+    // Materialise the actual release so precheck and acquire scan the same
+    // production snapshot/version layout as a normal upgraded launch.
+    const snapshot = await materializeTraexSnapshot({ releaseDir, snapshotsRoot });
+    expect(snapshot.manifest.helper).toBeDefined();
+    expect(snapshot.manifest.sourceSignature).toBeDefined();
+    const scanRoots = traexMirrorResidueScanRoots({ snapshotsRoot, releaseDir });
+
+    expect(precheckTraexRuntime({
+      traeHome: home,
+      releaseDir,
+      snapshotsRoot,
+      now,
+    }).state).toBe('free');
+    // Advisory precheck does not persist reclamation and needs only one scan
+    // for the whole eligible residue set.
+    expect(readTraexRuntimeOccupants(domain)).toHaveLength(17);
+    expect(p.listUserPids).toHaveBeenCalledTimes(1);
+
+    const decision = await acquireTraexRuntimeStart(domain, {
+      occupantId: 'next-start',
+      comboKey: 'new-content',
+      workerPid: process.pid,
+      daemonPid: process.ppid,
+      now,
+      mirrorResidueScanPaths: scanRoots,
+    });
+    expect(decision.decision).toBe('start');
+    if (decision.decision === 'start') {
+      expect(new Set(decision.pruned)).toEqual(new Set(rows.map(row => row.occupantId)));
+    }
+    expect(readTraexRuntimeOccupants(domain)?.map(row => row.occupantId)).toEqual(['next-start']);
+    const legacy = JSON.parse(readFileSync(domain.legacyRegistryPath, 'utf8')) as {
+      occupants: Array<{ occupantId: string }>;
+    };
+    expect(legacy.occupants.map(row => row.occupantId)).toEqual(['.botmux-relocated:next-start']);
+    expect(p.listUserPids).toHaveBeenCalledTimes(2);
   });
 });
 

@@ -48,10 +48,11 @@ import {
   acquireTraexRuntimeLease,
   acquireTraexRuntimeOccupancy,
   precheckTraexRuntime,
-  traexMirrorResidueScanPaths,
+  traexMirrorResidueScanRoots,
 } from '../src/services/traex-runtime-gate.js';
 import {
   findProcessesRunningUnder,
+  findProcessesRunningUnderSharedRoots,
   readProcessStartIdentity,
 } from '../src/utils/process-identity.js';
 import { standaloneSleep } from './helpers/standalone-sleep.js';
@@ -64,6 +65,10 @@ function tempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   dirs.push(dir);
   return dir;
+}
+
+function sharedPublishRoot(path: string): { path: string; layout: 'publish' } {
+  return { path, layout: 'publish' };
 }
 
 function domainForHome(home: string): TraexRuntimeDomain {
@@ -122,7 +127,9 @@ async function publishRootWithWriter(): Promise<{ root: string; pid: number }> {
   const root = tempDir('botmux-4576-publish-');
   const exe = join(root, 'traex');
   copyFileSync(sleepProbe.path, exe);
+  copyFileSync(sleepProbe.path, join(root, 'traex-code-mode-host'));
   chmodSync(exe, 0o755);
+  chmodSync(join(root, 'traex-code-mode-host'), 0o755);
   const child = spawn(exe, ['30'], { stdio: 'ignore' });
   children.push(child);
   if (!child.pid) throw new Error('failed to spawn writer');
@@ -144,17 +151,19 @@ async function publishSnapshotWriter(snapshotsRoot: string, combo: string): Prom
   mkdirSync(comboDir, { recursive: true });
   const exe = join(comboDir, 'traex');
   copyFileSync(sleepProbe.path, exe);
+  copyFileSync(sleepProbe.path, join(comboDir, 'traex-code-mode-host'));
   chmodSync(exe, 0o755);
+  chmodSync(join(comboDir, 'traex-code-mode-host'), 0o755);
   const child = spawn(exe, ['30'], { stdio: 'ignore' });
   children.push(child);
   if (!child.pid) throw new Error('failed to spawn snapshot writer');
   const pid = child.pid;
   const deadline = Date.now() + 5_000;
   while (Date.now() < deadline) {
-    if (findProcessesRunningUnder(snapshotsRoot)?.includes(pid)) return { pid };
+    if (findProcessesRunningUnderSharedRoots([{ path: snapshotsRoot, layout: 'publish' }])?.includes(pid)) return { pid };
     await new Promise(resolve => setTimeout(resolve, 50));
   }
-  throw new Error(`snapshot writer fixture not visible: ${JSON.stringify(findProcessesRunningUnder(snapshotsRoot))}`);
+  throw new Error(`snapshot writer fixture not visible: ${JSON.stringify(findProcessesRunningUnderSharedRoots([{ path: snapshotsRoot, layout: 'publish' }]))}`);
 }
 
 interface ResidueSpec {
@@ -254,7 +263,7 @@ describe('mirror-only crash residue bounded recovery (#4576)', () => {
         workerPid: process.pid,
         daemonPid: process.pid,
         now,
-        mirrorResidueScanPaths: [emptyRoot],
+        mirrorResidueScanPaths: [sharedPublishRoot(emptyRoot)],
       });
 
       expect(decision.decision).toBe('blocked');
@@ -292,7 +301,7 @@ describe('mirror-only crash residue bounded recovery (#4576)', () => {
         workerPid: process.pid,
         daemonPid: process.pid,
         now,
-        mirrorResidueScanPaths: [tempDir('botmux-4576-empty-grace-')],
+        mirrorResidueScanPaths: [sharedPublishRoot(tempDir('botmux-4576-empty-grace-'))],
       });
 
       expect(decision.decision).toBe('blocked');
@@ -323,7 +332,7 @@ describe('mirror-only crash residue bounded recovery (#4576)', () => {
         workerPid: process.pid,
         daemonPid: process.pid,
         now: t0 + 5 * 60_000,
-        mirrorResidueScanPaths: [emptyRoot],
+        mirrorResidueScanPaths: [sharedPublishRoot(emptyRoot)],
       });
       expect(early.decision).toBe('blocked');
       if (early.decision === 'blocked') {
@@ -338,7 +347,7 @@ describe('mirror-only crash residue bounded recovery (#4576)', () => {
         workerPid: process.pid,
         daemonPid: process.pid,
         now: t0 + TRAEX_OCCUPANCY_ORPHAN_GRACE_MS + 1_000,
-        mirrorResidueScanPaths: [emptyRoot],
+        mirrorResidueScanPaths: [sharedPublishRoot(emptyRoot)],
       });
       expect(late.decision).toBe('start');
       if (late.decision === 'start') {
@@ -436,6 +445,7 @@ describe('mirror-only crash residue bounded recovery (#4576)', () => {
       const releaseDir = join(publishBase, 'releases', '0.219.0-test');
       mkdirSync(releaseDir, { recursive: true });
       writeFileSync(join(releaseDir, 'traex'), 'not-an-executable');
+      writeFileSync(join(releaseDir, 'traex-code-mode-host'), 'not-an-executable-helper');
       const domain = domainForHome(home);
       const dead = await spawnDeadWorker();
       const now = Date.now();
@@ -538,7 +548,7 @@ describe('mirror-only crash residue bounded recovery (#4576)', () => {
       });
       // A real writer running from the shared content-addressed snapshot root.
       const writer = await publishSnapshotWriter(snapshotsRoot, 'old-combo-hash');
-      expect(findProcessesRunningUnder(snapshotsRoot)).toContain(writer.pid);
+      expect(findProcessesRunningUnderSharedRoots([{ path: snapshotsRoot, layout: 'publish' }])).toContain(writer.pid);
 
       // The adopted-runtime occupancy registration may grant via `force` (it
       // registers an already-live CLI), but the mirror-only residue must survive:
@@ -559,7 +569,7 @@ describe('mirror-only crash residue bounded recovery (#4576)', () => {
       const residueRow = (readTraexRuntimeOccupants(domain) ?? []).find(o => o.occupantId === id);
       expect(residueRow).toBeDefined();
       expect(residueRow?.mirrorOnly).toBe(true);
-      expect(findProcessesRunningUnder(snapshotsRoot)).toContain(writer.pid);
+      expect(findProcessesRunningUnderSharedRoots([{ path: snapshotsRoot, layout: 'publish' }])).toContain(writer.pid);
       if (occupancy.kind === 'granted') await occupancy.lease.abandon();
 
       // After the adopted lease is gone, the main new-exec lease must still be
@@ -580,6 +590,52 @@ describe('mirror-only crash residue bounded recovery (#4576)', () => {
         expect(lease.blockers.map(blocker => blocker.occupantId)).toContain(id);
       }
       expect(readTraexRuntimeOccupants(domain)?.some(occupant => occupant.occupantId === id)).toBe(true);
+    },
+  );
+
+  it.skipIf(!sleepProbe.path)(
+    'P1: fixed-path lease scans the explicit snapshot root instead of deriving only the install tree',
+    async () => {
+      const home = tempDir('botmux-4588-fixed-home-');
+      const snapshotsRoot = tempDir('botmux-4588-fixed-snapshots-');
+      const publishBase = tempDir('botmux-4588-fixed-publish-');
+      const releaseDir = join(publishBase, 'releases', '0.219.0-fixed');
+      mkdirSync(releaseDir, { recursive: true });
+      const executablePath = join(releaseDir, 'traex');
+      writeFileSync(executablePath, 'fixed-main');
+      writeFileSync(join(releaseDir, 'traex-code-mode-host'), 'fixed-helper');
+      const domain = domainForHome(home);
+      const dead = await spawnDeadWorker();
+      const now = Date.now();
+      const id = 'residue-fixed-path-snapshot-writer';
+      plantMirrorResidue(domain, {
+        id,
+        workerPid: dead.pid,
+        workerStart: dead.workerStart,
+        createdAt: now - 60 * 60_000,
+      });
+      const writer = await publishSnapshotWriter(snapshotsRoot, 'live-combo');
+
+      const result = await acquireTraexRuntimeLease({
+        traeHome: home,
+        releaseDir,
+        executablePath,
+        fixedPath: true,
+        materialize: false,
+        snapshotsRoot,
+        workerPid: process.pid,
+        workerStart: readProcessStartIdentity(process.pid),
+        daemonPid: process.ppid,
+        now: () => now,
+        waitMs: 0,
+      });
+
+      expect(result.kind).toBe('blocked');
+      if (result.kind === 'blocked') {
+        expect(result.blockers.map(blocker => blocker.occupantId)).toContain(id);
+      }
+      expect(readTraexRuntimeOccupants(domain)?.some(occupant => occupant.occupantId === id)).toBe(true);
+      expect(findProcessesRunningUnderSharedRoots([{ path: snapshotsRoot, layout: 'publish' }])).toContain(writer.pid);
     },
   );
 
@@ -607,7 +663,7 @@ describe('mirror-only crash residue bounded recovery (#4576)', () => {
         workerPid: process.pid,
         daemonPid: process.pid,
         now,
-        mirrorResidueScanPaths: [emptyRoot],
+        mirrorResidueScanPaths: [sharedPublishRoot(emptyRoot)],
       });
 
       expect(decision.decision).toBe('start');
@@ -643,7 +699,7 @@ describe('mirror-only crash residue bounded recovery (#4576)', () => {
         workerPid: process.pid,
         daemonPid: process.pid,
         now,
-        mirrorResidueScanPaths: [tempDir('botmux-4588-p2-tag-empty-')],
+        mirrorResidueScanPaths: [sharedPublishRoot(tempDir('botmux-4588-p2-tag-empty-'))],
       });
 
       expect(decision.decision).toBe('blocked');
@@ -666,6 +722,8 @@ describe('mirror-only crash residue bounded recovery (#4576)', () => {
       const releaseFree = join(publishFree, 'releases', '1.0.0-test');
       const snapshotsFree = tempDir('botmux-4576-precheck-snap-free-');
       mkdirSync(releaseFree, { recursive: true });
+      writeFileSync(join(releaseFree, 'traex'), 'release-main');
+      writeFileSync(join(releaseFree, 'traex-code-mode-host'), 'release-helper');
       const freeDomain = domainForHome(homeFree);
       const dead = await spawnDeadWorker();
       const now = Date.now();
@@ -720,6 +778,8 @@ describe('mirror-only crash residue bounded recovery (#4576)', () => {
       const releaseUpgrade = join(tempDir('botmux-4576-precheck-publish-upgrade-'), 'releases', '1.0.0-test');
       const snapshotsUpgrade = tempDir('botmux-4576-precheck-snap-upgrade-');
       mkdirSync(releaseUpgrade, { recursive: true });
+      writeFileSync(join(releaseUpgrade, 'traex'), 'release-main');
+      writeFileSync(join(releaseUpgrade, 'traex-code-mode-host'), 'release-helper');
       const upgradeDomain = domainForHome(homeUpgrade);
       const deadUpgrade = await spawnDeadWorker();
       writeFileSync(
@@ -811,17 +871,27 @@ describe('reconcileMirrorOnlyResidues policy', () => {
     expect(result.occupants).toContain(withCli);
   });
 
-  it('builds deduplicated snapshot-root and release-tree scan roots', () => {
-    expect(traexMirrorResidueScanPaths({
-      snapshotDir: '/root/.botmux/traex-snapshots/0123456789abcdef',
-      releaseDir: '/root/.local/share/traex/releases/0.219.0-x86_64-unknown-linux-musl',
+  it('builds deduplicated layout-aware snapshot and release scan roots', () => {
+    expect(traexMirrorResidueScanRoots({
+      snapshotDir: '/Users/alice/.botmux/traex-snapshots/0123456789abcdef',
+      releaseDir: '/Users/alice/.local/share/traex/releases/0.219.0-x86_64-unknown-linux-musl',
     })).toEqual([
-      '/root/.botmux/traex-snapshots',
-      '/root/.local/share/traex/releases/0.219.0-x86_64-unknown-linux-musl',
-      '/root/.local/share/traex/releases',
+      { path: '/Users/alice/.botmux/traex-snapshots', layout: 'publish' },
+      { path: '/Users/alice/.local/share/traex/releases/0.219.0-x86_64-unknown-linux-musl', layout: 'release' },
+      { path: '/Users/alice/.local/share/traex/releases', layout: 'publish' },
     ]);
-    expect(traexMirrorResidueScanPaths({ releaseDir: '/opt/traex' })).toEqual(['/opt/traex', '/opt']);
-    // snapshot dir equal to the release dir: the derived parent is deduplicated.
-    expect(traexMirrorResidueScanPaths({ snapshotDir: '/a/b', releaseDir: '/a/b' })).toEqual(['/a', '/a/b']);
+    expect(traexMirrorResidueScanRoots({ releaseDir: '/Users/alice/.trae/current' })).toEqual([
+      { path: '/Users/alice/.trae/current', layout: 'release' },
+      { path: '/Users/alice/.trae', layout: 'publish' },
+    ]);
+    // Snapshot dir equal to the release dir: the shared parent is deduplicated,
+    // while the leaf keeps its explicit release role.
+    expect(traexMirrorResidueScanRoots({
+      snapshotDir: '/Users/alice/snapshots/combo',
+      releaseDir: '/Users/alice/snapshots/combo',
+    })).toEqual([
+      { path: '/Users/alice/snapshots', layout: 'publish' },
+      { path: '/Users/alice/snapshots/combo', layout: 'release' },
+    ]);
   });
 });
