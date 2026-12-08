@@ -100,11 +100,26 @@ function parseChoices(rawEnum: unknown, rawTitled: unknown): QoderOptionChoice[]
 }
 
 function disambiguateLabels<T extends { label: string }>(options: T[]): T[] {
-  const labels = options.map(o => o.label);
-  const disambiguated = options.map((o, i) => ({
-    ...o,
-    label: labels.indexOf(o.label) !== labels.lastIndexOf(o.label) ? `${o.label} (${i + 1})` : o.label,
-  }));
+  // Reserve every raw label first: a raw option may already carry a
+  // suffix-style name such as `Allow (1)`, and generated suffixes must never
+  // collide with any raw label or with another already-assigned label.
+  const rawCounts = new Map<string, number>();
+  for (const o of options) rawCounts.set(o.label, (rawCounts.get(o.label) ?? 0) + 1);
+  const usedLabels = new Set<string>(options.map(o => o.label));
+  const groupOccurrence = new Map<string, number>();
+  const disambiguated = options.map(o => {
+    if ((rawCounts.get(o.label) ?? 1) === 1) return { ...o };
+    const occurrence = (groupOccurrence.get(o.label) ?? 0) + 1;
+    groupOccurrence.set(o.label, occurrence);
+    let candidate = `${o.label} (${occurrence})`;
+    let suffix = occurrence + 1;
+    while (usedLabels.has(candidate)) {
+      candidate = `${o.label} (${suffix})`;
+      suffix += 1;
+    }
+    usedLabels.add(candidate);
+    return { ...o, label: candidate };
+  });
   if (new Set(disambiguated.map(o => o.label)).size !== disambiguated.length) throw unsupported();
   return disambiguated;
 }

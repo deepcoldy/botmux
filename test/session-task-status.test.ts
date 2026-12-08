@@ -17,7 +17,7 @@ import {
   isOffBoardKanbanRow,
 } from '../src/dashboard/web/kanban-model.js';
 import { deriveSessionBoardColumn } from '../src/dashboard/web/sessions.js';
-import { matchesStatusFilter, sessionTaskCardLine } from '../src/dashboard/web/session-task-view.js';
+import { matchesStatusFilter, sessionTaskCardLine, taskStatusLabel } from '../src/dashboard/web/session-task-view.js';
 
 const T0 = 1_800_000_000_000;
 const delivered = (at: number, summary?: string) => ({ turnId: 't1', outcome: 'delivered', at, ...(summary ? { summary } : {}) });
@@ -141,6 +141,19 @@ describe('deriveSessionTaskStatus', () => {
     expect(deriveSessionTaskStatus({ status: 'idle', lastMessageAt: T0 - 10, lastTurn: delivered(T0, 'PR 已开') }))
       .toEqual({ kind: 'delivered', at: T0, summary: 'PR 已开' });
     expect(deriveSessionTaskStatus({ status: 'dormant', lastTurn: delivered(T0) })).toEqual({ kind: 'delivered', at: T0 });
+  });
+
+  it('reports delivered with a background count only after the main turn delivered', () => {
+    expect(deriveSessionTaskStatus({
+      status: 'working', backgroundOnly: true, backgroundTaskCount: 2, lastTurn: delivered(T0, 'PR 已开'),
+    })).toEqual({ kind: 'delivered', at: T0, summary: 'PR 已开', background: 2 });
+    expect(deriveSessionTaskStatus({
+      status: 'working', backgroundOnly: true, backgroundTaskCount: 2,
+      lastTurn: { turnId: 'silent', outcome: 'no_output', at: T0 },
+    })).toEqual({ kind: 'working' });
+    expect(deriveSessionTaskStatus({
+      status: 'working', backgroundTaskCount: 2, lastTurn: delivered(T0),
+    })).toEqual({ kind: 'working' });
   });
 
   it('keeps a delivered result after a nonzero idle CLI exit, until new input invalidates it', () => {
@@ -342,6 +355,11 @@ describe('table and card views share the derivation', () => {
     const deliveredLine = sessionTaskCardLine({ kind: 'delivered', at: T0, summary: 'PR #12 已开' }, T0 + 12 * 60_000);
     expect(deliveredLine).toMatchObject({ tone: 'done', detail: 'PR #12 已开' });
     expect(deliveredLine!.label).toMatch(/12/);
+    // 视图层只验证后台计数被带入短语且后缀按计数有无拼接；具体文案由 i18n 一致性测试覆盖，不钉整句。
+    const backgroundLabel = taskStatusLabel({ kind: 'delivered', at: T0, background: 2 });
+    expect(backgroundLabel).toContain('2');
+    expect(backgroundLabel).not.toBe(taskStatusLabel({ kind: 'delivered', at: T0 }));
+    expect(taskStatusLabel({ kind: 'delivered', at: T0, background: 1 })).toContain('1');
     const working = sessionTaskCardLine({ kind: 'working', since: T0 }, T0 + 3 * 60_000);
     expect(working).toMatchObject({ tone: 'work' });
     expect(`${working!.label} ${working!.detail ?? ''}`).toMatch(/3/);

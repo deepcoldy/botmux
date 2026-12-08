@@ -13,17 +13,17 @@ import { buildDispatchTaskTree, type TaskTreeNodeState, type TaskTreeSessionRow 
 import { isNativeTopicId } from '../core/native-topic-id.js';
 import type { DispatchRegistry } from '../core/dispatch-registry.js';
 import { threadAppLink, type Brand } from '../im/lark/lark-hosts.js';
+import { parseAntigravitySystemMessage } from './antigravity-transcript.js';
 import { DISPATCH_TASK_TREE_CARDS_FILE } from './dispatch-task-tree-card.js';
 import { scanJsonlFromOffset } from './jsonl-cursor.js';
 import { readSessionsByRoots } from './session-store.js';
 import {
   readOpenTodosFromPath,
   readSessionOpenTodos,
-  todoKindForCli,
+  resolveTodoSessionTranscript,
   type OpenTodos,
   type TodoDialect,
 } from './todo-state.js';
-import { resolveSessionTranscriptPath } from './transcript-resolver.js';
 import {
   backgroundTaskDispatchAcks,
   backgroundTaskLaunches,
@@ -71,7 +71,7 @@ export interface TaskProgressChildItem {
   id: string;
   title: string;
   assignee?: string;
-  state: TaskTreeNodeState;
+  state: TaskTreeNodeState | 'reported';
   todos?: { done: number; total: number };
   url?: string;
 }
@@ -91,12 +91,14 @@ export function shouldRenderTaskProgress(
   return stepCount >= threshold || snapshot.children.length > 0;
 }
 
+export function isTaskProgressChildSettled(child: TaskProgressChildItem): boolean {
+  return child.state === 'done' || child.state === 'closed' || child.state === 'reported';
+}
+
 export function isTaskProgressSettled(snapshot: SessionTaskProgressSnapshot): boolean {
   const todosSettled = !snapshot.todos
     || (snapshot.todos.remaining === 0 && !snapshot.todos.items.some(i => i.failed));
-  const childrenSettled = snapshot.children.every(
-    c => c.state === 'done' || c.state === 'closed',
-  );
+  const childrenSettled = snapshot.children.every(isTaskProgressChildSettled);
   return todosSettled && childrenSettled;
 }
 
@@ -139,7 +141,7 @@ interface SubagentRecord {
   id: string;
   title: string;
   assignee?: string;
-  state: TaskTreeNodeState;
+  state: TaskProgressChildItem['state'];
   /** Durable id emitted by the async launch ack and later <task-id>. */
   agentId?: string;
   /** Timestamp lower bound for the current launch/resume generation. */
@@ -414,14 +416,11 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
     return;
   }
 
-  if (type === 'USER_INPUT' && typeof entry.content === 'string' && entry.content.includes('<SYSTEM_MESSAGE>')) {
-    const payload = entry.content.match(/(?:^|\n)<SYSTEM_MESSAGE>\r?\n([\s\S]*?)(?:\r?\n<\/SYSTEM_MESSAGE>|$)/)?.[1] ?? '';
-    const header = payload.match(/^\[Message\] ([^\n]*)/)?.[1] ?? '';
-    const sender = header.match(/(?:^|\s)sender=([^\s]+)/)?.[1]?.toLowerCase();
-    if (sender && state.items.has(sender)) {
-      const item = state.items.get(sender)!;
-      if (item.state === 'running') item.state = 'done';
-    }
+  const systemRecord = type === 'SYSTEM_MESSAGE' || (type === 'USER_INPUT' && entry.source === 'SYSTEM');
+  if (systemRecord && typeof entry.content === 'string') {
+    const { sender } = parseAntigravitySystemMessage(entry.content);
+    const item = sender ? state.items.get(sender.toLowerCase()) : undefined;
+    if (item?.state === 'running') item.state = 'reported';
   }
 }
 
@@ -534,19 +533,11 @@ export function readSessionNativeSubagents(q: {
   larkAppId?: string;
   fresh?: boolean;
 }): TaskProgressChildItem[] {
-  const kind = todoKindForCli(q.cliId);
-  if (!kind || kind === 'qoder') return [];
-  const resolved = resolveSessionTranscriptPath({
-    cliId: q.cliId as CliId,
-    sessionId: q.sessionId,
-    cliSessionId: q.cliSessionId,
-    cwd: q.cwd,
-    larkAppId: q.larkAppId,
-    fresh: q.fresh,
-  });
+  if (q.cliId === 'qodercli') return [];
+  const resolved = resolveTodoSessionTranscript(q);
   if (!resolved) return [];
 
-  const path = resolved.path;
+  const { path, dialect: kind } = resolved;
   let st: Stats | null = null;
   try {
     st = statSync(path);
