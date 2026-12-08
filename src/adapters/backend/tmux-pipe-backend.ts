@@ -95,39 +95,55 @@ export function literalSendKeysArgs(target: string, text: string, version = getT
   return body ? ['send-keys', '-t', target, '-l', '--', body, ';', ...hex] : hex;
 }
 
-/** Byte budget for one tmux input batch (everything after tmux's global
- *  flags), measured on the exact argv sent — exact-pane guard included — with
- *  a margin under tmux's single-imsg cap. Input that fit one command before
- *  still travels as that one atomic command; only longer input is split. */
-export const TMUX_INPUT_BATCH_MAX_BYTES = TMUX_COMMAND_MAX_BYTES - 256;
+/** Byte budget for one tmux input batch. The hard backstop is
+ *  {@link TMUX_COMMAND_MAX_BYTES} (tmux's single-imsg cap with a small margin);
+ *  this leaves headroom for argv/separator accounting. Input that fits one
+ *  command travels as that one atomic command; only longer input is split. */
+export const TMUX_INPUT_BATCH_MAX_BYTES = TMUX_COMMAND_MAX_BYTES - 64;
 /** Largest literal run in one `send-keys -l` argument. The exact-pane guard
  *  re-encodes every non-ASCII-word byte as a 4-byte octal escape, so a run
  *  this size still fits one batch with its guard. */
 export const TMUX_LITERAL_CHUNK_MAX_BYTES = 1024;
 
 /** Split `text` into runs of at most `maxBytes` UTF-8 bytes without cutting a
- *  code point. A run never ends in `;` while text follows (tmux < 3.0 drops a
- *  trailing `;` of a literal send-keys argument). Concatenating the runs gives
- *  `text` back. */
+ *  code point. Concatenating the runs gives `text` back.
+ *
+ *  Boundaries are moved off a trailing `;` of a non-final chunk whenever the
+ *  semicolon run can start the next chunk without breaking the byte budget:
+ *  tmux < 3.0 drops a literal send-keys argument whose LAST character is `;`
+ *  (see {@link literalSendKeysArgs}), so a chunk boundary inside a mid-text
+ *  semicolon run must not create that condition. A run of `;` longer than
+ *  `maxBytes` cannot avoid a `;`-ending hard cut; on tmux >= 3.0 those
+ *  trailing semicolons are sent as `-H 3b` hex keys instead. */
 export function splitLiteralTextChunks(text: string, maxBytes = TMUX_LITERAL_CHUNK_MAX_BYTES): string[] {
   if (Buffer.byteLength(text, 'utf8') <= maxBytes) return [text];
   const chunks: string[] = [];
-  let current = '';
-  let currentBytes = 0;
-  for (const char of text) {
-    const bytes = Buffer.byteLength(char, 'utf8');
-    if (currentBytes + bytes > maxBytes && current) {
-      let cut = current.length;
-      while (cut > 1 && current[cut - 1] === ';') cut -= 1;
-      if (cut === 1 && current[0] === ';') cut = current.length; // all semicolons: nothing better
-      chunks.push(current.slice(0, cut));
-      current = current.slice(cut);
-      currentBytes = Buffer.byteLength(current, 'utf8');
+  let rest = text;
+  while (rest.length > 0) {
+    if (Buffer.byteLength(rest, 'utf8') <= maxBytes) {
+      chunks.push(rest);
+      break;
     }
-    current += char;
-    currentBytes += bytes;
+    // Code-point-safe prefix that stays within the byte budget.
+    let cutChars = 0;
+    let cutBytes = 0;
+    for (const char of rest) {
+      const bytes = Buffer.byteLength(char, 'utf8');
+      if (cutBytes + bytes > maxBytes) break;
+      cutChars += char.length;
+      cutBytes += bytes;
+    }
+    // Back the cut up to before the trailing semicolon run of the candidate
+    // chunk so a non-final chunk does not end in ';'.
+    let end = cutChars;
+    while (end > 0 && rest[end - 1] === ';') end -= 1;
+    if (end === 0) {
+      // The budget-sized prefix is entirely semicolons: keep the hard cut.
+      end = cutChars;
+    }
+    chunks.push(rest.slice(0, end));
+    rest = rest.slice(end);
   }
-  if (current) chunks.push(current);
   return chunks;
 }
 
@@ -1605,7 +1621,14 @@ export class TmuxPipeBackend implements SessionBackend {
 
   sendText(text: string): boolean {
     if (this.exited || !this.preparePaneForWrite()) return false;
-    return this.runInputCommands('send-keys (text)', this.literalCommands(text));
+    // Shared sendText keeps master's single-command semantics: the whole text
+    // is one atomic send-keys invocation (literalChunkCommands only splits the
+    // trailing-semicolon hex separator into command arrays that runInputCommands
+    // rejoins with ';'). Byte chunking is reserved for sendLines — the antigravity
+    // soft-newline path whose lines can exceed the imsg cap. Splitting the shared
+    // sendText path would deliver an earlier prefix before a later batch fails,
+    // and unchecked text→Enter callers (Genius, OpenCode 2, …) could submit it.
+    return this.runInputCommands('send-keys (text)', this.literalChunkCommands(text));
   }
 
   sendSpecialKeys(...keys: string[]): boolean {

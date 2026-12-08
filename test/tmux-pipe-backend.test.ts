@@ -4089,15 +4089,34 @@ describe('TmuxPipeBackend long input (tmux sends one command as one 16 KiB imsg)
     expect(deliveredInput(calls)).toBe(lines.join('<M-Enter>'));
   });
 
-  it('splits one oversized line across literal sends without losing a byte', () => {
+  it('splits one oversized line across literal sends without losing a byte (sendLines path)', () => {
     const line = `${'长'.repeat(7_000)};tail;`;
     const be = new TmuxPipeBackend('0:3.1');
     be.spawn('', [], spawnOpts());
     mockedExecFileSync.mockClear();
-    expect(be.sendText(line)).toBe(true);
+    // Byte chunking lives on the sendLines (antigravity) path; shared sendText
+    // keeps master's single-command semantics (covered by the atomic test).
+    expect(be.sendLines([line], 'M-Enter')).toBe(true);
     const calls = sendKeyCalls();
     for (const argv of calls) expect(tmuxCommandBytes(argv)).toBeLessThanOrEqual(TMUX_COMMAND_MAX_BYTES);
     expect(deliveredInput(calls)).toBe(line);
+  });
+
+  it('keeps a boundary-band line (atomic argv between the old half budget and the hard cap) as one send', () => {
+    // Kimi R2 P2-4 shape: 1025 leading semicolons + x + padding, 16200 bytes;
+    // the whole literal argv measures ~16226 — above the old 16108 atomic
+    // threshold but under TMUX_COMMAND_MAX_BYTES (16364). It must stay one
+    // atomic command so tmux < 3.0 never sees a chunk ending in ';'.
+    const boundary = `${';'.repeat(1025)}x${'g'.repeat(16_200 - 1025 - 1)}`;
+    expect(Buffer.byteLength(boundary)).toBe(16_200);
+    const be = new TmuxPipeBackend('0:3.1');
+    be.spawn('', [], spawnOpts());
+    mockedExecFileSync.mockClear();
+    expect(be.sendLines([boundary], 'M-Enter')).toBe(true);
+    const calls = sendKeyCalls();
+    expect(calls).toHaveLength(1);
+    expect(tmuxCommandBytes(calls[0]!)).toBeLessThanOrEqual(TMUX_COMMAND_MAX_BYTES);
+    expect(deliveredInput(calls)).toBe(boundary);
   });
 
   it('keeps text that fits one tmux command as one atomic send', () => {
@@ -4107,6 +4126,19 @@ describe('TmuxPipeBackend long input (tmux sends one command as one 16 KiB imsg)
     mockedExecFileSync.mockClear();
     expect(be.sendText(text)).toBe(true);
     expect(sendKeyCalls()).toEqual([['send-keys', '-t', '0:3.1', '-l', '--', text]]);
+  });
+
+  it('does not split shared sendText into batches: an oversized write fails as one command (master semantics)', () => {
+    // R2 P2-3: byte chunking belongs to sendLines only. Splitting sendText
+    // would deliver an earlier prefix before a later batch fails, letting
+    // unchecked text→Enter callers submit the truncated prefix.
+    const big = 'g'.repeat(20_000);
+    const be = new TmuxPipeBackend('0:3.1');
+    be.spawn('', [], spawnOpts());
+    mockedExecFileSync.mockClear();
+    expect(be.sendText(big)).toBe(false);
+    // The fit guard rejects the single oversized argv before any send-keys exec.
+    expect(sendKeyCalls()).toHaveLength(0);
   });
 
   it('stops at the first rejected batch: nothing after it reaches the pane', () => {
@@ -4133,5 +4165,22 @@ describe('splitLiteralTextChunks', () => {
       expect(chunk.endsWith(';')).toBe(false);
     }
     expect(chunks.every(chunk => !/[\uD800-\uDBFF]$/.test(chunk))).toBe(true);
+  });
+
+  it('never emits a chunk over the byte budget when a semicolon run is moved across a boundary', () => {
+    // R2 P2-4 probe: the old accumulator moved a trailing ';' run into the
+    // remainder and then appended the overflowing code point, producing a
+    // 9-byte chunk for maxBytes=6.
+    const text = 'a;;;;;𝄞';
+    const chunks = splitLiteralTextChunks(text, 6);
+    expect(chunks.join('')).toBe(text);
+    for (const chunk of chunks) expect(Buffer.byteLength(chunk)).toBeLessThanOrEqual(6);
+  });
+
+  it('keeps a long pure-semicolon run code-point/byte bounded and reconstructs it', () => {
+    const text = `${';'.repeat(1025)}x`;
+    const chunks = splitLiteralTextChunks(text);
+    expect(chunks.join('')).toBe(text);
+    for (const chunk of chunks) expect(Buffer.byteLength(chunk)).toBeLessThanOrEqual(1024);
   });
 });

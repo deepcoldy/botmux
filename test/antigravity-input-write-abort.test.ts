@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, appendFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PtyHandle } from '../src/adapters/cli/types.js';
@@ -59,16 +59,17 @@ const IDLE_EMPTY_COMPOSER = 'done\n────────\n>\n─────�
 const IDLE_WITH_FRAGMENT = 'done\n────────\n> line 0 群群群\n────────\n? for shortcuts\n';
 
 describe('Antigravity soft-newline input stops at the first rejected write', () => {
-  it('writes nothing more until the composer holding the fragment is seen empty', async () => {
+  it('writes nothing more until the composer holding the fragment is seen empty via fresh capture', async () => {
     const adapter = legacyAdapter();
     const failing = tmuxLikePty({ rejectAt: (op, index) => op[0] === 'lines' && index > 0 });
     expect(await adapter.writeInput(failing.pty, longInput)).toMatchObject({ submitted: false });
 
     // The pieces that landed are still in agy's composer: the next message
-    // must not be typed after them and submitted together.
+    // must not be typed after them and submitted together. The fence only
+    // trusts a fresh authoritative viewport capture (captureViewportAsync).
     let screen = IDLE_WITH_FRAGMENT;
     const next = tmuxLikePty();
-    (next.pty as any).captureCurrentScreen = () => screen;
+    (next.pty as any).captureViewportAsync = async () => screen;
     expect(await adapter.writeInput(next.pty, 'SECOND message')).toMatchObject({
       submitted: false, failureReason: 'antigravity_composer_holds_partial_input',
     });
@@ -78,6 +79,50 @@ describe('Antigravity soft-newline input stops at the first rejected write', () 
     screen = IDLE_EMPTY_COMPOSER;
     await adapter.writeInput(next.pty, 'SECOND message');
     expect(next.ops[0]).toEqual(['lines', ['SECOND message'], 'M-Enter']);
+  });
+
+  it('does not lift the fragment fence from a sync-only cached snapshot (ZMX shape)', async () => {
+    const adapter = legacyAdapter();
+    const failing = tmuxLikePty({ rejectAt: (op, index) => op[0] === 'lines' && index > 0 });
+    expect(await adapter.writeInput(failing.pty, longInput)).toMatchObject({ submitted: false });
+
+    // ZmxBackend.captureCurrentScreen is a display-only cached history
+    // snapshot and ZMX handles have no captureViewportAsync: even an "empty"
+    // cache must not clear the mutation fence; stay fail-closed.
+    const stale = tmuxLikePty();
+    (stale.pty as any).captureCurrentScreen = () => IDLE_EMPTY_COMPOSER;
+    expect(await adapter.writeInput(stale.pty, 'SECOND message')).toMatchObject({
+      submitted: false, failureReason: 'antigravity_composer_holds_partial_input',
+    });
+    expect(stale.ops).toEqual([]);
+  });
+
+  it('clears the fragment flag when a late recheck confirms the ambiguous Enter, so busy type-ahead proceeds', async () => {
+    const adapter = legacyAdapter();
+    const content = 'typed but not submitted';
+    const failing = tmuxLikePty({ rejectAt: op => isEnter(op) });
+    const first = await adapter.writeInput(failing.pty, content);
+    expect(first).toMatchObject({ submitted: false });
+    const recheck = (first as { recheck?: () => Promise<unknown> | boolean }).recheck;
+    expect(typeof recheck).toBe('function');
+
+    // The Enter actually landed late: the history record is authoritative
+    // confirmation that the whole input was submitted.
+    appendFileSync(
+      join(home, '.gemini', 'antigravity-cli', 'history.jsonl'),
+      `${JSON.stringify({ display: content, timestamp: Date.now(), workspace: '/x' })}\n`,
+    );
+    expect(await recheck!()).toMatchObject({ submitted: true });
+
+    // The confirmed turn is still busy (esc to cancel) with a composer on
+    // screen. The confirmation must have cleared the fence, so the type-ahead
+    // successor is written instead of being hard-refused as a held fragment.
+    const busyScreen = 'output\n────────\n>\n────────\nesc to cancel\n? for shortcuts\n';
+    const next = tmuxLikePty();
+    (next.pty as any).captureViewportAsync = async () => busyScreen;
+    const second = await adapter.writeInput(next.pty, 'next type-ahead');
+    expect((second as { failureReason?: string }).failureReason).toBeUndefined();
+    expect(next.ops.some(op => op[0] === 'lines')).toBe(true);
   });
 
   it('also guards the composer after a write threw part-way', async () => {

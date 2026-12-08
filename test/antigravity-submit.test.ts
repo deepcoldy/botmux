@@ -937,8 +937,9 @@ describe('antigravity writeInput — single-Enter submit', () => {
       expect(selected.isSessionBusy!({ cliSessionId: undefined, getCurrentScreen: () => idleComposerScreen })).toBe(false);
 
       const livePty = makePty();
-      // The failed Enter left 'dead pane' typed; the composer now reads empty.
-      livePty.pty.captureCurrentScreen = () => idleComposerScreen;
+      // The failed Enter left 'dead pane' typed; the composer now reads empty
+      // via the authoritative fresh capture the fragment fence trusts.
+      livePty.pty.captureViewportAsync = async () => idleComposerScreen;
       expect((await selected.writeInput(livePty.pty, 'slow then respawn'))?.submitted).toBe(false);
       expect(selected.isSessionBusy!({ cliSessionId: undefined, getCurrentScreen: () => idleComposerScreen })).toBe(true);
       selected.buildArgs({ sessionId: 'agy-respawn', resume: false, reattach: false, cliVersion: '1.5.23' });

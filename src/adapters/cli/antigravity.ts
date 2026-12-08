@@ -1200,8 +1200,18 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
 
     async writeInput(pty: PtyHandle, content: string) {
       if (composerMayHoldPartialInput) {
+        // Lifting this mutation fence requires fresh, authoritative viewport
+        // evidence. The sync captureCurrentScreen on snapshot transports (ZMX)
+        // is a display-only cached history snapshot that can predate the landed
+        // fragment (see backendScreenEvidenceIsAuthoritativeForMutation); without
+        // an async fresh capture we stay fail-closed until a new process
+        // generation resets the flag in buildArgs.
         let screen: string | undefined;
-        try { screen = pty.captureCurrentScreen?.(); } catch { screen = undefined; }
+        try {
+          if (typeof pty.captureViewportAsync === 'function') {
+            screen = await pty.captureViewportAsync();
+          }
+        } catch { screen = undefined; }
         if (!screen || !isAntigravityIdleComposerScreen(screen)) {
           return { submitted: false, failureReason: 'antigravity_composer_holds_partial_input' };
         }
@@ -1301,6 +1311,9 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         const proofCid = activeSessionId(pty) ?? knownCliSessionId;
         if (!proveOwned(proofCid)) return undefined;
         knownCliSessionId = proofCid;
+        // An owned consumption record proves the ambiguous Enter submitted the
+        // whole input, so the "composer may hold a fragment" fence is lifted.
+        composerMayHoldPartialInput = false;
         return { cliSessionId: proofCid };
       };
       // The probe does not depend on the id being known yet: a fresh launch can
@@ -1480,6 +1493,10 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           historyMatched = false;
         }
         if (!historyMatched) return false;
+        // The history record proves the ambiguous Enter submitted the full
+        // input; lift the fragment fence so a busy-turn type-ahead successor is
+        // not hard-refused by a stale "partial input" marker.
+        composerMayHoldPartialInput = false;
         if (pendingUnconfirmedSubmit?.seq === mySeq) pendingUnconfirmedSubmit = undefined;
         // Do not re-arm the 10s post-confirm grace if isSessionBusy() already
         // promoted this exact submit (the turn may have already finished) or if

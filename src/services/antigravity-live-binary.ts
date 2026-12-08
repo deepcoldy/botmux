@@ -4,6 +4,17 @@ import { basename, join } from 'node:path';
 const MAX_TREE_PROCESSES = 256;
 const DELETED_SUFFIX = ' (deleted)';
 
+/** Compare kernel device/inode identities. `dev`/`ino` are 64-bit values and
+ *  the default Number-backed stats round identities above
+ *  Number.MAX_SAFE_INTEGER onto the same number; the live-binary proof must
+ *  therefore use bigint stats and compare them exactly. */
+export function sameFileIdentity(
+  live: { dev: bigint; ino: bigint },
+  disk: { dev: bigint; ino: bigint },
+): boolean {
+  return live.dev === disk.dev && live.ino === disk.ino;
+}
+
 function childPids(pid: number, procRoot: string): number[] {
   const children: number[] = [];
   let tasks: string[];
@@ -44,9 +55,9 @@ function childPids(pid: number, procRoot: string): number[] {
 export function antigravityLiveBinaryIsOnDisk(pid: number | undefined, binPath: string, procRoot = '/proc'): boolean {
   if (!pid || !Number.isSafeInteger(pid) || pid <= 0 || !binPath) return false;
   if (process.platform !== 'linux' && procRoot === '/proc') return false;
-  let binary: { dev: number; ino: number; name: string };
+  let binary: { dev: bigint; ino: bigint; name: string };
   try {
-    const stats = statSync(binPath);
+    const stats = statSync(binPath, { bigint: true });
     if (!stats.isFile()) return false;
     binary = { dev: stats.dev, ino: stats.ino, name: basename(realpathSync(binPath)) };
   } catch {
@@ -72,8 +83,8 @@ export function antigravityLiveBinaryIsOnDisk(pid: number | undefined, binPath: 
     const linkName = basename(link.endsWith(DELETED_SUFFIX) ? link.slice(0, -DELETED_SUFFIX.length) : link);
     if (linkName === binary.name) {
       try {
-        const live = statSync(exe);
-        if (live.dev !== binary.dev || live.ino !== binary.ino) return false;
+        const live = statSync(exe, { bigint: true });
+        if (!sameFileIdentity(live, binary)) return false;
       } catch {
         return false;
       }

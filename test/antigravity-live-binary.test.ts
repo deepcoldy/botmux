@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { antigravityLiveBinaryIsOnDisk } from '../src/services/antigravity-live-binary.js';
+import { antigravityLiveBinaryIsOnDisk, sameFileIdentity } from '../src/services/antigravity-live-binary.js';
 
 // A fake procfs: /proc/<pid>/exe is a symlink to the executable (stat follows
 // it to that inode, as the kernel's magic link does), task/<tid>/children
@@ -82,5 +82,16 @@ describe('antigravityLiveBinaryIsOnDisk', () => {
     symlinkSync(bin, link);
     processAt(11, bin);
     expect(antigravityLiveBinaryIsOnDisk(11, link, proc)).toBe(true);
+  });
+
+  it('compares 64-bit dev/inode identities exactly instead of Number rounding', () => {
+    // Two distinct inodes just above Number.MAX_SAFE_INTEGER round to the same
+    // Number; the bigint comparison must still distinguish them (R2 P2-5).
+    const base = { dev: 1n, ino: BigInt(Number.MAX_SAFE_INTEGER) + 1n };
+    const adjacent = { dev: 1n, ino: BigInt(Number.MAX_SAFE_INTEGER) + 2n };
+    expect(Number(base.ino)).toBe(Number(adjacent.ino)); // the rounding trap
+    expect(sameFileIdentity(base, base)).toBe(true);
+    expect(sameFileIdentity(base, adjacent)).toBe(false);
+    expect(sameFileIdentity({ dev: 2n, ino: base.ino }, base)).toBe(false);
   });
 });
