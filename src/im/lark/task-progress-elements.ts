@@ -7,6 +7,7 @@
 //   4. 子话题 / 原生 Subagent 使用「├─ / └─」层级缩进，子话题支持点击直达飞书话题。
 //   5. 统一回复卡终态且全部完成时自动收起为 1 行灰底 collapsible_panel（expanded: false）。
 import {
+  isTaskProgressChildSettled,
   isTaskProgressSettled,
   type SessionTaskProgressSnapshot,
   type TaskProgressChildItem,
@@ -84,6 +85,8 @@ function childSymbol(state: TaskProgressChildItem['state']): string {
       return "<font color='green'>✓</font>";
     case 'failed':
       return "<font color='red'>✕</font>";
+    case 'reported':
+      return "<font color='grey'>✓</font>";
     case 'waiting':
       return "<font color='orange'>●</font>";
     case 'closed':
@@ -98,6 +101,7 @@ function childSymbol(state: TaskProgressChildItem['state']): string {
 function childStateHint(state: TaskProgressChildItem['state'], en: boolean): string | undefined {
   if (state === 'waiting') return en ? 'waiting' : '等待反馈';
   if (state === 'failed') return en ? 'failed' : '失败';
+  if (state === 'reported') return en ? 'reported' : '已回报';
   if (state === 'dispatched') return en ? 'dispatched' : '已派发';
   return undefined;
 }
@@ -108,7 +112,7 @@ function renderChildRow(child: TaskProgressChildItem, isLast: boolean, en: boole
   const rawTitle = child.title.trim() || (en ? 'Subtask' : '子任务');
   const titlePart = child.kind === 'subtopic' && child.url
     ? `[${escapeLinkLabel(rawTitle)}](${child.url})`
-    : child.state === 'done' || child.state === 'closed'
+    : isTaskProgressChildSettled(child)
       ? `<font color='grey'>${escapeCardInline(rawTitle)}</font>`
       : escapeCardInline(rawTitle);
 
@@ -127,13 +131,25 @@ function renderChildRow(child: TaskProgressChildItem, isLast: boolean, en: boole
 function summaryMeta(
   progress: SessionTaskProgressSnapshot,
   en: boolean,
-): { tagColor: 'blue' | 'green' | 'red'; tagText: string; collapsedTitle: string } {
+): { tagColor: 'blue' | 'green' | 'red' | 'grey'; tagText: string; collapsedTitle: string } {
   const todos = progress.todos;
   const children = progress.children;
   const hasFailure = (todos?.items.some(i => i.failed) ?? false) || children.some(c => c.state === 'failed');
   const settled = isTaskProgressSettled(progress);
 
-  const doneChildren = children.filter(c => c.state === 'done' || c.state === 'closed').length;
+  const settledChildren = children.filter(isTaskProgressChildSettled).length;
+  const childRatio = `${settledChildren}/${children.length}`;
+  const reportedChildren = children.filter(c => c.state === 'reported').length;
+  if (reportedChildren > 0 && !hasFailure) {
+    const label = reportedChildren === settledChildren
+      ? (en ? 'Reported' : '已回报')
+      : (en ? 'Finished' : '已结束');
+    const childSummary = `${label} · ${childRatio}`;
+    const tagText = todos && todos.total > 0
+      ? `${en ? 'Steps' : '步骤'} ${todos.done}/${todos.total} · ${childSummary}`
+      : childSummary;
+    return { tagColor: settled ? 'grey' : 'blue', tagText, collapsedTitle: tagText };
+  }
 
   if (todos && todos.total > 0) {
     const ratio = `${todos.done}/${todos.total}`;
@@ -152,7 +168,6 @@ function summaryMeta(
     return { tagColor, tagText, collapsedTitle };
   }
 
-  const childRatio = `${doneChildren}/${children.length}`;
   const tagColor: 'blue' | 'green' | 'red' = hasFailure ? 'red' : settled ? 'green' : 'blue';
   const tagText = hasFailure
     ? (en ? `Subtasks · ${childRatio}` : `子任务异常 · ${childRatio}`)
