@@ -2791,9 +2791,11 @@ type DaemonToWorkerBase =
   * worker to reattach; PTY keeps its historical cold-resume behavior. */
   | { type: 'detach_for_transfer'; requestId: string }
   | { type: 'suspend' }
-  /** The CLI's UserPromptSubmit hook ran; the fingerprint and prefix of the
-   *  prompt it submitted, as the hook reported them. */
-  | { type: 'prompt_submitted'; fingerprint?: string; prefix?: string; nativeWake?: { requestId: string; taskIds: string[]; turnId?: string; dispatchAttempt?: number } }
+  /** The CLI's UserPromptSubmit hook ran. `fingerprint`/`prefix` are the raw
+   *  identity of the prompt as the hook received it; `keyCandidates` optionally
+   *  adds the one-layer `<pasted_content>`-unwrapped identity for candidate
+   *  disambiguation in the worker's written-input ledger (raw first). */
+  | { type: 'prompt_submitted'; fingerprint?: string; prefix?: string; keyCandidates?: Array<{ fingerprint: string; prefix?: string }>; nativeWake?: { requestId: string; taskIds: string[]; turnId?: string; dispatchAttempt?: number } }
   /** Kill the CLI and respawn it with --resume. `updateWorkingDir`（可选）
    *  用于角色切换的 cwd-move respawn：respawn 前把 worker 侧 lastInitConfig
    *  收敛到新目录，让 CLI 在新 cwd 冷启动（新 CLAUDE.md/记忆索引开场注入）

@@ -55,7 +55,7 @@ export async function runUserPromptHook(): Promise<void> {
   // 也不能把目录改可写（会给沙箱里的模型伪造 sidecar 的能力）。
   // 不需要 inline 检测：daemon 按权威 turnId 取，上一轮的 stale sidecar 不会被返回。
   try {
-    const [{ fingerprintPromptText, prefixOf }, { claimPromptContextEnvelopeWithLiveOrigin }] = await Promise.all([
+    const [{ buildHookPromptKeyCandidates }, { claimPromptContextEnvelopeWithLiveOrigin }] = await Promise.all([
       import('./prompt-context-store.js'),
       import('./prompt-context-claim-client.js'),
     ]);
@@ -84,12 +84,18 @@ export async function runUserPromptHook(): Promise<void> {
     // A queued turn may advance and rotate its capability (and on reattached
     // persistent panes, its live daemon ipcPort) during a retry. Keep a live
     // reader; each attempt constructs a fresh authenticated body + port.
-    const fingerprint = fingerprintPromptText(prompt);
-    const prefix = prefixOf(prompt);
+    // Hook 键候选：raw 原文身份优先——hook 直接收到用户字面输入的包装元素时按
+    // 原文匹配写侧；仅当文本确为一层 Claude 传输壳时追加 unwrapped 候选覆盖
+    // outer 壳形状。单次 IPC 携带全部候选，由 daemon claim 与 worker 台账各自做
+    // 单次唯一消歧，不发第二次请求、不产生重复 prompt_submitted。
+    const keyCandidates = buildHookPromptKeyCandidates(prompt);
+    const fingerprint = keyCandidates[0]!.fingerprint;
+    const prefix = keyCandidates[0]!.prefix;
     const path = `/api/sessions/${encodeURIComponent(sessionId)}/prompt-ctx/claim`;
     const envelope = await claimPromptContextEnvelopeWithLiveOrigin({
       fingerprint,
       prefix,
+      keyCandidates,
       readOrigin,
       request: async (body, claim) => {
         const attemptPort = hostSecret
