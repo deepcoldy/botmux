@@ -15202,6 +15202,55 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
     }
   });
 
+  it.each([
+    { endpoint: 'webhook-user', scope: '["oc_runas_chat"]', signed: true, expected: 403, identityOnly: true, errorCode: 'run_as_unresolved' },
+    { endpoint: 'webhook-user', scope: undefined, signed: true, expected: 403, identityOnly: false, errorCode: 'run_as_not_allowed' },
+    { endpoint: 'host', scope: '[]', signed: true, expected: 403, identityOnly: false, errorCode: 'run_as_not_allowed' },
+    { endpoint: 'webhook-user', scope: '[]', signed: false, expected: 401, identityOnly: false, errorCode: undefined },
+    { endpoint: 'webhook-user', scope: '[1]', signed: true, expected: 400, identityOnly: false, errorCode: 'bad_request' },
+    { endpoint: 'webhook-user', scope: '["oc_elsewhere"]', signed: true, expected: 403, identityOnly: false, errorCode: 'chat_not_allowed' },
+  ])('keeps connector admission on the authenticated scoped webhook route ($endpoint, $scope, $signed)', async ({ endpoint, scope, signed, expected, identityOnly, errorCode }) => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    registerBot({ larkAppId: 'local_smoke', larkAppSecret: 'fixture', cliId: 'codex', workingDir: process.cwd() });
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const ordinary = vi.spyOn(runAsModule, 'resolveRunAs').mockResolvedValue({ ok: false, reason: 'not_allowed' });
+    const webhook = vi.spyOn(runAsModule, 'resolveWebhookUserIdentity').mockResolvedValue({ ok: false, reason: 'unresolved' });
+    const inChat = vi.spyOn(groupsStore, 'isInChat').mockResolvedValue(true);
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    const ds: any = { larkAppId: 'local_smoke', chatId: 'oc_runas_chat', chatType: 'group', scope: 'thread',
+      session: { sessionId: 'runas-session', status: 'active', chatId: 'oc_runas_chat' } };
+    workerPool.setActiveSessionsRegistry(new Map([['oc_runas_chat:thread', ds]]));
+    const path = `/api/trigger/${endpoint}`;
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}${path}`, {
+        method: 'POST', headers: {
+          'content-type': 'application/json',
+          ...(signed ? trustedHostHeaders('POST', path, handle.port) : {}),
+          ...(scope === undefined ? {} : { 'x-botmux-daemon-webhook-chat-scope': scope }),
+        },
+        body: JSON.stringify({ ...JSON.parse(runAsTriggerBody), source: { type: 'webhook', connectorId: 'conn_verified' },
+          envelope: { format: 'botmux.webhook.v1', sourceName: 'fixture', trusted: false },
+          target: { kind: 'turn', botId: 'local_smoke', sessionId: 'runas-session' } }),
+      });
+      expect(response.status).toBe(expected);
+      const result = await response.json();
+      if (errorCode) expect(result).toMatchObject({ errorCode });
+      else expect(result).toMatchObject({ error: 'unauthorized' });
+      if (identityOnly) {
+        expect(webhook).toHaveBeenCalledWith('local_smoke', 'ou_person');
+        expect(ordinary).not.toHaveBeenCalled();
+      } else {
+        expect(webhook).not.toHaveBeenCalled();
+        if (errorCode === 'run_as_not_allowed') expect(ordinary).toHaveBeenCalledTimes(1);
+        else expect(ordinary).not.toHaveBeenCalled();
+      }
+    } finally {
+      ordinary.mockRestore(); webhook.mockRestore(); inChat.mockRestore();
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
   it('rejects an unsigned owner IPC request before owner resolution without outer auth', async () => {
     setLarkAppId('cli_owner_without_outer_auth');
     handle = await startIpcServer({ port: 0, host: '127.0.0.1' });

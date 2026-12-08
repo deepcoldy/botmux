@@ -267,13 +267,14 @@ describe('webhook route verification helpers', () => {
     const proof = `${data}.${signEd25519(null, Buffer.from(data), key).toString('base64url')}`;
     const res = await fetch(baseUrl + userWebhookPrefix + fixture.target, {
       method: 'POST',
-      headers: { ...fixture.headers, [webhookAssertionHeader]: proof, 'x-botmux-daemon-webhook-tool-proof': 'caller override' },
+      headers: { ...fixture.headers, [webhookAssertionHeader]: proof, 'x-botmux-daemon-webhook-tool-proof': 'caller override', 'x-botmux-daemon-webhook-chat-scope': '["oc_forged"]' },
       body: fixture.body,
     });
     expect(res.status).toBe(200);
     const [, path, init] = dispatch.mock.calls[0]!;
     expect(path).toBe('/api/trigger/webhook-user');
     expect(new Headers(init.headers).get('x-botmux-daemon-webhook-tool-proof')).toBe(proof);
+    expect(new Headers(init.headers).get('x-botmux-daemon-webhook-chat-scope')).toBe('["oc_fixed"]');
     expect(String(init.body)).not.toContain(proof);
     expect(String(init.body)).not.toContain('caller override');
   });

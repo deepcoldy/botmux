@@ -3,6 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   computePeerForwardTimeoutMs,
+  parsePeerTriggerForwardPayload,
   createPeerNonceCache,
   createPeerTriggerForwardHandler,
   forwardTriggerToPeer,
@@ -74,6 +75,22 @@ function samplePayload(overrides?: Partial<PeerTriggerForwardPayload>): PeerTrig
     ...overrides,
   };
 }
+
+describe('verified webhook connector scope over peer forwarding', () => {
+  it.each([{ chatScope: [] }, { chatScope: ['oc_one'] }, { chatScope: ['oc_two', 'oc_one'] }])('preserves the complete scope $chatScope', ({ chatScope }) => {
+    const webhookUser = { email: 'person@example.com', credentialProof: 'bound-proof', chatScope };
+    expect(parsePeerTriggerForwardPayload(samplePayload({ webhookUser }))?.webhookUser).toEqual(webhookUser);
+  });
+
+  it.each([null, 'oc_one', [1], [''], ['oc_one', false]].map(scope => ({ scope })))('rejects malformed scope $scope', ({ scope }) => {
+    expect(parsePeerTriggerForwardPayload(samplePayload({ webhookUser: { email: 'person@example.com', chatScope: scope as any } }))).toBeUndefined();
+  });
+
+  it('leaves an old peer without scope on legacy admission', () => {
+    const webhookUser = { email: 'person@example.com' };
+    expect(parsePeerTriggerForwardPayload(samplePayload({ webhookUser }))?.webhookUser).toEqual(webhookUser);
+  });
+});
 
 describe('signed single-hop peer trigger forwarding transport', () => {
   it('forwards and verifies a signed trigger request end-to-end', async () => {

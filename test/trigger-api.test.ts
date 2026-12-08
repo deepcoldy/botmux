@@ -792,6 +792,16 @@ describe('dispatchTriggerRequest', () => {
     expect(res.body).toMatchObject({ ok: false, errorCode: 'daemon_upgrade_required' });
   });
 
+  it.each([{ chatScope: [] }, { chatScope: ['oc_one', 'oc_two'] }])('sends connector scope only on the trusted webhook IPC hop $chatScope', async ({ chatScope }) => {
+    const proxyToDaemon = vi.fn(async () => Response.json({ ok: true }));
+    await dispatchTriggerRequest(request(), { proxyToDaemon }, undefined, { email: 'person@example.com', chatScope });
+    const [, path, init] = proxyToDaemon.mock.calls[0] as unknown as [string, string, RequestInit];
+    expect(path).toBe('/api/trigger/webhook-user');
+    expect(new Headers(init.headers).get('x-botmux-daemon-webhook-chat-scope')).toBe(JSON.stringify(chatScope));
+    expect(JSON.parse(String(init.body)).envelope).toEqual(request().envelope);
+    expect(JSON.parse(String(init.body)).runAs).toBe('person@example.com');
+  });
+
   it('reports an unsupported verified webhook route without retrying anonymously', async () => {
     const proxyToDaemon = vi.fn(async () => Response.json({ error: 'not_found' }, { status: 404 }));
     const result = await dispatchTriggerRequest(request(), { proxyToDaemon }, undefined, { email: 'person@example.com' });

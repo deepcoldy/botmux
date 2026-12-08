@@ -83,6 +83,8 @@ export interface TriggerSessionDeps {
   externalRequest?: boolean;
   /** Set by the signed webhook's dedicated host IPC route. */
   verifiedUserWebhook?: boolean;
+  /** Trusted connector scope; checked against the resolved session chat. */
+  webhookChatScope?: readonly string[];
   webhookCredentialProof?: string;
   /** Supplied by the host-only connector dispatch route; read only when opening a session. */
   connectorAgent?: ConnectorAgent;
@@ -1837,6 +1839,11 @@ async function dispatchSessionTurn(
     } else {
       return { ok: false, errorCode: 'target_required', error: 'turn target requires chatId, rootMessageId, or an active sessionId' };
     }
+  }
+
+  if (deps.verifiedUserWebhook && deps.webhookChatScope?.length
+    && !deps.webhookChatScope.includes(chatId)) {
+    return { ok: false, errorCode: 'chat_not_allowed', error: 'resolved session chat is outside the webhook connector scope' };
   }
 
   const httpVirtual = isHttpVirtualSession(chatId);
