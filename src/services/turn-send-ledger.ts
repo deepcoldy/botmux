@@ -643,8 +643,18 @@ export class TurnSendLedger {
       if (kind === 'final') {
         const settledAbsorbedTurnIds = options.resolveSettledAbsorbedTurnIds?.();
         const marker = typeof options.marker === 'function' ? options.marker() : options.marker;
+        // A recovery grounded in a legacy (pre-identity-schema-v2) publication
+        // delivers the OLD card and must stay anchored to the legacy fingerprint:
+        // if the new final stored the current v2 fingerprint, a second identical
+        // retry would match "current" and lose matchedLegacy, letting the retry
+        // plugin claim the old card's provenance (R16 second-replay takeover).
+        // Anchoring to the legacy fp makes every later replay take the legacy
+        // branch and keep suppressing the owner write.
+        const finalFingerprint = legacyGrounding && legacyFingerprint !== undefined
+          ? legacyFingerprint
+          : this.fingerprint(renderedContent);
         record.final = {
-          fingerprint: this.fingerprint(renderedContent),
+          fingerprint: finalFingerprint,
           messageId,
           deliveredAtMs: Date.now(),
           ...(normalizedSentAtMs !== undefined ? { sentAtMs: normalizedSentAtMs } : {}),

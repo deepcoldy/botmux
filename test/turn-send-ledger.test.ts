@@ -820,4 +820,51 @@ describe('TurnSendLedger legacy identity fingerprint bridge', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('keeps matchedLegacy across repeated replays after a legacy publication recovery', async () => {
+    // R17 (R16 second-replay takeover): the first legacy-publication recovery
+    // must anchor the recovered final to the legacy fingerprint so every later
+    // identical retry keeps returning matchedLegacy; the CLI then never writes
+    // a provenance owner for the upgrade-era old card on any retry.
+    const root = mkdtempSync(join(tmpdir(), 'ledger-legacy-sticky-'));
+    try {
+      const ledger = new TurnSendLedger(root);
+      const legacyIdentity = JSON.stringify({ version: 1, content: 'old plugin card' });
+      const newIdentity = JSON.stringify({ version: 2, content: 'old plugin card', pluginCardActionId: 'plugin-b' });
+      const legacyFp = createHash('sha256').update(legacyIdentity).digest('hex');
+
+      // Upgrade-era in-flight publication with a lost response.
+      await expect(ledger.execute(key, 'final', legacyIdentity, async () => {
+        throw new Error('response lost');
+      }, { fenced: true })).rejects.toThrow('response lost');
+
+      // First recovery (the R16 path): reuses the provider UUID, returns the
+      // old message and flags legacy grounding.
+      const firstDispatch = vi.fn(async () => 'om_old_card');
+      const first = await ledger.execute(key, 'final', newIdentity, firstDispatch, {
+        fenced: true,
+        legacyRenderedContent: legacyIdentity,
+      });
+      expect(first).toMatchObject({ messageId: 'om_old_card', replayed: false, matchedLegacy: true });
+      expect(firstDispatch).toHaveBeenCalledOnce();
+      // The recovered final is anchored to the legacy fingerprint.
+      expect(ledger.read(key)?.final?.fingerprint).toBe(legacyFp);
+
+      // Second identical retry through the early replay gate must still be a
+      // legacy match (not a current match that drops the flag).
+      const secondReplay = await ledger.replayOrThrow(key, 'final', newIdentity, legacyIdentity);
+      expect(secondReplay).toMatchObject({ messageId: 'om_old_card', replayed: true, matchedLegacy: true });
+
+      // And through execute's final-replay branch no dispatch runs and the
+      // legacy flag persists.
+      const secondDispatch = vi.fn(async () => 'om_should_not');
+      const second = await ledger.execute(key, 'final', newIdentity, secondDispatch, {
+        legacyRenderedContent: legacyIdentity,
+      });
+      expect(second).toMatchObject({ messageId: 'om_old_card', replayed: true, matchedLegacy: true });
+      expect(secondDispatch).not.toHaveBeenCalled();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
