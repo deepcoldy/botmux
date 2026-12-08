@@ -1,9 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
-  fingerprintHookPromptText,
+  buildHookPromptKeyCandidates,
   fingerprintPromptText,
   prefixOf,
-  prefixOfHookPrompt,
 } from '../src/services/prompt-context-store.js';
 import { WrittenInputLedger } from '../src/services/prompt-submission-match.js';
 
@@ -187,26 +186,48 @@ describe('WrittenInputLedger', () => {
     });
   });
 
-  it('a literal <pasted_content> written turn keeps its identity from a plain inner-text submit', () => {
-    // PR #4818 P2：解包只能发生在 hook 读回侧。写侧台账按原始逻辑正文成键，
-    // 字面包装元素（开闭 id 一致）不得与壳内普通正文撞指纹。
+  it('a literal wrapper reported without an outer shell attributes to the literal turn via the raw candidate', () => {
+    // R3 P2 回归：hook 直接收到字面包装原文（旧版 Claude / 无传输壳输入）时，
+    // raw 候选等于写侧字面原文键，必须优先归 turn-literal；unwrapped 候选虽等于
+    // 内部 foo，但 raw 精确命中后不再下探，普通 foo 轮不被误消费。
     const literal = '<pasted_content id="literal">\nfoo\n</pasted_content id="literal">';
     const ledger = new WrittenInputLedger();
     ledger.noteWritten('turn-literal', literal, 1);
     ledger.noteWritten('turn-plain', 'foo', 1);
 
-    // 普通 foo 的 hook 报告（无传输壳）必须归 turn-plain，不能被字面包装轮抢走。
-    expect(ledger.takeSubmittedIdentity({
-      fingerprint: fingerprintPromptText('foo'),
-      prefix: prefixOf('foo'),
-    })).toEqual({ turnId: 'turn-plain', dispatchAttempt: 1 });
+    const candidates = buildHookPromptKeyCandidates(literal);
+    expect(candidates[0]!.fingerprint).toBe(fingerprintPromptText(literal));
+    expect(candidates[1]!.fingerprint).toBe(fingerprintPromptText('foo'));
 
-    // 字面轮的 hook 报告带 Claude 再套的 outer 传输壳：hook 方向键只脱 outer 一层，
-    // 等于写侧字面原文键，归 turn-literal（而不是剥成内部的 foo）。
-    const outerWrapped = `\n\n<pasted_content id="outer1">\n${literal}\n</pasted_content id="outer1">\n`;
     expect(ledger.takeSubmittedIdentity({
-      fingerprint: fingerprintHookPromptText(outerWrapped),
-      prefix: prefixOfHookPrompt(outerWrapped),
+      fingerprint: candidates[0]!.fingerprint,
+      prefix: candidates[0]!.prefix,
+      keyCandidates: candidates,
+    })).toEqual({ turnId: 'turn-literal', dispatchAttempt: 1 });
+
+    // 字面报告只消费字面轮；普通 foo 轮仍在，按自己的 raw 键正确归属。
+    expect(ledger.takeSubmittedIdentity(submitted('foo'))).toEqual({
+      turnId: 'turn-plain', dispatchAttempt: 1,
+    });
+  });
+
+  it('an outer-wrapped literal report attributes to the literal turn via the one-layer unwrapped candidate', () => {
+    // R2 场景保持：用户正文本身是字面包装，Claude 再套一层 outer 壳。候选只脱
+    // outer 一层，unwrapped 候选等于写侧字面原文键（不是递归剥出的内部 foo）。
+    const literal = '<pasted_content id="literal">\nfoo\n</pasted_content id="literal">';
+    const outerWrapped = `\n\n<pasted_content id="outer1">\n${literal}\n</pasted_content id="outer1">\n`;
+    const ledger = new WrittenInputLedger();
+    ledger.noteWritten('turn-literal', literal, 1);
+    ledger.noteWritten('turn-plain', 'foo', 1);
+
+    const candidates = buildHookPromptKeyCandidates(outerWrapped);
+    expect(candidates).toHaveLength(2);
+    expect(candidates[1]!.fingerprint).toBe(fingerprintPromptText(literal));
+
+    expect(ledger.takeSubmittedIdentity({
+      fingerprint: candidates[0]!.fingerprint,
+      prefix: candidates[0]!.prefix,
+      keyCandidates: candidates,
     })).toEqual({ turnId: 'turn-literal', dispatchAttempt: 1 });
   });
 });

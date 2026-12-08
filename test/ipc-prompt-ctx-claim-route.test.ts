@@ -24,6 +24,7 @@ let handle: IpcServerHandle | null = null;
 // claim 路由依赖的 store 函数：mock 掉，只验证路由鉴权与参数传递。
 const claimMock = vi.fn();
 vi.mock('../src/services/prompt-context-store.js', () => ({
+  claimPromptContextAmongTurnsCandidates: (...args: unknown[]) => claimMock(...args),
   claimPromptContextAmongTurns: (...args: unknown[]) => claimMock(...args),
   removePromptContextForTurn: vi.fn(),
 }));
@@ -91,8 +92,10 @@ describe('POST /api/sessions/:sessionId/prompt-ctx/claim', () => {
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true, envelope: '<botmux_reminder>提醒</botmux_reminder>' });
-    // 按权威 turnId claim（不是 FIFO）
-    expect(claimMock).toHaveBeenCalledWith('s-claim', ['turn-1'], 'a'.repeat(64), 'some-prefix');
+    // 按权威 turnId claim（不是 FIFO）；无 keyCandidates 时路由合成单候选。
+    expect(claimMock).toHaveBeenCalledWith('s-claim', ['turn-1'], [
+      { fingerprint: 'a'.repeat(64), prefix: 'some-prefix' },
+    ]);
   });
 
   it('rejects a wrong capability with 403 (authRequired: true)', async () => {
@@ -192,7 +195,9 @@ describe('POST /api/sessions/:sessionId/prompt-ctx/claim', () => {
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true, envelope: '<botmux_reminder>提醒</botmux_reminder>' });
-    expect(claimMock).toHaveBeenCalledWith('s-receiver', ['turn-1'], 'a'.repeat(64), 'some-prefix');
+    expect(claimMock).toHaveBeenCalledWith('s-receiver', ['turn-1'], [
+      { fingerprint: 'a'.repeat(64), prefix: 'some-prefix' },
+    ]);
   });
 
   it('notifies worker with prompt_submitted and suppressing callback even when no active turn (web terminal prompt)', async () => {
@@ -217,6 +222,39 @@ describe('POST /api/sessions/:sessionId/prompt-ctx/claim', () => {
 
     expect(res.status).toBe(200);
     expect(workerSend).toHaveBeenCalledWith({ type: 'prompt_submitted', fingerprint: 'a'.repeat(64), prefix: 'some-prefix' }, expect.any(Function));
+  });
+
+  it('passes validated key candidates to the candidate claim and forwards them to the worker', async () => {
+    const workerSend = vi.fn();
+    mockSession('s-candidates', { worker: { send: workerSend, killed: false, connected: true }, turnId: 'turn-1' });
+    claimMock.mockReturnValue({ turnId: 'turn-1', envelope: 'envelope-content' });
+
+    const rawFp = 'a'.repeat(64);
+    const unwrappedFp = 'b'.repeat(64);
+    const res = await postClaim('s-candidates', {
+      fingerprint: rawFp,
+      prefix: 'raw-prefix',
+      keyCandidates: [
+        { fingerprint: rawFp, prefix: 'raw-prefix' }, // 与主身份重复 → 去重
+        { fingerprint: unwrappedFp, prefix: 'inner-prefix' },
+        { fingerprint: 'not-a-hash' }, // 畸形候选 → 忽略
+      ],
+    }, { auth: 'signed' });
+
+    expect(res.status).toBe(200);
+    expect(claimMock).toHaveBeenCalledWith('s-candidates', ['turn-1'], [
+      { fingerprint: rawFp, prefix: 'raw-prefix' },
+      { fingerprint: unwrappedFp, prefix: 'inner-prefix' },
+    ]);
+    expect(workerSend).toHaveBeenCalledWith({
+      type: 'prompt_submitted',
+      fingerprint: rawFp,
+      prefix: 'raw-prefix',
+      keyCandidates: [
+        { fingerprint: rawFp, prefix: 'raw-prefix' },
+        { fingerprint: unwrappedFp, prefix: 'inner-prefix' },
+      ],
+    }, expect.any(Function));
   });
 
   it('tells the worker what the hook submitted, without a prefix when the hook sent none', async () => {

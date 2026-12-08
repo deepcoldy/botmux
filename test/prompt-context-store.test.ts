@@ -28,20 +28,24 @@ const {
   writePromptContext,
   claimPromptContext,
   claimPromptContextAmongTurns,
+  claimPromptContextAmongTurnsCandidates,
+  buildHookPromptKeyCandidates,
   fingerprintPromptText,
   prefixOf,
-  fingerprintHookPromptText,
-  prefixOfHookPrompt,
   removePromptContextDir,
   removePromptContextForTurn,
   rekeyPromptContext,
   rekeyPromptContextWithFallback,
 } = await import('../src/services/prompt-context-store.js');
 
-/** 测试辅助：模拟 hook 客户端——按 hook 收到的 prompt 用方向专用键（脱至多一层
- *  传输壳）算指纹 + 前缀后，按 turnId claim，与 runUserPromptHook 的计算一致。 */
+/** 测试辅助：模拟 hook 客户端——构造 raw + 一层 unwrapped 键候选，按 turnId
+ *  走候选集原子 claim，与 runUserPromptHook 的请求/宿主消歧路径一致。 */
 function claimByPrompt(sessionId: string, turnId: string, prompt: string): string | undefined {
-  return claimPromptContext(sessionId, turnId, fingerprintHookPromptText(prompt), prefixOfHookPrompt(prompt));
+  return claimPromptContextAmongTurnsCandidates(
+    sessionId,
+    [turnId],
+    buildHookPromptKeyCandidates(prompt),
+  )?.envelope;
 }
 
 describe('prompt-context-store', () => {
@@ -287,18 +291,23 @@ describe('prompt-context-store', () => {
   it('claims when Claude Code hands the hook a <pasted_content>-wrapped multi-line paste', () => {
     const typed = '<role context="team" chat_id="oc_x">\n规则正文\n</role>\n\n@bot 验证下数据';
     const hookPrompt = `\n\n<pasted_content id="b8b1">\n${typed}\n</pasted_content id="b8b1">\n`;
-    // Hook 读回侧脱一层传输壳后，与写侧按原始逻辑正文算的键同口径。
-    expect(fingerprintHookPromptText(hookPrompt)).toBe(fingerprintPromptText(typed));
-    expect(prefixOfHookPrompt(hookPrompt)).toBe(prefixOf(typed));
+    // 候选集：raw 是带壳原文键，第二个候选是脱一层传输壳后的逻辑正文键。
+    const candidates = buildHookPromptKeyCandidates(hookPrompt);
+    expect(candidates).toHaveLength(2);
+    expect(candidates[0]!.fingerprint).toBe(fingerprintPromptText(hookPrompt));
+    expect(candidates[1]!.fingerprint).toBe(fingerprintPromptText(typed));
+    expect(candidates[1]!.prefix).toBe(prefixOf(typed));
 
     writePromptContext('sess-paste', 'turn-paste', typed, '<mentions><mention name="bot" /></mentions>');
     expect(claimByPrompt('sess-paste', 'turn-paste', hookPrompt)).toBe('<mentions><mention name="bot" /></mentions>');
   });
 
-  it('does not unwrap a mismatched-id wrapper on the hook key', () => {
+  it('keeps a mismatched-id wrapper as a single raw candidate', () => {
     const mismatched = '<pasted_content id="a">\nhello\n</pasted_content id="b">';
-    expect(fingerprintHookPromptText(mismatched)).toBe(fingerprintPromptText(mismatched));
-    expect(fingerprintHookPromptText(mismatched)).not.toBe(fingerprintPromptText('hello'));
+    const candidates = buildHookPromptKeyCandidates(mismatched);
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]!.fingerprint).toBe(fingerprintPromptText(mismatched));
+    expect(candidates[0]!.fingerprint).not.toBe(fingerprintPromptText('hello'));
   });
 
   it('write-side identity keeps a literal matching-id wrapper distinct from its inner text (cross-turn collision guard)', () => {
@@ -312,11 +321,42 @@ describe('prompt-context-store', () => {
     expect(writePromptContext('sess-lit', 'turn-literal', literal, 'ENV-LITERAL', { rejectDuplicate: true })).toBe('written');
     expect(writePromptContext('sess-lit', 'turn-plain', 'foo', 'ENV-PLAIN', { rejectDuplicate: true })).toBe('written');
 
-    // 字面轮的 hook 看到 Claude 再套的 outer 传输壳：hook 方向键只脱 outer，
-    // 剩下的字面元素按写侧原始身份成键，领到自己的 envelope；普通 foo 轮各领各的。
+    // 字面轮的 hook 看到 Claude 再套的 outer 传输壳：候选集 raw 不命中、
+    // unwrapped 候选等于字面原文键，领到自己的 envelope；普通 foo 轮各领各的。
     const outerWrapped = `\n\n<pasted_content id="outer1">\n${literal}\n</pasted_content id="outer1">\n`;
     expect(claimByPrompt('sess-lit', 'turn-literal', outerWrapped)).toBe('ENV-LITERAL');
     expect(claimByPrompt('sess-lit', 'turn-plain', 'foo')).toBe('ENV-PLAIN');
+  });
+
+  it('a literal wrapper received without an outer shell claims its own turn amid a plain inner-text turn', () => {
+    // R3 P2 回归：旧版 Claude / 无 bracketed-paste 壳的输入把字面包装原文直接
+    // 交给 hook。候选集必须让 raw 原文候选优先命中字面轮，而不是只用 unwrapped
+    // 候选把它误当成内部 foo、领走同候选集里普通 foo 轮的 envelope。
+    const literal = '<pasted_content id="literal">\nfoo\n</pasted_content id="literal">';
+    writePromptContext('sess-r3', 'turn-literal', literal, 'ENV-LITERAL', { rejectDuplicate: true });
+    writePromptContext('sess-r3', 'turn-plain', 'foo', 'ENV-PLAIN', { rejectDuplicate: true });
+
+    const candidates = buildHookPromptKeyCandidates(literal);
+    expect(candidates.map(c => c.fingerprint)).toEqual([
+      fingerprintPromptText(literal), // raw 优先：字面原文身份
+      fingerprintPromptText('foo'),   // unwrapped：剥一层后的内部正文身份
+    ]);
+
+    const claimed = claimPromptContextAmongTurnsCandidates(
+      'sess-r3',
+      ['turn-literal', 'turn-plain'],
+      candidates,
+    );
+    expect(claimed).toEqual({ turnId: 'turn-literal', envelope: 'ENV-LITERAL' });
+
+    // 字面轮只消费自己那条；普通 foo 轮的 sidecar 仍在，可被它自己的 raw 候选领取。
+    const plainClaim = claimPromptContextAmongTurns(
+      'sess-r3',
+      ['turn-plain'],
+      fingerprintPromptText('foo'),
+      prefixOf('foo'),
+    );
+    expect(plainClaim).toEqual({ turnId: 'turn-plain', envelope: 'ENV-PLAIN' });
   });
 
   it('aligns fingerprinting with sanitizeClaudeInput when text starts with ZWJ emoji or ZWSP', () => {

@@ -586,9 +586,9 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     expect(existsSync(join(dataDir, 'prompt-ctx', sessionId))).toBe(false);
   });
 
-  it('claims a <pasted_content>-wrapped hook prompt via the real hook subprocess with the hook-direction key', async () => {
-    // PR #4818 修正：传输壳只在 hook 读回侧脱一层；hook 上报给 IPC/worker 的指纹
-    // 必须等于写侧按原始逻辑正文算的键，而不是带壳原文的键。
+  it('claims a <pasted_content>-wrapped hook prompt via the real hook subprocess with raw+unwrapped candidates', async () => {
+    // PR #4818 R4：hook 单次请求携带 raw 主身份 + 一层 unwrapped 候选；宿主候选
+    // 消歧让带 outer 壳的普通多行 paste 命中写侧逻辑正文键，worker 收到同一组候选。
     const sessionId = 'e2e-pasted-wrap';
     const turnId = 'om_pasted_turn';
     const logical = '<role context="team" chat_id="oc_e2e">\n团队规则正文\n</role>\n\n@Bot 验证 wrapped claim';
@@ -628,9 +628,68 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     expect(out.hookSpecificOutput.additionalContext).toBe(envelope);
     expect(send.mock.calls[0]?.[0]).toEqual({
       type: 'prompt_submitted',
-      fingerprint: fingerprintPromptText(logical),
-      prefix: prefixOf(logical),
+      fingerprint: fingerprintPromptText(wrapped),
+      prefix: prefixOf(wrapped),
+      keyCandidates: [
+        { fingerprint: fingerprintPromptText(wrapped), prefix: prefixOf(wrapped) },
+        { fingerprint: fingerprintPromptText(logical), prefix: prefixOf(logical) },
+      ],
     });
+
+    removePromptContextDir(sessionId);
+  });
+
+  it('claims a literal wrapper received without an outer shell to its own turn amid a plain turn (R3)', async () => {
+    // 真实 hook 子进程把字面包装原文作为 prompt 送入（无传输壳）；候选集 raw
+    // 优先，宿主在 [字面轮, 普通 foo 排队轮] 候选集里必须领取字面轮的 envelope，
+    // 而不是被 unwrapped 候选带到普通 foo 轮。
+    const sessionId = 'e2e-pasted-literal-raw';
+    const turnLiteral = 'om_literal_turn';
+    const turnPlain = 'om_plain_turn';
+    const literal = '<pasted_content id="literal">\nfoo\n</pasted_content id="literal">';
+
+    const worker = new EventEmitter();
+    const send = vi.fn((message: unknown, callback?: (error?: Error | null) => void) => {
+      callback?.(null);
+    });
+    const ds = {
+      session: { sessionId, status: 'active', cliId: 'claude-code' },
+      worker: Object.assign(worker, { connected: true, killed: false, send }),
+      managedTurnOrigin: { turnId: turnLiteral, capability: CAPABILITY },
+      typeAheadPromptTurnIds: [turnPlain],
+      workerGeneration: 1,
+    } as unknown as DaemonSession;
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+
+    expect(writePromptContext(sessionId, turnLiteral, literal, 'ENV-LITERAL')).toBe('written');
+    expect(writePromptContext(sessionId, turnPlain, 'foo', 'ENV-PLAIN')).toBe('written');
+
+    const daemonRegistry = join(dataDir, 'dashboard-daemons');
+    mkdirSync(daemonRegistry, { recursive: true });
+    writeFileSync(join(daemonRegistry, `${APP_ID}.json`), JSON.stringify({
+      larkAppId: APP_ID, ipcPort: handle!.port, lastHeartbeat: Date.now(),
+    }));
+
+    const res = await runUserPromptHook({
+      homeDir,
+      dataDir,
+      sessionId,
+      ipcPort: handle!.port,
+      prompt: literal,
+    });
+    expect(res.status).toBe(0);
+    const out = JSON.parse(res.stdout) as { hookSpecificOutput: { additionalContext: string } };
+    expect(out.hookSpecificOutput.additionalContext).toBe('ENV-LITERAL');
+
+    const forwarded = send.mock.calls[0]?.[0] as {
+      fingerprint?: string;
+      keyCandidates?: Array<{ fingerprint: string }>;
+    };
+    expect(forwarded.fingerprint).toBe(fingerprintPromptText(literal));
+    expect(forwarded.keyCandidates?.map(c => c.fingerprint)).toEqual([
+      fingerprintPromptText(literal),
+      fingerprintPromptText('foo'),
+    ]);
 
     removePromptContextDir(sessionId);
   });

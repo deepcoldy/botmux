@@ -232,7 +232,10 @@ import {
   type StreamingCardButtonId,
 } from '../im/lark/streaming-card-buttons.js';
 import * as substituteModeStore from '../services/substitute-mode-store.js';
-import { claimPromptContextAmongTurns } from '../services/prompt-context-store.js';
+import {
+  claimPromptContextAmongTurnsCandidates,
+  type PromptKeyCandidate,
+} from '../services/prompt-context-store.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import { normalizeCliRuntimeConfig, type CliRuntimeConfig } from '../adapters/cli/runtime.js';
 import { evaluateReadIsolationGate, qoderReadIsolationRedirectSupported } from '../adapters/cli/read-isolation.js';
@@ -3943,6 +3946,35 @@ function isPolicyOnlyRevocationResidue(
       || key === 'policyCapability' || key === 'originChannelId');
 }
 
+/** 解析 hook 上报的键候选：以已校验的 raw 主身份打头并去重，最多保留 4 个；
+ *  畸形条目忽略。候选顺序即消歧优先级（raw 直接身份优先于传输壳解包候选）。 */
+function parsePromptKeyCandidates(
+  raw: unknown,
+  primaryFingerprint: string,
+  primaryPrefix?: string,
+): PromptKeyCandidate[] {
+  const out: PromptKeyCandidate[] = [];
+  const seen = new Set<string>();
+  const push = (fp: unknown, pf: unknown): void => {
+    if (typeof fp !== 'string' || !/^[a-f0-9]{64}$/.test(fp) || seen.has(fp)) return;
+    seen.add(fp);
+    out.push({
+      fingerprint: fp,
+      ...(typeof pf === 'string' && pf.length > 0 ? { prefix: pf.slice(0, 64) } : {}),
+    });
+  };
+  push(primaryFingerprint, primaryPrefix);
+  if (Array.isArray(raw)) {
+    for (const item of raw.slice(0, 4)) {
+      if (item && typeof item === 'object') {
+        const candidate = item as Record<string, unknown>;
+        push(candidate.fingerprint, candidate.prefix);
+      }
+    }
+  }
+  return out;
+}
+
 /**
  * Host-side atomic claim/pop for the UserPromptSubmit hook（#794 方向 B）。
  *
@@ -3960,10 +3992,12 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   const body = await readJsonBody<{
     fingerprint?: unknown;
     prefix?: unknown;
+    keyCandidates?: unknown;
     nativeWakeTaskIds?: unknown;
   } & Record<string, unknown>>(req).catch(() => ({}) as {
     fingerprint?: unknown;
     prefix?: unknown;
+    keyCandidates?: unknown;
     nativeWakeTaskIds?: unknown;
   } & Record<string, unknown>);
   const ds = findActiveBySessionId(params.sessionId);
@@ -3978,6 +4012,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   const prefix = typeof body?.prefix === 'string' && body.prefix.length > 0
     ? body.prefix.slice(0, 64)
     : undefined;
+  // Hook 键候选（raw 主身份在前，至多一层 unwrapped 在后）。缺省/畸形时退化为
+  // 仅主 fingerprint/prefix 的单候选，兼容旧客户端与直接调路由的测试。
+  const keyCandidates = parsePromptKeyCandidates(body?.keyCandidates, fingerprint, prefix);
   const w = ds?.worker;
   // Presence of this field is native intent. Invalid native input must never
   // fall through to the ordinary claim/pop path and consume an IM envelope.
@@ -4035,7 +4072,14 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   }
   if (ds?.session.status === 'active' && w && !w.killed && w.connected !== false) {
     try {
-      w.send({ type: 'prompt_submitted', fingerprint, ...(prefix ? { prefix } : {}) } satisfies DaemonToWorker, () => {
+      w.send({
+        type: 'prompt_submitted',
+        fingerprint,
+        ...(prefix ? { prefix } : {}),
+        // 多候选（raw + 一层 unwrapped）时交给 worker 台账做同样的候选消歧；
+        // 单候选保持旧消息形状。
+        ...(keyCandidates.length > 1 ? { keyCandidates } : {}),
+      } satisfies DaemonToWorker, () => {
         /* best-effort notification: callback suppresses unhandled 'error' event on dead IPC */
       });
     } catch { /* IPC gone */ }
@@ -4044,8 +4088,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   // 只有全局唯一精确/前缀匹配才能领取；同正文多候选必须 fail-open，不能按队序猜。
   const turnId = ds?.managedTurnOrigin?.turnId;
   if (!turnId) return jsonRes(res, 404, { ok: false, error: 'no_active_turn' });
-  const claimed = claimPromptContextAmongTurns(params.sessionId,
-    [turnId, ...(ds?.typeAheadPromptTurnIds ?? [])], fingerprint, prefix);
+  const claimed = claimPromptContextAmongTurnsCandidates(params.sessionId,
+    [turnId, ...(ds?.typeAheadPromptTurnIds ?? [])], keyCandidates);
   if (!claimed) return jsonRes(res, 404, { ok: false, error: 'not_found' });
   if (ds?.typeAheadPromptTurnIds?.includes(claimed.turnId)) {
     ds.typeAheadPromptTurnIds = ds.typeAheadPromptTurnIds.filter(id => id !== claimed.turnId);

@@ -25,6 +25,11 @@ export interface PromptContextOriginClaim {
   ipcPort?: number;
 }
 
+export interface PromptContextKeyCandidate {
+  fingerprint: string;
+  prefix?: string;
+}
+
 /** Build a fresh body for every attempt. In capability mode the managed origin
  * may rotate while a retry is waiting, so the caller supplies a live reader
  * rather than a one-time snapshot. */
@@ -32,16 +37,26 @@ export function makePromptContextClaimBody(
   fingerprint: string,
   prefix: string | undefined,
   readOrigin?: () => PromptContextOriginClaim | undefined,
+  keyCandidates?: readonly PromptContextKeyCandidate[],
 ): Record<string, unknown> {
-  return buildPromptContextClaimBody(fingerprint, prefix, readOrigin?.());
+  return buildPromptContextClaimBody(fingerprint, prefix, readOrigin?.(), keyCandidates);
 }
 
 function buildPromptContextClaimBody(
   fingerprint: string,
   prefix: string | undefined,
   claim: PromptContextOriginClaim | undefined,
+  keyCandidates?: readonly PromptContextKeyCandidate[],
 ): Record<string, unknown> {
   const body: Record<string, unknown> = { fingerprint, ...(prefix ? { prefix } : {}) };
+  // 候选集（raw 在前、至多一层 unwrapped 在后）让宿主在单次请求内做唯一消歧；
+  // fingerprint/prefix 仍是 raw 主身份，供路由校验与 keepalive 匹配。
+  if (keyCandidates && keyCandidates.length > 1) {
+    body.keyCandidates = keyCandidates.map(c => ({
+      fingerprint: c.fingerprint,
+      ...(c.prefix ? { prefix: c.prefix } : {}),
+    }));
+  }
   if (claim) {
     body.originCapability = claim.capability;
     if (claim.turnId) body.originTurnId = claim.turnId;
@@ -53,13 +68,14 @@ function buildPromptContextClaimBody(
 export function claimPromptContextEnvelopeWithLiveOrigin(input: {
   fingerprint: string;
   prefix?: string;
+  keyCandidates?: readonly PromptContextKeyCandidate[];
   readOrigin?: () => PromptContextOriginClaim | undefined;
   request: (body: Record<string, unknown>, claim?: PromptContextOriginClaim) => Promise<Response>;
 }, options: PromptContextClaimRetryOptions = {}): Promise<string | undefined> {
   return claimPromptContextEnvelopeWithRetry(
     () => {
       const claim = input.readOrigin?.();
-      return input.request(buildPromptContextClaimBody(input.fingerprint, input.prefix, claim), claim);
+      return input.request(buildPromptContextClaimBody(input.fingerprint, input.prefix, claim, input.keyCandidates), claim);
     },
     {
       ...options,
