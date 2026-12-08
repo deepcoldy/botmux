@@ -301,7 +301,71 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     ));
     const panel = card.elements.find((element: any) => element.element_id === TASK_PROGRESS_STREAM_ELEMENT_ID);
     expect(panel).toMatchObject({ tag: 'collapsible_panel', expanded: false });
-    expect(panel.header.title.content).toContain('2/2');
+    // The collapsed receipt title carries the new receipt label, not the old
+    // generic "done" wording; the ratio alone would not pin the branch.
+    expect(panel.header.title.content).toBe('已回报 · 2/2');
     expect(panel.elements[0].content).toContain('Comparison');
+  });
+
+  it('pins the Antigravity receipt tag color/label and per-child hint in both card schemas', () => {
+    const reportedOnly: SessionTaskProgressSnapshot = {
+      todos: null,
+      children: [
+        { kind: 'subagent', id: 'one', title: 'Overview', state: 'reported' },
+        { kind: 'subagent', id: 'two', title: 'Comparison', state: 'reported' },
+      ],
+    };
+
+    // Card 2.0 unified reply card, expanded while the turn is still active:
+    // the receipt summary is a grey text_tag and each row shows the hint.
+    const v2 = buildTaskProgressElements(reportedOnly, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      collapsed: false,
+      locale: 'zh',
+      schemaVersion: '2.0',
+    });
+    const v2Markdown = v2.find((element) => element.tag === 'markdown') as { content: string };
+    expect(v2Markdown.content).toContain("<text_tag color='grey'>已回报 · 2/2</text_tag>");
+    expect(v2Markdown.content).toContain("<font color='grey'>✓</font>");
+    expect(v2Markdown.content).toContain('Overview');
+    expect(v2Markdown.content).toContain('· 已回报');
+
+    // Card 1.0 streaming card uses the v1-safe font-colored header.
+    const v1 = buildTaskProgressElements(reportedOnly, {
+      elementId: TASK_PROGRESS_STREAM_ELEMENT_ID,
+      collapsed: false,
+      locale: 'zh',
+      schemaVersion: '1.0',
+    });
+    const v1Markdown = v1.find((element) => element.tag === 'markdown') as { content: string };
+    expect(v1Markdown.content).toContain("<font color='grey'>· 已回报 · 2/2</font>");
+
+    // English locale advertises the English receipt label.
+    const en = buildTaskProgressElements(reportedOnly, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      collapsed: false,
+      locale: 'en',
+      schemaVersion: '2.0',
+    });
+    const enMarkdown = en.find((element) => element.tag === 'markdown') as { content: string };
+    expect(enMarkdown.content).toContain("<text_tag color='grey'>Reported · 2/2</text_tag>");
+
+    // One receipt plus one still-running child: the tag stays blue and the
+    // ratio counts only settled (reported) rows.
+    const mixed: SessionTaskProgressSnapshot = {
+      todos: null,
+      children: [
+        { kind: 'subagent', id: 'one', title: 'Overview', state: 'reported' },
+        { kind: 'subagent', id: 'two', title: 'Comparison', state: 'running' },
+      ],
+    };
+    const mixedElements = buildTaskProgressElements(mixed, {
+      elementId: TASK_PROGRESS_STREAM_ELEMENT_ID,
+      collapsed: false,
+      locale: 'zh',
+      schemaVersion: '1.0',
+    });
+    const mixedMarkdown = mixedElements.find((element) => element.tag === 'markdown') as { content: string };
+    expect(mixedMarkdown.content).toContain("<font color='blue'>· 已回报 · 1/2</font>");
   });
 });
