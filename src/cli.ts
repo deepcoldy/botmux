@@ -4882,22 +4882,29 @@ async function cmdStatus(): Promise<void> {
     process.exit(1);
   }
   warnIfLegacyBotmuxAlive();
-  const { readFleetStatusSnapshot } = await import('./core/fleet-runtime.js');
+  const {
+    formatSupervisorStatusHeader,
+    isFleetStatusStoppedEmpty,
+    readFleetStatusSnapshot,
+  } = await import('./core/fleet-runtime.js');
+  const { RETRY_PROCESS_IDENTITY_TIMEOUT_MS } = await import('./utils/process-identity.js');
   const { formatLarkConnectionStatus } = await import('./cli/lark-connection-status.js');
-  const { kind, status } = readFleetStatusSnapshot();
+  // The longer retry is opt-in for the one-shot status command only: shared
+  // list/scan callers keep a single inspection per PID (see
+  // InspectFleetProcessOptions).
+  const { kind, status } = readFleetStatusSnapshot(undefined, undefined, {
+    retryTimeoutMs: RETRY_PROCESS_IDENTITY_TIMEOUT_MS,
+  });
   if (kind === 'unreadable') {
     console.error('❌ 无法读取 fleet-state.json，当前无法确认 daemon 状态。请检查状态文件是否可读且包含有效 JSON。');
     process.exit(1);
   }
-  if (!status.supervisorAlive && status.rows.length === 0) {
+  if (isFleetStatusStoppedEmpty(status)) {
     console.log('daemon 未在运行。（用 `botmux start` 启动）');
     if (sandbox.inSandbox) console.log(SANDBOX_STATUS_NOTE);
     return;
   }
-  const sup = status.supervisorAlive
-    ? `supervisor 在线 (pid ${status.supervisorPid}${status.supervisorStartedAt ? `, 自 ${status.supervisorStartedAt}` : ''})`
-    : 'supervisor 未在运行（下方为上次记录的状态）';
-  console.log(sup);
+  console.log(formatSupervisorStatusHeader(status));
   if (status.rows.length === 0) {
     console.log('  （无已配置机器人）');
     if (sandbox.inSandbox) console.log(SANDBOX_STATUS_NOTE);

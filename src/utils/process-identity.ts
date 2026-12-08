@@ -18,9 +18,18 @@ const LINUX_BOOT_ID_RE =
 /** Fleet-only wire format: `ps lstart` rendered in UTC, not the host's zone. */
 export const FLEET_LSTART_UTC_V1_PREFIX = 'lstart-utc-v1:';
 
+export const DEFAULT_PROCESS_IDENTITY_TIMEOUT_MS = 2_000;
+export const RETRY_PROCESS_IDENTITY_TIMEOUT_MS = 5_000;
+
+const POSIX_LSTART_AND_COMMAND_RE =
+  /^((?:Sun|Mon|Tue|Wed|Thu|Fri|Sat)\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+([\s\S]+)$/;
+
 /** Identity suitable for durable process ownership, including across reboots. */
-export function readDurableProcessIdentity(pid: number): string | undefined {
-  const started = readProcessStartIdentity(pid);
+export function readDurableProcessIdentity(
+  pid: number,
+  timeoutMs: number = DEFAULT_PROCESS_IDENTITY_TIMEOUT_MS,
+): string | undefined {
+  const started = readProcessStartIdentity(pid, timeoutMs);
   if (!started) return undefined;
   if (process.platform !== 'linux') return started;
   const boot = readLinuxBootIdentity();
@@ -38,15 +47,70 @@ export function readDurableProcessIdentity(pid: number): string | undefined {
 export function readFleetDurableProcessIdentity(
   pid: number,
   recordedIdentity?: string,
+  timeoutMs: number = DEFAULT_PROCESS_IDENTITY_TIMEOUT_MS,
 ): string | undefined {
   if (process.platform === 'linux' || process.platform === 'win32') {
-    return readDurableProcessIdentity(pid);
+    return readDurableProcessIdentity(pid, timeoutMs);
   }
   if (recordedIdentity && !recordedIdentity.startsWith(FLEET_LSTART_UTC_V1_PREFIX)) {
-    return readDurableProcessIdentity(pid);
+    return readDurableProcessIdentity(pid, timeoutMs);
   }
-  const started = readPosixProcessStartIdentity(pid, 'UTC0');
+  const started = readPosixProcessStartIdentity(pid, 'UTC0', timeoutMs);
   return started ? `${FLEET_LSTART_UTC_V1_PREFIX}${started}` : undefined;
+}
+
+/** Parse one line of `ps -ww -o lstart=,command=` (LANG=C) into birth time + command. */
+export function parsePosixLstartAndCommand(
+  output: string,
+): { lstart: string; commandLine: string } | undefined {
+  const trimmed = output.trim();
+  if (!trimmed) return undefined;
+  const match = POSIX_LSTART_AND_COMMAND_RE.exec(trimmed);
+  if (!match) return undefined;
+  const lstart = match[1];
+  const commandLine = match[2].trim();
+  if (!lstart || !commandLine) return undefined;
+  return { lstart, commandLine };
+}
+
+/**
+ * Read fleet birth identity and command line in a single `ps` invocation on
+ * non-Linux POSIX hosts (e.g. macOS). Returns `'unsupported'` on Linux/Windows
+ * where native `/proc` or PowerShell paths are used directly, or `undefined`
+ * when `ps` fails/times out or returns an unparseable snapshot.
+ */
+export function readPosixFleetProcessSnapshot(
+  pid: number,
+  recordedIdentity?: string,
+  timeoutMs: number = DEFAULT_PROCESS_IDENTITY_TIMEOUT_MS,
+): { identity: string; commandLine: string } | 'unsupported' | undefined {
+  if (process.platform === 'linux' || process.platform === 'win32') {
+    return 'unsupported';
+  }
+  if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  const ps = systemPsBin();
+  if (!ps) return undefined;
+  const legacy = Boolean(recordedIdentity && !recordedIdentity.startsWith(FLEET_LSTART_UTC_V1_PREFIX));
+  try {
+    const raw = execFileSync(
+      ps,
+      ['-ww', '-o', 'lstart=,command=', '-p', String(pid)],
+      {
+        encoding: 'utf-8',
+        timeout: timeoutMs,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env: { PATH: '/usr/bin:/bin', LANG: 'C', ...(legacy ? {} : { TZ: 'UTC0' }) },
+      },
+    );
+    const parsed = parsePosixLstartAndCommand(raw);
+    if (!parsed) return undefined;
+    return {
+      identity: legacy ? parsed.lstart : `${FLEET_LSTART_UTC_V1_PREFIX}${parsed.lstart}`,
+      commandLine: parsed.commandLine,
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 /** Only stable fleet identity formats may prove that a live PID was recycled. */
@@ -87,7 +151,10 @@ export function readLinuxBootIdentity(): string | undefined {
 /**
  * Stable process-birth identity used to reject stale locks after PID reuse.
  */
-export function readProcessStartIdentity(pid: number): string | undefined {
+export function readProcessStartIdentity(
+  pid: number,
+  timeoutMs: number = DEFAULT_PROCESS_IDENTITY_TIMEOUT_MS,
+): string | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
   if (process.platform === 'linux') {
     try {
@@ -107,7 +174,7 @@ export function readProcessStartIdentity(pid: number): string | undefined {
           + 'if ($p) { $p.CreationDate.ToUniversalTime().Ticks }',
       ], {
         encoding: 'utf-8',
-        timeout: 2_000,
+        timeout: timeoutMs,
         stdio: ['ignore', 'pipe', 'ignore'],
       }).trim();
       return started || undefined;
@@ -115,7 +182,7 @@ export function readProcessStartIdentity(pid: number): string | undefined {
       return undefined;
     }
   }
-  return readPosixProcessStartIdentity(pid);
+  return readPosixProcessStartIdentity(pid, undefined, timeoutMs);
 }
 
 /**
@@ -133,7 +200,11 @@ export function readAttestedProcessStartIdentity(pid: number): string | undefine
   return readProcessStartIdentity(pid);
 }
 
-function readPosixProcessStartIdentity(pid: number, timeZone?: 'UTC0'): string | undefined {
+function readPosixProcessStartIdentity(
+  pid: number,
+  timeZone?: 'UTC0',
+  timeoutMs: number = DEFAULT_PROCESS_IDENTITY_TIMEOUT_MS,
+): string | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
   const ps = systemPsBin();
   if (!ps) return undefined;
@@ -143,7 +214,7 @@ function readPosixProcessStartIdentity(pid: number, timeZone?: 'UTC0'): string |
       ['-o', 'lstart=', '-p', String(pid)],
       {
         encoding: 'utf-8',
-        timeout: 2_000,
+        timeout: timeoutMs,
         stdio: ['ignore', 'pipe', 'ignore'],
         env: { PATH: '/usr/bin:/bin', LANG: 'C', ...(timeZone ? { TZ: timeZone } : {}) },
       },

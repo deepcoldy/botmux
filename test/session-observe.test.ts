@@ -474,6 +474,13 @@ describe('session-observe task block', () => {
       lastMessageAt: OBSERVED_AT - 60_000,
       lastTurn: { turnId: 't1', outcome: 'delivered', at: OBSERVED_AT - 30_000, summary: 'PR #12 已开，CI 全绿' },
     })).toEqual({ kind: 'delivered', at: OBSERVED_AT - 30_000, summary: 'PR #12 已开，CI 全绿' });
+    expect(task({
+      status: 'working',
+      backgroundOnly: true,
+      backgroundTaskCount: 2,
+      lastMessageAt: OBSERVED_AT - 60_000,
+      lastTurn: { turnId: 't1', outcome: 'delivered', at: OBSERVED_AT - 30_000, summary: 'PR #12 已开，CI 全绿' },
+    })).toEqual({ kind: 'delivered', at: OBSERVED_AT - 30_000, summary: 'PR #12 已开，CI 全绿', background: 2 });
   });
 
   it('does not keep a delivered result once a newer message arrived', () => {
