@@ -728,10 +728,21 @@ export function newestBotmuxListener(
     requireUnique?: boolean;
   } = {},
 ): number | null {
+  if (opts.requireUnique) {
+    // Darwin orders generations by wall-clock birth ids, which are not monotonic
+    // across clock steps, so uniqueness must be proven on the RAW census before
+    // fingerprint filtering. The production fingerprint reader collapses every
+    // read failure (ps timeout / exec error / unreadable cmdline) to false;
+    // filtering first would turn [attested-old, unreadable-new] into a fake
+    // unique candidate and signal/reap the wrong generation. Exactly one raw
+    // listener is allowed, and that sole pid must fingerprint as botmux.
+    if (listeners.length !== 1) return null;
+    const only = listeners[0]!;
+    return isBotmuxListener(only) ? only : null;
+  }
   const botmux = listeners.filter(p => isBotmuxListener(p));
   if (botmux.length === 0) return null;
   if (botmux.length === 1) return botmux[0]!;
-  if (opts.requireUnique) return null;
   let chosen: number | null = null;
   let newestTicks = -1;
   let tied = false;

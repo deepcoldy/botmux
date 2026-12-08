@@ -703,6 +703,45 @@ describe('orphan tmux reaper helpers', () => {
     expect(n2).toBe(0);
   });
 
+  it('R4 P2: Darwin with two raw listeners and one unreadable fingerprint skips the whole socket — no SIGUSR1/bootstrap/SIGTERM', () => {
+    // R3 review 6238185398 scenario: 101 is the old generation (live
+    // fingerprint readable), 102 the new generation whose live fingerprint
+    // read fails (the production boolean reader collapses that to false).
+    // The R3 code filtered before the requireUnique check, so [101] looked
+    // unique: it sent SIGUSR1 to 101 and the reap path (startup procs
+    // snapshot still fingerprinting both) SIGTERM'd 102. R4 must skip the
+    // socket before any recovery/bootstrap/reap action.
+    const PATH = namedSocket('botmux');
+    const events: string[] = [];
+    let probes = 0;
+    const n = ensureServerThenReapOrphanTmuxServers({
+      socketNames: ['botmux'],
+      procs: [tmuxServer(101), tmuxServer(102)],
+      socketBindings: [{ pid: 101, path: PATH }, { pid: 102, path: PATH }],
+      env: process.env,
+      platform: 'darwin',
+      uid: process.getuid(),
+      probeOwner: () => {
+        probes += 1;
+        // Only the initial down probe should happen; the skip must not trigger
+        // a post-recovery probe or the reap TOCTOU re-probe.
+        return probes === 1 ? { kind: 'down' as const } : { kind: 'reachable' as const, pid: 101 };
+      },
+      listeningServerPids: () => [101, 102],
+      socketFilePresent: () => false,
+      startTicks: (p) => (p === 101 ? 1796614283000123 : 1796614284000000),
+      isBotmuxListener: (pid) => pid === 101, // 102: fingerprint read failure -> false
+      recreateSocket: (pid) => { events.push(`USR1:${pid}`); },
+      bootstrap: () => { events.push('bootstrap'); return true; },
+      cleanupBootstrap: () => {},
+      kill: (pid, signal) => { events.push(`${signal}:${pid}`); },
+      ...DEAD_ON_SIGNAL,
+    });
+    expect(events).toEqual([]);
+    expect(probes).toBe(1);
+    expect(n).toBe(0);
+  });
+
   it('defaultSocketPath honours TMUX_TMPDIR, uid, and socket name', () => {
     const varTmp = realpathSync('/var/tmp');
     expect(defaultSocketPath({}, 501, undefined)).toBe('/tmp/tmux-501/default');

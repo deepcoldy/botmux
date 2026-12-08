@@ -664,6 +664,18 @@ export function ensureServerThenReapOrphanTmuxServers(
           // pass every generation check. Tests inject the seam for determinism.
           const isBotmux = opts.isBotmuxListener
             ?? ((pid: number) => procIsBotmuxListener(pid, platform));
+          // Darwin cannot order generations by wall-clock birth ids, and a
+          // fingerprint read failure is collapsed to false by the boolean
+          // reader, so with more than one RAW listener the generation-uniqueness
+          // proof is unavailable (one candidate may be an unreadable newer
+          // generation). Skip the whole socket this pass — no SIGUSR1, no
+          // bootstrap, no reap — rather than recover the wrong generation and
+          // let the orphan path SIGTERM the newer one. The worker boot gate
+          // independently fails closed to its bounded wait.
+          if (platform === 'darwin' && liveListeners.length !== 1) {
+            logger.warn(`[tmux-reaper] Darwin socket ${socketName ?? 'default'} census reports ${liveListeners.length} listener(s); generation uniqueness cannot be proven (wall-clock birth ids or unreadable fingerprint); skipping this socket this pass`);
+            continue;
+          }
           const recoverPid = newestBotmuxListener(liveListeners, isBotmux, startTicks, {
             requireUnique: platform === 'darwin',
           });

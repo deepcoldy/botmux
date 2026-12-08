@@ -151,6 +151,13 @@ describe('decideBootDirective', () => {
     // A single attested candidate is always recoverable without ordering.
     expect(newestBotmuxListener([25514], () => true, () => 123, { requireUnique: true })).toBe(25514);
     expect(newestBotmuxListener([9], () => false, () => 5, { requireUnique: true })).toBeNull();
+    // R4 (R3 review 6238185398): uniqueness is enforced on the RAW census
+    // before fingerprint filtering. With two raw listeners where the second
+    // fingerprint read fails (boolean reader -> false), the candidate set must
+    // not shrink to a fake unique first pid; and a sole pid whose fingerprint
+    // is unreadable must not be selected.
+    expect(newestBotmuxListener([101, 102], p => p === 101, rewoundTicks, { requireUnique: true })).toBeNull();
+    expect(newestBotmuxListener([200], () => false, () => 123, { requireUnique: true })).toBeNull();
   });
 
   it('socket file PRESENT + silent listener → wait, never cold-boot', () => {
