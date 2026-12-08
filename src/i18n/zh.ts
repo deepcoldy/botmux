@@ -1340,6 +1340,7 @@ export const messages: Record<string, string> = {
   'cmd.config.unset_ok': '✅ 已清除 {field}（原值 {old}），回退默认。\n{effect}',
   'cmd.config.effect_immediate': '↳ 立即生效（下条消息/事件起读取新值）。',
   'cmd.config.effect_next_session': '↳ 新会话生效；运行中的会话发 /restart 重启后换用新值。',
+  'cmd.config.effect_mixed_follow_up': '↳ Antigravity 与 Claude Code 接管会话立即生效；Codex 需新会话或 /restart 重启。关闭只停普通中途播报，Antigravity 后台任务/子代理等待汇报不受影响、仍自动送达。',
   'cmd.config.write_failed': '⚠️ 写入失败：{reason}',
   'cmd.config.cli_effort_incompatible': '当前模型与思考强度不兼容目标 CLI，配置未修改。请先执行 /botconfig unset reasoningEffort，再重试切换 CLI。',
   'cmd.config.model_effort_incompatible': '当前思考强度不支持目标模型，配置未修改。请先执行 /botconfig unset reasoningEffort，再重试修改模型。',

@@ -14128,6 +14128,35 @@ describe('folded-turn reply relay', () => {
   const reply = (turnId: string, answer: string, source: 'text' | 'thinking' = 'text', replyUuid = `${turnId}-a1`) =>
     ({ type: 'absorbed_reply', turnId, answer, replyUuid, source });
   const settle = () => new Promise(resolveTick => setTimeout(resolveTick, 20));
+  // 进展卡的行为契约是「纯正文结构」：解析卡片 JSON 后只有一个正文 markdown
+  // 元素，没有卡片 header、heading 标题、分割线、CLI 标签行或回复页脚。
+  // 不钉任何文案/emoji/措辞——翻译或图标调整不应让行为测试变红；结构变异
+  // （进展卡退回 buildContextualReplyCard 的重卡片）仍会被元素数量/类型断言咬红。
+  const expectPlainProgressCard = (rawCard: unknown, answer: string) => {
+    const card = JSON.parse(String(rawCard)) as {
+      header?: unknown;
+      body?: { elements?: Array<Record<string, unknown>> };
+    };
+    expect(card.header).toBeUndefined();
+    const elements = card.body?.elements ?? [];
+    expect(elements).toHaveLength(1);
+    const bodyElement = elements[0];
+    expect(bodyElement.tag).toBe('markdown');
+    expect(bodyElement.text_size).toBeUndefined();
+    expect(String(bodyElement.content)).toContain(answer);
+    expect(elements.some(el => el.tag === 'hr')).toBe(false);
+    expect(elements.some(el => typeof el.element_id === 'string' && el.element_id.startsWith('botmux_reply_footer'))).toBe(false);
+    return card;
+  };
+  // 正对照：折叠追问卡保留上下文 chrome（heading 标题 + 分割线 + 页脚），
+  // 证明上面的结构断言在重卡片出现时确实看得见。
+  const expectContextualFollowUpCardChrome = (rawCard: unknown) => {
+    const card = JSON.parse(String(rawCard)) as { body?: { elements?: Array<Record<string, unknown>> } };
+    const elements = card.body?.elements ?? [];
+    expect(elements.some(el => el.text_size === 'heading-2')).toBe(true);
+    expect(elements.some(el => el.tag === 'hr')).toBe(true);
+    expect(elements.some(el => typeof el.element_id === 'string' && el.element_id.startsWith('botmux_reply_footer'))).toBe(true);
+  };
 
   it('gates ordinary Antigravity progress on followUpReply, posts a plain progress card, and acknowledges only on success', async () => {
     vi.useFakeTimers();
@@ -14145,12 +14174,8 @@ describe('folded-turn reply relay', () => {
     worker.emit('message', { ...reply('om_task', 'Checking implementation'), progress: true, antigravityProgress: true });
     await vi.advanceTimersByTimeAsync(0);
     expect(sessionReply).toHaveBeenCalledTimes(1);
-    const cardJson = String(sessionReply.mock.calls[0][1]);
-    expect(cardJson).toContain('Checking implementation');
-    expect(cardJson).not.toContain('中途进展');
-    expect(cardJson).not.toContain('Progress so far');
-    expect(cardJson).not.toContain('🤖');
-    expect(cardJson).not.toContain('发送给');
+    // 纯正文进展卡：结构断言（无标题/分割线/CLI 标签/页脚），不钉文案。
+    expectPlainProgressCard(sessionReply.mock.calls[0][1], 'Checking implementation');
     expect(ds.finalOutputDeliveriesInFlight?.size ?? 0).toBe(0);
     expect(worker.send.mock.calls.some(([msg]: any[]) => msg.type === 'absorbed_reply_delivered')).toBe(false);
     await vi.advanceTimersByTimeAsync(5_000);
@@ -14339,13 +14364,14 @@ describe('folded-turn reply relay', () => {
     worker.emit('message', { ...reply('om_task', 'same body'), progress: true });
     await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(2));
     expect(sessionReply.mock.calls.map(call => [call[2], call[4]])).toEqual([['interactive', 'om_steer'], ['interactive', 'om_task']]);
-    const [followUpCard, progressCard] = sessionReply.mock.calls.map(call => String(call[1]));
+    const [followUpCardRaw, progressCardRaw] = sessionReply.mock.calls.map(call => call[1]);
+    const followUpCard = String(followUpCardRaw);
+    const progressCard = String(progressCardRaw);
     expect(progressCard).toContain('same body');
     expect(progressCard).not.toBe(followUpCard);
-    expect(progressCard).not.toContain('中途进展');
-    expect(progressCard).not.toContain('Progress so far');
-    expect(progressCard).not.toContain('🤖');
-    expect(progressCard).not.toContain('发送给');
+    // Codex 进展同样渲染为纯正文结构卡；同轮折叠追问卡保留上下文 chrome（正对照）。
+    expectPlainProgressCard(progressCardRaw, 'same body');
+    expectContextualFollowUpCardChrome(followUpCardRaw);
     vi.mocked(getBot).mockImplementation(() => defaultBot());
     worker.emit('message', { ...reply('om_task', 'later', 'text', 'om_task-a2'), progress: true });
     await settle();
