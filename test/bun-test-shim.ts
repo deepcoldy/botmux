@@ -399,25 +399,25 @@ fill('waitFor', async <T>(
       // Let the just-fired timers' continuations settle before probing again.
       await Promise.resolve();
     } else {
-      // Real timers: the caller's timeout is wall-clock, so clamp the sleep to
-      // what is LEFT rather than always sleeping a full interval. Oversleeping
-      // past the deadline and then probing again accepted conditions that only
-      // became true after the timeout — measured: with interval 50 / timeout 30,
-      // a condition arriving at 40ms resolved here while vitest rejected at ~33ms.
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        throw lastError ?? new Error(`vi.waitFor timed out after ${timeout}ms`);
-      }
-      await new Promise(resolve => setTimeout(resolve, Math.min(step, remaining)));
-      // The sleep above ends at or before the deadline; one final probe at the
-      // boundary matches vitest's inclusive last observation, and anything later
-      // must not be observed at all.
-      if (Date.now() >= deadline) {
-        try {
-          return await callback();
-        } catch (err) {
-          throw err ?? lastError;
+      // Real timers: match vitest's `setTimeout(handleTimeout, timeout)` +
+      // `setInterval(checkCallback, interval)` semantics — once wall-clock time
+      // reaches `deadline`, reject immediately with `lastError` without a
+      // post-deadline probe. Under runner CPU load, a sleep clamped to `remaining`
+      // can wake up after `deadline` once a late condition has already become true
+      // (#4866); probing after `deadline` accepted that late condition instead of
+      // timing out. Loop until either `deadline` expires or `nextPollAt` arrives
+      // strictly before `deadline`, so a 1ms-early timer wakeup when `step > remaining`
+      // also cannot trigger a premature probe.
+      const nextPollAt = Date.now() + step;
+      for (;;) {
+        const now = Date.now();
+        if (now >= deadline) {
+          throw lastError ?? new Error(`vi.waitFor timed out after ${timeout}ms`);
         }
+        const wakeAt = Math.min(nextPollAt, deadline);
+        const sleepMs = wakeAt - now;
+        if (sleepMs <= 0) break;
+        await new Promise(resolve => setTimeout(resolve, sleepMs));
       }
     }
   }

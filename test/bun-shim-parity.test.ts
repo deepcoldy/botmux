@@ -101,6 +101,38 @@ describe('vi shim parity (vitest reference / bun shim)', () => {
     }
   });
 
+  // Regression for #4866: under runner CPU load, a real-timer sleep clamped to
+  // `remaining` can wake up PAST `deadline` after a late condition has already
+  // become true. Vitest rejects via its timeout timer without re-probing past
+  // the deadline; the bun shim must match and never probe once Date.now() >= deadline.
+  it('waitFor under real timers does NOT probe after the deadline when the event loop stalls past it', async () => {
+    let ready = false;
+    let calls = 0;
+    const stall = setTimeout(() => {
+      const end = Date.now() + 45;
+      while (Date.now() < end) {
+        // Hold the event loop past the 30ms timeout so Date.now() >= deadline
+        // when the clamped sleep resumes.
+      }
+      ready = true;
+    }, 10);
+    try {
+      await expect(
+        vi.waitFor(
+          () => {
+            calls += 1;
+            if (!ready) throw new Error('real-stall-marker');
+            return 'too-late';
+          },
+          { interval: 50, timeout: 30 },
+        ),
+      ).rejects.toThrow('real-stall-marker');
+      expect(calls).toBe(1);
+    } finally {
+      clearTimeout(stall);
+    }
+  });
+
   // Fake timers are a separate code path in the shim: vitest's waitFor pumps the
   // faked clock itself, so a naive real `setTimeout` sleep deadlocks there. These
   // four pin the boundary behaviour in both directions — the shim must neither
