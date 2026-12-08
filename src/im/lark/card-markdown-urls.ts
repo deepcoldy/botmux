@@ -100,8 +100,23 @@ const OPENING_TO_CLOSING = new Map([
 const TAG_OR_AUTOLINK_RE = /<https?:\/\/[^<>\s]+>|<\/?[a-zA-Z][a-zA-Z0-9_-]*(?:\s+[^<>]*)?>/gi;
 /** Reference-definition label header after block-container/indent prefixes. */
 const REF_DEF_HEADER_RE = /^\[((?:\\.|[^\]\n])+)\]:/;
-/** A line that continues a reference definition (wrapped destination/title). */
-const REF_DEF_CONTINUATION_RE = /^[ \t]|^\s*(?:> ?|[-*+][ \t]+|\d{1,9}[.)][ \t]+)/;
+
+/** Whether a following source line is a continuation of the current reference
+ *  definition (wrapped destination/title). A continuation is INDENTED content
+ *  relative to the block content column; a new container block (the next
+ *  blockquote line `> https://…` or list item `- https://…`) starts at the
+ *  marker's content column with no extra indent and must NOT be swallowed. */
+function refDefContinuesLine(line: string): boolean {
+  const leadingIndent = /^[ \t]*/.exec(line)![0]!;
+  let rest = line.slice(leadingIndent.length);
+  for (;;) {
+    const marker = /^(?:> ?|[-*+][ \t]+|\d{1,9}[.)][ \t]+)/.exec(rest);
+    if (!marker) break;
+    rest = rest.slice(marker[0].length);
+    return /^[ \t]/.test(rest);
+  }
+  return leadingIndent.length > 0;
+}
 
 interface Range {
   start: number;
@@ -167,29 +182,48 @@ function lineRangeToOffsets(starts: readonly number[], map: [number, number], to
   return { start, end };
 }
 
-/** All token line-map ranges from markdown-it's flat block stream (open tokens
- *  and the `inline` token share the block map; containers stay as level-nested
- *  siblings). Returned unmerged so `smallestBlockContaining` can pick the
- *  innermost block. */
-function collectBlockRanges(tokens: readonly Token[], starts: readonly number[], totalLength: number): Range[] {
-  const ranges: Range[] = [];
-  for (const token of tokens) {
-    if (token.map) ranges.push(lineRangeToOffsets(starts, token.map as [number, number], totalLength));
+/** Line-index lookup: index of the line containing offset `i` (line starts are
+ *  sorted offsets from {@link lineStarts}). O(log n). */
+function lineIndexOf(starts: readonly number[], index: number): number {
+  let lo = 0;
+  let hi = starts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >>> 1;
+    if (starts[mid]! <= index) lo = mid;
+    else hi = mid - 1;
   }
-  return ranges;
+  return lo;
 }
 
-/** Tightest mapped block range containing `index` (innermost block). */
-function smallestBlockContaining(ranges: readonly Range[], index: number): Range | undefined {
-  let best: Range | undefined;
-  for (const range of ranges) {
-    if (index >= range.start && index < range.end) {
-      if (!best || range.start > best.start || (range.start === best.start && range.end < best.end)) {
-        best = range;
+/** Per-line tightest block bounds derived from markdown-it token line maps.
+ *  For each source line we record the end offset of the innermost mapped block
+ *  covering it (paragraph/heading/list-item), so code-span and link scanning
+ *  can bound themselves in O(1) per candidate instead of linear scans over all
+ *  block ranges (which was O(n^2) on documents with thousands of paragraphs). */
+interface BlockIndex {
+  endOffsetByLine: number[];
+  startOffsetByLine: number[];
+}
+
+function buildBlockIndex(tokens: readonly Token[], starts: readonly number[], totalLength: number): BlockIndex {
+  const lineCount = starts.length;
+  const tightEndLine = new Array<number>(lineCount).fill(Number.MAX_SAFE_INTEGER);
+  const tightStartLine = new Array<number>(lineCount).fill(-1);
+  for (const token of tokens) {
+    if (!token.map) continue;
+    const [l0, l1] = token.map as [number, number];
+    for (let line = l0; line < l1 && line < lineCount; line += 1) {
+      if (l1 < tightEndLine[line]! || (l1 === tightEndLine[line] && l0 > tightStartLine[line]!)) {
+        tightEndLine[line] = l1;
+        tightStartLine[line] = l0;
       }
     }
   }
-  return best;
+  const endOffsetByLine = tightEndLine.map((l1, line) =>
+    l1 === Number.MAX_SAFE_INTEGER ? (starts[line + 1] ?? totalLength) : (starts[l1] ?? totalLength));
+  const startOffsetByLine = tightStartLine.map((l0, line) =>
+    l0 < 0 ? starts[line]! : starts[l0]!);
+  return { endOffsetByLine, startOffsetByLine };
 }
 
 function blankLineEndAt(text: string, newlineIdx: number): number {
@@ -207,10 +241,15 @@ function blankLineEndAt(text: string, newlineIdx: number): number {
 function collectInlineCodeRanges(
   text: string,
   codeBlocks: readonly Range[],
-  blockRanges: readonly Range[],
+  blockIndex: BlockIndex,
+  starts: readonly number[],
 ): Range[] {
   const ranges: Range[] = [];
+  // The failed-tick-length cache is scoped to the owning block: an unmatched
+  // backtick run in one paragraph must not suppress a legitimate code span in
+  // a later block (e.g. an unclosed tick before an ATX heading).
   const failedLengths = new Set<number>();
+  let failedBlockStart = -1;
   const len = text.length;
   let i = 0;
 
@@ -218,12 +257,16 @@ function collectInlineCodeRanges(
     const block = findContainingRange(codeBlocks, i);
     if (block) {
       failedLengths.clear();
+      failedBlockStart = -1;
       i = block.end;
       continue;
     }
     const ch = text[i]!;
     if (ch === '\n') {
-      if (blankLineEndAt(text, i) >= 0) failedLengths.clear();
+      if (blankLineEndAt(text, i) >= 0) {
+        failedLengths.clear();
+        failedBlockStart = -1;
+      }
       i += 1;
       continue;
     }
@@ -240,13 +283,19 @@ function collectInlineCodeRanges(
     while (runEnd < len && text[runEnd] === '`') runEnd += 1;
     const tickLen = runEnd - i;
 
+    const line = lineIndexOf(starts, i);
+    const blockStart = blockIndex.startOffsetByLine[line] ?? starts[line]!;
+    const scanLimit = blockIndex.endOffsetByLine[line] ?? len;
+    if (blockStart !== failedBlockStart) {
+      failedLengths.clear();
+      failedBlockStart = blockStart;
+    }
+
     if (failedLengths.has(tickLen)) {
       i = runEnd;
       continue;
     }
 
-    const hostBlock = smallestBlockContaining(blockRanges, i);
-    const scanLimit = hostBlock ? hostBlock.end : len;
     let closeEnd = -1;
     let j = runEnd;
     while (j < len && j < scanLimit) {
@@ -327,7 +376,7 @@ function collectLinkRefDefRanges(
       const nextEnd = k + 1 < lineCount ? starts[k + 1]! : text.length;
       const next = text.slice(nextStart, nextEnd).replace(/[\r\n]+$/, '');
       if (next.trim() === '') break;
-      if (!REF_DEF_CONTINUATION_RE.test(next)) break;
+      if (!refDefContinuesLine(next)) break;
       endLineIdx = k;
     }
     const end = endLineIdx + 1 < lineCount ? starts[endLineIdx + 1]! : text.length;
@@ -347,19 +396,24 @@ function collectTagAndAutolinkRanges(text: string, codeRanges: readonly Range[])
   return ranges;
 }
 
-/** True when `[` at `index` sits inside an active bare HTTP(S) URL token
- *  (e.g. `https://example.com/plot#a[y](z)`), so a non-HTTP `[y](z)` pseudo
- *  link must not be claimed by the Markdown link collector.
+/** Whether a parsed `[label](dest)` at `index` is bracket/paren junk inside the
+ *  query/fragment portion of an active bare HTTP(S) URL token (e.g. the
+ *  `[y](z)` expression inside `https://host/metrics#...[y](z)` that the bare
+ *  rewriter must protect as one whole URL).
  *
- *  The token starts right after the nearest hard terminator; a scheme start
- *  in that interval proves the URL. Precomputed arrays make this O(log n) per
- *  `[` with no backward character walk (the previous fallback was quadratic on
- *  long bracket runs after an excluded tag). Real absolute HTTP links are
- *  claimed by the caller before this heuristic is consulted. */
-function insideBareUrlPrefix(
+ *  The decision is based on POSITION, not on the inner link's destination
+ *  scheme: a `[y](https://other/x)` inside a URL fragment stays bundled, while
+ *  a relative/absolute link after a complete URL on the same line (no `?`/`#`
+ *  before the bracket) is a real independent link and must be claimed. A scheme
+ *  that already belongs to a claimed/excluded range (e.g. the destination of a
+ *  preceding adjacent link) does not start an active bare token. O(log n). */
+function isBareFragmentJunk(
+  text: string,
   index: number,
   prevHardTerminator: readonly number[],
   schemeStarts: readonly number[],
+  claimedRanges: readonly Range[],
+  baseExcluded: readonly Range[],
 ): boolean {
   const termPos = prevHardTerminator[index] ?? -1;
   let lo = 0;
@@ -370,7 +424,13 @@ function insideBareUrlPrefix(
     else hi = mid;
   }
   const schemeStart = schemeStarts[lo - 1];
-  return schemeStart !== undefined && schemeStart > termPos;
+  if (schemeStart === undefined || schemeStart <= termPos) return false;
+  if (findContainingRange(claimedRanges, schemeStart)
+    || findContainingRange(baseExcluded, schemeStart)) {
+    return false;
+  }
+  // Only the query/fragment component carries the URL-expression brackets.
+  return /[?#]/.test(text.slice(schemeStart, index));
 }
 
 function isValidHttpUrl(value: string): boolean {
@@ -459,7 +519,8 @@ export function formatShortUrlLabel(url: string): string {
 function collectMarkdownLinks(
   text: string,
   baseExcluded: readonly Range[],
-  blockRanges: readonly Range[],
+  blockIndex: BlockIndex,
+  starts: readonly number[],
   env: MarkdownEnv,
   prevHardTerminator: readonly number[],
   schemeStarts: readonly number[],
@@ -540,20 +601,19 @@ function collectMarkdownLinks(
 
     if (end <= linkStart) continue;
 
-    // A span crossing a block boundary (blank line, ATX heading/list
-    // interruption) is not a real Markdown link; leave it to the plain scan.
-    const hostBlock = smallestBlockContaining(blockRanges, i);
-    if (hostBlock && end > hostBlock.end) continue;
+    // A span crossing the tightest block boundary (blank line, ATX heading /
+    // list interruption) is not a real Markdown link; leave it to plain scan.
+    const line = lineIndexOf(starts, i);
+    const hostEnd = blockIndex.endOffsetByLine[line] ?? text.length;
+    if (end > hostEnd) continue;
 
-    const isAbsoluteHttpLink = !isImage && !isRefLink
-      && !!inlineDest && isValidHttpUrl(inlineDest.url);
-    // Bracket/paren junk that is part of a bare URL token (e.g. the `[y](z)`
-    // inside a monitoring URL) is owned by the bare-URL rewriter. Only
-    // non-HTTP pseudo-links are suppressed here; a real absolute HTTP link
-    // after punctuation (e.g. `https://a.com/a,[y](https://b.com/x)`) is
-    // always claimed even though a scheme appears earlier in the same token.
-    if (!isImage && !isRefLink && !isAbsoluteHttpLink && inlineDest
-      && insideBareUrlPrefix(i, prevHardTerminator, schemeStarts)) {
+    // Suppress bracket/paren junk that sits in the query/fragment of an active
+    // bare URL token (the bare rewriter protects the whole URL as one link).
+    // Every other parsed link is claimed — including relative links after a
+    // comma (`https://a.com/a,[y](/x)`) and adjacent links whose label is a
+    // URL (`[x](https://a.com)[https://b.com](rel)`).
+    if (!isImage && !isRefLink && inlineDest
+      && isBareFragmentJunk(text, i, prevHardTerminator, schemeStarts, ranges, baseExcluded)) {
       continue;
     }
 
@@ -655,10 +715,10 @@ export function protectCardMarkdownUrls(input: string): string {
       tableRanges.push(lineRangeToOffsets(starts, token.map as [number, number], input.length));
     }
   }
-  const blockRanges = collectBlockRanges(tokens, starts, input.length);
+  const blockIndex = buildBlockIndex(tokens, starts, input.length);
 
   const mergedCodeBlocks = mergeRanges(codeBlocks);
-  const inlineCode = collectInlineCodeRanges(input, mergedCodeBlocks, blockRanges);
+  const inlineCode = collectInlineCodeRanges(input, mergedCodeBlocks, blockIndex, starts);
   const codeRanges = mergeRanges([...mergedCodeBlocks, ...inlineCode]);
   const refDefs = collectLinkRefDefRanges(input, mergedCodeBlocks, env.references, starts);
   const tagsAndAutolinks = collectTagAndAutolinkRanges(input, codeRanges);
@@ -666,7 +726,7 @@ export function protectCardMarkdownUrls(input: string): string {
   const prevHardTerminator = buildPrevHardTerminator(input);
   const schemeStarts = collectSchemeStarts(input);
   const { ranges: markdownLinks, edits } = collectMarkdownLinks(
-    input, baseExcluded, blockRanges, env, prevHardTerminator, schemeStarts,
+    input, baseExcluded, blockIndex, starts, env, prevHardTerminator, schemeStarts,
   );
   const excluded = mergeRanges([...baseExcluded, ...markdownLinks]);
 

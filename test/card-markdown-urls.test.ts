@@ -528,3 +528,97 @@ describe('protectCardMarkdownUrls: R2 review regressions (CHANGES_REQUESTED 6234
     expect(bracketsOut).toContain('[example.com/…](https://example.com/a%5Fb)');
   }, 30_000);
 });
+
+describe('protectCardMarkdownUrls: R4 review regressions (CHANGES_REQUESTED 6234567951)', () => {
+  const r4md = new MarkdownIt({ html: false, linkify: false });
+
+  interface TokenInfo { kind: 'link' | 'image' | 'code'; href?: string; label?: string; content?: string }
+  function tokensOf(text: string): TokenInfo[] {
+    const out: TokenInfo[] = [];
+    for (const token of r4md.parse(text, {})) {
+      if (token.type !== 'inline' || !token.children) continue;
+      let current: TokenInfo | null = null;
+      for (const child of token.children as Token[]) {
+        if (child.type === 'link_open') {
+          current = { kind: 'link', href: child.attrGet('href') ?? '', label: '' };
+        } else if (child.type === 'image_open') {
+          current = { kind: 'image', href: child.attrGet('src') ?? child.attrGet('href') ?? '', label: '' };
+        } else if (child.type === 'code_inline') {
+          out.push({ kind: 'code', content: child.content });
+        } else if ((child.type === 'link_close' || child.type === 'image_close') && current) {
+          out.push(current);
+          current = null;
+        } else if (current && child.type === 'text') {
+          current.label = (current.label ?? '') + child.content;
+        }
+      }
+    }
+    return out;
+  }
+
+  it('bundles an inner http link inside a bare URL fragment into one encoded link', () => {
+    const input = 'https://example.com/a_b#[y](https://other.test/c_d)';
+    const output = protectCardMarkdownUrls(input);
+    expect(output).toBe('[example.com/…](https://example.com/a%5Fb#%5By%5D%28https://other.test/c%5Fd%29)');
+    expect(protectCardMarkdownUrls(output)).toBe(output);
+    const links = tokensOf(output).filter(t => t.kind === 'link');
+    expect(links).toHaveLength(1);
+    expect(decodeURIComponent(links[0]!.href ?? '')).toBe(input);
+  });
+
+  it('claims a relative link after a comma instead of swallowing it into the bare URL', () => {
+    const input = 'https://a.com/a,[y](/a_b)';
+    const output = protectCardMarkdownUrls(input);
+    expect(output).toBe(input);
+    expect(protectCardMarkdownUrls(output)).toBe(output);
+    const links = tokensOf(output).filter(t => t.kind === 'link');
+    expect(links).toHaveLength(1);
+    expect(links[0]!.label).toBe('y');
+    expect(links[0]!.href).toBe('/a_b');
+  });
+
+  it('preserves adjacent links where the second link label is itself a URL', () => {
+    const input = '[x](https://a.com/plain)[https://b.com/a_b](relative)';
+    const output = protectCardMarkdownUrls(input);
+    expect(output).toBe(input);
+    expect(protectCardMarkdownUrls(output)).toBe(output);
+    const links = tokensOf(output).filter(t => t.kind === 'link');
+    expect(links).toHaveLength(2);
+    expect(links[0]).toMatchObject({ label: 'x', href: 'https://a.com/plain' });
+    expect(links[1]).toMatchObject({ label: 'https://b.com/a_b', href: 'relative' });
+  });
+
+  it('reference definition continuation does not swallow the next blockquote line or list item', () => {
+    const blockquote = '> [ref]: https://example.com/plain\n> https://example.com/a_b';
+    const bqOut = protectCardMarkdownUrls(blockquote);
+    expect(bqOut).toBe('> [ref]: https://example.com/plain\n> [example.com/…](https://example.com/a%5Fb)');
+    expect(protectCardMarkdownUrls(bqOut)).toBe(bqOut);
+
+    const list = '- [ref]: https://example.com/plain\n- https://example.com/a_b';
+    const listOut = protectCardMarkdownUrls(list);
+    expect(listOut).toBe('- [ref]: https://example.com/plain\n- [example.com/…](https://example.com/a%5Fb)');
+    expect(protectCardMarkdownUrls(listOut)).toBe(listOut);
+  });
+
+  it('keeps a legitimate code span in a later block despite an unclosed tick in an earlier block', () => {
+    const input = '`unclosed\n# head\n`https://example.com/a_b`';
+    const output = protectCardMarkdownUrls(input);
+    expect(output).toBe(input);
+    expect(protectCardMarkdownUrls(output)).toBe(output);
+    expect(tokensOf(output).some(t => t.kind === 'code' && t.content === 'https://example.com/a_b')).toBe(true);
+  });
+
+  it('stays correct and idempotent on many separated paragraph links and container definitions', () => {
+    const paragraphs = Array.from({ length: 2000 }, (_, i) => `[x${i}](https://example.com/a_b${i})`).join('\n\n');
+    const paraOut = protectCardMarkdownUrls(paragraphs);
+    expect(protectCardMarkdownUrls(paraOut)).toBe(paraOut);
+    expect(paraOut).toContain('https://example.com/a%5Fb0)');
+    expect(paraOut).toContain('https://example.com/a%5Fb1999)');
+
+    const defs = Array.from({ length: 2000 }, (_, i) => `> [r${i}]: https://example.com/a_b${i}`).join('\n');
+    const defsOut = protectCardMarkdownUrls(defs);
+    expect(protectCardMarkdownUrls(defsOut)).toBe(defsOut);
+    expect(defsOut).toContain('> [r0]: https://example.com/a_b0');
+    expect(defsOut).toContain('> [r1999]: https://example.com/a_b1999');
+  }, 30_000);
+});
