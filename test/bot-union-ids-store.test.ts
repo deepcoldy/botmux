@@ -18,7 +18,10 @@ beforeEach(() => { dataDir = mkdtempSync(join(tmpdir(), 'botmux-unionid-')); });
 afterEach(() => { rmSync(dataDir, { recursive: true, force: true }); });
 
 function waitForExit(child: ChildProcess): Promise<number | null> {
-  return new Promise(resolveExit => child.on('exit', code => resolveExit(code)));
+  // The child may already have exited (startup error or natural completion)
+  // before the caller awaits; a future-only listener would hang to timeout.
+  if (child.exitCode !== null) return Promise.resolve(child.exitCode);
+  return new Promise(resolveExit => child.once('exit', code => resolveExit(code)));
 }
 
 describe('bot-union-ids-store', () => {
@@ -134,6 +137,43 @@ describe('bot-union-ids-store', () => {
       const started = Date.now();
       expect(recordBotUnionId(dataDir, 'cli_a', 'on_a')).toBe(false);
       expect(Date.now() - started).toBeLessThan(1000);
+    } finally {
+      if (holder.exitCode === null) holder.kill('SIGKILL');
+      await waitForExit(holder);
+    }
+  }, 30_000);
+
+  it('fast-fails the best-effort first learn when the lock is held instead of freezing the loop', async () => {
+    // R3 residual P2 regression: a FIRST learn (target app not yet on disk)
+    // through the event-path safe entry must use a non-blocking try-lock. A
+    // live holder keeps the lock; the safe wrapper returns false within the
+    // fast-fail budget. The default 5s synchronous wait would park the whole
+    // daemon event loop in Atomics.wait and only then swallow the timeout.
+    const jsonPath = join(dataDir, 'bot-union-ids.json');
+    const lockPath = `${jsonPath}.lock`;
+    const lockModuleUrl = pathToFileURL(resolve('src/utils/file-lock.ts')).href;
+    const holder = spawnTsEvalWithRepoImports(`
+      import { acquireFileLockSync } from ${JSON.stringify(lockModuleUrl)};
+      const lease = acquireFileLockSync(${JSON.stringify(jsonPath)});
+      await new Promise(resolveExit => setTimeout(resolveExit, 8000));
+      lease.release();
+    `, { stdio: 'ignore' });
+    try {
+      const deadline = Date.now() + 5000;
+      while (!existsSync(lockPath) && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 20));
+      }
+      expect(existsSync(lockPath)).toBe(true);
+      const started = Date.now();
+      const result = recordBotUnionIdSafely(dataDir, 'cli_first', 'on_first');
+      const elapsed = Date.now() - started;
+      expect(result).toBe(false);
+      expect(elapsed).toBeLessThan(1000);
+      // The failed try-lock must not have written the mapping.
+      const stored = existsSync(jsonPath)
+        ? JSON.parse(readFileSync(jsonPath, 'utf-8')) as Record<string, unknown>
+        : {};
+      expect(stored.cli_first).toBeUndefined();
     } finally {
       if (holder.exitCode === null) holder.kill('SIGKILL');
       await waitForExit(holder);

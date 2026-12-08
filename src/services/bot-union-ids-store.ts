@@ -20,7 +20,7 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
-import { withFileLockSync } from '../utils/file-lock.js';
+import { withFileLockSync, type FileLockOptions } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
 
 type FileEntry = { unionId: string; learnedAt: number };
@@ -57,12 +57,19 @@ export function getBotUnionId(dataDir: string, larkAppId: string): string | unde
  * an idempotent re-learn must not queue behind another process's lock or turn a
  * lock-timeout into a thrown error. The locked section re-reads and re-checks,
  * so concurrent writers still serialize the read-modify-write.
+ *
+ * `lockOptions` defaults to the lock's bounded blocking wait (used by deliberate
+ * callers/tests). The event-path safe wrapper passes `maxWaitMs: 0` for a
+ * non-blocking try-lock: the synchronous lock wait parks the whole daemon event
+ * loop via Atomics.wait, so a contended first learn on the hot path must fail
+ * fast and let a later event retry instead of freezing every message/timer.
  */
 export function recordBotUnionId(
   dataDir: string,
   larkAppId: string,
   unionId: string,
   now: number = Date.now(),
+  lockOptions: FileLockOptions = {},
 ): boolean {
   const app = (larkAppId ?? '').trim();
   const uid = (unionId ?? '').trim();
@@ -76,13 +83,16 @@ export function recordBotUnionId(
     data[app] = { unionId: uid, learnedAt: now };
     atomicWriteFileSync(fp, JSON.stringify(data, null, 2) + '\n');
     return true;
-  });
+  }, lockOptions);
 }
 
 /**
  * Best-effort variant for the event-ingest path: union-id learning is an
- * identity cache write, never part of message routing. A lock timeout or disk
- * error is logged and reported as "no change" instead of propagating into
+ * identity cache write, never part of message routing. It uses a non-blocking
+ * try-lock (`maxWaitMs: 0`): the synchronous lock wait parks the whole daemon
+ * event loop, so under contention the call fails fast, logs, and reports "no
+ * change"; the next self-@mention / self echo retries the learn. Any disk
+ * error is contained the same way instead of propagating into
  * processMessageEvent and aborting that message's routing.
  */
 export function recordBotUnionIdSafely(
@@ -92,7 +102,7 @@ export function recordBotUnionIdSafely(
   now: number = Date.now(),
 ): boolean {
   try {
-    return recordBotUnionId(dataDir, larkAppId, unionId, now);
+    return recordBotUnionId(dataDir, larkAppId, unionId, now, { maxWaitMs: 0 });
   } catch (err) {
     logger.warn(
       `[bot-union-ids] failed to record union_id for app ${(larkAppId ?? '').trim()}: `
