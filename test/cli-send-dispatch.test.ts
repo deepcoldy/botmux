@@ -524,7 +524,8 @@ describe('normalizeInteractiveCardInput', () => {
           },
           {
             tag: 'button',
-            name: 'reset',
+            // Native reset has no selector name; a name would be routable via
+            // the gateway's action.name fallback and must pass policy binding.
             form_action_type: 'reset',
             text: { tag: 'plain_text', content: 'reset' },
           },
@@ -553,6 +554,60 @@ describe('normalizeInteractiveCardInput', () => {
     const mixedResult = normalizeInteractiveCardInput(JSON.stringify(mixedCard), { callbackPolicy: policy });
     expect(mixedResult.ok).toBe(false);
     if (!mixedResult.ok) expect(mixedResult.error).toContain('behaviors[1].type');
+  });
+
+  it('rejects a name-only native reset whose name is another plugin selector', () => {
+    // R2 P2-1 regression: a reset button with no callback but a top-level
+    // `name` equal to another plugin's action would be routed by the click
+    // gateway through its `action.name` fallback; the send policy must reject it.
+    const card = {
+      schema: '2.0',
+      body: { elements: [{
+        tag: 'form',
+        name: 'plugin_form',
+        elements: [
+          {
+            tag: 'button',
+            name: 'submit',
+            form_action_type: 'submit',
+            text: { tag: 'plain_text', content: 'submit' },
+            behaviors: [{ type: 'callback', value: { action: 'demo.form_submit' } }],
+          },
+          {
+            tag: 'button',
+            name: 'victim.reboot',
+            form_action_type: 'reset',
+            text: { tag: 'plain_text', content: 'reset' },
+          },
+        ],
+      }] },
+    };
+    const policy = { allowsAction: (action: string) => action.startsWith('demo.') };
+    const result = normalizeInteractiveCardInput(JSON.stringify(card), { callbackPolicy: policy });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain('form_action_type');
+
+    // The same reset without a selector name is the safe native shape and passes.
+    const nameless = JSON.parse(JSON.stringify(card)) as typeof card;
+    (nameless.body.elements[0].elements[1] as { name?: string }).name = undefined;
+    const safe = normalizeInteractiveCardInput(JSON.stringify(nameless), { callbackPolicy: policy });
+    expect(safe.ok).toBe(true);
+  });
+
+  it('accepts display cards whose opaque data contains a behaviors field', () => {
+    // R2 P2-2 regression: chart_spec is opaque display data; a nested
+    // `behaviors` array of plain strings must not be read as interaction schema.
+    const card = {
+      schema: '2.0',
+      body: { elements: [{
+        tag: 'chart',
+        chart_spec: { data: { values: [{ category: 'A', value: 1, behaviors: ['hover'] }] } },
+      }] },
+    };
+    const result = normalizeInteractiveCardInput(JSON.stringify(card), {
+      callbackPolicy: { allowsAction: (action: string) => action.startsWith('demo.') },
+    });
+    expect(result.ok).toBe(true);
   });
 
   it('keeps built-in key/root routing sealed in plugin-card mode', () => {

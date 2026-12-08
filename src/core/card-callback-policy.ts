@@ -110,8 +110,18 @@ function walkCardCallback(
   // `action_type: 'form_reset'`) carries no callback of its own. Inside a form
   // whose submit is policy-admitted it is a safe form control; any callback it
   // does carry is still validated by the behaviors pass and the recursive walk.
+  // A name-only reset is still a routable selector: the click gateway falls
+  // back from `value.action` to the button's top-level `name`
+  // (`pluginCardActionName`), so a reset named with another plugin's action must
+  // be admitted by this card's policy too. A nameless native reset has no
+  // selector and the click falls through to the built-in handler.
+  const resetSelectorName = typeof value.name === 'string' && value.name.trim()
+    ? value.name.trim()
+    : undefined;
   const nativeResetInAllowedForm =
-    (value.form_action_type === 'reset' || value.action_type === 'form_reset') && allowedPluginForm;
+    (value.form_action_type === 'reset' || value.action_type === 'form_reset')
+    && allowedPluginForm
+    && (!resetSelectorName || (!!policy && policy.allowsAction(resetSelectorName)));
 
   if (isRecord(value.value)) {
     for (const field of ['key', 'root_id'] as const) {
@@ -146,7 +156,13 @@ function walkCardCallback(
   if (action && !allowedPluginAction) return `${path}.value.action`;
 
   for (const [key, child] of Object.entries(value)) {
-    if (key === 'behaviors') {
+    // The strict per-item behaviors check applies to Card 2.0 interaction
+    // components, which always carry a string `tag`. Opaque component data
+    // (for example a chart's `chart_spec`) may contain arbitrary fields named
+    // `behaviors`; treating those as interaction arrays rejects valid display
+    // cards. Callback-shaped content nested in such data is still caught by
+    // the unconditional recursive checks below.
+    if (key === 'behaviors' && typeof value.tag === 'string') {
       const behaviorViolation = findDisallowedBehavior(child, `${path}.behaviors`, policy);
       if (behaviorViolation) return behaviorViolation;
     }

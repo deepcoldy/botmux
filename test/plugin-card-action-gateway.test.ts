@@ -148,6 +148,34 @@ describe('plugin card action gateway', () => {
     expect(body.operator).not.toHaveProperty('user_id');
   });
 
+  it('routes a name-only reset event to the plugin owning that selector', async () => {
+    // Positive control for the R2 P2-1 chain: a valueless reset click carries
+    // only the button `name`; the gateway routes by that selector across all
+    // enabled plugins. The send-time policy must therefore bind reset names to
+    // the card's sending plugin (regression cases in card-callback-policy and
+    // cli-send-dispatch cover the rejection side).
+    const sender = makeRecord('demo', { actions: ['demo.submit'] });
+    const victim = makeRecord('victim', { actions: ['victim.reboot'] });
+    const request = vi.fn(async () => successResponse());
+    const fallback = vi.fn(async () => ({ toast: { type: 'info', content: 'builtin' } }));
+    const gateway = createPluginCardActionGateway({
+      resolvePluginIds: () => ['demo', 'victim'],
+      readRegistry: () => registryOf(sender, victim),
+      readServiceState: pluginId => onlineState(pluginId, pluginId === 'victim' ? 43211 : 43210),
+      readToken: () => 'secret',
+      request,
+      fallback,
+    });
+
+    await gateway.dispatch({ action: { name: 'victim.reboot' } }, 'cli_a');
+
+    expect(fallback).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledOnce();
+    expect(String(request.mock.calls[0][0])).toBe('http://127.0.0.1:43211/botmux/card-actions/v1');
+    const body = JSON.parse(String(request.mock.calls[0][1].body));
+    expect(body.actionName).toBe('victim.reboot');
+  });
+
   it('forwards host-computed privileges and degrades a failing resolver to no authority', async () => {
     const record = makeRecord('privileged', { actions: ['example.priv.submit'] });
     const request = vi.fn(async () => successResponse());

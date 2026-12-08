@@ -99,10 +99,19 @@ describe('Card 2.0 forms with behaviors-based submit and reset', () => {
     };
   };
 
+  // A native reset button carries no callback and no selector `name`; the
+  // click is handled by the form's reset semantics and never reaches the
+  // plugin action router via `action.name`.
   const nativeReset = (marker: 'v2' | 'v1' = 'v2'): Record<string, unknown> => (
     marker === 'v2'
-      ? { tag: 'button', name: 'reset', form_action_type: 'reset', text: { tag: 'plain_text', content: 'reset' } }
-      : { tag: 'button', name: 'reset', action_type: 'form_reset', text: { tag: 'plain_text', content: 'reset' } }
+      ? { tag: 'button', form_action_type: 'reset', text: { tag: 'plain_text', content: 'reset' } }
+      : { tag: 'button', action_type: 'form_reset', text: { tag: 'plain_text', content: 'reset' } }
+  );
+
+  const namedNativeReset = (marker: 'v2' | 'v1', name: string): Record<string, unknown> => (
+    marker === 'v2'
+      ? { tag: 'button', name, form_action_type: 'reset', text: { tag: 'plain_text', content: 'reset' } }
+      : { tag: 'button', name, action_type: 'form_reset', text: { tag: 'plain_text', content: 'reset' } }
   );
 
   const formCard = (elements: unknown[]): Record<string, unknown> => ({
@@ -289,13 +298,15 @@ describe('Card 2.0 forms with behaviors-based submit and reset', () => {
   it('rejects a reset button inside an admitted form that carries a non-whitelisted callback', () => {
     const badResetBehavior = {
       tag: 'button',
-      name: 'reset',
+      // An admitted same-plugin name keeps the reset exception open so the
+      // non-whitelisted callback sibling is what gets reported.
+      name: 'demo.reset',
       form_action_type: 'reset',
       behaviors: [{ type: 'callback', value: { action: 'other.reset' } }],
     };
     const badResetValue = {
       tag: 'button',
-      name: 'reset',
+      name: 'demo.reset',
       form_action_type: 'reset',
       value: { action: 'other.reset' },
     };
@@ -304,5 +315,62 @@ describe('Card 2.0 forms with behaviors-based submit and reset', () => {
       .toBe('card.body.elements[0].elements[1].behaviors[0].type');
     const viaValue = formCard([behaviorsSubmit(), badResetValue]);
     expect(findDisallowedCardCallback(viaValue, 'card', pluginPolicy)).not.toBeNull();
+  });
+
+  it.each(['v2', 'v1'] as const)(
+    'binds a name-bearing native %s reset to the sending plugin policy',
+    marker => {
+      // A reset button whose `name` is another plugin's action selector must
+      // not ride the reset exception: the click gateway falls back from
+      // `value.action` to `action.name` and would dispatch cross-plugin.
+      const foreignReset = formCard([
+        multilineInput(),
+        behaviorsSubmit(),
+        namedNativeReset(marker, 'victim.reboot'),
+      ]);
+      expect(findDisallowedCardCallback(foreignReset, 'card', pluginPolicy))
+        .toBe(marker === 'v2'
+          ? 'card.body.elements[0].elements[2].form_action_type'
+          : 'card.body.elements[0].elements[2].action_type');
+
+      // A name owned by the same plugin is admitted: the click routes back to
+      // the plugin that sent the card, preserving the card-to-plugin boundary.
+      const ownReset = formCard([
+        multilineInput(),
+        behaviorsSubmit(),
+        namedNativeReset(marker, 'demo.reset'),
+      ]);
+      expect(findDisallowedCardCallback(ownReset, 'card', pluginPolicy)).toBeNull();
+
+      // Without a policy even a same-prefix name cannot be admitted.
+      expect(findDisallowedCardCallback(
+        formCard([multilineInput(), behaviorsSubmit(), namedNativeReset(marker, 'demo.reset')]),
+        'card',
+      )).not.toBeNull();
+    },
+  );
+
+  it('keeps opaque component data with a behaviors field on the accepted path', () => {
+    // R2 P2-2: `chart_spec` is free-form display data; a nested field named
+    // `behaviors` holding plain strings is not a Card 2.0 interaction array.
+    const chartCard = {
+      schema: '2.0',
+      body: { elements: [{
+        tag: 'chart',
+        chart_spec: { data: { values: [{ category: 'A', value: 1, behaviors: ['hover'] }] } },
+      }] },
+    };
+    expect(findDisallowedCardCallback(chartCard, 'card', pluginPolicy)).toBeNull();
+
+    // Callback-shaped content nested inside opaque data is still caught by the
+    // unconditional recursive callback/action checks.
+    const maliciousChart = {
+      schema: '2.0',
+      body: { elements: [{
+        tag: 'chart',
+        chart_spec: { data: { values: [{ behaviors: [{ type: 'callback', value: { action: 'other.evil' } }] }] } },
+      }] },
+    };
+    expect(findDisallowedCardCallback(maliciousChart, 'card', pluginPolicy)).not.toBeNull();
   });
 });
