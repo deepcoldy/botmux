@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createTraexAdapter } from '../src/adapters/cli/traex.js';
 import { decideSessionRenameSettlement, shouldRecoverUnconfirmedSessionRename } from '../src/core/session-rename-settlement.js';
+import { IdleDetector } from '../src/utils/idle-detector.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 function renameTimerHarness(surface: 'settled' | 'unsubmitted' | 'occupied' | 'blocked' | 'unknown') {
@@ -262,6 +264,38 @@ describe('native rename confirmation hold cap', () => {
     h.scope.restoreSessionRenameReadiness('settled');
     expect(h.scope.isPromptReady).toBe(true);
     expect(h.scope.idleDetector.adoptPromptReady).toHaveBeenCalledOnce();
+  });
+
+  it('restores TRAE prompt readiness after a post-external-idle /rename instead of resurrecting Turn 1 working', async () => {
+    vi.useFakeTimers();
+    const detector = new IdleDetector(createTraexAdapter('/bin/traex'));
+    try {
+      // Turn 1 starts, TRAE reports OSC 7501 working, and the structured bridge
+      // closes Turn 1 via external idle before a done report arrives.
+      detector.reset({ inputCycle: true });
+      detector.observeProgramStatus({ state: 'working', app: 'traecli' });
+      expect(detector.programStatusHeldWorking()).toBe(true);
+      detector.fireIdle();
+      expect(detector.programStatusActive()).toBe(false);
+
+      // Automatic /rename begins a new inputCycle without emitting OSC 7501.
+      detector.reset({ inputCycle: true });
+      const h = renameTimerHarness('settled');
+      h.scope.idleDetector = detector;
+      h.scope.isPromptReady = false;
+      h.scope.reattachOpenTurnGate = false;
+      h.scope.sessionRenameRecorded = () => true;
+      h.arm();
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(h.scope.sessionRenamePhase).toBe('idle');
+      expect(detector.programStatusHeldBusy()).toBe(false);
+      expect(h.scope.isPromptReady).toBe(true);
+      expect(detector.isIdleNow()).toBe(true);
+      expect(h.scope.flushPending).toHaveBeenCalledOnce();
+    } finally {
+      detector.dispose();
+    }
   });
 
   it('keeps holding a visible rename command after the cap and tells the user why', async () => {

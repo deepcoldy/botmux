@@ -740,13 +740,7 @@ export class IdleDetector {
    */
   releaseStaleProgramStatus(): boolean {
     if (!this.programStatusHeldWorking() || this.isStartupPending()) return false;
-    this.programStatusAuthority = false;
-    this.programStatusRecords.clear();
-    this.evictedBusyIds.clear();
-    this.programStatusBlockInfo = null;
-    this.programStatusErrorMsg = undefined;
-    this.predecessorHold = undefined;
-    this.clearProgramStatusFallback();
+    this.dropProgramStatusState({ clearLastRootReport: true });
     this.markStartupComplete();
     this.markIdle('external');
     return true;
@@ -764,7 +758,7 @@ export class IdleDetector {
   releaseStaleStartupProgramStatus(): boolean {
     if (this.firstIdlePublished || !this.programStatusAuthority || !this.hasBusyProgramStatus()) return false;
     if (this.isStartupPending()) return false;
-    this.dropProgramStatusState();
+    this.dropProgramStatusState({ clearLastRootReport: true });
     return true;
   }
 
@@ -799,7 +793,7 @@ export class IdleDetector {
       if (record.state === 'blocked' && record.kind !== 'question') return false;
       if (id !== '' && record.state === 'working') return false;
     }
-    this.dropProgramStatusState();
+    this.dropProgramStatusState({ clearLastRootReport: true });
     this.markStartupComplete();
     this.markIdle('external');
     return true;
@@ -823,7 +817,10 @@ export class IdleDetector {
       // also covers work beyond the turn (an active goal), or whose closing
       // report never arrived. Never a `blocked` record: a human gate.
       if (!this.yieldsToTranscriptTerminal || this.hasBlockedProgramStatus()) return;
-      this.dropProgramStatusState();
+      // Clear lastRootReport too: otherwise the very next inputCycle reset
+      // (such as a post-turn /rename, which emits no OSC 7501 reports) would
+      // resurrect this superseded working report as authoritative busy.
+      this.dropProgramStatusState({ clearLastRootReport: true });
     }
     // The worker's bounded start-grace recheck drives this edge as the
     // designated takeover for an unconfirmed write; the pending-predecessor
@@ -1279,7 +1276,7 @@ export class IdleDetector {
   }
 
   /** Leave authority with an empty state table; the screen path owns idle. */
-  private dropProgramStatusState(): void {
+  private dropProgramStatusState(opts: { clearLastRootReport?: boolean } = {}): void {
     this.programStatusAuthority = false;
     this.programStatusRecords.clear();
     this.evictedBusyIds.clear();
@@ -1287,6 +1284,11 @@ export class IdleDetector {
     this.programStatusErrorMsg = undefined;
     this.predecessorHold = undefined;
     this.clearProgramStatusFallback();
+    if (opts.clearLastRootReport) {
+      this.lastRootReport = undefined;
+      this.rootDoneAvailableForWrite = false;
+      this.previousClaudeDone = undefined;
+    }
   }
 
   private exitProgramStatusAuthority(): void {

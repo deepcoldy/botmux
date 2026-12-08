@@ -278,6 +278,20 @@ describe('transcript terminal vs a held working report', () => {
       expect(idle).toEqual(['external']);
       expect(detector.programStatusActive()).toBe(false);
 
+      // A subsequent inputCycle reset (e.g. post-turn /rename, which emits no
+      // OSC 7501 reports) must NOT resurrect the superseded Turn-1 working
+      // report from lastRootReport into authoritative busy.
+      detector.reset({ inputCycle: true });
+      expect(detector.programStatusActive()).toBe(false);
+      expect(detector.programStatusHeldBusy()).toBe(false);
+      expect(detector.programStatusHeldWorking()).toBe(false);
+      // A late Turn-1 done arriving while awaiting the new cycle's busy report
+      // is ignored instead of firing a premature program-status idle.
+      detector.observeProgramStatus(report('done'));
+      expect(idle).toEqual(['external']);
+      detector.adoptPromptReady();
+      expect(detector.isIdleNow()).toBe(true);
+
       detector.reset({ inputCycle: true });
       detector.observeProgramStatus(report('working'));
       detector.observeProgramStatus(report('blocked', { kind: 'permission' }));
@@ -286,6 +300,28 @@ describe('transcript terminal vs a held working report', () => {
       detector.observeProgramStatus(report('working'));
       detector.observeProgramStatus(report('done'));
       expect(idle).toEqual(['external', 'program-status']);
+      detector.dispose();
+    });
+
+    it(`${cli}: releaseStaleProgramStatus and releaseStaleQuestionStatus retire lastRootReport across the next inputCycle reset`, () => {
+      vi.useFakeTimers({ now: 0 });
+      const detector = new IdleDetector(adapterFor(cli));
+      detector.fireIdle(); // retire startup
+      detector.reset({ inputCycle: true });
+      detector.observeProgramStatus(report('working'));
+      expect(detector.releaseStaleProgramStatus()).toBe(true);
+      detector.reset({ inputCycle: true });
+      expect(detector.programStatusActive()).toBe(false);
+      expect(detector.programStatusHeldBusy()).toBe(false);
+
+      // Stale question block retired after transcript terminal must also stay retired.
+      detector.observeProgramStatus(report('blocked', { kind: 'question' }));
+      detector.noteTranscriptTerminal();
+      vi.advanceTimersByTime(5_000);
+      expect(detector.releaseStaleQuestionStatus()).toBe(true);
+      detector.reset({ inputCycle: true });
+      expect(detector.programStatusActive()).toBe(false);
+      expect(detector.programStatusHeldBusy()).toBe(false);
       detector.dispose();
     });
   }
