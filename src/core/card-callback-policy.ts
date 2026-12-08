@@ -1,16 +1,6 @@
 export interface InteractiveCardCallbackPolicy {
   /** True only when this callback action belongs to the selected plugin. */
   allowsAction(action: string): boolean;
-  /**
-   * Classify a component `name` that the click gateway may use as a selector
-   * fallback (`pluginCardActionName` falls back from `value.action` to
-   * `action.name`). Return `'self'` when the name is owned by the card's
-   * sending plugin, `'other'` when it is a Botmux built-in selector or another
-   * enabled plugin's selector, and `undefined` when it is not a routable
-   * selector (e.g. a form field key such as `note`). Optional: policies that
-   * omit it keep the historical name handling.
-   */
-  classifyName?(name: string): 'self' | 'other' | undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -134,30 +124,14 @@ function walkCardCallback(
   const callbackAdmitted = allowedPluginAction || admittedByBehavior;
   // A native reset button (v2 `form_action_type: 'reset'` or v1
   // `action_type: 'form_reset'`) carries no callback of its own. Inside a form
-  // whose submit is policy-admitted it is a safe form control; any callback it
-  // does carry is still validated by the behaviors pass and the recursive walk.
-  // A name-only reset is still a routable selector: the click gateway falls
-  // back from `value.action` to the button's top-level `name`
-  // (`pluginCardActionName`), so a reset named with another plugin's action must
-  // be admitted by this card's policy too. A nameless native reset has no
-  // selector and the click falls through to the built-in handler.
-  const resetSelectorName = typeof value.name === 'string' && value.name.trim()
-    ? value.name.trim()
-    : undefined;
-  // Card 2.0 requires form buttons (submit AND reset) to carry a globally
-  // unique `name`; a plain name such as `reset` is a button/field label, not a
-  // plugin selector (the gateway resolves it unmatched and falls back to the
-  // built-in handler). With a classifier policy, only an explicit `other`
-  // owner blocks the reset; `self` and unroutable names are admitted. Policies
-  // without classifyName keep the conservative allowsAction-only rule.
-  const resetNameAdmitted = !resetSelectorName
-    || (policy?.classifyName
-      ? policy.classifyName(resetSelectorName) !== 'other'
-      : !!policy && policy.allowsAction(resetSelectorName));
+  // whose submit is policy-admitted it is a safe form control; its required
+  // unique `name` is a schema identifier/field label, not a send-time
+  // selector. Name-only click routing is bound to the card's sender via
+  // provenance in the card-action gateway. Any callback the reset does carry
+  // is still validated by the behaviors pass and the recursive walk.
   const nativeResetInAllowedForm =
     (value.form_action_type === 'reset' || value.action_type === 'form_reset')
-    && allowedPluginForm
-    && resetNameAdmitted;
+    && allowedPluginForm;
 
   if (isRecord(value.value)) {
     for (const field of ['key', 'root_id'] as const) {
@@ -177,18 +151,6 @@ function walkCardCallback(
   if (typeof value.tag === 'string') {
     if (CARD_CALLBACK_CONTROL_TAGS.has(value.tag) && !allowedPluginAction && !allowedPluginForm) {
       return `${path}.tag(${value.tag})`;
-    }
-    // A form control inside an admitted form normally carries a field `name`
-    // (e.g. `note`) that is not a plugin selector. When that name is instead a
-    // routable selector owned by Botmux or another plugin, the click gateway's
-    // action.name fallback would cross the card-to-plugin boundary.
-    if (CARD_CALLBACK_CONTROL_TAGS.has(value.tag) && !allowedPluginAction && allowedPluginForm) {
-      const controlName = typeof value.name === 'string' && value.name.trim()
-        ? value.name.trim()
-        : undefined;
-      if (controlName && policy?.classifyName?.(controlName) === 'other') {
-        return `${path}.name`;
-      }
     }
     if (value.tag === 'button') {
       if ('value' in value && value.value !== undefined && !allowedPluginAction) return `${path}.value`;

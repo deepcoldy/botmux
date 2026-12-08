@@ -198,6 +198,104 @@ describe('plugin card action gateway', () => {
     expect(JSON.parse(String(request.mock.calls[0][1].body)).actionName).toBe('victim.reboot');
   });
 
+  it('routes a provenanced legacy control name event back to the sender plugin', async () => {
+    // Baseline-compatible legacy path (R8 P2-1): a form control whose `name`
+    // is a plugin selector (e.g. select_static name='demo.pick') on a card sent
+    // by demo reaches demo via the name channel when provenance exists.
+    const demo = makeRecord('demo', { actions: ['demo.submit', 'demo.pick'] });
+    const victim = makeRecord('victim', { actions: ['victim.reboot'] });
+    const request = vi.fn(async () => successResponse());
+    const fallback = vi.fn(async () => ({ toast: { type: 'info', content: 'builtin' } }));
+    const provenance = new Map([['om_card_1', {
+      messageId: 'om_card_1', larkAppId: 'cli_a', pluginId: 'demo',
+      source: 'plugin-command' as const, createdAt: 1,
+    }]]);
+    const gateway = createPluginCardActionGateway({
+      resolvePluginIds: () => ['demo', 'victim'],
+      readRegistry: () => registryOf(demo, victim),
+      readServiceState: pluginId => onlineState(pluginId, pluginId === 'victim' ? 43211 : 43210),
+      readToken: () => 'secret',
+      request,
+      fallback,
+      readProvenance: messageId => provenance.get(messageId),
+    });
+
+    await gateway.dispatch(
+      { action: { tag: 'select_static', name: 'demo.pick' }, context: { open_message_id: 'om_card_1' } },
+      'cli_a',
+    );
+    expect(fallback).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledOnce();
+    expect(String(request.mock.calls[0][0])).toBe('http://127.0.0.1:43210/botmux/card-actions/v1');
+    expect(JSON.parse(String(request.mock.calls[0][1].body)).actionName).toBe('demo.pick');
+  });
+
+  it('binds a provenanced name-only reset to the sender even if another plugin later claims the name', async () => {
+    // Option A TOCTOU closure: the card was sent by demo (provenance). After
+    // send, victim enables and declares the colliding name `victim.reboot`.
+    // The name-only click must go back to the recorded sender demo, never to
+    // the late claimant victim.
+    const demo = makeRecord('demo', { actions: ['demo.submit'] });
+    const victim = makeRecord('victim', { actions: ['victim.reboot'] });
+    const request = vi.fn(async () => successResponse());
+    const fallback = vi.fn(async () => ({ toast: { type: 'info', content: 'builtin' } }));
+    const provenance = new Map([['om_old_card', {
+      messageId: 'om_old_card', larkAppId: 'cli_a', pluginId: 'demo',
+      source: 'cli-send' as const, createdAt: 1,
+    }]]);
+    const gateway = createPluginCardActionGateway({
+      resolvePluginIds: () => ['demo', 'victim'],
+      readRegistry: () => registryOf(demo, victim),
+      readServiceState: pluginId => onlineState(pluginId, pluginId === 'victim' ? 43211 : 43210),
+      readToken: () => 'secret',
+      request,
+      fallback,
+      readProvenance: messageId => provenance.get(messageId),
+    });
+
+    await gateway.dispatch(
+      { action: { tag: 'button', name: 'victim.reboot' }, context: { open_message_id: 'om_old_card' } },
+      'cli_a',
+    );
+    expect(fallback).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledOnce();
+    // Delivered to the recorded sender demo (port 43210), not victim (43211).
+    expect(String(request.mock.calls[0][0])).toBe('http://127.0.0.1:43210/botmux/card-actions/v1');
+    expect(JSON.parse(String(request.mock.calls[0][1].body)).actionName).toBe('victim.reboot');
+  });
+
+  it('falls back when provenance app mismatches, the sender is gone, or no record exists', async () => {
+    const demo = makeRecord('demo', { actions: ['demo.submit'] });
+    const request = vi.fn(async () => successResponse());
+    const fallback = vi.fn(async () => ({ toast: { type: 'info', content: 'builtin' } }));
+    const gateway = createPluginCardActionGateway({
+      resolvePluginIds: () => ['demo'],
+      readRegistry: () => registryOf(demo),
+      readServiceState: pluginId => onlineState(pluginId),
+      readToken: () => 'secret',
+      request,
+      fallback,
+      readProvenance: messageId => {
+        if (messageId === 'om_wrong_app') {
+          return { messageId, larkAppId: 'cli_other', pluginId: 'demo', source: 'cli-send', createdAt: 1 };
+        }
+        if (messageId === 'om_gone') {
+          return { messageId, larkAppId: 'cli_a', pluginId: 'gone-plugin', source: 'cli-send', createdAt: 1 };
+        }
+        return undefined;
+      },
+    });
+
+    for (const messageId of ['om_wrong_app', 'om_gone', 'om_unknown']) {
+      await gateway.dispatch(
+        { action: { name: 'demo.pick' }, context: { open_message_id: messageId } },
+        'cli_a',
+      );
+    }
+    expect(request).not.toHaveBeenCalled();
+    expect(fallback).toHaveBeenCalledTimes(3);
+  });
+
   it('does not route form-control name events through the action.name fallback', async () => {
     // Runtime half of the form-control name boundary: input/select/date-picker events carry the control
     // tag and a field `name`; that name is a form field key, not a selector.

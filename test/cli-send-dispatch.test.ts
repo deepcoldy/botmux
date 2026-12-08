@@ -556,10 +556,10 @@ describe('normalizeInteractiveCardInput', () => {
     if (!mixedResult.ok) expect(mixedResult.error).toContain('behaviors[1].type');
   });
 
-  it('rejects a name-only native reset whose name is another plugin selector', () => {
-    // A reset button with no callback but a top-level
-    // `name` equal to another plugin's action would be routed by the click
-    // gateway through its `action.name` fallback; the send policy must reject it.
+  it('accepts a named native reset regardless of its name; click routing is provenance-bound', () => {
+    // The reset button's required unique `name` is a schema identifier. The
+    // send policy does not judge it as a selector; the gateway binds any
+    // name-only click to the card's recorded sender plugin (see gateway tests).
     const card = {
       schema: '2.0',
       body: { elements: [{
@@ -584,14 +584,15 @@ describe('normalizeInteractiveCardInput', () => {
     };
     const policy = { allowsAction: (action: string) => action.startsWith('demo.') };
     const result = normalizeInteractiveCardInput(JSON.stringify(card), { callbackPolicy: policy });
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.error).toContain('form_action_type');
+    expect(result.ok).toBe(true);
 
-    // The same reset without a selector name is the safe native shape and passes.
+    // The canonical plain schema name and a nameless reset both pass.
+    const plainName = JSON.parse(JSON.stringify(card)) as typeof card;
+    (plainName.body.elements[0].elements[1] as { name: string }).name = 'reset';
+    expect(normalizeInteractiveCardInput(JSON.stringify(plainName), { callbackPolicy: policy }).ok).toBe(true);
     const nameless = JSON.parse(JSON.stringify(card)) as typeof card;
     (nameless.body.elements[0].elements[1] as { name?: string }).name = undefined;
-    const safe = normalizeInteractiveCardInput(JSON.stringify(nameless), { callbackPolicy: policy });
-    expect(safe.ok).toBe(true);
+    expect(normalizeInteractiveCardInput(JSON.stringify(nameless), { callbackPolicy: policy }).ok).toBe(true);
   });
 
   it('accepts display cards whose opaque data contains a behaviors field', () => {
@@ -614,41 +615,31 @@ describe('normalizeInteractiveCardInput', () => {
     expect(result.ok).toBe(true);
   });
 
-  it('binds form control names that are foreign plugin selectors via classifyName', () => {
-    // input/select/date controls inside an admitted form carry field
-    // names; a name that classifies as another plugin's selector is rejected,
-    // while a plain field name like `note` is accepted.
-    const policy = {
-      allowsAction: (action: string) => action.startsWith('demo.'),
-      classifyName: (name: string): 'self' | 'other' | undefined => {
-        if (name.startsWith('victim.')) return 'other';
-        if (name.startsWith('demo.')) return 'self';
-        return undefined;
-      },
-    };
+  it('accepts form control field names of every shape inside an authorized form', () => {
+    // R8 P2-2 regression: control `name` values are form field keys (or legacy
+    // selectors); the send policy must not reject ordinary names such as
+    // `close_reason`/`note` or self/foreign selector-shaped names. Click-time
+    // name routing is bound to the card sender via provenance in the gateway.
+    const policy = { allowsAction: (action: string) => action.startsWith('demo.') };
     for (const tag of ['input', 'select_static', 'date_picker'] as const) {
-      const card = {
-        schema: '2.0',
-        body: { elements: [{
-          tag: 'form', name: 'plugin_form',
-          elements: [
-            {
-              tag: 'button', name: 'submit', form_action_type: 'submit',
-              text: { tag: 'plain_text', content: 'submit' },
-              behaviors: [{ type: 'callback', value: { action: 'demo.form_submit' } }],
-            },
-            { tag, name: 'victim.reboot' },
-          ],
-        }] },
-      };
-      const denied = normalizeInteractiveCardInput(JSON.stringify(card), { callbackPolicy: policy });
-      expect(denied.ok, `${tag} foreign name`).toBe(false);
-      if (!denied.ok) expect(denied.error).toContain('elements[1].name');
-
-      const plain = JSON.parse(JSON.stringify(card)) as typeof card;
-      (plain.body.elements[0].elements[1] as { name: string }).name = 'note';
-      const accepted = normalizeInteractiveCardInput(JSON.stringify(plain), { callbackPolicy: policy });
-      expect(accepted.ok, `${tag} plain field name`).toBe(true);
+      for (const name of ['close_reason', 'note', 'demo.pick', 'victim.reboot']) {
+        const card = {
+          schema: '2.0',
+          body: { elements: [{
+            tag: 'form', name: 'plugin_form',
+            elements: [
+              {
+                tag: 'button', name: 'submit', form_action_type: 'submit',
+                text: { tag: 'plain_text', content: 'submit' },
+                behaviors: [{ type: 'callback', value: { action: 'demo.form_submit' } }],
+              },
+              { tag, name },
+            ],
+          }] },
+        };
+        const result = normalizeInteractiveCardInput(JSON.stringify(card), { callbackPolicy: policy });
+        expect(result.ok, `${tag} name=${name}`).toBe(true);
+      }
     }
   });
 
@@ -674,18 +665,11 @@ describe('normalizeInteractiveCardInput', () => {
     expect(result.ok).toBe(true);
   });
 
-  it('accepts a schema-required named plain reset under a classifier policy', () => {
-    // The canonical Card 2.0 form reset carries a unique plain name
-    // (`reset`); classifyName returns undefined for it and the gateway falls
-    // back to built-in. A foreign selector name is still rejected.
-    const classifierPolicy = {
-      allowsAction: (action: string) => action.startsWith('demo.'),
-      classifyName: (name: string): 'self' | 'other' | undefined => {
-        if (name.startsWith('victim.')) return 'other';
-        if (name.startsWith('demo.')) return 'self';
-        return undefined;
-      },
-    };
+  it('accepts the schema-required named plain reset at normalize time', () => {
+    // The canonical Card 2.0 form reset carries a unique plain name (`reset`);
+    // normalize must accept it. Click-time name routing is provenance-bound in
+    // the gateway (the card's sender plugin), not decided by the send policy.
+    const policy = { allowsAction: (action: string) => action.startsWith('demo.') };
     const card = {
       schema: '2.0',
       body: { elements: [{
@@ -701,13 +685,8 @@ describe('normalizeInteractiveCardInput', () => {
         ],
       }] },
     };
-    const accepted = normalizeInteractiveCardInput(JSON.stringify(card), { callbackPolicy: classifierPolicy });
+    const accepted = normalizeInteractiveCardInput(JSON.stringify(card), { callbackPolicy: policy });
     expect(accepted.ok).toBe(true);
-
-    const foreign = JSON.parse(JSON.stringify(card)) as typeof card;
-    (foreign.body.elements[0].elements[1] as { name: string }).name = 'victim.reboot';
-    const denied = normalizeInteractiveCardInput(JSON.stringify(foreign), { callbackPolicy: classifierPolicy });
-    expect(denied.ok).toBe(false);
   });
 
   it('accepts behaviors data inside a callback value payload', () => {

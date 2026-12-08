@@ -14719,10 +14719,7 @@ async function cmdSend(
       if (!existsSync(cardFile)) { console.error(`文件不存在: ${cardFile}`); process.exit(1); }
       rawCard = readFileSync(cardFile, 'utf-8');
     }
-    let callbackPolicy: {
-      allowsAction(action: string): boolean;
-      classifyName?(name: string): 'self' | 'other' | undefined;
-    } | undefined;
+    let callbackPolicy: { allowsAction(action: string): boolean } | undefined;
     if (pluginCardActionId) {
       const {
         parsePluginCardActionCapabilitiesSnapshot,
@@ -14780,15 +14777,6 @@ async function cmdSend(
           if (isBotmuxCardAction(action)) return false;
           const route = resolvePluginCardActionRoute(enabledRecords, action);
           return route.kind === 'matched' && route.record.id === pluginCardActionId;
-        },
-        classifyName(name: string): 'self' | 'other' | undefined {
-          if (isBotmuxCardAction(name)) return 'other';
-          const route = resolvePluginCardActionRoute(enabledRecords, name);
-          if (route.kind === 'matched') {
-            return route.record.id === pluginCardActionId ? 'self' : 'other';
-          }
-          if (route.kind === 'conflict') return 'other';
-          return undefined;
         },
       };
     }
@@ -15732,6 +15720,20 @@ async function cmdSend(
       allowAdvance: !scheduleRemoveSelfTaskId || scheduleSelfCleanup?.removed === true,
       writeMarker: recordReplayPrimaryBridgeMarker,
     });
+    // The reused primary was the card delivery of this same plugin-card send;
+    // record provenance here too, since this early return bypasses the normal
+    // post-delivery write inside dispatchPrimary.
+    if (pluginCardActionId && existingTurnPrimary.messageId.startsWith('om_')) {
+      try {
+        const { getCardActionProvenanceStore } = await import('./core/plugins/card-action-provenance.js');
+        getCardActionProvenanceStore().record({
+          messageId: existingTurnPrimary.messageId,
+          larkAppId: appId ?? s.larkAppId ?? '',
+          pluginId: pluginCardActionId,
+          source: 'cli-send',
+        });
+      } catch { /* best-effort; absence fails closed at click */ }
+    }
     console.error(`✓ 已复用本轮最终回答 ${existingTurnPrimary.messageId}`);
     console.log(JSON.stringify({
       success: true,
@@ -17110,6 +17112,19 @@ async function cmdSend(
     // A replayed primary was sent (and bound) by the concurrent attempt that
     // won; this registration has nothing of its own to bind, so withdraw it.
     await bindMentionHandoff(handoffDeliveryId, result.replayed ? undefined : result.messageId);
+    // Record card-sender provenance for `botmux send --card-json --plugin-card-action`
+    // so the legacy action.name channel can be bound back to this plugin at click.
+    if (pluginCardActionId && typeof result.messageId === 'string' && result.messageId.startsWith('om_')) {
+      try {
+        const { getCardActionProvenanceStore } = await import('./core/plugins/card-action-provenance.js');
+        getCardActionProvenanceStore().record({
+          messageId: result.messageId,
+          larkAppId: appId ?? s.larkAppId ?? '',
+          pluginId: pluginCardActionId,
+          source: 'cli-send',
+        });
+      } catch { /* provenance is best-effort; absence fails closed at click */ }
+    }
     return result.messageId;
   };
 

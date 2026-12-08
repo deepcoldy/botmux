@@ -203,15 +203,6 @@ export const createPluginCommandGateway = (options: PluginCommandGatewayOptions)
             const route = resolvePluginCardActionRoute(records, candidate);
             return route.kind === 'matched' && route.record.id === record.id;
           },
-          classifyName(candidate) {
-            if (isBotmuxCardAction(candidate)) return 'other';
-            const nameRoute = resolvePluginCardActionRoute(records, candidate);
-            if (nameRoute.kind === 'matched') {
-              return nameRoute.record.id === record.id ? 'self' : 'other';
-            }
-            if (nameRoute.kind === 'conflict') return 'other';
-            return undefined;
-          },
         },
       });
     } finally {

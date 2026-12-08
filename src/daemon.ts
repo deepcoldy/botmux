@@ -1090,6 +1090,7 @@ import { resolveBotCodexRpcInput } from './services/codex-rpc-input-policy.js';
 import type { PersistentBackendTarget } from './adapters/backend/types.js';
 import { handleCardAction, resolveCardOperatorUnionId, runAutoWorktreeCommit } from './im/lark/card-handler.js';
 import { createPluginCardActionGateway } from './core/plugins/card-actions/gateway.js';
+import { getCardActionProvenanceStore } from './core/plugins/card-action-provenance.js';
 import { createInputCaptureStore } from './core/plugins/input-capture/store.js';
 import { createInputCaptureRuntime, setInputCaptureRuntime, stopInputCaptureRuntimes } from './core/plugins/input-capture/runtime.js';
 import { deliverCapturedInput } from './core/plugins/input-capture/gateway.js';
@@ -8495,7 +8496,24 @@ async function executePluginSlashCommand(input: {
     canOperate: () => canOperateBotSender(larkAppId, chatId, input.senderOpenId, input.teamTrustUnionId, input.teamTrustAppId),
     onAdmitted: () => markIngressAdmitted(input.ctx),
     execute: pluginCommandGateway.execute,
-    reply: (content, msgType) => deps.sessionReply(anchor, content, msgType, larkAppId),
+    reply: async (content, msgType) => {
+      const replyResult = await deps.sessionReply(anchor, content, msgType, larkAppId);
+      // Record card-sender provenance for plugin command reply cards so the
+      // legacy action.name channel can be bound back to this plugin at click.
+      if (msgType === 'interactive' && typeof decision.pluginId === 'string') {
+        const messageId = typeof replyResult === 'string' ? replyResult.trim() : '';
+        if (messageId.startsWith('om_')) {
+          try {
+            getCardActionProvenanceStore().record({
+              messageId, larkAppId, pluginId: decision.pluginId, source: 'plugin-command',
+            });
+          } catch (err) {
+            logger.warn(`[card-provenance] plugin-command record failed: ${(err as Error)?.message ?? String(err)}`);
+          }
+        }
+      }
+      return replyResult;
+    },
     text: key => tr(key, { cmd: decision.cmd }, locale),
   });
 }
@@ -9594,6 +9612,7 @@ const cardDeps: CardHandlerDeps = {
 // Plugin routing is resolved from the persistent registry and current Bot
 // bindings for every callback. A service restart or Lark reconnect therefore
 // requires no process-local handler registration and no second WS connection.
+const cardActionProvenanceStore = getCardActionProvenanceStore();
 const cardActionPluginGateway = createPluginCardActionGateway({
   resolvePluginIds: (larkAppId) => resolveEffectivePluginIds(
     getBot(larkAppId).config,
@@ -9603,6 +9622,9 @@ const cardActionPluginGateway = createPluginCardActionGateway({
   // Identity comes only from the SDK-verified envelope operator and the
   // callback context's chat; card values never feed this decision.
   resolvePrivileges: resolvePluginCardPrivileges,
+  // Bind legacy action.name routing to the plugin that sent the card message.
+  readProvenance: messageId => cardActionProvenanceStore.get(messageId),
+  recordProvenance: input => cardActionProvenanceStore.record(input),
 });
 
 const LEGACY_WORKFLOW_API_RETIRED = {

@@ -318,33 +318,37 @@ describe('Card 2.0 forms with behaviors-based submit and reset', () => {
   });
 
   it.each(['v2', 'v1'] as const)(
-    'binds a name-bearing native %s reset to the sending plugin policy',
+    'admits a named native %s reset inside an authorized form regardless of its name',
     marker => {
-      // A reset button whose `name` is another plugin's action selector must
-      // not ride the reset exception: the click gateway falls back from
-      // `value.action` to `action.name` and would dispatch cross-plugin.
-      const foreignReset = formCard([
-        multilineInput(),
-        behaviorsSubmit(),
-        namedNativeReset(marker, 'victim.reboot'),
-      ]);
-      expect(findDisallowedCardCallback(foreignReset, 'card', pluginPolicy))
-        .toBe(marker === 'v2'
-          ? 'card.body.elements[0].elements[2].form_action_type'
-          : 'card.body.elements[0].elements[2].action_type');
+      // Card 2.0 requires form buttons (submit/reset) to carry a globally
+      // unique `name`; the name is a schema identifier/field label. The send
+      // policy does not judge it as a selector: name-only click routing is
+      // bound to the card sender via provenance in the gateway (see
+      // plugin-card-action-gateway tests). Plain labels and selector-shaped
+      // names alike must pass the send gate.
+      for (const name of ['reset', 'close_reason', 'note', 'demo.reset', 'victim.reboot']) {
+        const card = formCard([
+          multilineInput(),
+          behaviorsSubmit(),
+          namedNativeReset(marker, name),
+        ]);
+        expect(findDisallowedCardCallback(card, 'card', pluginPolicy), `reset name=${name}`).toBeNull();
+      }
 
-      // A name owned by the same plugin is admitted: the click routes back to
-      // the plugin that sent the card, preserving the card-to-plugin boundary.
-      const ownReset = formCard([
-        multilineInput(),
-        behaviorsSubmit(),
-        namedNativeReset(marker, 'demo.reset'),
-      ]);
-      expect(findDisallowedCardCallback(ownReset, 'card', pluginPolicy)).toBeNull();
+      // A reset outside an admitted form is still rejected by the marker gate.
+      expect(findDisallowedCardCallback(namedNativeReset(marker, 'reset'), 'card', pluginPolicy)).not.toBeNull();
 
-      // Without a policy even a same-prefix name cannot be admitted.
+      // A reset inside a form whose submit callback is not whitelisted is rejected.
+      const unauthorizedForm = formCard([
+        multilineInput(),
+        behaviorsSubmit({ action: 'other.submit' }),
+        namedNativeReset(marker, 'reset'),
+      ]);
+      expect(findDisallowedCardCallback(unauthorizedForm, 'card', pluginPolicy)).not.toBeNull();
+
+      // Without a policy the form cannot be admitted at all.
       expect(findDisallowedCardCallback(
-        formCard([multilineInput(), behaviorsSubmit(), namedNativeReset(marker, 'demo.reset')]),
+        formCard([multilineInput(), behaviorsSubmit(), namedNativeReset(marker, 'reset')]),
         'card',
       )).not.toBeNull();
     },
@@ -379,38 +383,29 @@ describe('Card 2.0 forms with behaviors-based submit and reset', () => {
     expect(findDisallowedCardCallback(maliciousChart, 'card', pluginPolicy)).not.toBeNull();
   });
 
-  // Classifier-aware policy mirroring the real per-sending-plugin closures:
-  // `demo.*` belongs to the card's sending plugin; `victim.*` and Botmux
-  // selectors are owned by others; bare field names are not routable.
-  const routingPolicy: InteractiveCardCallbackPolicy = {
-    allowsAction: action => action.startsWith('demo.'),
-    classifyName: name => {
-      if (name.startsWith('victim.') || name.startsWith('oncall_group_form_')) return 'other';
-      if (name.startsWith('demo.')) return 'self';
-      return undefined;
-    },
-  };
-
   it.each(['input', 'select_static', 'date_picker'] as const)(
-    'binds a form control %s name that is another plugin selector',
+    'accepts form control field names of every shape inside an authorized form',
     tag => {
-      const control: Record<string, unknown> = tag === 'select_static'
-        ? { tag, name: 'victim.reboot', options: [{ text: { tag: 'plain_text', content: 'x' }, value: 'x' }] }
-        : tag === 'input'
-          ? { tag, name: 'victim.reboot', input_type: 'multiline_text' }
-          : { tag, name: 'victim.reboot' };
-      // form elements: behaviors submit at index 0, the control at index 1.
-      const foreignCard = formCard([behaviorsSubmit(), control]);
-      expect(findDisallowedCardCallback(foreignCard, 'card', routingPolicy))
-        .toBe('card.body.elements[0].elements[1].name');
+      // R8 P2-2 regression: a control `name` is a form field key (or a legacy
+      // selector); the send policy must not reject ordinary field names such as
+      // `close_reason`/`note` or self/foreign selector-shaped names. Ownership
+      // of name-only click routing is enforced at the gateway via provenance.
+      const names = ['close_reason', 'note', 'demo.pick', 'victim.reboot'];
+      for (const name of names) {
+        const control: Record<string, unknown> = tag === 'select_static'
+          ? { tag, name, options: [{ text: { tag: 'plain_text', content: 'x' }, value: 'x' }] }
+          : tag === 'input'
+            ? { tag, name, input_type: 'multiline_text' }
+            : { tag, name };
+        const card = formCard([behaviorsSubmit(), control]);
+        expect(findDisallowedCardCallback(card, 'card', pluginPolicy), `${tag} name=${name}`).toBeNull();
+      }
 
-      // A plain form field name is not a selector and stays accepted.
-      const plainField = formCard([behaviorsSubmit(), { tag, name: 'note' }]);
-      expect(findDisallowedCardCallback(plainField, 'card', routingPolicy)).toBeNull();
-
-      // A name owned by the sending plugin is accepted.
-      const selfNamed = formCard([behaviorsSubmit(), { tag, name: 'demo.field' }]);
-      expect(findDisallowedCardCallback(selfNamed, 'card', routingPolicy)).toBeNull();
+      // A control outside an authorized form is still rejected by the tag gate.
+      const standalone = tag === 'select_static'
+        ? { tag, name: 'demo.pick', options: [] }
+        : { tag, name: 'note' };
+      expect(findDisallowedCardCallback(standalone, 'card', pluginPolicy)).not.toBeNull();
     },
   );
 
@@ -492,29 +487,6 @@ describe('Card 2.0 forms with behaviors-based submit and reset', () => {
     };
     expect(findDisallowedCardCallback(foreignCallback, 'card', pluginPolicy)).not.toBeNull();
   });
-
-  it.each(['v2', 'v1'] as const)(
-    'accepts the schema-required plain unique name on a native %s reset under a classifier policy',
-    marker => {
-      // Card 2.0 requires form buttons (submit/reset) to have a globally unique
-      // `name`; `reset` is a plain label, not a routable plugin selector
-      // (classifyName -> undefined; gateway resolves unmatched -> builtin).
-      const canonical = formCard([multilineInput(), behaviorsSubmit(), namedNativeReset(marker, 'reset')]);
-      expect(findDisallowedCardCallback(canonical, 'card', routingPolicy)).toBeNull();
-
-      // A name that classifies as another plugin's selector is still blocked.
-      const foreign = formCard([multilineInput(), behaviorsSubmit(), namedNativeReset(marker, 'victim.reboot')]);
-      expect(findDisallowedCardCallback(foreign, 'card', routingPolicy)).not.toBeNull();
-
-      // A self-owned reset name remains admitted.
-      const self = formCard([multilineInput(), behaviorsSubmit(), namedNativeReset(marker, 'demo.reset')]);
-      expect(findDisallowedCardCallback(self, 'card', routingPolicy)).toBeNull();
-
-      // Policies without classifyName keep the conservative allowsAction rule:
-      // the plain `reset` name is not a self action and stays rejected.
-      expect(findDisallowedCardCallback(canonical, 'card', pluginPolicy)).not.toBeNull();
-    },
-  );
 
   it('treats a behaviors field inside a callback value payload as data', () => {
     // `value` is developer-defined callback data; `value.behaviors`

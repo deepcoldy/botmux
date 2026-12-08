@@ -13,9 +13,12 @@ import type {
 } from '../types.js';
 import { readPluginCardActionToken } from './auth.js';
 import type { PluginHostPrivileges } from '../commands/protocol.js';
+import type { CardActionProvenance, CardActionProvenanceSource } from '../card-action-provenance.js';
 import {
   buildPluginCardActionRequest,
   parsePluginCardActionResponse,
+  pluginCardActionLegacyName,
+  pluginCardActionMessageId,
   pluginCardActionName,
   PLUGIN_CARD_ACTION_REQUEST_MAX_BYTES,
   PLUGIN_CARD_ACTION_RESPONSE_MAX_BYTES,
@@ -44,6 +47,12 @@ export interface PluginCardActionGatewayOptions {
   requestMaxBytes?: number;
   responseMaxBytes?: number;
   now?: () => number;
+  /** Look up the recorded sender plugin for the clicked card message (name channel binding). */
+  readProvenance?: (messageId: string) => CardActionProvenance | undefined;
+  /** Record/refresh card-sender provenance when a plugin handles a card action. */
+  recordProvenance?: (input: {
+    messageId: string; larkAppId: string; pluginId: string; source: CardActionProvenanceSource;
+  }) => void;
 }
 
 export type PluginCardActionRoutingRecord = Pick<InstalledPluginRecord, 'id' | 'contributions'>;
@@ -193,6 +202,8 @@ interface ResolvedPluginCardActionGatewayOptions {
   requestMaxBytes: number;
   responseMaxBytes: number;
   now: () => number;
+  readProvenance?: PluginCardActionGatewayOptions['readProvenance'];
+  recordProvenance?: PluginCardActionGatewayOptions['recordProvenance'];
 }
 
 const resolveGatewayOptions = (
@@ -210,6 +221,8 @@ const resolveGatewayOptions = (
   requestMaxBytes: boundedLimit(options.requestMaxBytes, PLUGIN_CARD_ACTION_REQUEST_MAX_BYTES),
   responseMaxBytes: boundedLimit(options.responseMaxBytes, PLUGIN_CARD_ACTION_RESPONSE_MAX_BYTES),
   now: options.now ?? Date.now,
+  readProvenance: options.readProvenance,
+  recordProvenance: options.recordProvenance,
 });
 
 const NO_PRIVILEGES: PluginHostPrivileges = Object.freeze({ canOperate: false, canTalk: false });
@@ -283,19 +296,70 @@ const forwardPluginCardAction = async (
           const callbackRoute = resolvePluginCardActionRoute(enabledRecords, candidate);
           return callbackRoute.kind === 'matched' && callbackRoute.record.id === record.id;
         },
-        classifyName(candidate) {
-          if (isBotmuxCardAction(candidate)) return 'other';
-          const nameRoute = resolvePluginCardActionRoute(enabledRecords, candidate);
-          if (nameRoute.kind === 'matched') {
-            return nameRoute.record.id === record.id ? 'self' : 'other';
-          }
-          if (nameRoute.kind === 'conflict') return 'other';
-          return undefined;
-        },
       },
     });
   } finally {
     clearTimeout(timeout);
+  }
+};
+
+const loadEnabledRoutingRecords = (
+  options: ResolvedPluginCardActionGatewayOptions,
+  larkAppId: string,
+): PluginCardActionRoutingRecord[] => {
+  const registry = options.readRegistry();
+  return [...new Set(options.resolvePluginIds(larkAppId))]
+    .map(pluginId => registry.plugins[pluginId])
+    .filter((record): record is InstalledPluginRecord => record !== undefined);
+};
+
+const recordProvenanceBestEffort = (
+  options: ResolvedPluginCardActionGatewayOptions,
+  data: CardActionData,
+  larkAppId: string,
+  pluginId: string,
+  source: CardActionProvenanceSource,
+): void => {
+  if (!options.recordProvenance) return;
+  const messageId = pluginCardActionMessageId(data);
+  if (!messageId) return;
+  try {
+    options.recordProvenance({ messageId, larkAppId, pluginId, source });
+  } catch (error) {
+    options.log.warn(
+      `[plugin-card-action] app=${safeLogField(larkAppId)} plugin=${safeLogField(pluginId)} `
+      + `provenance record failed: ${safeErrorCode(error)}`,
+    );
+  }
+};
+
+const forwardRoutedCardAction = async (
+  options: ResolvedPluginCardActionGatewayOptions,
+  record: PluginCardActionRoutingRecord,
+  contribution: PluginCardActionsContribution,
+  records: readonly PluginCardActionRoutingRecord[],
+  data: CardActionData,
+  larkAppId: string,
+  actionName: string,
+): Promise<unknown> => {
+  const startedAt = options.now();
+  try {
+    const result = await forwardPluginCardAction(
+      options, record, contribution, records, data, larkAppId, actionName,
+    );
+    options.log.info(
+      `[plugin-card-action] app=${safeLogField(larkAppId)} action=${safeLogField(actionName)} `
+      + `plugin=${safeLogField(record.id)} status=ok `
+      + `durationMs=${Math.max(0, options.now() - startedAt)}`,
+    );
+    return result;
+  } catch (error) {
+    options.log.warn(
+      `[plugin-card-action] app=${safeLogField(larkAppId)} action=${safeLogField(actionName)} `
+      + `plugin=${safeLogField(record.id)} status=isolated `
+      + `durationMs=${Math.max(0, options.now() - startedAt)} error=${safeErrorCode(error)}`,
+    );
+    return undefined;
   }
 };
 
@@ -313,65 +377,98 @@ const dispatchPluginCardAction = async (
     typeof actionValue?.key === 'string'
     || typeof actionValue?.root_id === 'string'
   ) return options.fallback?.(data, larkAppId);
-  const actionName = pluginCardActionName(data);
-  if (!actionName) return options.fallback?.(data, larkAppId);
-  // Core owns these selectors even if an older/tampered registry contains a
-  // colliding plugin declaration. Keep this runtime fence in addition to the
-  // install-time scanner so upgrades cannot leave existing Botmux cards
-  // shadowed until every plugin is reinstalled.
-  if (isBotmuxCardAction(actionName)) return options.fallback?.(data, larkAppId);
 
-  let route: PluginCardActionRouteResolution;
+  // Modern/explicit channel: action.value.action (Card 2.0 behaviors
+  // callbacks are normalized into action.value by normalizeCardActionData).
+  const explicitAction = pluginCardActionName(data);
+  if (explicitAction) {
+    // Core owns these selectors even if an older/tampered registry contains a
+    // colliding plugin declaration. Keep this runtime fence in addition to the
+    // install-time scanner so upgrades cannot leave existing Botmux cards
+    // shadowed until every plugin is reinstalled.
+    if (isBotmuxCardAction(explicitAction)) return options.fallback?.(data, larkAppId);
+
+    let route: PluginCardActionRouteResolution;
+    let records: PluginCardActionRoutingRecord[];
+    try {
+      records = loadEnabledRoutingRecords(options, larkAppId);
+      route = resolvePluginCardActionRoute(records, explicitAction);
+    } catch (error) {
+      options.log.error(
+        `[plugin-card-action] app=${safeLogField(larkAppId)} action=${safeLogField(explicitAction)} `
+        + `status=route-error error=${safeErrorCode(error)}`,
+      );
+      return undefined;
+    }
+
+    if (route.kind === 'unmatched') return options.fallback?.(data, larkAppId);
+    if (route.kind === 'conflict') {
+      options.log.error(
+        `[plugin-card-action] app=${safeLogField(larkAppId)} action=${safeLogField(explicitAction)} `
+        + `status=conflict selectorType=${route.selectorType} selector=${safeLogField(route.selector)} `
+        + `plugins=${route.pluginIds.map(id => safeLogField(id)).join(',')}`,
+      );
+      return undefined;
+    }
+
+    recordProvenanceBestEffort(options, data, larkAppId, route.record.id, 'plugin-card-response');
+    return forwardRoutedCardAction(
+      options, route.record, route.contribution, records, data, larkAppId, explicitAction,
+    );
+  }
+
+  // Legacy name-only channel (#1203): the component `name` was historically a
+  // plugin selector, but Card 2.0 also requires form buttons (submit/reset) to
+  // carry a globally unique name that is merely a schema identifier. Route
+  // such events ONLY back to the plugin recorded as the card message's sender
+  // (card-sender provenance). This restores the baseline name-addressed
+  // control/button path for instrumented cards while closing the late-plugin
+  // TOCTOU: registry changes after send cannot redirect the event to another
+  // plugin. Messages without a provenance record (pre-feature cards or
+  // uninstrumented paths) take the built-in fallback.
+  const legacyName = pluginCardActionLegacyName(data);
+  if (!legacyName) return options.fallback?.(data, larkAppId);
+  if (isBotmuxCardAction(legacyName)) return options.fallback?.(data, larkAppId);
+
+  const messageId = pluginCardActionMessageId(data);
+  let provenance: CardActionProvenance | undefined;
+  if (messageId && options.readProvenance) {
+    try {
+      provenance = options.readProvenance(messageId);
+    } catch (error) {
+      options.log.warn(
+        `[plugin-card-action] app=${safeLogField(larkAppId)} name=${safeLogField(legacyName)} `
+        + `provenance read failed: ${safeErrorCode(error)}`,
+      );
+    }
+  }
+  if (!provenance || provenance.larkAppId !== larkAppId) {
+    return options.fallback?.(data, larkAppId);
+  }
+
   let records: PluginCardActionRoutingRecord[];
   try {
-    const registry = options.readRegistry();
-    records = [...new Set(options.resolvePluginIds(larkAppId))]
-      .map(pluginId => registry.plugins[pluginId])
-      .filter((record): record is InstalledPluginRecord => record !== undefined);
-    route = resolvePluginCardActionRoute(records, actionName);
+    records = loadEnabledRoutingRecords(options, larkAppId);
   } catch (error) {
     options.log.error(
-      `[plugin-card-action] app=${safeLogField(larkAppId)} action=${safeLogField(actionName)} `
+      `[plugin-card-action] app=${safeLogField(larkAppId)} name=${safeLogField(legacyName)} `
       + `status=route-error error=${safeErrorCode(error)}`,
     );
     return undefined;
   }
-
-  if (route.kind === 'unmatched') return options.fallback?.(data, larkAppId);
-  if (route.kind === 'conflict') {
-    options.log.error(
-      `[plugin-card-action] app=${safeLogField(larkAppId)} action=${safeLogField(actionName)} `
-      + `status=conflict selectorType=${route.selectorType} selector=${safeLogField(route.selector)} `
-      + `plugins=${route.pluginIds.map(id => safeLogField(id)).join(',')}`,
-    );
-    return undefined;
+  const senderRecord = records.find(
+    (record): record is InstalledPluginRecord => record.id === provenance!.pluginId,
+  );
+  const contribution = senderRecord ? contributionFor(senderRecord) : undefined;
+  if (!senderRecord || !contribution) {
+    // The sender plugin is no longer enabled or no longer declares card actions.
+    return options.fallback?.(data, larkAppId);
   }
 
-  const startedAt = options.now();
-  try {
-    const result = await forwardPluginCardAction(
-      options,
-      route.record,
-      route.contribution,
-      records,
-      data,
-      larkAppId,
-      actionName,
-    );
-    options.log.info(
-      `[plugin-card-action] app=${safeLogField(larkAppId)} action=${safeLogField(actionName)} `
-      + `plugin=${safeLogField(route.record.id)} status=ok `
-      + `durationMs=${Math.max(0, options.now() - startedAt)}`,
-    );
-    return result;
-  } catch (error) {
-    options.log.warn(
-      `[plugin-card-action] app=${safeLogField(larkAppId)} action=${safeLogField(actionName)} `
-      + `plugin=${safeLogField(route.record.id)} status=isolated `
-      + `durationMs=${Math.max(0, options.now() - startedAt)} error=${safeErrorCode(error)}`,
-    );
-    return undefined;
-  }
+  recordProvenanceBestEffort(options, data, larkAppId, senderRecord.id, 'plugin-card-response');
+  return forwardRoutedCardAction(
+    options, senderRecord, contribution, records, data, larkAppId, legacyName,
+  );
 };
 
 export const createPluginCardActionGateway = (options: PluginCardActionGatewayOptions) => {

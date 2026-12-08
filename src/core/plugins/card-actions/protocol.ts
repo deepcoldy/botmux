@@ -60,23 +60,35 @@ export const pluginCardActionEventId = (data: CardActionData): string | undefine
 };
 
 /**
- * Resolve the plugin action selector from a card action event. The only
- * supported selector channel is the explicit callback payload
- * (`action.value.action`; `normalizeCardActionData` also populates `action.value`
- * from a Card 2.0 `behaviors` callback).
- *
- * The legacy `action.name` fallback is intentionally NOT used for plugin
- * routing: a component's `name` is a schema-required identifier (Card 2.0
- * requires every form button, including reset, to carry a globally unique
- * name) and can be late-bound to a plugin enabled after the card was sent
- * (the gateway re-reads the registry on every click). Routing name-only
- * events to plugins would break the card-to-plugin boundary. Such events
- * return undefined here and the gateway falls through to the built-in card
- * handler. Explicit `value.action` callbacks are unaffected.
+ * Resolve the explicit plugin action selector from a card action event:
+ * `action.value.action`. `normalizeCardActionData` also populates `action.value`
+ * from a Card 2.0 `behaviors` callback, so the modern Card 2.0 channel is
+ * covered here. This is the trusted selector channel used without provenance
+ * binding.
  */
 export const pluginCardActionName = (data: CardActionData): string | undefined => {
   const valueAction = data.action?.value?.action;
   return typeof valueAction === 'string' && valueAction.trim() ? valueAction.trim() : undefined;
+};
+
+/**
+ * Resolve the legacy component `name` selector (`action.name`, #1203). A
+ * component's `name` is also a schema-required identifier (Card 2.0 requires
+ * every form button, including reset, to carry a globally unique name), so the
+ * gateway may only route a name-only event through this channel when card-sender
+ * provenance binds the message to the plugin that sent the card.
+ */
+export const pluginCardActionLegacyName = (data: CardActionData): string | undefined => {
+  const name = data.action?.name;
+  return typeof name === 'string' && name.trim() ? name.trim() : undefined;
+};
+
+/** The Feishu message id of the card the click came from (provenance key). */
+export const pluginCardActionMessageId = (data: CardActionData): string | undefined => {
+  const direct = data.open_message_id;
+  if (typeof direct === 'string' && direct.trim()) return direct.trim();
+  const contextual = data.context?.open_message_id;
+  return typeof contextual === 'string' && contextual.trim() ? contextual.trim() : undefined;
 };
 
 export const buildPluginCardActionRequest = (
