@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { isBridgeNothingToSendFinal, bridgePostText } from '../src/services/bridge-fallback-gate.js';
+import { isBridgeNothingToSendFinal, bridgePostText, shouldSuppressBridgeEmit } from '../src/services/bridge-fallback-gate.js';
 import { closeSync, openSync, mkdtempSync, writeFileSync, appendFileSync, rmSync, statSync, mkdirSync, unlinkSync, readFileSync, truncateSync, existsSync, symlinkSync, utimesSync, renameSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -654,6 +654,60 @@ describe('drainCursorTranscript', () => {
       const kept = drainCursorTranscript(path, 0);
       expect(kept.events).toHaveLength(1);
       expect(kept.events[0].text).toBe(raw);
+    }
+  });
+
+  it('R2 review 6241971885: expanded headings must not silence real reports or alerts', () => {
+    // Independent R2 counterexamples reproduced through the real drain seam
+    // and shouldSuppressBridgeEmit (non-adopt, no send markers). Every one
+    // must survive stripping verbatim and the bridge gate must not suppress
+    // the turn — otherwise a real answer / failure alert is lost.
+    const realReplies = [
+      // P2-1: a delivery-flavoured NEW heading + the generic legacy
+      // "This task is ..." branch is a completion report, not mirror monologue.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Completing Deployment**\n\nThis task is complete. All checks passed.',
+      // P2-2: generic result verbs are not sufficient internal-cognition evidence.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nI\'ve noted your feedback and updated the documentation.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nI\'m currently processing the payment.\n\nThe payment succeeded and the receipt is attached.',
+      // P2-3: a protocol identifier can be the subject of a real implementation report.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nI\'ve added `BOTMUX_TURN_ID` to the configuration example.',
+      // P2-4: failure/negation alerts with contractions and plural inflections
+      // must trip the fail-open guard even when the body matches a cognition gate.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'m checking the final delivery.\n\nThe final response wasn\'t delivered.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'m reviewing the delivery status.\n\nDelivery errors affected 2 messages; retries are required.',
+    ];
+    for (const raw of realReplies) {
+      writeFileSync(path, line(assistantFinal(raw)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe(raw);
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(false);
+      expect(shouldSuppressBridgeEmit(
+        { markTimeMs: Date.now(), isLocal: false, finalText: r.events[0].text },
+        undefined,
+        [],
+        false,
+        'send',
+      )).toBe(false);
+    }
+
+    // P3 fixes: typographic apostrophes in an English mirror heading and
+    // error-TOPIC wording (heading or "error handling" subject) are debug
+    // surfaces, not delivery alerts — the existing leak cleanup still strips.
+    const stillLeaks = [
+      'BOTMUX_NOTHING_TO_SEND\n\n**Debugging Cursor’s Shell Behavior**\n\nI\'m reviewing the shell control flow.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Debugging Error Handling**\n\nI\'m reviewing the parser control flow.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Debugging Error Handling**\n\nI\'m reviewing the parser error handling flow.',
+      // The heading itself is never failure evidence: a bare topic noun in the
+      // heading must not veto an otherwise-valid internal-narration body.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Debugging Errors**\n\nI\'m reviewing the parser control flow.',
+    ];
+    for (const raw of stillLeaks) {
+      writeFileSync(path, line(assistantFinal(raw)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(true);
     }
   });
 
