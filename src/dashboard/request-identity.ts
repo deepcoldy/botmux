@@ -92,6 +92,14 @@ export interface DashboardIdentityInput {
   legacyAuthSessionId: (token: string) => string;
   /** 已解析的 H5 会话身份（无则 null）。 */
   h5: DashboardAuthIdentity | null;
+  /**
+   * 请求的 TCP 对端是否就是本机（loopback 或本机任一网卡地址）。
+   *
+   * 为 true 时，即使浏览器没有管理 cookie，也把它当成本机 owner —— 本机直连
+   * Dashboard 无需再走 `?t=<token>`。判定只能用 `req.socket.remoteAddress`，
+   * 不信任任何可伪造的转发头（见 dashboard/local-peer.ts）。
+   */
+  localPeer?: boolean;
 }
 
 /** 平台会注入的三种角色。平台实际只发 owner / guest，teammate 保留兼容。 */
@@ -262,9 +270,14 @@ export function resolvePlatformRequestBinding(
  */
 export function resolveDashboardIdentity(input: DashboardIdentityInput): DashboardRequestIdentity | null {
   const { activeToken } = input;
-  if (activeToken && input.legacyCookie === activeToken) {
+  const legacyCookieAuthed = !!activeToken && input.legacyCookie === activeToken;
+  // 本机直连：没有管理 cookie，但 TCP 对端就是本机 → 视为 owner。
+  // 只在已有活跃 token 时成立；且没有真实 cookie 时不会走平台角色分支。
+  const localOwnerAuthed = !!activeToken && input.localPeer === true && !legacyCookieAuthed;
+  if (legacyCookieAuthed || localOwnerAuthed) {
     const rawRole = input.roleHeader;
-    const platformRole = input.platformMachineId && typeof rawRole === 'string' && isPlatformDashboardRole(rawRole)
+    const platformRole = legacyCookieAuthed && input.platformMachineId
+      && typeof rawRole === 'string' && isPlatformDashboardRole(rawRole)
       ? rawRole
       : undefined;
     if (platformRole && input.platformMachineId) {
@@ -303,7 +316,7 @@ export function resolveDashboardIdentity(input: DashboardIdentityInput): Dashboa
     return {
       kind: 'legacy-dashboard',
       userId: 'legacy-owner',
-      authSessionId: input.legacyAuthSessionId(activeToken),
+      authSessionId: input.legacyAuthSessionId(activeToken!),
       // Terminal leases are independently capped to fifteen minutes or less.
       expiresAt: Number.MAX_SAFE_INTEGER,
       terminalCapability: 'controlled',
@@ -352,13 +365,22 @@ export function resolveDashboardRequestGate(input: {
   tokenFromRequest: string | undefined;
   activeToken: string | null;
   publicReadOnly: boolean;
+  /** TCP 对端是否本机（见 {@link DashboardIdentityInput.localPeer}）。 */
+  localPeer?: boolean;
 }): DashboardRequestGate {
   const legacyAuthed = input.identity?.kind === 'legacy-dashboard';
   const platformIdentity = input.identity?.kind === 'platform-dashboard';
+  // 本机直连：把活跃 token 当作「已出示的管理凭据」，让宽门禁放行 /api/settings 等
+  // 管理面路由。身份侧的 legacy 合成在 resolveDashboardIdentity 里，两者同源。
+  const localPeerOwner = !!input.localPeer && !!input.activeToken && !platformIdentity;
   // 只有平台跳板那枚注入 cookie 需要压制：它认证的是机器，不是用户权限。
   // H5 cookie 不该压制——压了就把「同时握有正确 ?t= / 管理 cookie」的浏览器
   // 降级成 workbench-only，正是 P1-7。
-  const presentedToken = platformIdentity ? undefined : input.tokenFromRequest;
+  const presentedToken = platformIdentity
+    ? undefined
+    : localPeerOwner
+    ? (input.activeToken ?? undefined)
+    : input.tokenFromRequest;
   const managementCredential = !!presentedToken && !!input.activeToken
     && presentedToken === input.activeToken;
   // 平台授予 dashboard:manage 的协管者：管理面路由不在 workbenchH5Capability 白名单里，
@@ -388,7 +410,7 @@ export function resolveDashboardRequestGate(input: {
       // hasTokenParam 为真，他只要在 URL 上随便带个 `?t=x` 就会被回吐**本机真实
       // 管理 token** —— 那是长期落盘凭证，撤销协管授权也不会失效，等于永久后门。
       // 协管者本就不需要这条 cookie 引导：他的身份来自平台反代注入的 cookie。
-      hasTokenParam: platformManages ? false : input.hasTokenParam,
+      hasTokenParam: (platformManages || localPeerOwner) ? false : input.hasTokenParam,
       activeToken: input.activeToken ?? '',
       publicReadOnly: input.publicReadOnly,
     });

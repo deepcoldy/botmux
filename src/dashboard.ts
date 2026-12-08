@@ -60,6 +60,7 @@ import {
   resolvePlatformRequestBinding,
   type DashboardRequestIdentity,
 } from './dashboard/request-identity.js';
+import { isLocalPeer } from './dashboard/local-peer.js';
 import { AuthSessionConnectionRegistry } from './dashboard/auth-session-connections.js';
 import { createDashboardEventsStream, type DashboardEventAudience } from './dashboard/events-sse.js';
 import {
@@ -747,6 +748,8 @@ function dashboardRequestIdentity(req: IncomingMessage): DashboardRequestIdentit
     platformActorScope: platformDashboardActorScope,
     legacyAuthSessionId: legacyDashboardAuthSessionId,
     h5: dashboardH5Auth.resolve(req),
+    // 本机直连（loopback / 本机网卡地址）视为 owner，无需管理 cookie。
+    localPeer: isLocalPeer(req.socket.remoteAddress),
   });
 }
 
@@ -5144,6 +5147,7 @@ const server = createServer(async (req, res) => {
           tokenFromRequest: authedToken(req, url, activeToken),
           activeToken,
           publicReadOnly,
+          localPeer: isLocalPeer(req.socket.remoteAddress),
         });
     const { legacyAuthed, allowOwnerActor, canManageHost, workbenchOnlyIdentity, decision } = gateResult;
     // Private platform diagnostics have a JSON 403 gate even when the generic
