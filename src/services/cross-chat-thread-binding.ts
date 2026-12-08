@@ -99,17 +99,18 @@ function readSessionFollowBindings(dataDir: string, sessionId: string): readonly
 }
 
 /**
- * Candidate followed roots of a reply inside a Lark topic: the topic root and
- * the message it directly replies to. Only a real topic reply (`larkThreadReply`
- * in `im/lark/thread-placement.ts`) may be looked up — a quote reply on the
- * main timeline carries root_id/parent_id too, but it is a top-level message
- * of its own chat and must never follow a cross-chat send back.
+ * Candidate followed roots of a reply inside a Lark topic: the topic root (when
+ * Lark still reports it) and the message it directly replies to. Only a reply
+ * inside a topic (`larkTopicReply` in `im/lark/thread-placement.ts`) may be
+ * looked up — a quote reply on the main timeline carries root_id/parent_id
+ * too, but it is a top-level message of its own chat and must never follow a
+ * cross-chat send back.
  */
-export function crossChatFollowCandidateRoots(threadReply: {
-  rootMessageId: string;
+export function crossChatFollowCandidateRoots(topicReply: {
+  rootMessageId?: string;
   parentMessageId?: string;
 }): string[] {
-  return [threadReply.rootMessageId, threadReply.parentMessageId]
+  return [topicReply.rootMessageId, topicReply.parentMessageId]
     .filter((id): id is string => typeof id === 'string' && id.length > 0);
 }
 

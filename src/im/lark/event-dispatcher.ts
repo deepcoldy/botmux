@@ -163,7 +163,7 @@ import { isInputCaptureTerminalRejection } from '../../core/plugins/input-captur
 import { shouldPersistTriggeredMessage } from '../../services/durable-primary-turn-admission.js';
 import { coordinationModeIsPrimary } from '../../services/durable-coordination-runtime.js';
 import { LARK_CODE_APP_SCOPE_MISSING, larkChatUnavailableCode } from './lark-errors.js';
-import { larkThreadReply, type LarkThreadReply } from './thread-placement.js';
+import { larkThreadReply, larkTopicReply, type LarkTopicReply } from './thread-placement.js';
 import {
   frequencyLimitBackoffMs,
   isLarkFrequencyLimited,
@@ -5292,10 +5292,10 @@ export interface EventHandlers {
   resolveReplyThreadAlias?: (rootId: string, chatId: string, larkAppId: string) => { chatId: string; sessionId: string; anchor?: string } | null;
   /** Resolve whether a reply inside a topic of `chatId` replies to a
    *  cross-chat message sent by an active session of `larkAppId` in another
-   *  chat. Only a real topic reply ({@link larkThreadReply}) can follow: a
+   *  chat. Only a reply inside a topic ({@link larkTopicReply}) can follow: a
    *  quote reply on the main timeline is a top-level message of `chatId`. */
   resolveCrossChatFollowedThread?: (
-    threadReply: LarkThreadReply,
+    topicReply: LarkTopicReply,
     chatId: string,
     larkAppId: string,
   ) => import('../../services/cross-chat-thread-binding.js').CrossChatFollowedThreadMatch | null;
@@ -7440,16 +7440,16 @@ export function createLarkEventDispatcherRuntime(
         if (botTalk.reason === 'sameOwnerBot') {
           learnSameOwnerSiblingCrossRef(config.session.dataDir, larkAppId, senderOpenId, senderUnionId);
         }
-        // Same placement rule as decideRouting: only a reply inside the topic of
-        // a cross-chat message follows it back; a main-timeline quote reply is a
-        // top-level message of this chat.
-        const botThreadReply = larkThreadReply(message);
+        // Only a reply inside the topic of a cross-chat message follows it back
+        // (also after the topic root is withdrawn); a main-timeline quote reply
+        // is a top-level message of this chat, as in decideRouting.
+        const botTopicReply = larkTopicReply(message);
         const botCrossChatFollowUp = explicitlyMentionedThisBot
           && !substituteTrigger
           && chatType === 'group'
-          && botThreadReply
+          && botTopicReply
           && botTalk.reason !== 'blocked'
-          ? (handlers.resolveCrossChatFollowedThread?.(botThreadReply, chatId, larkAppId) ?? null)
+          ? (handlers.resolveCrossChatFollowedThread?.(botTopicReply, chatId, larkAppId) ?? null)
           : null;
         if (botCrossChatFollowUp) {
           logger.info(
@@ -8201,17 +8201,17 @@ export function createLarkEventDispatcherRuntime(
       const ownsThreadSessionBeforeFold = routing.scope === 'thread'
         ? (handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false)
         : false;
-      // Same placement rule as decideRouting and the bot-sender path above.
-      const crossChatThreadReply = larkThreadReply(message);
+      // Same placement rule as the bot-sender path above.
+      const crossChatTopicReply = larkTopicReply(message);
       const crossChatFollowUp = !forceTopicApplied
         && !ownsThreadSessionBeforeFold
         && !messageListener
         && !substituteTrigger
         && explicitlyMentionedThisBot
         && chatType === 'group'
-        && crossChatThreadReply
+        && crossChatTopicReply
         && evaluateTalk(larkAppId, chatId, senderOpenId, undefined, humanSenderUnionId, chatType).reason !== 'blocked'
-        ? (handlers.resolveCrossChatFollowedThread?.(crossChatThreadReply, chatId, larkAppId) ?? null)
+        ? (handlers.resolveCrossChatFollowedThread?.(crossChatTopicReply, chatId, larkAppId) ?? null)
         : null;
       if (crossChatFollowUp) {
         isAllowed = true;

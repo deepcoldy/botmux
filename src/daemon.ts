@@ -40935,8 +40935,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         ctx.larkAppId,
       ))?.session,
       resolveReplyThreadAlias: (rootId, chatId, appId) => findChatReplyAlias(rootId, chatId, appId),
-      resolveCrossChatFollowedThread: (threadReply, chatId, appId) => findCrossChatFollowedThread(
-        crossChatFollowCandidateRoots(threadReply), chatId, appId,
+      resolveCrossChatFollowedThread: (topicReply, chatId, appId) => findCrossChatFollowedThread(
+        crossChatFollowCandidateRoots(topicReply), chatId, appId,
       ),
       chatSessionAnsweredRootAtTopLevel: (rootId, chatId, appId) => {
         for (const ds of activeSessions.values()) {

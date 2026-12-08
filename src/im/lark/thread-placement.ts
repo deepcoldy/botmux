@@ -41,3 +41,34 @@ export function larkThreadReply(message: LarkMessagePosition | null | undefined)
   const parentMessageId = nonEmpty(message?.parent_id);
   return { rootMessageId, threadId, ...(parentMessageId ? { parentMessageId } : {}) };
 }
+
+/**
+ * A reply inside an existing Lark topic, as cross-chat follow needs to see it.
+ *
+ * Same as {@link LarkThreadReply}, except the topic root may be missing: once
+ * the root message is withdrawn, Lark still delivers replies in that topic with
+ * `thread_id` and `parent_id` but without `root_id`. Such a reply can still
+ * answer a surviving cross-chat message (its `parent_id`), so it must stay
+ * eligible for cross-chat follow. A main-timeline quote reply (no `thread_id`)
+ * and a native topic's opening message (no `root_id` or `parent_id`) are not
+ * replies inside a topic and stay excluded.
+ */
+export interface LarkTopicReply {
+  /** Lark topic ID. */
+  threadId: string;
+  /** Topic root; absent when Lark omitted it because the root was withdrawn. */
+  rootMessageId?: string;
+  /** Message this one directly replies to, when Lark supplies it. */
+  parentMessageId?: string;
+}
+
+export function larkTopicReply(message: LarkMessagePosition | null | undefined): LarkTopicReply | undefined {
+  const threadReply = larkThreadReply(message);
+  if (threadReply) return threadReply;
+  const threadId = nonEmpty(message?.thread_id);
+  const parentMessageId = nonEmpty(message?.parent_id);
+  // thread_id with no root_id (larkThreadReply declined it): a reply only when
+  // it names the message it answers, otherwise it is a topic's opening message.
+  if (!threadId || !parentMessageId) return undefined;
+  return { threadId, parentMessageId };
+}
