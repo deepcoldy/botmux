@@ -230,4 +230,33 @@ describe('WrittenInputLedger', () => {
       keyCandidates: candidates,
     })).toEqual({ turnId: 'turn-literal', dispatchAttempt: 1 });
   });
+
+  it('does not credit a replayed consumed literal wrapper to the later plain turn (spent raw guard)', () => {
+    // R4 复审 P2 完整序列（台账侧）：首次字面提交消费旧字面轮 → 普通 foo 轮
+    // 入台账 → Up-arrow 重放旧字面正文时 raw 已 spent，不得降级到 unwrapped
+    // 候选认领到普通轮 → 普通轮真实提交仍归属自己。
+    const literal = '<pasted_content id="literal">\nfoo\n</pasted_content id="literal">';
+    const keys = buildHookPromptKeyCandidates(literal);
+    const ledger = new WrittenInputLedger();
+    ledger.noteWritten('turn-old-literal', literal, 1);
+    ledger.noteWritten('turn-new-plain', 'foo', 1);
+
+    expect(ledger.takeSubmittedIdentity({
+      fingerprint: keys[0]!.fingerprint,
+      prefix: keys[0]!.prefix,
+      keyCandidates: keys,
+    })).toEqual({ turnId: 'turn-old-literal', dispatchAttempt: 1 });
+
+    // 重放同一旧字面正文：必须无归属（而不是 turn-new-plain）。
+    expect(ledger.takeSubmittedIdentity({
+      fingerprint: keys[0]!.fingerprint,
+      prefix: keys[0]!.prefix,
+      keyCandidates: keys,
+    })).toBeUndefined();
+
+    // 普通轮条目未被重放消费，其真实提交正确归属。
+    expect(ledger.takeSubmittedIdentity(submitted('foo'))).toEqual({
+      turnId: 'turn-new-plain', dispatchAttempt: 1,
+    });
+  });
 });

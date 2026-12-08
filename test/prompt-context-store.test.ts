@@ -359,6 +359,37 @@ describe('prompt-context-store', () => {
     expect(plainClaim).toEqual({ turnId: 'turn-plain', envelope: 'ENV-PLAIN' });
   });
 
+  it('blocks an Up-arrow replay of a consumed literal wrapper from downgrading to a later plain turn (spent tombstone)', () => {
+    // R4 复审 P2 完整序列：字面轮首次提交 raw 命中并消费（写墓碑）→ 普通 foo
+    // 成为后续轮 → 重放旧字面正文时 raw 已 spent，不得经 unwrapped(foo) 候选
+    // 消费普通轮 → 普通轮自己的真实提交仍成功。
+    const literal = '<pasted_content id="literal">\nfoo\n</pasted_content id="literal">';
+    const keys = buildHookPromptKeyCandidates(literal);
+
+    writePromptContext('sess-replay', 'turn-old-literal', literal, 'ENV-OLD-LITERAL', { rejectDuplicate: true });
+    expect(claimPromptContextAmongTurnsCandidates('sess-replay', ['turn-old-literal'], keys))
+      .toEqual({ turnId: 'turn-old-literal', envelope: 'ENV-OLD-LITERAL' });
+
+    writePromptContext('sess-replay', 'turn-new-plain', 'foo', 'ENV-NEW-PLAIN', { rejectDuplicate: true });
+
+    // 重放请求的候选 turn 集只含当前普通轮（旧字面轮已不在权威/排队候选中）。
+    const replay = claimPromptContextAmongTurnsCandidates('sess-replay', ['turn-new-plain'], keys);
+    expect(replay).toBeUndefined();
+
+    // 首次 claim 的 raw 身份墓碑落在 .spent/，且不被 sidecar 扫描当作 sidecar。
+    const spentFiles = readdirSync(join(tmpRoot, 'prompt-ctx', 'sess-replay', '.spent'));
+    expect(spentFiles).toEqual([`${fingerprintPromptText(literal)}.json`]);
+
+    // 普通轮 sidecar 未被重放消费，其真实 raw 提交正常领取。
+    const plain = claimPromptContextAmongTurns(
+      'sess-replay',
+      ['turn-new-plain'],
+      fingerprintPromptText('foo'),
+      prefixOf('foo'),
+    );
+    expect(plain).toEqual({ turnId: 'turn-new-plain', envelope: 'ENV-NEW-PLAIN' });
+  });
+
   it('aligns fingerprinting with sanitizeClaudeInput when text starts with ZWJ emoji or ZWSP', () => {
     // Claude PTY write strips ZWJ/ZWSP/BOM before typing; without <user_message>
     // leading user text starts at index 0, so both sides must produce identical keys.

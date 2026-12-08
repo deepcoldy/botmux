@@ -27,6 +27,8 @@ import { fingerprintPromptText, prefixOf } from './prompt-context-store.js';
 
 /** Written turns remembered until a submit matches them. */
 const WRITTEN_INPUTS_MAX = 16;
+/** 已成功归因的 hook raw 身份保留上限（重放/Up-arrow 召回防护）；超出淘汰最旧。 */
+const SPENT_RAW_FINGERPRINTS_MAX = 256;
 
 export interface SubmittedPromptKeyCandidate {
   fingerprint: string;
@@ -59,6 +61,10 @@ export class WrittenInputLedger {
    *  most 30 chars and one is added per distinct prefix actually written, so
    *  it stays small. */
   private taintedPrefixes = new Set<string>();
+  /** 已成功归因过的 hook raw 指纹（候选[0]主身份）。用于识别已消费正文的
+   *  Up-arrow 重放：raw 精确未命中且该 raw 已 spent 时，不再降级到 unwrapped
+   *  候选认领其它在途轮。与 taintedPrefixes 同属进程内召回防护。 */
+  private spentRawFingerprints = new Set<string>();
 
   noteWritten(turnId: string, content: string, dispatchAttempt?: number): void {
     const fingerprint = fingerprintPromptText(content);
@@ -88,14 +94,23 @@ export class WrittenInputLedger {
    *  tell two written turns apart, so it resolves nothing and consumes nothing. */
   takeSubmittedIdentity(prompt: SubmittedPrompt): WrittenInputIdentity | undefined {
     const candidates = this.normalizeCandidates(prompt);
+    const rawFingerprint = prompt.fingerprint;
     // Phase 1: exact fingerprint, candidate priority order.
-    for (const candidate of candidates) {
+    for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex += 1) {
+      const candidate = candidates[candidateIndex]!;
       if (!candidate.fingerprint) continue;
       const index = this.written.findIndex((entry) => entry.fingerprint === candidate.fingerprint);
       if (index >= 0) {
         const [entry] = this.written.splice(index, 1);
         if (entry.prefix) this.taintedPrefixes.add(entry.prefix);
+        this.noteSpentRaw(rawFingerprint);
         return this.identityOf(entry);
+      }
+      // raw 主候选零命中且该 raw 身份已归因消费过：这是已消费正文的历史召回
+      // （Up-arrow），不得再用 unwrapped 弱候选降级认领到其它在途轮；与 store
+      // 的 .spent 墓碑防护语义一致（R4 复审 P2）。
+      if (candidateIndex === 0 && rawFingerprint && this.spentRawFingerprints.has(rawFingerprint)) {
+        return undefined;
       }
     }
     // Phase 2: prefix fallback, candidate priority order.
@@ -108,9 +123,20 @@ export class WrittenInputLedger {
       if (matches.length !== 1) continue;
       const [entry] = this.written.splice(matches[0]!, 1);
       if (entry.prefix) this.taintedPrefixes.add(entry.prefix);
+      this.noteSpentRaw(rawFingerprint);
       return this.identityOf(entry);
     }
     return undefined;
+  }
+
+  /** 记录已成功归因的 hook raw 指纹，超出上限淘汰最旧（Set 按插入序）。 */
+  private noteSpentRaw(fingerprint?: string): void {
+    if (!fingerprint || this.spentRawFingerprints.has(fingerprint)) return;
+    this.spentRawFingerprints.add(fingerprint);
+    if (this.spentRawFingerprints.size > SPENT_RAW_FINGERPRINTS_MAX) {
+      const oldest = this.spentRawFingerprints.values().next().value;
+      if (oldest) this.spentRawFingerprints.delete(oldest);
+    }
   }
 
   private identityOf(entry: WrittenInputEntry): WrittenInputIdentity {

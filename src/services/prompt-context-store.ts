@@ -93,6 +93,28 @@ export function buildHookPromptKeyCandidates(prompt: string): PromptKeyCandidate
   return candidates;
 }
 
+/** 已消费 hook raw 身份的墓碑路径：放在 sidecar 目录下的 `.spent/` 子目录，
+ *  不参与 sidecar 的精确/前缀扫描与淘汰（扫描只认 `*.json` sidecar 文件名），
+ *  会话关闭 `removePromptContextDir` 递归删除整个目录时一并清除。 */
+function spentHookMarkerPath(dir: string, rawFingerprint: string): string {
+  return join(dir, '.spent', `${rawFingerprint}.json`);
+}
+
+/** 记录一个已成功 claim 的 hook raw 身份。best-effort：墓碑写失败只削弱重放
+ *  防护，不影响已经完成的 envelope 投递与 sidecar 消费。墓碑落盘使重放防护在
+ *  daemon 重启、内存状态丢失后仍然成立。 */
+function recordSpentHookIdentity(dir: string, rawFingerprint: string): void {
+  try {
+    const spentDir = join(dir, '.spent');
+    mkdirSync(spentDir, { recursive: true, mode: 0o700 });
+    atomicWriteFileSync(spentHookMarkerPath(dir, rawFingerprint), JSON.stringify({
+      version: 1,
+      rawFingerprint,
+      createdAt: Date.now(),
+    }) + '\n', { mode: 0o600, followTargetSymlink: false });
+  } catch { /* 墓碑失败不阻断 claim 主路径 */ }
+}
+
 /** turnId 文件名键：全量 sha256(turnId) hex。
  * 不用 lossy sanitize（非字母数字转 _）：两个近似 turnId（如 `turn/a` 与 `turn?a`）
  * 会撞同一文件名，后写覆盖前写，exact pop 又不回校验 payload → 跨轮串投。
@@ -296,13 +318,27 @@ export function claimPromptContextAmongTurnsCandidates(
     const dir = sessionDir(sessionId);
     if (!existsSync(dir)) return undefined;
 
+    // 候选[0]按契约是 hook 收到的 raw 原文身份。其墓碑表示该 raw 身份已成功
+    // claim 过（墓碑持久在 sidecar 目录的 .spent/ 下，sidecar 消费后仍保留、
+    // daemon 重启不丢、会话目录删除时一并清除）。
+    const rawHookFingerprint = keyCandidates[0]!.fingerprint;
+    const rawAlreadySpent = existsSync(spentHookMarkerPath(dir, rawHookFingerprint));
+    // raw 身份已消费过（历史重放）时，只允许 raw 自身的精确/前缀匹配，禁止
+    // 降级到 unwrapped 候选去认领主逻辑正文不同的其它在途轮。
+    const allowUnwrappedCandidates = !rawAlreadySpent;
+
     const popMatch = (match: { full: string; turnId: string; envelope: string }): ClaimedPromptContext | undefined => {
       const envelope = popSidecar(match.full, match.envelope);
-      return envelope === undefined ? undefined : { turnId: match.turnId, envelope };
+      if (envelope === undefined) return undefined;
+      // 记录本次 hook raw 身份已消费（无论最终由哪个候选键命中），供后续重放识别。
+      recordSpentHookIdentity(dir, rawHookFingerprint);
+      return { turnId: match.turnId, envelope };
     };
 
     // Phase 1: exact fingerprint, candidate priority order.
-    for (const candidate of keyCandidates) {
+    for (let candidateIndex = 0; candidateIndex < keyCandidates.length; candidateIndex += 1) {
+      const candidate = keyCandidates[candidateIndex]!;
+      if (candidateIndex > 0 && !allowUnwrappedCandidates) continue;
       const exactMatches: Array<{ full: string; turnId: string; envelope: string }> = [];
       for (const turnId of turns) {
         const full = join(dir, `${candidate.fingerprint}.${turnIdKey(turnId)}.json`);
@@ -322,7 +358,9 @@ export function claimPromptContextAmongTurnsCandidates(
 
     // Phase 2: prefix fallback, candidate priority order.
     const candidateTurnSet = new Set(turns);
-    for (const candidate of keyCandidates) {
+    for (let candidateIndex = 0; candidateIndex < keyCandidates.length; candidateIndex += 1) {
+      const candidate = keyCandidates[candidateIndex]!;
+      if (candidateIndex > 0 && !allowUnwrappedCandidates) continue;
       if (!candidate.prefix) continue;
       const matches = readdirSync(dir)
         .filter((f) => f.endsWith('.json'))
