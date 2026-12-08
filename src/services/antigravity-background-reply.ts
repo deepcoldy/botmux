@@ -9,6 +9,20 @@ export class AntigravityBackgroundReplyPreview {
   private ownerKey: string | undefined;
   private seen = new Set<string>();
   private pending = new Map<string, number>();
+  /**
+   * Per-owner fingerprints of visible texts already handed to delivery, keyed
+   * by the post-render text. Transcript event uuids are path-qualified
+   * (`<log path>:<lineStart>`): an authoritative rebind that replays the same
+   * live interval from the corrected path (or a compact→full log upgrade)
+   * re-emits the same held answer under a NEW uuid, which the uuid `seen` /
+   * `pending` maps cannot recognize and which also defeats the daemon's
+   * uuid-based Lark idempotency (the derived uuid includes replyUuid). Coalesce
+   * that cross-uuid replay for the same owner within the same window Lark
+   * deduplicates message uuids. Same-uuid unacked retries keep the existing
+   * 5s re-delivery contract and bypass this guard (they have a `pending` entry).
+   */
+  private recentTextAt = new Map<string, number>();
+  private static readonly RECENT_TEXT_TTL_MS = 60 * 60_000;
 
   take(owner: { turnId: string; dispatchAttempt?: number; isLocal?: boolean; markTimeMs?: number;
     supersededTurns?: ReadonlyArray<{ turnId: string; dispatchAttempt?: number }> }, candidate: CodexBridgeEvent,
@@ -21,6 +35,7 @@ export class AntigravityBackgroundReplyPreview {
       this.ownerKey = key;
       this.seen.clear();
       this.pending.clear();
+      this.recentTextAt.clear();
     }
     if (this.seen.has(candidate.uuid)) return;
     const adoptMode = delivery.adoptMode === true;
@@ -36,7 +51,13 @@ export class AntigravityBackgroundReplyPreview {
     const now = Date.now();
     const previous = this.pending.get(candidate.uuid);
     if (previous !== undefined && now - previous < 5_000) return;
+    // A uuid never taken before means this is a cross-uuid re-emission (rebind
+    // path switch / log upgrade / a second record carrying the same answer).
+    // Suppress it when the identical visible text was already emitted for this
+    // owner inside the idempotency window.
+    if (previous === undefined && this.recentTextHas(text, now)) return;
     this.pending.set(candidate.uuid, now);
+    this.recentTextAt.set(text, now);
     return {
       type: 'absorbed_reply', turnId: owner.turnId,
       ...(owner.dispatchAttempt !== undefined ? { dispatchAttempt: owner.dispatchAttempt } : {}),
@@ -44,6 +65,18 @@ export class AntigravityBackgroundReplyPreview {
       progress: true,
       ...(candidate.antigravityProgress ? { antigravityProgress: true } : { backgroundProgress: true }),
     };
+  }
+
+  /** Whether this exact visible text was already emitted for the current owner
+   *  within the cross-uuid replay window; expired entries are dropped lazily. */
+  private recentTextHas(text: string, now: number): boolean {
+    const at = this.recentTextAt.get(text);
+    if (at === undefined) return false;
+    if (now - at > AntigravityBackgroundReplyPreview.RECENT_TEXT_TTL_MS) {
+      this.recentTextAt.delete(text);
+      return false;
+    }
+    return true;
   }
 
   acknowledge(turnId: string, dispatchAttempt: number | undefined, uuid: string): void {

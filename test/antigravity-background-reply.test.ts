@@ -298,6 +298,51 @@ describe('Antigravity replies while background work is still running', () => {
     expect(previews.take(owner, { ...candidate, uuid: 'file:200', text: 'BOTMUX_NOTHING_TO_SEND' })).toBeUndefined();
   });
 
+  it('deduplicates the same answer across path-qualified uuids after an authoritative rebind replay', () => {
+    // The SYSTEM_MESSAGE preservation event re-emits the held answer under a
+    // uuid qualified by the transcript path. An authoritative rebind that
+    // replays the live interval from the corrected path (or a compact→full
+    // upgrade) therefore produces a NEW uuid for the identical text; uuid-only
+    // dedup would post a second progress card (and re-upload a long-text file).
+    vi.useFakeTimers({ now: 1_796_000_000_000 });
+    const previews = new AntigravityBackgroundReplyPreview();
+    const owner = { turnId: 'om_rebind', dispatchAttempt: 0 };
+    const body = '完整排查结论：根因、复现步骤与修复建议。'.repeat(10);
+    const oldUuid = '/brain/old-conv/transcript.jsonl:120';
+    const realUuid = '/brain/real-conv/transcript.jsonl:240';
+    const candidate = (uuid: string, text = body) =>
+      ({ kind: 'assistant_final' as const, uuid, timestampMs: Date.now(), text });
+
+    const first = previews.take(owner, candidate(oldUuid));
+    expect(first).toBeDefined();
+    expect(first).toMatchObject({ turnId: 'om_rebind', answer: body, backgroundProgress: true });
+    // Delivery receipt for the old-path uuid (daemon acks after the card/file).
+    previews.acknowledge(owner.turnId, owner.dispatchAttempt, oldUuid);
+    // Rebind replay from the corrected path: same text, new path-qualified uuid.
+    expect(previews.take(owner, candidate(realUuid))).toBeUndefined();
+    // A genuinely different answer for the same turn is still published.
+    expect(previews.take(owner, candidate('/brain/real-conv/transcript.jsonl:300', '另一条不同的进度正文'))).toBeDefined();
+    // Dedup is per owner: a new Lark turn with the same text must deliver.
+    const nextOwner = { turnId: 'om_rebind_next', dispatchAttempt: 0 };
+    expect(previews.take(nextOwner, candidate('/brain/real-conv/transcript.jsonl:400'))).toBeDefined();
+  });
+
+  it('bounds cross-uuid text dedup to the one-hour idempotency window', () => {
+    vi.useFakeTimers({ now: 1_796_000_000_000 });
+    const previews = new AntigravityBackgroundReplyPreview();
+    const owner = { turnId: 'om_rebind_ttl', dispatchAttempt: 0 };
+    const body = '跨路径重放去重窗口正文。'.repeat(8);
+    const candidate = (uuid: string) =>
+      ({ kind: 'assistant_final' as const, uuid, timestampMs: Date.now(), text: body });
+    expect(previews.take(owner, candidate('/brain/old/transcript.jsonl:10'))).toBeDefined();
+    // Inside the window a new path-qualified uuid with the same text is suppressed.
+    vi.advanceTimersByTime(59 * 60_000);
+    expect(previews.take(owner, candidate('/brain/real/transcript.jsonl:20'))).toBeUndefined();
+    // Past the 1h window the fingerprint expires and the cross-uuid emit is allowed.
+    vi.advanceTimersByTime(2 * 60_000);
+    expect(previews.take(owner, candidate('/brain/real/transcript.jsonl:30'))).toBeDefined();
+  });
+
   it('does not preview on screen-only footer evidence; the held answer flushes once after the footer clears', () => {
     // Regression: when the transcript has no outstanding task/subagent but the
     // TUI footer still shows a count (e.g. a reused subagent exiting via a
