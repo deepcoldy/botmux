@@ -13,6 +13,7 @@
   "test/ask-topic-isolation-restart-e2e.test.ts",
   "test/assistant-spawn.test.ts",
   "test/async-terminal-settle.test.ts",
+  "test/atomcode-sessions-cache-contract.test.ts",
   "test/atomcode-usage-racy-guard.test.ts",
   "test/audio-transcribe.test.ts",
   "test/background-wait-card.test.ts",

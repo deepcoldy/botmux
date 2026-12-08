@@ -76,6 +76,16 @@ export const ONE_SHOT_ARGV: Record<string, string[]> = {
   // bare answer on stdout, no tools needed for a title.
   pi: ['pi', '-p'],
   'oh-my-pi': ['omp', '-p'],
+  // Qoder CLI (`qodercli 1.1.104`): `--tools ""` is variadic (`<tools...>`),
+  // so `-p` / `--` must separate it from the trailing prompt argument;
+  // `--no-session-persistence` keeps one-shot titles out of `~/.qoder` history,
+  // and `--permission-mode dont_ask` avoids inheriting bypass permissions.
+  qodercli: ['qodercli', '--permission-mode', 'dont_ask', '--tools', '', '--no-session-persistence', '-p', '--'],
+  // AtomCode (`atomcode 5.2.9`): `-p, --prompt <PROMPT>` consumes the trailing
+  // prompt as its option value, so `-p` MUST come last; `--ephemeral` avoids
+  // writing session state, `--no-tools` exposes no tools/MCP/skills,
+  // `--no-telemetry` suppresses telemetry, and `--dev` disables auto-update.
+  atomcode: ['atomcode', '--ephemeral', '--no-tools', '--no-telemetry', '--dev', '-p'],
 };
 
 /** One in-flight title job per chat — birth and the heal-on-activity path

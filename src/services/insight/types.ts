@@ -119,6 +119,8 @@ export interface SafeInsightConversation {
   nextOffset?: number;
   hasMore: boolean;
   messages: InsightConversationMessage[];
+  /** The reader skipped or could only read part of the transcript. */
+  partial?: true;
   error?: { code: InsightStatus; message: string };
 }
 
@@ -471,6 +473,7 @@ export interface AgentSay {
 
 export interface InsightReaderOptions {
   promptMax?: number;
+  maxTranscriptBytes?: number;
 }
 
 export const INSIGHT_PHASES: InsightPhase[] = ['research', 'edit', 'run', 'delegate', 'discuss'];

@@ -948,10 +948,46 @@ describe('Bot config steward section', () => {
     return patchBot;
   }
 
+  it('shows the effective default DM, saves a group and clears it on return to default, and saves dispatch and worker', async () => {
+    serve();
+    const fallback = routes;
+    routes = (url, init) => url.endsWith('/boards') ? json({ ok: true, boards: [{ larkAppId: 'cli_s', online: true, steward: { enabled: true, ready: true, chatId: 'oc_owner_dm' } }] }) : fallback(url, init);
+    const patchBot = vi.fn();
+    let steward: any = { enabled: true, taskBoardCard: true };
+    const bot = () => ({ larkAppId: 'cli_s', steward } as BotDefaultsRow);
+    const bots = [bot(), { larkAppId: 'cli_worker', botName: 'Worker' } as BotDefaultsRow];
+    const update = async () => { await act(async () => renderer!.update(React.createElement(StewardSection, { bot: bot(), bots, patchBot, active: true }))); await flush(); };
+    await act(async () => { renderer = TestRenderer.create(React.createElement(StewardSection, { bot: bot(), bots, patchBot, active: true })); });
+    await flush();
+    const pickers = () => renderer!.root.findAllByType(SearchableGroupPicker);
+    expect(pickers()[0]!.props.selectedContent).toContain('oc_owner_dm');
+    expect(text()).toContain(zh('botDefaults.stewardVarsAutoHelp'));
+    await act(async () => pickers()[0]!.props.onChange('oc_1'));
+    steward = calls('PUT', '/api/bots/cli_s/steward').at(-1)!.body.steward;
+    expect(steward.chatId).toBe('oc_1');
+    await update();
+    await act(async () => pickers()[0]!.props.onChange('__steward_default__'));
+    steward = calls('PUT', '/api/bots/cli_s/steward').at(-1)!.body.steward;
+    expect(steward.chatId).toBeUndefined();
+    await update();
+    await act(async () => pickers()[1]!.props.onChange('oc_2'));
+    steward = calls('PUT', '/api/bots/cli_s/steward').at(-1)!.body.steward;
+    expect(steward.dispatchChatId).toBe('oc_2');
+    await update();
+    const worker = renderer!.root.find(n => n.type === 'select' && n.props['aria-label'] === zh('botDefaults.stewardWorker'));
+    expect(worker.findAllByType('option').map(n => n.props.value)).toEqual(['', 'cli_worker']);
+    await act(async () => worker.props.onChange({ currentTarget: { value: 'cli_worker' } }));
+    steward = calls('PUT', '/api/bots/cli_s/steward').at(-1)!.body.steward;
+    expect(steward.workerBot).toBe('cli_worker');
+    await update();
+    expect(renderer!.root.find(n => n.type === 'select' && n.props['aria-label'] === zh('botDefaults.stewardWorker')).props.value).toBe('cli_worker');
+    expect(pickers()[1]!.props.value).toBe('oc_2');
+  });
+
   it('shows the current non-group chat without changing the group choices', async () => {
     serve();
     await render({ enabled: true, chatId: 'oc_private' });
-    const picker = renderer!.root.findByType(SearchableGroupPicker);
+    const picker = renderer!.root.findAllByType(SearchableGroupPicker)[0]!;
     expect(picker.props.value).toBe('oc_private');
     expect(picker.props.selectedContent).toBe(zh('botDefaults.stewardChatCurrent', { chatId: 'oc_private' }));
     expect(picker.props.groups.map((g: { chatId: string }) => g.chatId)).toEqual(['oc_1', 'oc_2', 'oc_private']);
@@ -974,11 +1010,11 @@ describe('Bot config steward section', () => {
   });
 
   it.each(['append', 'replace'] as const)('shows a read-only %s preview identical to board guide, including missing variables', async guideMode => {
-    let steward = { enabled: true, chatId: 'oc_private', guideMode, guideText: '派给 {{bot}}，{{missing}}', vars: { bot: 'helper' } };
+    let steward = { enabled: true, chatId: 'oc_private', guideMode, guideText: '派给 {{bot}}，{{missing}}；{{派活群}} {{接活bot}} {{owner}}', dispatchChatId: 'oc_dispatch', workerBot: 'cli_worker', vars: { bot: 'helper', owner: 'ou_old' } };
     const unused = () => { throw new Error('guide must not access task storage or deliver messages'); };
     const service = new DecisionBoardService({
       dataDir: '', larkAppId: () => 'cli_s', steward: () => steward, locale: () => 'zh', brand: () => 'feishu',
-      dashboardOrigin: () => undefined, ownerOpenId: () => undefined, ownerName: async () => undefined,
+      dashboardOrigin: () => undefined, ownerOpenId: () => 'ou_actual', ownerName: async () => undefined,
       timeZone: () => 'UTC', batchAttachmentsDir: unused, banner: unused, deliver: unused, log: unused, lookupChat: unused,
     });
     try {
@@ -990,8 +1026,9 @@ describe('Bot config steward section', () => {
       expect(preview.props.readOnly).toBe(true);
       expect(preview.props.value).toBe((await service.cli({ action: 'guide' }, { sessionId: 'preview-test' })).guide);
       expect(preview.props.value).toContain('helper');
+      expect(preview.props.value).toContain('oc_dispatch cli_worker ou_actual');
       expect(preview.props.value).toContain('{{missing}}');
-      act(() => renderer!.root.findByProps({ 'aria-label': zh('botDefaults.stewardVarValue') }).props.onChange({ currentTarget: { value: 'saved-helper' } }));
+      act(() => renderer!.root.findAllByProps({ 'aria-label': zh('botDefaults.stewardVarValue') })[0]!.props.onChange({ currentTarget: { value: 'saved-helper' } }));
       await act(async () => buttonByText(zh('botDefaults.stewardGuideSave')).props.onClick());
       expect(preview.props.value).toBe((await service.cli({ action: 'guide' }, { sessionId: 'preview-test' })).guide);
       expect(preview.props.value).toContain('saved-helper');
@@ -1003,7 +1040,7 @@ describe('Bot config steward section', () => {
     const patchBot = await render({ enabled: true, chatId: 'oc_1', guideText: '规则A' });
     expect(text()).toContain('预置规则正文');
     // 只列本 Bot 在的群。
-    expect(renderer!.root.findByType(SearchableGroupPicker).props.groups.map((g: { chatId: string }) => g.chatId)).toEqual(['oc_1', 'oc_2']);
+    expect(renderer!.root.findAllByType(SearchableGroupPicker)[0]!.props.groups.map((g: { chatId: string }) => g.chatId)).toEqual(['oc_1', 'oc_2']);
 
     act(() => renderer!.root.findByProps({ 'aria-label': zh('botDefaults.stewardGuide') }).props.onChange({ currentTarget: { value: '规则B（没点保存）' } }));
     const toggle = renderer!.root.find(n => n.type === 'input' && n.props['data-action'] === 'toggle-steward');
@@ -1101,7 +1138,7 @@ describe('Bot config steward section', () => {
   it('saves the chosen chat and points out topic groups', async () => {
     serve();
     await render({ enabled: true, chatId: 'oc_1' });
-    await act(async () => { renderer!.root.findByType(SearchableGroupPicker).props.onChange('oc_2'); });
+    await act(async () => { renderer!.root.findAllByType(SearchableGroupPicker)[0]!.props.onChange('oc_2'); });
     expect(calls('PUT', '/api/bots/cli_s/steward').at(-1)!.body).toEqual({ steward: { enabled: true, chatId: 'oc_2' } });
     expect(text()).toContain(zh('botDefaults.stewardChatTopic'));
   });

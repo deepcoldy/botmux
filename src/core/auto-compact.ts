@@ -21,11 +21,12 @@ export const AUTO_COMPACT_DEFAULT_MAX_RETRIES = 3;
  *  window (including Codex upgrade restore passes) is far shorter than this. */
 export const AUTO_COMPACT_RESTART_HOLD_MAX_MS = 10 * 60_000;
 
-/** CLIs whose native interactive command set is known to include `/compact`.
- * Human passthrough remains intentionally best-effort across a wider roster;
- * unattended maintenance is narrower because an unknown command would consume
- * a turn without doing useful work. */
-const NATIVE_AUTO_COMPACT_CLIS = new Set(['claude-code', 'codex']);
+/** CLIs whose native command set is known to include `/compact` (interactive
+ * TUI for claude-code/codex; framed ACP runner for qodercli). Human passthrough
+ * remains intentionally best-effort across a wider roster; unattended
+ * maintenance is narrower because an unknown command would consume a turn
+ * without doing useful work. */
+const NATIVE_AUTO_COMPACT_CLIS = new Set(['claude-code', 'codex', 'qodercli']);
 
 export function supportsNativeAutoCompact(cliId: string): boolean {
   return NATIVE_AUTO_COMPACT_CLIS.has(cliId);

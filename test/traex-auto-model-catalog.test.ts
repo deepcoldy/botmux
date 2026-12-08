@@ -14,7 +14,7 @@ describe('catalog-aware TraeX automatic selection', () => {
     c.observeModelCatalog(new Set(['core', 'backup']));
     queued(c);
     expect(c.resolveModelLoads('turn', new Map([['core', 120], ['backup', 60]])))
-      .toMatchObject({ kind: 'switch', reason: 'available_model', toModel: 'backup', loadPercent: 60 });
+      .toMatchObject({ kind: 'switch', reason: 'capacity_timeout', toModel: 'backup', loadPercent: 60 });
   });
 
   it('still permits a listed model whose load is unknown', () => {

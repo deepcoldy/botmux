@@ -67,6 +67,19 @@ async function call(method: string, path: string, d: DecisionBoardApiDeps, body?
 }
 
 describe('handleDecisionBoardApi', () => {
+  it('uses online service meta for the effective DM without changing offline roster values', async () => {
+    const d = deps({
+      bots: () => [
+        { larkAppId: 'cli_s', botName: 'online', steward: { enabled: true, taskBoardCard: true }, online: true },
+        { larkAppId: 'cli_off', botName: 'offline', steward: { enabled: true, taskBoardCard: true }, online: false },
+      ],
+      proxyToDaemon: async () => new Response(JSON.stringify({ ok: true, steward: { enabled: true, ready: true, chatId: 'oc_dm' } })),
+    });
+    const result = await call('GET', '/api/decision-board/boards', d.deps);
+    expect(result.json.boards[0].steward).toEqual({ enabled: true, ready: true, chatId: 'oc_dm' });
+    expect(result.json.boards[1].steward).toEqual({ enabled: true, ready: false });
+  });
+
   it('close-in-chat only forwards confirmation/version with trusted actor, never decision fields', async () => {
     const d = deps({ canManageHost: false, identity: H5 });
     const r = await call('POST', '/api/decision-board/cli_s/items/3/close-in-chat', d.deps,

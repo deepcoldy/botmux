@@ -21955,9 +21955,9 @@ async function cmdCreateGroupTeam(rest: string[]): Promise<void> {
  */
 async function postAsk(body: Record<string, unknown>): Promise<import('./core/ask-types.js').AskResult> {
   type AskResult = import('./core/ask-types.js').AskResult;
-  type AskError = Error & { exitCode: number; retryable: boolean };
-  const mkErr = (message: string, retryable: boolean): AskError =>
-    Object.assign(new Error(message), { exitCode: 3, retryable });
+  type AskError = Error & { exitCode: number; retryable: boolean; askErrorCode?: string };
+  const mkErr = (message: string, retryable: boolean, askErrorCode?: string): AskError =>
+    Object.assign(new Error(message), { exitCode: 3, retryable, ...(askErrorCode ? { askErrorCode } : {}) });
 
   const larkAppId = body.larkAppId as string;
   const daemon = findDaemon(larkAppId);
@@ -21984,13 +21984,21 @@ async function postAsk(body: Record<string, unknown>): Promise<import('./core/as
 
   if (!res.ok) {
     let errBody = '';
-    try { errBody = (await res.text()).slice(0, 200); } catch { /* */ }
+    // The daemon's error code lets a permission hook say why it denied
+    // (e.g. a stale origin is not a card delivery failure).
+    let askErrorCode: string | undefined;
+    try {
+      const text = await res.text();
+      errBody = text.slice(0, 200);
+      const error = JSON.parse(text)?.error;
+      if (typeof error === 'string' && /^[a-z][a-z0-9_]{0,79}$/.test(error)) askErrorCode = error;
+    } catch { /* a non-JSON body keeps only the HTTP status */ }
     // Only transient server states are retryable. A deterministic 4xx (bad
     // body, capability denied, unsupported chat) will fail identically forever;
     // 502/503/504 mean the daemon is up but not ready (startup window) → retry.
     // Shared pure classifier (unit-tested directly — codex P1-3 seam).
     const retryable = isRetryableAskHttpStatus(res.status);
-    throw mkErr(`botmux ask: daemon HTTP ${res.status}: ${errBody}`, retryable);
+    throw mkErr(`botmux ask: daemon HTTP ${res.status}: ${errBody}`, retryable, askErrorCode);
   }
 
   try {
@@ -22577,6 +22585,7 @@ export async function runHook(
   // Blocking here keeps Claude spinning; the native picker never renders.
   const deadline = Date.now() + timeoutMs;
   const abandonAsk = new AbortController();
+  let askFailureCode: string | undefined;
   const awaitAsk = async (): Promise<import('./core/ask-types.js').AskResult | null> => {
     let attempt = 0;
     while (true) {
@@ -22584,6 +22593,7 @@ export async function runHook(
         return await postAskFn(body);
       } catch (err) {
         if (abandonAsk.signal.aborted) return null;
+        askFailureCode = (err as { askErrorCode?: string } | undefined)?.askErrorCode;
         // Retry ONLY genuinely transient failures (daemon unreachable / network /
         // 502-503-504 startup-not-ready — see postAsk's `retryable`). That is the
         // restart-in-progress case. A deterministic error (4xx bad body /
@@ -22645,7 +22655,7 @@ export async function runHook(
   } else {
     result = await awaitAsk();
   }
-  if (!result) return unresolved(PERMISSION_DENY_UNDELIVERED);
+  if (!result) return unresolved(permissionFailureMessage(askFailureCode));
 
   if (permissionParsed && adapter.formatPermissionDecision) {
     return { stdout: permissionDecisionFromResult(result, timeoutMs, adapter.formatPermissionDecision) };
@@ -22731,10 +22741,25 @@ const PERMISSION_RESOLVED_BY_CLI =
   'This permission request was already resolved in Claude Code itself, so the Lark/Feishu card no longer applies.';
 
 // 以下 message 是回给模型看的（Claude 把 deny message 作为工具结果交给模型），
-// 所以用英文并直接给出可执行的下一步。
+// 所以用英文并直接给出可执行的下一步。下一步只能是找人确认：不能引导模型改写操作
+// 去绕开确认框，那等于让模型自己规避审批。
+const PERMISSION_DENY_NOT_BYPASS =
+  'Do not rewrite or split the operation to avoid the confirmation; ask the user in chat before trying it again.';
 const PERMISSION_DENY_UNDELIVERED =
   'botmux could not deliver this permission request to the user (the terminal confirmation dialog is not visible from Lark/Feishu), so it was denied automatically. '
-  + 'Rewrite the operation so it does not need interactive confirmation, or ask the user in chat.';
+  + PERMISSION_DENY_NOT_BYPASS;
+
+/** The daemon refused or dropped the ask because it could not tie it to the
+ *  current session, worker and turn: say so instead of "could not deliver". */
+const PERMISSION_IDENTITY_CODES = new Set(['permission_origin_changed', 'origin_unproven']);
+
+function permissionFailureMessage(code: string | undefined): string {
+  if (!code || !PERMISSION_IDENTITY_CODES.has(code)) return PERMISSION_DENY_UNDELIVERED;
+  return `[${code}] The identity of this permission request could not be verified: botmux could not tie it to the current session, worker and turn `
+    + '(for example after a restart or a turn change), so it was denied automatically. '
+    + 'This is not a card delivery failure, and no approval was granted. '
+    + PERMISSION_DENY_NOT_BYPASS;
+}
 
 function permissionDecisionFromResult(
   result: import('./core/ask-types.js').AskResult,
@@ -22746,15 +22771,15 @@ function permissionDecisionFromResult(
     if (permissionAnswerAllows(result)) return format(true);
     return format(false, comment
       ? `The user did not approve this operation. They replied in Lark/Feishu: ${comment.slice(0, 1000)}`
-      : 'The user denied this operation in Lark/Feishu. Do not retry it as-is; choose a different approach or ask the user.');
+      : `The user denied this operation in Lark/Feishu. ${PERMISSION_DENY_NOT_BYPASS}`);
   }
   if (result.kind === 'timedOut') {
     const minutes = Math.max(1, Math.round(timeoutMs / 60_000));
     return format(false,
       `No one approved this permission request within ${minutes} min (the terminal confirmation dialog is not visible from Lark/Feishu), so it was denied automatically. `
-      + 'Rewrite the operation so it does not need interactive confirmation (for example, use a literal path or "${VAR:?}" instead of a bare variable in rm), or ask the user in chat.');
+      + PERMISSION_DENY_NOT_BYPASS);
   }
-  return format(false, PERMISSION_DENY_UNDELIVERED);
+  return format(false, permissionFailureMessage(result.failureCode));
 }
 
 /**
@@ -23184,8 +23209,9 @@ async function cmdBots(sub: string, rest: string[]): Promise<void> {
 botmux bots — 机器人协作花名册 / 团队补人
 
 子命令:
-  bots list [--scope chat|team|federation] [--team <id>] [--session-id ID]
+  bots list [--scope chat|team|federation] [--team <id>] [--session-id ID] [--chat-id <oc_...>]
              列出机器人。默认 chat scope：当前飞书群内的 bot（含 open_id、能力标签、能否可靠 @到）；
+             --chat-id：以当前 bot 身份查询它所在的另一个群，open_id 仍是本 app 视角；需同样的会话/传输身份；
              --scope team：跨机列出同团队、已 opt-in 的 agent（按专长发现，供拉群 / 补人）。
              --scope federation：列出 federation 成员的公开执行信息，不含凭证，也不授予派单权限。
   bots invite [--chat <chatId>] --bot <name|larkAppId>...
@@ -23208,7 +23234,7 @@ botmux bots — 机器人协作花名册 / 团队补人
   }
 
   if (sub !== 'list' && sub !== 'ls' && sub !== '') {
-    console.error('用法: botmux bots list [--scope chat|team|federation] [--team <id>] [--session-id ID]');
+    console.error('用法: botmux bots list [--scope chat|team|federation] [--team <id>] [--session-id ID] [--chat-id <oc_...>]');
     console.error('      botmux bots invite [--chat <chatId>] --bot <name|larkAppId>...');
     console.error('      botmux bots invite --chat <chatId> --team <id> --agent <appId>...');
     console.error('（完整说明见 botmux bots --help）');
@@ -23248,8 +23274,15 @@ botmux bots — 机器人协作花名册 / 团队补人
   // 按"只 @ mentionable 的"判定群里没人可 @，多 bot 协作直接不发生且不报错。
   await registerSelfFromCredFile();
   const { sid, larkAppId: resolvedAppId, session: s } = await resolveSessionAppId(sessionIdArg);
-  // Target-aware gate (see cmdHistory).
+  // Target-aware gate (see cmdHistory). An explicit target never bypasses it.
   assertSessionTransportOrExit({ chatId: s.chatId, larkAppId: resolvedAppId }, 'bots list');
+
+  const requestedChatId = argValue(rest, '--chat-id')?.trim();
+  if (requestedChatId !== undefined && !/^oc_[A-Za-z0-9_-]{1,128}$/.test(requestedChatId)) {
+    console.error('botmux bots list: --chat-id 需要合法的 oc_ 群 ID');
+    process.exit(2);
+  }
+  const targetChatId = requestedChatId ?? s.chatId;
 
   const appId = resolvedAppId;
   const dataDir = resolveDataDir();
@@ -23258,7 +23291,8 @@ botmux bots — 机器人协作花名册 / 团队补人
   type BotInfoEntry = { larkAppId: string; botOpenId: string | null; botName: string | null; cliId: string };
   let botEntries: BotInfoEntry[] = [];
   try {
-    if (existsSync(botInfoPath)) {
+    // Explicit target queries are fail-closed and never use this shared registry as a fallback.
+    if (!requestedChatId && existsSync(botInfoPath)) {
       botEntries = normalizeBotsInfoRouteEntries(JSON.parse(readFileSync(botInfoPath, 'utf-8'))).map(entry => ({
         larkAppId: entry.larkAppId,
         botOpenId: entry.botOpenId,
@@ -23275,11 +23309,11 @@ botmux bots — 机器人协作花名册 / 团队补人
       for (const cfg of loadBotConfigs()) {
         if (!wanted.has(cfg.larkAppId)) continue;
         facts[cfg.larkAppId] = {
-          workspaceSource: cfg.oncallChats?.some(c => c.chatId === s.chatId)
+          workspaceSource: cfg.oncallChats?.some(c => c.chatId === targetChatId)
             ? 'oncall'
             : effectiveDefaultWorkingDir(cfg) ? 'default' : 'unknown',
           mentionMode: cfg.regularGroupMentionMode ?? 'always',
-          replyMode: cfg.chatReplyModes?.[s.chatId] ?? cfg.regularGroupReplyMode ?? 'chat-topic',
+          replyMode: cfg.chatReplyModes?.[targetChatId] ?? cfg.regularGroupReplyMode ?? 'chat-topic',
           transport: cfg.apiOnly !== true,
         };
       }
@@ -23289,15 +23323,24 @@ botmux bots — 机器人协作花名册 / 团队补人
 
   try {
     const { listChatBotMembers } = await import('./im/lark/client.js');
-    const chatBots = await listChatBotMembers(appId, s.chatId);
+    const chatBots = await listChatBotMembers(appId, targetChatId, { strict: requestedChatId !== undefined });
+    // An explicit cross-chat query is used to obtain mention identities. Legacy
+    // fallback rows may carry another app's self-scoped open_id, so expose only
+    // rows this observer-scoped result proves mentionable; never "repair" them
+    // from shared bots-info.json.
+    const visibleBots = requestedChatId ? chatBots.filter(bot => bot.mentionable) : chatBots;
     // source: 'configured' = registered in local bots.json (managed by some
     // botmux daemon on this host). 'introduce' = discovered via /introduce
     // collaboration command (external bot, possibly other-tenant). isSelf is
     // retained (not filtered) so the model can still identify itself when needed.
-    const result = formatChatBotsForCli(chatBots, appId, collaborationFactsFor(chatBots.map(bot => bot.larkAppId)));
-    console.log(JSON.stringify({ sessionId: sid, chatId: s.chatId, bots: result, total: result.length, collaborationHelp }, null, 2));
+    const result = formatChatBotsForCli(visibleBots, appId, collaborationFactsFor(visibleBots.map(bot => bot.larkAppId)));
+    console.log(JSON.stringify({ sessionId: sid, chatId: targetChatId, bots: result, total: result.length, collaborationHelp }, null, 2));
   } catch (err: any) {
-    // Fallback to bots-info.json
+    if (requestedChatId) {
+      console.error(`botmux bots list --chat-id ${targetChatId} failed: ${err?.message ?? String(err)}`);
+      process.exit(1);
+    }
+    // Default current-chat behavior keeps its legacy bots-info.json fallback.
     const result = formatBotInfoEntriesForCli(botEntries, appId, collaborationFactsFor(botEntries.map(bot => bot.larkAppId)));
     console.log(JSON.stringify({ sessionId: sid, bots: result, total: result.length, collaborationHelp, note: `chat query failed: ${err.message}` }, null, 2));
   }
@@ -25804,14 +25847,14 @@ switch (command) {
     break;
   }
   case 'bind': {
-    // `botmux bind <code>` — 把本机绑定到中心化平台
+    // `botmux bind <platform-url>|<code>` — URL 登录或一次性凭证绑定
     const { cmdBind } = await import('./platform/bind.js');
     await cmdBind(process.argv.slice(3));
     break;
   }
   case 'unbind': {
     const { cmdUnbind } = await import('./platform/bind.js');
-    await cmdUnbind();
+    await cmdUnbind(process.argv.slice(3));
     break;
   }
   case 'device': {

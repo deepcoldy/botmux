@@ -175,3 +175,23 @@ export function unwrapBotmuxTaskTags(text: string): string {
     .replace(/<botmux_task\b[^<>]*>/gi, '')
     .replace(/<\/botmux_task>/gi, '');
 }
+
+const CLAUDE_PASTED_CONTENT_WRAPPER_RE = /^\s*<pasted_content(?=[\s>])([^<>]*)>\r?\n?([\s\S]*?)\r?\n?<\/pasted_content(?=[\s>])([^<>]*)>\s*$/;
+const CLAUDE_PASTED_CONTENT_ID_RE = /(?:^|\s)id\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/;
+
+function claudePastedContentWrapperId(attributes: string): string | undefined {
+  const match = CLAUDE_PASTED_CONTENT_ID_RE.exec(attributes);
+  return match ? match[1] ?? match[2] ?? match[3] ?? '' : undefined;
+}
+
+/** Unwrap the `<pasted_content id="…">…</pasted_content id="…">` shell that
+ *  Claude Code ≥2.1.33x writes around multi-line bracketed pastes in transcript
+ *  `user` and `queue-operation` records. The observed closing tag carries the
+ *  same id; literal lookalike elements and mismatched wrappers stay verbatim. */
+export function unwrapClaudePastedContent(text: string): string {
+  const match = CLAUDE_PASTED_CONTENT_WRAPPER_RE.exec(text);
+  if (!match) return text;
+  const openingId = claudePastedContentWrapperId(match[1]!);
+  const closingId = claudePastedContentWrapperId(match[3]!);
+  return openingId === closingId ? match[2]! : text;
+}

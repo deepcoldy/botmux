@@ -4206,10 +4206,17 @@ function buildChatBotsFromMembersBotsApi(
  * use membership absence or name presence as evidence (e.g. invite idempotency /
  * post-invite read-back) must not treat `reliable:false` rows as a complete
  * snapshot.
+ *
+ * `options.strict` (from the cross-chat identity resolver) keeps the lookup
+ * live-only: every row must come from this app's `/members/bots` response for
+ * this exact chat; a lookup failure throws instead of falling back to cached
+ * failures or observed history. The reliability flag still reflects malformed
+ * raw rows.
  */
 export async function listChatBotMembersWithStatus(
   larkAppId: string,
   chatId: string,
+  options: { strict?: boolean } = {},
 ): Promise<{ members: ChatBotMember[]; reliable: boolean }> {
   // Single name-key normalizer used for EVERY cross-source name match below
   // (cross-ref ⇄ bots-info ⇄ observed). Trim-only: strips incidental leading/
@@ -4287,6 +4294,17 @@ export async function listChatBotMembersWithStatus(
   const configured: ChatBotMember[] = configuredResults.filter((r): r is ChatBotMember => r !== null);
 
   const discovery = config.chatBotDiscovery;
+  if (options.strict) {
+    // Explicit cross-chat identity lookups are live-only: every returned openId
+    // must come from this app's /members/bots response for this exact chat. Never
+    // fall back to shared self-scoped registry identities or observed history.
+    const apiResult = await listChatBotsViaMembersBots(larkAppId, chatId, discovery?.listBotsApiTimeoutMs ?? 3_000);
+    if (!apiResult.ok) throw new Error(`live members/bots lookup failed for ${larkAppId} in ${chatId}: ${apiResult.reason}`);
+    return {
+      members: buildChatBotsFromMembersBotsApi(apiResult.items, larkAppId, configured, crossRef, norm),
+      reliable: apiResult.malformed === 0,
+    };
+  }
   if (discovery?.listBotsApiEnabled) {
     const failureKey = larkAppId;
     const cachedFailure = listBotsApiFailures.get(failureKey);
@@ -4373,9 +4391,14 @@ export async function listChatBotMembersWithStatus(
 }
 
 /** Bot members of a chat (legacy entries-only shape). Use
- *  {@link listChatBotMembersWithStatus} when absence is used as evidence. */
-export async function listChatBotMembers(larkAppId: string, chatId: string): Promise<ChatBotMember[]> {
-  return (await listChatBotMembersWithStatus(larkAppId, chatId)).members;
+ *  {@link listChatBotMembersWithStatus} when absence is used as evidence.
+ *  Forwards `options.strict` (live-only lookup) to the status-aware implementation. */
+export async function listChatBotMembers(
+  larkAppId: string,
+  chatId: string,
+  options: { strict?: boolean } = {},
+): Promise<ChatBotMember[]> {
+  return (await listChatBotMembersWithStatus(larkAppId, chatId, options)).members;
 }
 
 /** Current application only. Throws on missing scope/unknown membership. */

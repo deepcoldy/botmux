@@ -35,6 +35,7 @@ export type DashboardEndpoint =
   | '/__cli/ensure'
   | '/__cli/current'
   | '/__cli/reload-binding'
+  | '/__cli/platform-rebind'
   | '/__cli/sync-api-tokens';
 
 export type DashboardFailReason =
@@ -169,8 +170,8 @@ export async function requestDashboardAt(opts: {
     if (!res.ok) {
       return { ok: false, reason: 'http-error', detail: `${res.status} ${raw}` };
     }
-    // reload-binding / sync-api-tokens 不返回 url，200 即成功
-    if (path === '/__cli/reload-binding' || path === '/__cli/sync-api-tokens') return { ok: true, url: '' };
+    // binding reload / token sync endpoints do not return a URL; 200 is success.
+    if (path === '/__cli/reload-binding' || path === '/__cli/platform-rebind' || path === '/__cli/sync-api-tokens') return { ok: true, url: '' };
     let body: { url?: string; localUrl?: string; platformHosted?: unknown } = {};
     try {
       body = JSON.parse(raw) as { url?: string; localUrl?: string; platformHosted?: unknown };

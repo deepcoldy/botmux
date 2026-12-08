@@ -420,9 +420,9 @@ export function effectivePrimaryChat(links: readonly BoardLink[], primaryChat?: 
   return (primaryChat ? chats.find(l => l.ref === primaryChat) : undefined) ?? chats[0];
 }
 
-/** 没有群、也没写无群原因：list / show / 页面据此标「缺群」，提醒管家补。 */
+/** 没有群/话题、也没写无群原因：list / show / 页面据此标「缺群」，提醒管家补。 */
 export function itemMissingChat(item: Pick<BoardItem, 'noChatReason'>, links: readonly BoardLink[]): boolean {
-  return !links.some(l => l.kind === 'chat') && !item.noChatReason?.trim();
+  return !links.some(l => l.kind === 'chat' || l.kind === 'thread') && !item.noChatReason?.trim();
 }
 
 /** 单项详情页的路径入口；Dashboard 收到后 302 到 `/#/board/<app>/<seq>`。 */
@@ -458,6 +458,8 @@ export interface StewardConfig {
   enabled: boolean;
   /** 管家所在群：owner 在这里交代任务，批次也送进这个群的 chat 级会话。 */
   chatId?: string;
+  dispatchChatId?: string;
+  workerBot?: string;
   guideMode?: StewardGuideMode;
   guideText?: string;
   taskBoardCard?: boolean;
@@ -504,7 +506,7 @@ export function normalizeStewardConfig(raw: unknown):
   if (raw === null || raw === undefined) return { ok: true, value: null };
   if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'steward 必须是对象' };
   const r = raw as Record<string, unknown>;
-  const known = new Set(['enabled', 'chatId', 'guideMode', 'guideText', 'autoJoinNewGroups', 'autoJoinSoloGroups', 'closeHints', 'decisionCards', 'taskHints', 'taskBoardCard', 'vars']);
+  const known = new Set(['enabled', 'chatId', 'dispatchChatId', 'workerBot', 'guideMode', 'guideText', 'autoJoinNewGroups', 'autoJoinSoloGroups', 'closeHints', 'decisionCards', 'taskHints', 'taskBoardCard', 'vars']);
   const unknown = Object.keys(r).filter(k => !known.has(k));
   if (unknown.length) return { ok: false, reason: `steward 有未知字段：${unknown.join(', ')}` };
   if (r.enabled !== undefined && typeof r.enabled !== 'boolean') return { ok: false, reason: 'steward.enabled 必须是布尔值' };
@@ -546,6 +548,20 @@ export function normalizeStewardConfig(raw: unknown):
     }
     chatId = r.chatId;
   }
+  let dispatchChatId: string | undefined;
+  if (r.dispatchChatId !== undefined && r.dispatchChatId !== null && r.dispatchChatId !== '') {
+    if (typeof r.dispatchChatId !== 'string' || !/^oc_[A-Za-z0-9_-]{1,128}$/.test(r.dispatchChatId)) {
+      return { ok: false, reason: 'steward.dispatchChatId 必须是 oc_ 开头的群 ID' };
+    }
+    dispatchChatId = r.dispatchChatId;
+  }
+  let workerBot: string | undefined;
+  if (r.workerBot !== undefined && r.workerBot !== null && r.workerBot !== '') {
+    if (typeof r.workerBot !== 'string' || !/^cli_[A-Za-z0-9_-]{1,128}$/.test(r.workerBot)) {
+      return { ok: false, reason: 'steward.workerBot 必须是 cli_ 开头的 App ID' };
+    }
+    workerBot = r.workerBot;
+  }
   let guideMode: StewardGuideMode | undefined;
   if (r.guideMode !== undefined && r.guideMode !== null) {
     if (r.guideMode !== 'append' && r.guideMode !== 'replace') return { ok: false, reason: 'steward.guideMode 只能是 append 或 replace' };
@@ -564,6 +580,8 @@ export function normalizeStewardConfig(raw: unknown):
   const value: StewardConfig = {
     enabled,
     ...(chatId ? { chatId } : {}),
+    ...(dispatchChatId ? { dispatchChatId } : {}),
+    ...(workerBot ? { workerBot } : {}),
     ...(guideMode && guideMode !== 'append' ? { guideMode } : {}),
     ...(guideText ? { guideText } : {}),
     ...(r.autoJoinNewGroups === false ? { autoJoinNewGroups: false } : {}),
@@ -574,7 +592,7 @@ export function normalizeStewardConfig(raw: unknown):
     ...(r.taskBoardCard === true ? { taskBoardCard: true } : {}),
     ...(vars ? { vars } : {}),
   };
-  if (!value.enabled && !value.chatId && !value.guideMode && !value.guideText
+  if (!value.enabled && !value.chatId && !value.dispatchChatId && !value.workerBot && !value.guideMode && !value.guideText
     && value.autoJoinNewGroups !== false && value.autoJoinSoloGroups !== true && value.closeHints !== true
     && value.decisionCards !== false && value.taskHints !== true && value.taskBoardCard !== true && !value.vars) {
     return { ok: true, value: null };
@@ -852,10 +870,36 @@ export function stewardGuidePreset(locale: Locale, cfg?: StewardConfig): string 
 }
 
 /**
+ * 「私聊需求入口」条件段：只有显式配置了派活群/接活 bot（steward 新字段或
+ * vars 同名键）时才出现在默认 guide 中，让 Dashboard 两个选择框的值真正进入
+ * 内置规则。段内 {{派活群}}/{{接活bot}}/{{owner}} 由 composeStewardGuide
+ * 统一替换；未配置入口的旧管家拿不到这段，提示词与以前一致。
+ */
+function stewardEntryFlowSection(locale: Locale, cfg?: StewardConfig): string {
+  const hasDispatch = Boolean(cfg?.dispatchChatId || cfg?.vars?.['派活群']);
+  const hasWorker = Boolean(cfg?.workerBot || cfg?.vars?.['接活bot']);
+  if (!hasDispatch && !hasWorker) return '';
+  if (locale === 'en') {
+    return `## Private-chat request entry (dispatch group and worker bot configured)
+- Requests the owner sends in this private chat are the entry point for new work: do not create the task topic in this DM. First run \`botmux bots list --chat-id {{派活群}}\` and find the row whose \`larkAppId\` is \`{{接活bot}}\`; use that row's observer-scoped \`openId\` (\`ou_…\`) for \`--mention\`, never the \`cli_…\` App ID itself.
+- Send a top-level seed in the dispatch group with \`botmux send --chat-id {{派活群}} --top-level "<request>"\`. Reply into the returned root message id (\`om_…\`) with \`botmux send --into <om_…> --mention <ou_…:WorkerName> "<handoff>"\` to form the task topic and hand it to the worker. Then run \`botmux topic show <om_…> --format json\` and read the native thread id (\`omt_…\`) from the result link's \`open_thread_id\` query parameter.
+- Create the board item with \`--key thread:<omt_…> --link thread={{派活群}}/<omt_…>\` so its title and task state stay bound to that exact topic. Only a group-level task that does not create a topic uses \`--link chat={{派活群}}\`. Report progress and the board link back to the owner in this DM; the unfinished-task card stays in this private chat.
+- To mention the owner, use \`{{owner}}\` (the owner open_id as seen by this bot).
+- If a value remains a literal \`{{...}}\` or is reported as unset, the entry configuration is incomplete: do not guess IDs; ask the owner to set the dispatch group and worker bot in the Dashboard steward section.`;
+  }
+  return `## 私聊需求入口（已配置派活群和接活 bot）
+- owner 在和你的私聊里直接提的需求是新任务入口：不要把任务话题建在这个私聊里。先运行 \`botmux bots list --chat-id {{派活群}}\`，找到 \`larkAppId\` 为 \`{{接活bot}}\` 的那一行；用这一行在本 app 视角下的 \`openId\`（\`ou_…\`）作为 \`--mention\` 的 @ 身份，不要把 \`cli_…\` App ID 直接传给 \`--mention\`。
+- 用 \`botmux send --chat-id {{派活群}} --top-level "<需求>"\` 在派活群发顶层种子消息；再用返回的话题根消息 id（\`om_…\`）执行 \`botmux send --into <om_…> --mention <ou_…:接活bot名字> "<交接内容>"\`，在话题里交接给接活 bot。随后用 \`botmux topic show <om_…> --format json\`，从结果 \`link\` 的 \`open_thread_id\` 参数读取原生话题 id（\`omt_…\`）。
+- 用 \`--key thread:<omt_…> --link thread={{派活群}}/<omt_…>\` 建看板项，让标题链接和任务状态都绑定到这个具体话题；只有不建话题的群级任务才用 \`--link chat={{派活群}}\`。进展和看板链接回到这个私聊向 owner 回执，未完成任务卡片仍常驻本私聊。
+- 需要 @ owner 时用 \`{{owner}}\`（本 bot 视角的 owner open_id）。
+- 某个值仍是字面 \`{{...}}\` 或被列为未设置变量时，说明入口配置不全：不要猜 ID，先请 owner 在 Dashboard 管家分组补全派活群和接活 bot。`;
+}
+
+/**
  * guide 输出 = 预置 +（追加 | 替换）。追加时去掉预置里「owner 没有写推进标准」那一节的
  * 占位正文，让自定义整段接在后面——通常自定义里写的就是推进标准。
  */
-export function composeStewardGuide(cfg: StewardConfig | undefined, locale: Locale): string {
+export function composeStewardGuide(cfg: StewardConfig | undefined, locale: Locale, ownerOpenId?: string): string {
   const preset = stewardGuidePreset(locale, cfg);
   const custom = cfg?.guideText?.trim();
   let text: string;
@@ -866,8 +910,26 @@ export function composeStewardGuide(cfg: StewardConfig | undefined, locale: Loca
     const head = (cut >= 0 ? preset.slice(0, cut) : preset).trimEnd();
     text = `${head}\n\n${CUSTOM_HEADING[locale]}\n${custom}`;
   }
+  // 无自定义规则时，把条件入口段插到预置「接任务 / Taking a task」一节前；
+  // 有自定义文本时规则由用户文本承载（其中同名占位符仍走下面的固定来源替换）。
+  if (!custom) {
+    const entrySection = stewardEntryFlowSection(locale, cfg);
+    if (entrySection) {
+      const anchor = locale === 'en' ? '## Taking a task (' : '## 接任务（';
+      const at = text.indexOf(anchor);
+      text = at >= 0
+        ? `${text.slice(0, at)}${entrySection}\n\n${text.slice(at)}`
+        : `${entrySection}\n\n${text}`;
+    }
+  }
   const missing = new Set<string>();
+  const automatic: Record<string, string | undefined> = {
+    '派活群': cfg?.dispatchChatId,
+    '接活bot': cfg?.workerBot,
+    owner: ownerOpenId,
+  };
   const rendered = text.replace(STEWARD_VAR_PLACEHOLDER, (match, key: string) => {
+    if (Object.hasOwn(automatic, key) && automatic[key]) return automatic[key]!;
     if (cfg?.vars && Object.hasOwn(cfg.vars, key)) return cfg.vars[key]!;
     missing.add(key);
     return match;

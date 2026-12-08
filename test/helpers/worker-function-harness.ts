@@ -66,6 +66,7 @@ import { contractTerminalStatus, executionObserverSupported } from '../../src/se
 import * as runtimeReservation from '../../src/services/runtime-reservation.js';
 import { isRemoteBackendType } from '../../src/core/persistent-backend.js';
 import { TmuxPipeBackend } from '../../src/adapters/backend/tmux-pipe-backend.js';
+import { migrateLegacySandboxFields } from '../../src/adapters/cli/fs-policy.js';
 import { traexQuestionFlowVisible } from '../../src/utils/traex-question-page.js';
 import { TraexTurnCompletionTracker } from '../../src/services/traex-turn-completion.js';
 import { antigravityBlockingPageTail } from '../../src/utils/antigravity-blocking-page.js';
@@ -142,7 +143,7 @@ import {
 import { sanitizeClaudeInput } from '../../src/adapters/cli/claude-code.js';
 import { removePromptContextForTurn, rekeyPromptContextWithFallback, writePromptContext } from '../../src/services/prompt-context-store.js';
 import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from '../../src/core/local-passthrough-turn.js';
-import { isLocalCliCommand } from '../../src/core/passthrough-commands.js';
+import { isCompactCommandContent, isLocalCliCommand } from '../../src/core/passthrough-commands.js';
 
 /** Failed-turn rewind wiring that emitTurnTerminal, flushPending and
  *  handleTermAction call into (see src/worker.ts startFailedTurnRewind):
@@ -555,6 +556,11 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // resolve to the real env builder instead of an undefined global (Bun shard
     // worker-traex-snapshot-initial-prompt exercises this arguments eval).
     if (key === 'buildSessionChildEnv') return buildSessionChildEnv;
+    // PR #4757's --add-dir wiring calls migrateLegacySandboxFields inside the
+    // pre-buildArgs block of the extracted spawnCliBody; wire the real helper
+    // so the AST-evaluated function resolves it (Bun shard
+    // worker-traex-snapshot-initial-prompt exercises this call).
+    if (key === 'migrateLegacySandboxFields') return migrateLegacySandboxFields;
   if (key === 'inputForcesSerialTurn') return inputForcesSerialTurn;
     if (key === 'promptReadinessRevision') return scope.promptReadinessRevision ??= 0;
     if (key === 'traexCatalogEmptyNoticeTurns') return scope.traexCatalogEmptyNoticeTurns ??= new WeakMap();
@@ -563,6 +569,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'localPassthroughTurnTracker') return scope.localPassthroughTurnTracker ??= new LocalPassthroughTurnTracker();
     if (key === 'isLocalPassthroughTurnEligible') return isLocalPassthroughTurnEligible;
     if (key === 'isLocalCliCommand') return isLocalCliCommand;
+    if (key === 'isCompactCommandContent') return isCompactCommandContent;
     // Module-level keep-alive provenance state shared with the message-handler
     // proxy; explicit scope stubs still take precedence.
     const keepaliveDefault = defaultScopedWorkerState(scope, key);

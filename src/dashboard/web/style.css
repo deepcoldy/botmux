@@ -36753,7 +36753,21 @@ button.dboard-add-image { min-height: 28px; padding: 0 10px; font-size: var(--fs
 }
 
 /* ── Bot 配置 · 管家 ─────────────────────────────────────────────── */
-.bd-steward-section .bd-steward-chat .connector-group-picker { max-width: 420px; }
+.bd-steward-section :is(.bd-steward-chat, .bd-steward-dispatch, .bd-steward-worker) .connector-group-picker { max-width: 420px; }
+.bd-steward-worker select.connector-group-picker-trigger {
+  display: block;
+  appearance: none;
+  padding-right: 32px;
+  color: var(--fg);
+}
+.bd-steward-worker .connector-group-picker-chevron {
+  position: absolute;
+  top: 50%;
+  right: var(--button-padding-x);
+  pointer-events: none;
+  color: var(--fg);
+  transform: translateY(-70%) rotate(45deg);
+}
 .bd-steward-preset { margin: 6px 0; font-size: var(--fs-13); }
 .bd-steward-preset > summary { color: var(--fg-2); cursor: pointer; }
 .bd-steward-guide-text {
@@ -38608,13 +38622,22 @@ dialog.workspace-agents-dialog[open] { display: flex; flex-direction: column; ga
 .oncall-v2-mode, .oncall-v2-bar { justify-content: space-between; }
 .oncall-v2-mode { padding: 13px 19px; }
 .oncall-v2-mode > .oncall-v2-inline { min-width: 0; }
-.oncall-v2-directory { min-width: 0; }
+.bot-defaults-page .bd-body .bd-row .bd-oncall-trace-field {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+}
+.bd-oncall-trace-field input { box-sizing: border-box; min-width: 0; width: 100%; }
+.bd-oncall-trace-field button { white-space: nowrap; }
+.bd-oncall-trace-field > small { grid-column: 1 / -1; color: var(--muted); overflow-wrap: anywhere; }
+.oncall-v2-directory { min-width: 0; display: flex; gap: 6px; align-items: baseline; }
+.oncall-v2-directory > span { flex: none; }
 .oncall-v2-mode code { display: inline-block; vertical-align: bottom; max-width: min(34vw, 360px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @container (min-width: 700px) {
   .oncall-v2-mode, .oncall-v2-mode > .oncall-v2-inline { flex-wrap: nowrap; }
+  .oncall-v2-mode:has(.oncall-v2-directory + .oncall-v2-directory) { align-items: flex-start; }
+  .oncall-v2-mode:has(.oncall-v2-directory + .oncall-v2-directory) > .oncall-v2-inline { flex-wrap: wrap; }
   .oncall-v2-mode > .oncall-v2-inline { flex: 1; }
   .oncall-v2-overview .oncall-v2-actions, .oncall-v2-mode > .oncall-v2-inline > :not(.oncall-v2-directory) { flex: none; }
-  .oncall-v2-directory { display: flex; gap: 6px; align-items: baseline; white-space: nowrap; }
   .oncall-v2-directory code { min-width: 0; }
   .oncall-v2-auth > .oncall-v2-bar { flex-wrap: nowrap; align-items: start; }
   .oncall-v2-auth > .oncall-v2-bar > :first-child { min-width: 0; }

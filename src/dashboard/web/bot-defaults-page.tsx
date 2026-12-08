@@ -2,6 +2,7 @@ import type { OncallSelfImprovementConfig } from '../../services/oncall-improvem
 import type { AuthorizationDiagnostics } from '../../services/oncall-improvement/authorization-diagnostics.js';
 import type { ImprovementReadiness } from '../../services/oncall-improvement/runtime.js';
 import type { EvidenceRef, ImprovementCoverage, ImprovementProposal } from '../../services/oncall-improvement/store.js';
+import { suggestOncallTraceDir } from '../../utils/oncall-trace-path.js';
 import { DingtalkBotDefaultsCard, dingtalkConnectionLabel, dingtalkErrorText, dingtalkStatusKey } from './dingtalk-bot-defaults-card.js';
 import { useDingtalkConnections } from './dingtalk-connections-section.js';
 import type { AvailableBytedcliOperationPreset, PluginBytedcliOperationPresetsSnapshot } from '../../core/plugins/bytedcli-operation-presets-protocol.js';
@@ -195,7 +196,7 @@ import {
 } from './traex-auto-model-preferences.js';
 import { AGENT_SECTIONS, parseStartupCommands, type AgentStartupConfig } from '../agent-profiles-model.js';
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
-import { fetchStewardGuide } from './decision-board-api.js';
+import { fetchBoards, fetchStewardGuide } from './decision-board-api.js';
 import {
   DECISION_BOARD_CHANGED_EVENT,
   boardSummaryHash,
@@ -2085,7 +2086,7 @@ export function BotDefaultsCard(props: {
         <LazyTabPanel id="sessions" active={activeTab === 'sessions'}>
           <BdTabGrid filter={filterForTab('sessions')}>
             <section className="bd-tile" id={botDefaultsSectionDomId('session-mode')}><SessionModeSection bot={bot} patchBot={patchBot} putCardPref={putCardPref} /></section>
-            <section className="bd-tile" id={botDefaultsSectionDomId('steward')}><StewardSection bot={bot} patchBot={patchBot} active={props.activeTab === 'sessions'} /></section>
+            <section className="bd-tile" id={botDefaultsSectionDomId('steward')}><StewardSection bot={bot} bots={props.bots} patchBot={patchBot} active={props.activeTab === 'sessions'} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('task-routing')}><TaskRoutingSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('substitute')}><SubstituteModeSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('substitute-routes')}>
@@ -3579,6 +3580,7 @@ export function QuotaFallbackChainSection(props: { bot: BotDefaultsRow; cliState
                 value={step.model}
                 onChange={model => updateStep(index, { model })}
                 options={modelOptions(step.cliId)}
+                modelLabels={catalogModelLabels(modelOptions(step.cliId), undefined, step.cliId)}
                 disabled={busy || !enabled || !step.cliId}
                 dataInput={`quotaFallbackChainModel${index}`}
                 ariaLabel={`${index + 1}. ${tr('botDefaults.quotaFallbackChainStepModel')}`}
@@ -4867,7 +4869,7 @@ export function BotAgentSection(props: {
     : mergeModelCandidates(suggestions, detectedModels?.models ?? null);
   const catalogCapabilities = detectedModels?.modelCapabilities
     ?.filter(entry => modelCandidates.includes(entry.slug));
-  const modelLabels = catalogModelLabels(modelCandidates, catalogCapabilities);
+  const modelLabels = catalogModelLabels(modelCandidates, catalogCapabilities, cliKey);
   const detectedLiveCount = (!customLauncherMode || launcherCatalogReady) && detectedModels?.source === 'live' ? detectedModels.models.length : 0;
   const modelName = model.trim().toLowerCase();
   const modelCapabilities = detectedModels?.modelCapabilities
@@ -6064,6 +6066,7 @@ export function BotAgentSection(props: {
                     }
                   }}
                   options={modelCandidates}
+                  modelLabels={modelLabels}
                   disabled={agentBusy}
                   busy={detectingModels}
                   dataInput="nativeSubagentModel"
@@ -6301,7 +6304,7 @@ function invalidDraftForPermission(draft: OncallSelfImprovementConfig, bot: BotD
     || draft.playbookSkillName !== undefined && !/^[a-z0-9][a-z0-9-]{0,47}$/.test(draft.playbookSkillName);
 }
 
-function OncallWorkspaceOverview({ bot, onAdjustDirectory, onOpenImprovement }: {
+export function OncallWorkspaceOverview({ bot, onAdjustDirectory, onOpenImprovement }: {
   bot: BotDefaultsRow; onAdjustDirectory(): void; onOpenImprovement(): void;
 }) {
   const tr = useT();
@@ -6313,6 +6316,9 @@ function OncallWorkspaceOverview({ bot, onAdjustDirectory, onOpenImprovement }: 
           {tr(working ? 'botDefaults.oncallV2ModeOn' : 'botDefaults.oncallV2ModeOff')}</span>
         {working ? <>
           <span className="oncall-v2-divider oncall-v2-directory"><span>{tr('botDefaults.oncallV2Directory')}</span> <code title={bot.defaultOncall?.workingDir}>{bot.defaultOncall?.workingDir}</code></span>
+          {bot.defaultOncall?.traceDir && <span className="oncall-v2-divider oncall-v2-directory">
+            <span>{tr('botDefaults.oncallTraceDirectory')}</span> <code title={bot.defaultOncall.traceDir}>{bot.defaultOncall.traceDir}</code>
+          </span>}
           <span className="oncall-v2-divider">{tr('botDefaults.oncallV2Groups')} <strong>{tr('botDefaults.oncallV2GroupCount', { count: bot.oncallChatCount ?? 0 })}</strong></span>
         </> : <span>{tr('botDefaults.oncallV2ModeHelp')}</span>}
       </div>
@@ -6921,6 +6927,7 @@ export function WorkingDirSection(props: {
   const initial = workingDirState(bot);
   const [mode, setMode] = useState(initial.mode);
   const [workingDir, setWorkingDir] = useState(initial.workingDir);
+  const [oncallTraceDir, setOncallTraceDir] = useState(bot.defaultOncall?.traceDir ?? '');
   const [autoWorktree, setAutoWorktree] = useState(bot.defaultWorkingDirAutoWorktree === true);
   const [autoWorktreeNotify, setAutoWorktreeNotify] = useState(bot.defaultWorkingDirAutoWorktreeNotify !== false);
   const [status, setStatus] = useState<StatusMessage>(null);
@@ -6939,6 +6946,9 @@ export function WorkingDirSection(props: {
     bot.defaultWorkingDirAutoWorktree,
     bot.defaultWorkingDirAutoWorktreeNotify,
   ]);
+  useEffect(() => {
+    setOncallTraceDir(bot.defaultOncall?.traceDir ?? '');
+  }, [bot.larkAppId, bot.defaultOncall?.traceDir]);
 
   async function save(): Promise<void> {
     setStatus(null);
@@ -6954,6 +6964,7 @@ export function WorkingDirSection(props: {
         workingDir: dir,
         autoWorktree: nextAutoWorktree,
         autoWorktreeNotify,
+        ...(mode === 'oncall' ? { traceDir: oncallTraceDir.trim(), createTraceDir: true } : {}),
       }),
       setStatus,
       setBusy,
@@ -6985,12 +6996,14 @@ export function WorkingDirSection(props: {
         supportsAutoWorktree={props.capabilities?.worktree}
         mode={mode}
         workingDir={workingDir}
+        oncallTraceDir={oncallTraceDir}
         autoWorktree={autoWorktree}
         autoWorktreeNotify={autoWorktreeNotify}
         disabled={busy}
         onChange={patch => {
           if (patch.mode !== undefined) setMode(patch.mode);
           if (patch.workingDir !== undefined) setWorkingDir(patch.workingDir);
+          if (patch.oncallTraceDir !== undefined) setOncallTraceDir(patch.oncallTraceDir);
           if (patch.autoWorktree !== undefined) setAutoWorktree(patch.autoWorktree);
           if (patch.autoWorktreeNotify !== undefined) setAutoWorktreeNotify(patch.autoWorktreeNotify);
         }}
@@ -7023,10 +7036,12 @@ export function WorkingDirModeFields(props: {
   supportsAutoWorktree?:boolean;
   mode: WorkingDirMode;
   workingDir: string;
+  /** Bot-only field. Agent workspace profiles do not manage trace roots. */
+  oncallTraceDir?: string;
   autoWorktree: boolean;
   autoWorktreeNotify?: boolean;
   disabled?: boolean;
-  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; autoWorktree?: boolean; autoWorktreeNotify?: boolean }): void;
+  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; oncallTraceDir?: string; autoWorktree?: boolean; autoWorktreeNotify?: boolean }): void;
   /** 模式组标题行右侧的附加内容（如保存状态）。 */
   children?: ReactNode;
 }) {
@@ -7075,6 +7090,22 @@ export function WorkingDirModeFields(props: {
           <input type="text" data-input="workingDir" placeholder="e.g. /root/iserver/botmux" value={workingDir} disabled={disabled} onChange={event => props.onChange({ workingDir: event.currentTarget.value })} />
         </label>
       </div>
+      {mode === 'oncall' && props.oncallTraceDir !== undefined && <div className="bd-row">
+        <div className="bd-field bd-oncall-trace-field">
+          <label>
+            <span>{tr('botDefaults.oncallTraceDirField')}</span>
+            <input type="text" data-input="oncallTraceDir" placeholder="~/project-oncall-trace"
+              value={props.oncallTraceDir} disabled={disabled}
+              onChange={event => props.onChange({ oncallTraceDir: event.currentTarget.value })} />
+          </label>
+          <button type="button" className="btn-sm" data-action="suggest-oncall-trace-dir"
+            disabled={disabled || !workingDir.trim()}
+            onClick={() => props.onChange({ oncallTraceDir: suggestOncallTraceDir(workingDir) })}>
+            {tr('botDefaults.oncallTraceDirSuggest')}
+          </button>
+          <small>{tr('botDefaults.oncallTraceDirHelp')}</small>
+        </div>
+      </div>}
       {props.supportsAutoWorktree!==false?<label className="toggle-row" data-wd-worktree-row hidden={mode !== 'default'}>
         <input type="checkbox" data-input="autoWorktree" checked={autoWorktree} disabled={disabled} onChange={event => props.onChange({ autoWorktree: event.currentTarget.checked })} />
         <span className="switch" aria-hidden="true" />
@@ -11313,12 +11344,15 @@ export function TaskRoutingSection(props: { bot: BotDefaultsRow; patchBot: Patch
  * `steward` 一个字段里，所以每次保存都发完整对象：开关和选群立刻保存（带上已保存的提示词，
  * 不顺手把没点保存的文本框内容写进去）；提示词点「保存提示词」才写。
  */
-export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot; active: boolean }) {
+export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow[]; patchBot: PatchBot; active: boolean }) {
   const tr = useT();
   const appId = props.bot.larkAppId;
   const savedForm = useMemo(() => stewardFormFrom(props.bot.steward), [props.bot.steward]);
   const [enabled, setEnabled] = useState(savedForm.enabled);
   const [chatId, setChatId] = useState(savedForm.chatId);
+  const [dispatchChatId, setDispatchChatId] = useState(savedForm.dispatchChatId ?? '');
+  const [workerBot, setWorkerBot] = useState(savedForm.workerBot ?? '');
+  const [effectiveChatId, setEffectiveChatId] = useState<string | undefined>();
   const [autoJoin, setAutoJoin] = useState(savedForm.autoJoinNewGroups);
   const [autoJoinSolo, setAutoJoinSolo] = useState(savedForm.autoJoinSoloGroups);
   const [decisionCards, setDecisionCards] = useState(savedForm.decisionCards);
@@ -11338,11 +11372,15 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
   const chatsGateRef = useRef(createOncePerKeyGate());
   const guideGateRef = useRef(createOncePerKeyGate());
   const pickerId = useId();
+  const dispatchPickerId = useId();
+  const workerPickerId = useId();
   const guideTextId = useId();
 
   // 各自只在自己那部分的已保存值变化时同步：保存开关后不能把没保存的提示词冲掉。
   useEffect(() => { setEnabled(savedForm.enabled); }, [appId, savedForm.enabled]);
   useEffect(() => { setChatId(savedForm.chatId); }, [appId, savedForm.chatId]);
+  useEffect(() => { setDispatchChatId(savedForm.dispatchChatId ?? ''); }, [appId, savedForm.dispatchChatId]);
+  useEffect(() => { setWorkerBot(savedForm.workerBot ?? ''); }, [appId, savedForm.workerBot]);
   useEffect(() => { setAutoJoin(savedForm.autoJoinNewGroups); }, [appId, savedForm.autoJoinNewGroups]);
   useEffect(() => { setAutoJoinSolo(savedForm.autoJoinSoloGroups); }, [appId, savedForm.autoJoinSoloGroups]);
   useEffect(() => { setDecisionCards(savedForm.decisionCards); }, [appId, savedForm.decisionCards]);
@@ -11375,12 +11413,19 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
     }).catch(() => {
       if (guideGateRef.current.claimed(appId)) setGuide('offline');
     });
+    void fetchBoards().then(boards => {
+      if (guideGateRef.current.claimed(appId)) {
+        const board = boards.find(item => item.larkAppId === appId && item.online);
+        setEffectiveChatId(board?.steward.chatId);
+      }
+    }).catch(() => { if (guideGateRef.current.claimed(appId)) setEffectiveChatId(undefined); });
   }, [appId]);
 
   useEffect(() => {
     if (!props.active || !enabled) return;
     if (!guideGateRef.current.claim(appId)) return;
     setGuide(null);
+    setEffectiveChatId(undefined);
     loadGuide();
   }, [appId, props.active, enabled, loadGuide]);
 
@@ -11449,6 +11494,18 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
     void save({ ...savedForm, chatId: next }, setStatus, () => setChatId(previous));
   }
 
+  function changeDispatchChat(next: string): void {
+    const previous = dispatchChatId;
+    setDispatchChatId(next);
+    void save({ ...savedForm, dispatchChatId: next }, setStatus, () => setDispatchChatId(previous));
+  }
+
+  function changeWorkerBot(next: string): void {
+    const previous = workerBot;
+    setWorkerBot(next);
+    void save({ ...savedForm, workerBot: next }, setStatus, () => setWorkerBot(previous));
+  }
+
   function saveGuide(): void {
     if (new Set(varRows.map(([key]) => key)).size !== varRows.length) {
       setGuideStatus({ text: `✗ ${tr('botDefaults.stewardVarsDuplicate')}` });
@@ -11468,7 +11525,10 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
     ? [...chats, ...(chatId && !chats.some(chat => chat.chatId === chatId) ? [{ chatId }] : [])]
     : (chatId ? [{ chatId }] : []);
   const selectedChat = chats?.find(chat => chat.chatId === chatId);
-  const missingChat: StatusMessage = enabled && !chatId ? { text: tr('botDefaults.stewardChatMissing') } : null;
+  const defaultChat = '__steward_default__';
+  const noDispatch = '__steward_no_dispatch__';
+  const missingChat: StatusMessage = enabled && !chatId && !taskBoardCard ? { text: tr('botDefaults.stewardChatMissing') } : null;
+  const workerOptions = (props.bots ?? []).filter(item => item.larkAppId !== appId && item.larkAppId.startsWith('cli_'));
 
   return (
     <section className="bd-section bd-steward-section" aria-busy={busy} data-steward-section>
@@ -11491,17 +11551,44 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
               <SearchableGroupPicker
                 id={pickerId}
                 label={tr('botDefaults.stewardChat')}
-                groups={chatOptions}
-                value={chatId}
-                selectedContent={chatId && chats !== null && !selectedChat ? tr('botDefaults.stewardChatCurrent', { chatId }) : undefined}
+                groups={taskBoardCard ? [{ chatId: defaultChat, name: tr('botDefaults.stewardDefaultChat') }, ...chatOptions] : chatOptions}
+                value={chatId || (taskBoardCard ? defaultChat : '')}
+                selectedContent={!chatId && taskBoardCard ? `${tr('botDefaults.stewardDefaultChat')}${effectiveChatId ? ` (${effectiveChatId})` : ''}` : chatId && chats !== null && !selectedChat ? tr('botDefaults.stewardChatCurrent', { chatId }) : undefined}
                 disabled={busy || chats === null}
                 placeholder={chats === null ? tr('botDefaults.stewardChatLoading') : tr('botDefaults.stewardChatPlaceholder')}
                 searchPlaceholder={tr('botDefaults.stewardChatSearch')}
                 emptyLabel={tr('botDefaults.stewardChatEmpty')}
                 selectedCountLabel={count => String(count)}
-                onChange={value => changeChat(String(value))}
+                onChange={value => changeChat(value === defaultChat ? '' : String(value))}
               />
+              {!chatId && taskBoardCard && !effectiveChatId ? <p className="bd-section-note">{tr('botDefaults.stewardDefaultChatPending')}</p> : null}
               {selectedChat?.chatMode === 'topic' ? <p className="bd-section-note">{tr('botDefaults.stewardChatTopic')}</p> : null}
+            </div>
+          </div>
+          <div className="bd-row bd-steward-dispatch">
+            <div className="bd-field">
+              <FieldTitle help={tr('botDefaults.stewardDispatchChatHelp')}>{tr('botDefaults.stewardDispatchChat')}</FieldTitle>
+              <SearchableGroupPicker id={dispatchPickerId} label={tr('botDefaults.stewardDispatchChat')}
+                groups={[{ chatId: noDispatch, name: tr('botDefaults.stewardNoSelection') }, ...(chats ?? []),
+                  ...(dispatchChatId && !chats?.some(chat => chat.chatId === dispatchChatId) ? [{ chatId: dispatchChatId }] : [])]}
+                value={dispatchChatId || noDispatch} disabled={busy || chats === null}
+                placeholder={tr('botDefaults.stewardNoSelection')} searchPlaceholder={tr('botDefaults.stewardChatSearch')}
+                emptyLabel={tr('botDefaults.stewardChatEmpty')} selectedCountLabel={count => String(count)}
+                onChange={value => changeDispatchChat(value === noDispatch ? '' : String(value))} />
+            </div>
+          </div>
+          <div className="bd-row bd-steward-worker">
+            <div className="bd-field">
+              <FieldTitle help={tr('botDefaults.stewardWorkerHelp')}>{tr('botDefaults.stewardWorker')}</FieldTitle>
+              <div className="connector-group-picker">
+                <select id={workerPickerId} className="connector-group-picker-trigger" aria-label={tr('botDefaults.stewardWorker')} value={workerBot} disabled={busy}
+                  onChange={event => changeWorkerBot(event.currentTarget.value)}>
+                  <option value="">{tr('botDefaults.stewardNoSelection')}</option>
+                  {workerBot && !workerOptions.some(item => item.larkAppId === workerBot) ? <option value={workerBot} disabled>{workerBot}</option> : null}
+                  {workerOptions.map(item => <option key={item.larkAppId} value={item.larkAppId}>{item.botName || item.larkAppId}</option>)}
+                </select>
+                <span className="connector-group-picker-chevron" aria-hidden="true" />
+              </div>
             </div>
           </div>
           <ToggleRow
@@ -11588,6 +11675,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
               />
               <div className="bd-steward-vars" data-steward-vars>
                 <FieldTitle>{tr('botDefaults.stewardVars')}</FieldTitle>
+                <p className="bd-section-note">{tr('botDefaults.stewardVarsAutoHelp')}</p>
                 {varRows.map(([key, value], index) => (
                   <div className="bd-steward-var-row" key={index}>
                     <input aria-label={tr('botDefaults.stewardVarKey')} value={key} disabled={busy}

@@ -230,7 +230,7 @@ import { runGroupContextSlashCommand } from './group-context-command.js';
 // normalization without a circular import; imported for internal use and
 // re-exported to keep callers (daemon.ts, tests) importing from command-handler
 // unchanged.
-import { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, normalizePassthroughCommand, parseCustomPassthroughInput, cliHasNoRawPassthroughSurface, slashInvocationHasArgs } from './passthrough-commands.js';
+import { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, normalizePassthroughCommand, parseCustomPassthroughInput, cliHasNoRawPassthroughSurface, narrowFramedPassthroughCommands, slashInvocationHasArgs } from './passthrough-commands.js';
 export { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS };
 import { antigravityTransport } from '../services/antigravity-transport.js';
 
@@ -443,7 +443,17 @@ export function resolvePassthroughCommands(larkAppId?: string, cliIdOverride?: s
   // external message. Riff turns every write into its own remote task, so a
   // typed command never reaches a slash parser. Keep all of these on the
   // normal structured turn path.
-  if (cliHasNoRawPassthroughSurface(effectiveCliId)) return new Set();
+  if (cliHasNoRawPassthroughSurface(effectiveCliId)) {
+    const narrow = narrowFramedPassthroughCommands(effectiveCliId);
+    if (narrow.length === 0) return new Set();
+    const narrowed = new Set(narrow);
+    if (includeCustom && larkAppId) {
+      for (const c of resolveBotDisabledPassthroughCommands(larkAppId)) {
+        narrowed.delete(c);
+      }
+    }
+    return narrowed;
+  }
   for (const c of resolveAdapterDefaultPassthroughCommands(larkAppId, effectiveCliId, transport)) {
     effective.add(c);
   }
@@ -8877,15 +8887,18 @@ export async function handleCommand(
         // early empty return here and skip filesystem discovery (the runner
         // protocols reject raw input; ebsd requires its service-user envelope).
         const noPassthrough = cliHasNoRawPassthroughSurface(effectiveCliId);
+        const narrowFramed = noPassthrough ? narrowFramedPassthroughCommands(effectiveCliId) : [];
         // Transport must match the live session's frozen spawn env (then the bot
         // config): an Antigravity ACP session has no TUI modal lists to show.
         const listTransport = effectiveCliId === 'antigravity'
           ? guardTransportFromEnv(ds?.initConfig?.env ?? botCfg?.env)
           : undefined;
         const adapterExcluded = noPassthrough ? new Set<string>() : new Set(resolveAdapterExcludedPassthroughCommands(larkAppId, effectiveCliId, listTransport));
-        const botDisabled = noPassthrough ? new Set<string>() : resolveBotDisabledPassthroughCommands(larkAppId);
+        const botDisabled = noPassthrough && narrowFramed.length === 0
+          ? new Set<string>()
+          : resolveBotDisabledPassthroughCommands(larkAppId);
         const builtin = noPassthrough
-          ? []
+          ? narrowFramed.filter(c => !botDisabled.has(c))
           : [...PASSTHROUGH_COMMANDS].filter(c => !adapterExcluded.has(c) && !botDisabled.has(c));
         const adapterDefaults = noPassthrough
           ? []
@@ -8899,7 +8912,9 @@ export async function handleCommand(
             .map(normalizePassthroughCommand)
             .filter((c): c is string => !!c && !botDisabled.has(c)),
         )];
-        const disabled = noPassthrough ? [] : [...botDisabled];
+        const disabled = noPassthrough
+          ? narrowFramed.filter(c => botDisabled.has(c))
+          : [...botDisabled];
         const excluded = noPassthrough ? [] : [...adapterExcluded].filter(c => !custom.includes(c) && !botDisabled.has(c));
         // 文件发现按有效会话 CLI 解析；跨 CLI（冻结 ≠ 当前配置）时不套用当前配置的
         // cliPathOverride（它属于另一个 CLI）。Codex App 直接跳过发现。

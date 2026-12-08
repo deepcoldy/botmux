@@ -88,7 +88,7 @@ describe('model access recovery Worker boundary', () => {
     expect(f.scope.emitReadyCodexTurns).not.toHaveBeenCalled();
     // The scheduling reason is preserved for commitSwitch's final-wait latch;
     // the 3004 class rides the capacityFailure marker instead of rewriting it.
-    expect(f.scope.log).toHaveBeenCalledWith(expect.stringContaining('available_model'));
+    expect(f.scope.log).toHaveBeenCalledWith(expect.stringContaining('model_access_restricted'));
     // The 3004 refusal must take the dedicated capacity notice, not fall through
     // to the generic new-turn switch copy when the branch wiring regresses.
     expect(f.scope.send).toHaveBeenCalledWith(expect.objectContaining({

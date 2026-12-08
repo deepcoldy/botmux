@@ -31,7 +31,13 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
-import { listTeamGroups, replaceTeamGroupsByPrefix } from './team-groups-store.js';
+import { replaceTeamGroupsByPrefix, listTeamGroups } from './team-groups-store.js';
+import { readPlatformBinding, readPlatformBindingRevision } from '../platform/binding.js';
+
+export interface PlatformTeamSyncOwner {
+  platformUrl: string;
+  machineId: string;
+}
 
 /** teamId prefix used when mirroring platform team groups into team-groups.json. */
 export const PLATFORM_TEAM_PREFIX = 'platform:';
@@ -69,6 +75,8 @@ interface FileShape extends PlatformTeamSyncPayload {
    *  缺版本的文件不能继续作为授权依据，也不能拿旧 rev 阻止平台重推。 */
   schemaVersion?: 1;
   updatedAt: number;
+  /** Primary binding that issued this snapshot; legacy snapshots have no owner. */
+  owner?: PlatformTeamSyncOwner;
 }
 
 const PLATFORM_TEAM_SYNC_SCHEMA_VERSION = 1 as const;
@@ -77,17 +85,36 @@ function filePath(dataDir: string): string {
   return join(dataDir, 'platform-team-sync.json');
 }
 
-function readFile(dataDir: string, includeLegacyForRouting = false): FileShape | null {
+function currentPrimaryOwner(): PlatformTeamSyncOwner | null | undefined {
+  const binding = readPlatformBinding();
+  if (binding) return { platformUrl: binding.platformUrl, machineId: binding.machineId };
+  // Preserve never-bound legacy standalone fixtures, but once an explicit bind/
+  // unbind tombstone exists, every platform snapshot stays revoked while unbound.
+  return readPlatformBindingRevision() > 0 ? null : undefined;
+}
+
+function ownerMatches(snapshot: FileShape, expected: PlatformTeamSyncOwner | null | undefined): boolean {
+  if (expected === undefined) return true; // direct legacy-store readers/tests opt out explicitly
+  if (expected === null) return false; // explicitly unbound: no platform snapshot may revive trust
+  return snapshot.owner?.platformUrl === expected.platformUrl && snapshot.owner.machineId === expected.machineId;
+}
+
+function readFile(
+  dataDir: string,
+  includeLegacyForRouting = false,
+  expectedOwner?: PlatformTeamSyncOwner | null,
+): FileShape | null {
   const fp = filePath(dataDir);
   if (!existsSync(fp)) return null;
   try {
-    const parsed = JSON.parse(readFileSync(fp, 'utf-8'));
+    const parsed = JSON.parse(readFileSync(fp, 'utf-8')) as FileShape;
     if (parsed && typeof parsed === 'object'
       // includeLegacyForRouting 只允许大厅识别等“宁可吞掉也不误路由”的元数据读取；
       // 授权、身份与 rev 上报走默认分支，缺版本一律无效。
       && (includeLegacyForRouting || parsed.schemaVersion === PLATFORM_TEAM_SYNC_SCHEMA_VERSION)
-      && typeof parsed.rev === 'string' && Array.isArray(parsed.teams)) {
-      return parsed as FileShape;
+      && typeof parsed.rev === 'string' && Array.isArray(parsed.teams)
+      && ownerMatches(parsed, expectedOwner)) {
+      return parsed;
     }
   } catch { /* corrupt — fall through to null (rev mismatch → platform re-pushes) */ }
   return null;
@@ -136,13 +163,14 @@ export function applyPlatformTeamSync(
   dataDir: string,
   payload: { rev?: unknown; teams?: unknown },
   now: number = Date.now(),
+  owner?: PlatformTeamSyncOwner,
 ): PlatformTeamSyncPayload | null {
   const rev = typeof payload?.rev === 'string' ? payload.rev.trim() : '';
   if (!rev) return null;
   const teams = (Array.isArray(payload?.teams) ? payload.teams : [])
     .map(sanitizeTeam)
     .filter((t): t is PlatformTeamSyncTeam => !!t);
-  const shape: FileShape = { rev, teams, schemaVersion: PLATFORM_TEAM_SYNC_SCHEMA_VERSION, updatedAt: now };
+  const shape: FileShape = { rev, teams, schemaVersion: PLATFORM_TEAM_SYNC_SCHEMA_VERSION, updatedAt: now, ...(owner ? { owner } : {}) };
   // 镜像先写、带 rev 的快照最后提交：镜像失败时 heartbeat 仍上报旧 rev，平台必须重推。
   // 反向失败（镜像新、快照旧）同样安全——团队群授权以快照为准，下一轮全量替换会收敛。
   replaceTeamGroupsByPrefix(
@@ -157,13 +185,37 @@ export function applyPlatformTeamSync(
 
 /** The rev of the last applied team-sync ('' when none) — reported on
  *  register/heartbeat so the platform knows whether to re-push. */
-export function getPlatformTeamSyncRev(dataDir: string): string {
-  return readFile(dataDir)?.rev ?? '';
+export function getPlatformTeamSyncRev(dataDir: string, owner?: PlatformTeamSyncOwner | null): string {
+  return readFile(dataDir, false, owner)?.rev ?? '';
 }
 
-/** All platform teams this machine belongs to (last applied sync). */
-export function listPlatformTeams(dataDir: string): PlatformTeamSyncTeam[] {
-  return readFile(dataDir)?.teams ?? [];
+/** Return the durable owner without applying the current-primary gate. */
+export function getPlatformTeamSyncOwner(dataDir: string): PlatformTeamSyncOwner | null {
+  return readFile(dataDir)?.owner ?? null;
+}
+
+/**
+ * Clear authorization first, then the group mirror. A mirror failure leaves an
+ * empty tagged snapshot (fail-closed) and the next primary start retries.
+ */
+export function clearPlatformTeamSync(dataDir: string, owner: PlatformTeamSyncOwner, now = Date.now()): void {
+  const empty: FileShape = {
+    rev: '',
+    teams: [],
+    schemaVersion: PLATFORM_TEAM_SYNC_SCHEMA_VERSION,
+    updatedAt: now,
+    owner,
+  };
+  atomicWriteFileSync(filePath(dataDir), JSON.stringify(empty, null, 2) + '\n');
+  replaceTeamGroupsByPrefix(dataDir, PLATFORM_TEAM_PREFIX, [], now);
+}
+
+/** All platform teams this machine belongs to (last applied sync for the current primary). */
+export function listPlatformTeams(
+  dataDir: string,
+  owner: PlatformTeamSyncOwner | null | undefined = currentPrimaryOwner(),
+): PlatformTeamSyncTeam[] {
+  return readFile(dataDir, false, owner)?.teams ?? [];
 }
 
 /** 该 chat 是否是某个平台团队的机器人大厅。大厅是身份登记回声室：bot 发的消息
@@ -173,7 +225,7 @@ export function listPlatformTeams(dataDir: string): PlatformTeamSyncTeam[] {
 export function isPlatformHallChat(dataDir: string, chatId: string | undefined): boolean {
   const id = (chatId ?? '').trim();
   if (!id) return false;
-  const data = readFile(dataDir, true);
+  const data = readFile(dataDir, true, currentPrimaryOwner());
   if (!data) return false;
   for (const t of data.teams) if (t.groupChatIds[0] === id) return true;
   return false;
@@ -190,7 +242,7 @@ export function isPlatformHallChat(dataDir: string, chatId: string | undefined):
 export function isPlatformTeamBot(dataDir: string, unionId: string | undefined): boolean {
   const id = (unionId ?? '').trim();
   if (!id) return false;
-  const data = readFile(dataDir);
+  const data = readFile(dataDir, false, currentPrimaryOwner());
   if (!data) return false;
   for (const t of data.teams) {
     for (const b of t.bots) if (!b.external && b.unionId === id) return true;
@@ -232,7 +284,7 @@ export function isPlatformTeamBotTrustedBy(
   const receiver = (receiverAppId ?? '').trim();
   const senderApp = (senderAppId ?? '').trim();
   if (!id) return false;
-  const data = readFile(dataDir);
+  const data = readFile(dataDir, false, currentPrimaryOwner());
   if (!data) return false;
   let senderAppIds: string[] | undefined;
   for (const t of data.teams) {
@@ -271,7 +323,7 @@ export function isTeamGroupChatFor(
   if (isLegacyTeamGroupChat(dataDir, id)) return true;
   const receiver = (receiverAppId ?? '').trim();
   if (!receiver) return false;
-  const data = readFile(dataDir);
+  const data = readFile(dataDir, false, currentPrimaryOwner());
   if (!data) return false;
   return data.teams.some((t) => t.groupChatIds.includes(id) && hasTeamBotmuxBot(t, receiver));
 }
@@ -310,7 +362,7 @@ export function isPlatformTeamMember(
   const appId = (botAppId ?? '').trim();
   const uid = (unionId ?? '').trim();
   if (!appId || !uid) return false;
-  const data = readFile(dataDir);
+  const data = readFile(dataDir, false, currentPrimaryOwner());
   if (!data) return false;
   for (const t of data.teams) {
     if (t.memberUnionIds.includes(uid) && hasTeamBotmuxBot(t, appId)) return true;

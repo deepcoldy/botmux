@@ -36,20 +36,23 @@ export const interruptionNotices = (messages: WorkerToDaemon[]) => messages.filt
       cliName: lookupCliDisplayName('traex') ?? 'CLI', noteDelivered,
     })));
 
-// Structural match for the capacity-switch notice, not a hard-coded copy line:
-// take the longest placeholder-free literal of the SAME zh template the worker
-// renders (the test worker runs with the default zh locale). A copy edit in
-// zh.ts then moves this fragment, the assertion and the worker-side delay hook
-// together, so the hook can never silently stop matching.
-export const modelOrderNoticeFragment = zhMessages['worker.traex_auto_model.available_model']
-  .split(/\{[^}]*\}/).map(part => part.trim()).filter(part => part.length >= 4)
+// Structural match for the capacity-switch notices, not a hard-coded copy line:
+// take a placeholder-free literal shared by both the initial and backup switch
+// zh templates (the test worker runs with the default zh locale). A copy edit
+// in zh.ts then moves this fragment, the assertion and the worker-side delay
+// hook together, so the hook can never silently stop matching.
+const capacitySwitchTemplate = zhMessages['worker.traex_auto_model.capacity_switch_with_load'];
+const backupSwitchTemplate = zhMessages['worker.traex_auto_model.queued_backup_with_load'];
+export const modelOrderNoticeFragment = backupSwitchTemplate
+  .split(/\{[^}]*\}/).map(part => part.trim())
+  .filter(part => part.length >= 4 && capacitySwitchTemplate.includes(part))
   .sort((a, b) => b.length - a.length)[0];
-// Fail at module load with an actionable message if the template is ever edited
-// down to placeholders only: otherwise the value would silently be undefined,
+// Fail at module load with an actionable message if the templates diverge so no
+// shared literal remains: otherwise the value would silently be undefined,
 // the worker delay hook would never match, and the regression would only show
 // up as a confusing notice-count timeout deep inside the test.
 if (!modelOrderNoticeFragment) {
-  throw new Error('worker.traex_auto_model.available_model has no >=4-char literal fragment to match');
+  throw new Error('capacity_switch_with_load and queued_backup_with_load share no >=4-char literal fragment to match');
 }
 
 export const children: ChildProcess[] = [];
