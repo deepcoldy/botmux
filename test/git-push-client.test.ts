@@ -364,6 +364,61 @@ describe.skipIf(process.platform === 'win32')('mixed-mode Git push client', () =
     expect(parseBytedcliOperation(request.argv, request.inputs).resources)
       .toEqual({ repo: 'ecom/mix', branch: 'topic/test', commit: f.base });
   });
+  it('validates conditional includeIf.onbranch chains in the real repo context', async () => {
+    const f = fixture();
+    const badInclude = join(f.root, 'onbranch-bad-include'); mkdirSync(badInclude);
+    const globalConfig = join(f.root, 'conditional.gitconfig');
+    writeFileSync(globalConfig, `[includeIf "onbranch:topic/test"]\n\tpath = ${badInclude}\n`);
+    vi.stubEnv('GIT_CONFIG_GLOBAL', globalConfig);
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    let request: any;
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(0);
+    expect(invocation.stderr()).toBe('');
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources)
+      .toEqual({ repo: 'ecom/mix', branch: 'topic/test', commit: f.base });
+  });
+  it('does not treat a large healthy configuration as a broken chain', async () => {
+    const f = fixture();
+    f.git('remote', 'add', 'backup', 'git@code.example.com:ecom/backup.git');
+    const lines = ['[remote]', '\tpushDefault = backup'];
+    for (let i = 0; i < 4000; i++) lines.push(`[padding${i}]`, `\tvalue = ${'x'.repeat(20)}`);
+    const bigConfig = join(f.root, 'big.gitconfig');
+    writeFileSync(bigConfig, lines.join('\n'));
+    vi.stubEnv('GIT_CONFIG_GLOBAL', bigConfig);
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    let request: any;
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(0);
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources)
+      .toEqual({ repo: 'ecom/backup', branch: 'topic/test', commit: f.base });
+  });
+  it('leaves a GIT_CONFIG_COUNT block missing VALUE for Git to reject', async () => {
+    const f = fixture();
+    vi.stubEnv('GIT_CONFIG_COUNT', '1');
+    vi.stubEnv('GIT_CONFIG_KEY_0', 'remote.pushDefault');
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    const port = await host((_body, _req, res) => reply(_body, res));
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(77);
+  });
+  it('leaves a non-canonical GIT_CONFIG_COUNT such as 1junk for Git to reject', async () => {
+    const f = fixture();
+    f.git('remote', 'add', 'backup', 'git@code.example.com:ecom/backup.git');
+    vi.stubEnv('GIT_CONFIG_COUNT', '1junk');
+    vi.stubEnv('GIT_CONFIG_KEY_0', 'remote.pushDefault');
+    vi.stubEnv('GIT_CONFIG_VALUE_0', 'backup');
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    const port = await host((_body, _req, res) => reply(_body, res));
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(77);
+  });
   it.each([
     ['push', '--force', 'origin'], ['push', '--delete', 'origin', 'master'], ['push', '--mirror'],
     ['-c', 'remote.origin.url=https://elsewhere/repo', 'push'], ['push', 'https://elsewhere/repo'],
@@ -514,5 +569,11 @@ describe('gitPushLocalChildEnv', () => {
   it('keeps an empty GIT_CONFIG_GLOBAL as an explicit disabled selector', () => {
     const env = gitPushLocalChildEnv({ GIT_CONFIG_GLOBAL: '', HOME: '/nonexistent-home-pr4870' });
     expect(env.GIT_CONFIG_GLOBAL).toBe('');
+  });
+  it('bounds COUNT processing and leaves an oversized block untouched', () => {
+    const started = Date.now();
+    const env = gitPushLocalChildEnv({ GIT_CONFIG_COUNT: '5000000' });
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(env.GIT_CONFIG_COUNT).toBe('5000000');
   });
 });
