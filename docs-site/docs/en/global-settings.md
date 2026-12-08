@@ -127,7 +127,7 @@ For example, “Debug image uploads” becomes `botmux: Debug image uploads`. Sp
 - Precedence: a session's own setting (`/idlecompact on|off|minutes` or the card button, an explicit off included) > the bot's `idleAutoCompact` in bots.json (overrides this field by field) > this.
 - The default is applied when a session's worker becomes ready, and checked again by the once-a-minute idle sweep, so a change takes effect within a minute without a restart. A session on by default is handled exactly like one turned on by hand.
 - Note: `idleSuspendMinutes` (idle timeout) and `maxLiveWorkers` (live session cap) do not wait for the compact. To compact before suspending, set `minutes` a few minutes below `idleSuspendMinutes`. Conversely, a session with idle auto-compact on (by hand or by default) that has run a turn is skipped by the operator idle sweep (`botmux maintenance suspend-idle`), CPU idle-spin reclaim and memory-pressure reclaim until it is suspended or its worker restarts; with the global default on, that covers every supported session.
-- Applies only to sessions that support `/idlecompact`: Claude Code; Codex on the tmux/hc backend without RPC input; and the Qoder CLI on the pty/tmux backend (excluding remote-runner, adopted, and similar sessions).
+- Applies only to sessions that support `/idlecompact`: Claude Code; Codex on the tmux/hc backend without RPC input; and the Qoder CLI (any local backend; remote-runner, adopted, headless, and VC-receiver sessions excluded).
 
 ## Scheduled cleanup of idle sessions
 
