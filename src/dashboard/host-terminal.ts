@@ -649,9 +649,16 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     // 是「拿宿主 shell」的最后一跳，不依赖单一层防线，这里显式拒死。
     if (req.headers.origin === 'null') return false;
     const cookieTok = parseCookie(req.headers.cookie);
-    if (!cookieTok || cookieTok !== active) return false;
-    // cookie 只是必要条件：平台隧道注入的也是这枚活跃 cookie。
-    if (!deps.isLegacyManagementRequest(req)) {
+    const cookieAuthed = Boolean(cookieTok && cookieTok === active);
+    // 身份门是唯一权威，与 HTTP 侧的 `legacyAuthed` 同源（deps.isLegacyManagementRequest
+    // 走 dashboardRequestIdentity → resolveDashboardIdentity）：
+    //  - cookie 有效但身份不是 legacy（平台隧道注入角色）→ 拒，防终端分享 guest 拿宿主 shell；
+    //  - cookie 缺席但身份解析成 legacy-dashboard → 只可能是「本机直连免 token」开关开启后
+    //    由 TCP 对端 + 原始 Host 双本机信号合成的 owner（resolveDashboardIdentity 的
+    //    localOwnerAuthed），WS 升级与 HTTP 门禁共用这一个身份结论，不再额外要求浏览器 cookie。
+    const legacyIdentity = deps.isLegacyManagementRequest(req);
+    if (!cookieAuthed && !legacyIdentity) return false;
+    if (!legacyIdentity) {
       logger.warn('[host-terminal] 拒绝非本机管理身份的 WS 升级'
         + '（cookie 有效但不是 legacy-dashboard 身份，例如经中心平台隧道注入的角色）');
       return false;

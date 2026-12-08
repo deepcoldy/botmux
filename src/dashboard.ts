@@ -60,6 +60,7 @@ import {
   resolvePlatformRequestBinding,
   type DashboardRequestIdentity,
 } from './dashboard/request-identity.js';
+import { localPeerRequestAllowed } from './dashboard/local-peer.js';
 import { AuthSessionConnectionRegistry } from './dashboard/auth-session-connections.js';
 import { createDashboardEventsStream, type DashboardEventAudience } from './dashboard/events-sse.js';
 import {
@@ -719,8 +720,35 @@ function previewContentCapabilityAuthSession(capability: string, sessionId: stri
   return verified.ok ? verified.claims.authSessionId : null;
 }
 
+/**
+ * 「本机直连免 token」开关（`dashboard.trustLocalPeer`，默认关）。
+ * `~/.botmux/config.json` 里由 Dashboard 设置页写入的值优先；缺省回落到
+ * config.ts 的环境变量默认（`BOTMUX_DASHBOARD_TRUST_LOCAL_PEER`，默认 false）。
+ * 每次请求现读全局配置，设置页翻转后无需重启 dashboard。
+ */
+function dashboardTrustLocalPeerEnabled(): boolean {
+  return readGlobalConfig().dashboard?.trustLocalPeer ?? config.dashboard.trustLocalPeer;
+}
+
+/**
+ * The single passwordless-local admission decision for HTTP and WS. Only the
+ * raw socket peer and raw Host participate; forwarded/public hostnames are not
+ * part of this trust signal. Main HTTP requests compute this once and pass the
+ * same boolean to identity resolution and the request gate.
+ */
+function dashboardLocalPeerRequestAllowed(req: IncomingMessage): boolean {
+  return localPeerRequestAllowed(
+    dashboardTrustLocalPeerEnabled(),
+    req.socket.remoteAddress,
+    req.headers.host,
+  );
+}
+
 /** P1-7：身份判定只此一处（legacy > 平台角色 > H5），门禁选择也只读它的结论。 */
-function dashboardRequestIdentity(req: IncomingMessage): DashboardRequestIdentity | null {
+function dashboardRequestIdentity(
+  req: IncomingMessage,
+  localPeer = dashboardLocalPeerRequestAllowed(req),
+): DashboardRequestIdentity | null {
   const peer = platformTunnelIdentityForPeer(req.socket);
   const bindings = readPlatformBindings();
   // A data stream may outlive its control socket, and a remote-unbound delete
@@ -748,6 +776,10 @@ function dashboardRequestIdentity(req: IncomingMessage): DashboardRequestIdentit
     platformActorScope: platformDashboardActorScope,
     legacyAuthSessionId: legacyDashboardAuthSessionId,
     h5: dashboardH5Auth.resolve(req),
+    // 本机直连免 token 是默认关的信任面扩张：只有开关显式开启、TCP 对端与
+    // 原始 Host 都明确指向本机时，才合成 legacy owner。主 HTTP 入口把同一份
+    // 判定结果同时交给身份与 gate；其它 HTTP/WS 调用方由默认参数现算。
+    localPeer,
   });
 }
 
@@ -1578,6 +1610,8 @@ interface ResolvedDashboardSettings {
   worktreeRoot: string;
   larkOpenApiBaseUrls: { feishu: string; lark: string };
   publicReadOnly: boolean;
+  /** Default-OFF switch: local TCP peers (loopback / host NIC addresses) auto-owner. */
+  trustLocalPeer: boolean;
   openTerminalInFeishu: boolean;
   taskProgressInCard: boolean;
   taskProgressMinSteps: number;
@@ -2377,6 +2411,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       lark: global.larkOpenApiBaseUrls?.lark ?? '',
     },
     publicReadOnly: dashboard.publicReadOnly ?? config.dashboard.publicReadOnly,
+    trustLocalPeer: dashboard.trustLocalPeer ?? config.dashboard.trustLocalPeer,
     openTerminalInFeishu: dashboard.openTerminalInFeishu === true,
     taskProgressInCard: dashboard.taskProgressInCard === true,
     taskProgressMinSteps: dashboard.taskProgressMinSteps ?? 3,
@@ -5119,7 +5154,8 @@ const server = createServer(async (req, res) => {
 
     const isApiTokenRequest = apiTokenGate.kind === 'allow';
     const activeToken = currentDashboardToken();
-    const requestIdentity = isApiTokenRequest ? null : dashboardRequestIdentity(req);
+    const localPeer = isApiTokenRequest ? false : dashboardLocalPeerRequestAllowed(req);
+    const requestIdentity = isApiTokenRequest ? null : dashboardRequestIdentity(req, localPeer);
     const globalDashboardConfig = readGlobalConfig().dashboard;
     const publicReadOnly = globalDashboardConfig?.publicReadOnly
       ?? config.dashboard.publicReadOnly;
@@ -5145,6 +5181,7 @@ const server = createServer(async (req, res) => {
           tokenFromRequest: authedToken(req, url, activeToken),
           activeToken,
           publicReadOnly,
+          localPeer,
         });
     const { legacyAuthed, allowOwnerActor, canManageHost, workbenchOnlyIdentity, decision } = gateResult;
     // Private platform diagnostics have a JSON 403 gate even when the generic

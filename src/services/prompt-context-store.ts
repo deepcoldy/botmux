@@ -29,6 +29,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, unl
 import { join } from 'node:path';
 import { config } from '../config.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
+import { unwrapClaudePastedContent } from '../utils/prompt-display-strip.js';
 import { CLAUDE_STRIPPED_INVISIBLE_RE, normaliseForFingerprint } from './claude-transcript.js';
 
 /** sidecar 保留上限：超出按 mtime 淘汰最旧的。 */
@@ -38,6 +39,12 @@ const SIDECAR_TTL_MS = 24 * 60 * 60 * 1000;
 /** 前缀兜底匹配长度：与 makeSubmitFingerprint 一致，足以覆盖 paste 污染前的完好区。 */
 const PREFIX_FALLBACK_LEN = 30;
 
+/** 写侧/台账身份归一化：去除 Claude PTY 写入会剥离的不可见字符并折叠空白。
+ *  刻意**不**在这里解包 `<pasted_content>`：用户真正输入的字面包装元素是逻辑
+ *  正文，写 sidecar、rekey 与 WrittenInputLedger 必须保留它和壳内正文的区分，
+ *  否则字面包装轮会与普通壳内正文轮共享指纹，导致跨轮误归属、rejectDuplicate
+ *  误判 duplicate。Claude 的传输壳只在 hook 读回侧由 buildHookPromptKeyCandidates 生成的
+ *  unwrapped 候选覆盖，raw 候选始终保留原文身份。 */
 function normalisePromptKeyText(text: string): string {
   return normaliseForFingerprint(text.replace(CLAUDE_STRIPPED_INVISIBLE_RE, ''));
 }
@@ -54,6 +61,58 @@ export function fingerprintPromptText(text: string): string {
 /** 前缀指纹：与全量指纹同口径归一化后取前 N 字符。仅用于 paste 污染时的兜底匹配。 */
 export function prefixOf(text: string): string {
   return normalisePromptKeyText(text).slice(0, PREFIX_FALLBACK_LEN);
+}
+
+/** 一个方向的键身份：全量指纹 + 可选前缀兜底。 */
+export interface PromptKeyCandidate {
+  fingerprint: string;
+  prefix?: string;
+}
+
+/**
+ * Hook 读回侧的键候选，按优先级排序：
+ * 1. raw：hook 收到的 prompt 原文身份。这是最强的直接匹配——若它精确命中某条
+ *    写侧 sidecar，说明 hook 文本就是某轮写入的逻辑正文（包括用户自己输入的、
+ *    开闭 id 一致的字面 `<pasted_content>` 元素），不得再把它当传输壳剥掉；
+ * 2. unwrapped：仅当整段文本确实是 id 一致的 `<pasted_content>` 包装（解包后
+ *    文本不同）时，追加「脱至多一层传输壳」后的身份，覆盖 Claude Code ≥2.1.33x
+ *    给多行 bracketed paste 套 outer 壳、而 sidecar 按原始逻辑正文定键的形状。
+ *
+ * 消费方（daemon claim 与 worker 台账）按候选顺序做单次精确、唯一消歧：raw
+ * 精确命中即定；raw 无命中才用后续候选。id 不一致/非完整锚定的字面元素不会产生
+ * unwrapped 候选，与 #4765 的保守规则一致。
+ */
+export function buildHookPromptKeyCandidates(prompt: string): PromptKeyCandidate[] {
+  const candidates: PromptKeyCandidate[] = [
+    { fingerprint: fingerprintPromptText(prompt), prefix: prefixOf(prompt) },
+  ];
+  const unwrapped = unwrapClaudePastedContent(prompt);
+  if (unwrapped !== prompt) {
+    candidates.push({ fingerprint: fingerprintPromptText(unwrapped), prefix: prefixOf(unwrapped) });
+  }
+  return candidates;
+}
+
+/** 已消费 hook raw 身份的墓碑路径：放在 sidecar 目录下的 `.spent/` 子目录，
+ *  不参与 sidecar 的精确/前缀扫描与淘汰（扫描只认 `*.json` sidecar 文件名），
+ *  会话关闭 `removePromptContextDir` 递归删除整个目录时一并清除。 */
+function spentHookMarkerPath(dir: string, rawFingerprint: string): string {
+  return join(dir, '.spent', `${rawFingerprint}.json`);
+}
+
+/** 记录一个已成功 claim 的 hook raw 身份。best-effort：墓碑写失败只削弱重放
+ *  防护，不影响已经完成的 envelope 投递与 sidecar 消费。墓碑落盘使重放防护在
+ *  daemon 重启、内存状态丢失后仍然成立。 */
+function recordSpentHookIdentity(dir: string, rawFingerprint: string): void {
+  try {
+    const spentDir = join(dir, '.spent');
+    mkdirSync(spentDir, { recursive: true, mode: 0o700 });
+    atomicWriteFileSync(spentHookMarkerPath(dir, rawFingerprint), JSON.stringify({
+      version: 1,
+      rawFingerprint,
+      createdAt: Date.now(),
+    }) + '\n', { mode: 0o600, followTargetSymlink: false });
+  } catch { /* 墓碑失败不阻断 claim 主路径 */ }
 }
 
 /** turnId 文件名键：全量 sha256(turnId) hex。
@@ -228,71 +287,118 @@ export interface ClaimedPromptContext {
 }
 
 /**
- * 在「当前轮 + 全部排队轮」候选集里原子领取唯一匹配：
- * 1. 全部 turnId 的精确 `<fingerprint>.<turnId>.json` 合计只能命中一条。
- * 2. 精确为 0 时才做前缀兜底，全部候选文件合计也只能命中一条。
- * 3. 任何歧义都 fail-open，且不消费任何 sidecar。扫描阶段绝不 pop，避免
- *    前序漏 claim 的旧轮被后续同正文 hook 错领（HIGH-1）。
- *
- * 匹配成功仍由 popSidecar 先 unlink 再返回；未命中/损坏/不可读均不抛错。
+ * 在「当前轮 + 全部排队轮」候选集里按 hook 键候选原子领取唯一匹配。
+ * 候选按优先级（raw 在前、至多一层 unwrapped 在后）逐键消歧：
+ * 1. 精确阶段：每个候选键在全部 turnId 的 `<fingerprint>.<turnId>.json` 中
+ *    匹配；某键命中多条 → 歧义 fail-open、不消费；某键恰好一条 → pop 返回；
+ *    该键 0 条才试下一候选键。
+ * 2. 前缀兜底阶段：全部精确候选都未命中后，按候选顺序做 turnId 定域的前缀
+ *    匹配，同样要求合计唯一。
+ * 任何歧义都不消费 sidecar；扫描阶段绝不 pop，避免前序漏 claim 的旧轮被后续
+ * 同正文 hook 错领（HIGH-1）。匹配成功由 popSidecar 先 unlink 再返回；
+ * 未命中/损坏/不可读均不抛错。
  */
+export function claimPromptContextAmongTurnsCandidates(
+  sessionId: string,
+  turnIds: readonly string[],
+  keyCandidatesInput: readonly PromptKeyCandidate[],
+): ClaimedPromptContext | undefined {
+  try {
+    const turns = [...new Set(turnIds.filter(turnId => typeof turnId === 'string' && turnId.length > 0))];
+    if (turns.length === 0) return undefined;
+    const keyCandidates = [...new Map(
+      keyCandidatesInput
+        .filter(c => c && typeof c.fingerprint === 'string' && /^[a-f0-9]{64}$/.test(c.fingerprint))
+        .map(c => [c.fingerprint, {
+          fingerprint: c.fingerprint,
+          ...(typeof c.prefix === 'string' && c.prefix ? { prefix: c.prefix } : {}),
+        }]),
+    ).values()];
+    if (keyCandidates.length === 0) return undefined;
+    const dir = sessionDir(sessionId);
+    if (!existsSync(dir)) return undefined;
+
+    // 候选[0]按契约是 hook 收到的 raw 原文身份。其墓碑表示该 raw 身份已成功
+    // claim 过（墓碑持久在 sidecar 目录的 .spent/ 下，sidecar 消费后仍保留、
+    // daemon 重启不丢、会话目录删除时一并清除）。
+    const rawHookFingerprint = keyCandidates[0]!.fingerprint;
+    const rawAlreadySpent = existsSync(spentHookMarkerPath(dir, rawHookFingerprint));
+    // raw 身份已消费过（历史重放）时，只允许 raw 自身的精确/前缀匹配，禁止
+    // 降级到 unwrapped 候选去认领主逻辑正文不同的其它在途轮。
+    const allowUnwrappedCandidates = !rawAlreadySpent;
+
+    const popMatch = (match: { full: string; turnId: string; envelope: string }): ClaimedPromptContext | undefined => {
+      const envelope = popSidecar(match.full, match.envelope);
+      if (envelope === undefined) return undefined;
+      // 记录本次 hook raw 身份已消费（无论最终由哪个候选键命中），供后续重放识别。
+      recordSpentHookIdentity(dir, rawHookFingerprint);
+      return { turnId: match.turnId, envelope };
+    };
+
+    // Phase 1: exact fingerprint, candidate priority order.
+    for (let candidateIndex = 0; candidateIndex < keyCandidates.length; candidateIndex += 1) {
+      const candidate = keyCandidates[candidateIndex]!;
+      if (candidateIndex > 0 && !allowUnwrappedCandidates) continue;
+      const exactMatches: Array<{ full: string; turnId: string; envelope: string }> = [];
+      for (const turnId of turns) {
+        const full = join(dir, `${candidate.fingerprint}.${turnIdKey(turnId)}.json`);
+        if (!existsSync(full)) continue;
+        try {
+          const parsed = JSON.parse(readFileSync(full, 'utf8'));
+          if (typeof parsed?.envelope === 'string'
+            && parsed.turnId === turnId
+            && parsed.fingerprint === candidate.fingerprint) {
+            exactMatches.push({ full, turnId, envelope: parsed.envelope });
+          }
+        } catch { /* 损坏/不符 → 落到前缀兜底或 miss */ }
+      }
+      if (exactMatches.length > 1) return undefined;
+      if (exactMatches.length === 1) return popMatch(exactMatches[0]!);
+    }
+
+    // Phase 2: prefix fallback, candidate priority order.
+    const candidateTurnSet = new Set(turns);
+    for (let candidateIndex = 0; candidateIndex < keyCandidates.length; candidateIndex += 1) {
+      const candidate = keyCandidates[candidateIndex]!;
+      if (candidateIndex > 0 && !allowUnwrappedCandidates) continue;
+      if (!candidate.prefix) continue;
+      const matches = readdirSync(dir)
+        .filter((f) => f.endsWith('.json'))
+        .map((f) => {
+          const full = join(dir, f);
+          try {
+            const parsed = JSON.parse(readFileSync(full, 'utf8'));
+            return typeof parsed?.envelope === 'string'
+              && typeof parsed?.turnId === 'string'
+              && candidateTurnSet.has(parsed.turnId)
+              && typeof parsed?.prefix === 'string'
+              && parsed.prefix === candidate.prefix
+              ? { full, turnId: parsed.turnId as string, envelope: parsed.envelope as string }
+              : undefined;
+          } catch { return undefined; }
+        })
+        .filter((m): m is { full: string; turnId: string; envelope: string } => !!m);
+      if (matches.length > 1) return undefined;
+      if (matches.length === 1) return popMatch(matches[0]!);
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 单键兼容入口：等价于只带一个候选的候选集领取。 */
 export function claimPromptContextAmongTurns(
   sessionId: string,
   turnIds: readonly string[],
   fingerprint: string,
   prefix?: string,
 ): ClaimedPromptContext | undefined {
-  try {
-    const candidates = [...new Set(turnIds.filter(turnId => typeof turnId === 'string' && turnId.length > 0))];
-    if (candidates.length === 0) return undefined;
-    const dir = sessionDir(sessionId);
-    if (!existsSync(dir)) return undefined;
-
-    const exactMatches: Array<{ full: string; turnId: string; envelope: string }> = [];
-    for (const turnId of candidates) {
-      const full = join(dir, `${fingerprint}.${turnIdKey(turnId)}.json`);
-      if (!existsSync(full)) continue;
-      try {
-        const parsed = JSON.parse(readFileSync(full, 'utf8'));
-        if (typeof parsed?.envelope === 'string'
-          && parsed.turnId === turnId
-          && parsed.fingerprint === fingerprint) {
-          exactMatches.push({ full, turnId, envelope: parsed.envelope });
-        }
-      } catch { /* 损坏/不符 → 与旧实现一样落到前缀兜底或 miss */ }
-    }
-    if (exactMatches.length > 1) return undefined;
-    if (exactMatches.length === 1) {
-      const match = exactMatches[0]!;
-      const envelope = popSidecar(match.full, match.envelope);
-      return envelope === undefined ? undefined : { turnId: match.turnId, envelope };
-    }
-    if (!prefix) return undefined;
-
-    const candidateSet = new Set(candidates);
-    const matches = readdirSync(dir)
-      .filter((f) => f.endsWith('.json'))
-      .map((f) => {
-        const full = join(dir, f);
-        try {
-          const parsed = JSON.parse(readFileSync(full, 'utf8'));
-          return typeof parsed?.envelope === 'string'
-            && typeof parsed?.turnId === 'string'
-            && candidateSet.has(parsed.turnId)
-            && typeof parsed?.prefix === 'string'
-            && parsed.prefix === prefix
-            ? { full, turnId: parsed.turnId, envelope: parsed.envelope as string }
-            : undefined;
-        } catch { return undefined; }
-      })
-      .filter((m): m is { full: string; turnId: string; envelope: string } => !!m);
-    if (matches.length !== 1) return undefined;
-    const match = matches[0]!;
-    const envelope = popSidecar(match.full, match.envelope);
-    return envelope === undefined ? undefined : { turnId: match.turnId, envelope };
-  } catch {
-    return undefined;
-  }
+  return claimPromptContextAmongTurnsCandidates(
+    sessionId,
+    turnIds,
+    [{ fingerprint, ...(prefix ? { prefix } : {}) }],
+  );
 }
 
 /** 原子消费：先 unlink（宿主侧，沙箱外）再返回 envelope。unlink 失败则不返回

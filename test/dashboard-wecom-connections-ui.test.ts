@@ -139,7 +139,17 @@ describe('provider adapters behind the common bot configuration UI',()=>{
  it('uses common profile/fields/save actions and does not render unsupported platform controls',async()=>{
   const fetch=vi.fn(async(_url:any,init:any)=>init?.method?{status:200,ok:true,json:async()=>({savedRestartRequired:true,config:{...config,...JSON.parse(init.body),revision:'r2'}})}:{status:200,json:async()=>config});vi.stubGlobal('fetch',fetch);
   await mount(React.createElement(WecomBotDefaultsCard,{shared:BOT_PROFILE_SHARED_PARTS,connection,cliState:{options:[{id:'codex',label:'Codex'},{id:'claude-code',label:'Claude'}],ttadkModelDefault:'',ttadkModelSuggestions:[]},activeTab:'common',onTabChange:()=>{},onRefresh:()=>{},onAction:()=>{}}));
-  expect(renderer!.root.findAllByProps({className:'bd-card bd-profile'})).toHaveLength(1);expect(renderer!.root.findAllByType('form')).toHaveLength(0);expect(renderer!.root.findAllByProps({'data-action':'save-agent'})).toHaveLength(1);expect(renderer!.root.findAllByProps({'data-wd-worktree-row':true})).toHaveLength(1);expect(renderer!.root.findAllByProps({'data-action':'toggle-auto-start-on-new-topic'})).toHaveLength(0);
+  const root = renderer!.root;
+  expect(root.findAllByProps({ className: 'bd-card bd-profile' })).toHaveLength(1);
+  const common = root.findByProps({ id: 'bd-panel-common' });
+  expect(common.findAllByType('form')).toHaveLength(0);
+  expect(common.findAllByProps({ 'data-action': 'save-agent' })).toHaveLength(1);
+  expect(common.findAllByProps({ 'data-wd-worktree-row': true })).toHaveLength(1);
+  expect(root.findAllByProps({ 'data-action': 'toggle-auto-start-on-new-topic' })).toHaveLength(0);
+
+  const feedback = root.findByProps({ id: 'bd-section-feedback' });
+  expect(feedback.findByProps({ 'data-input': 'feedback-custom-reason' })).toBeDefined();
+  expect(feedback.findAllByProps({ 'data-input': 'feedback-chat' })).toHaveLength(0);
   const save=renderer!.root.findByProps({'data-action':'save-agent'});await act(async()=>save.props.onClick());expect(fetch.mock.calls.some(([,init])=>(init as any)?.method==='PATCH')).toBe(true);
  });
 });

@@ -232,7 +232,10 @@ import {
   type StreamingCardButtonId,
 } from '../im/lark/streaming-card-buttons.js';
 import * as substituteModeStore from '../services/substitute-mode-store.js';
-import { claimPromptContextAmongTurns } from '../services/prompt-context-store.js';
+import {
+  claimPromptContextAmongTurnsCandidates,
+  type PromptKeyCandidate,
+} from '../services/prompt-context-store.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import { normalizeCliRuntimeConfig, type CliRuntimeConfig } from '../adapters/cli/runtime.js';
 import { evaluateReadIsolationGate, qoderReadIsolationRedirectSupported } from '../adapters/cli/read-isolation.js';
@@ -305,7 +308,8 @@ import type {
 } from '../services/open-platform-rename.js';
 import { findConfigField, applyConfigField, applyPerBotEnvChange, applyBotSessionEnvRequest, coerceConfigValue, setChatFeedbackPolicy, setBotBlockedUsers, removeBlockedUsers, type SetBlockedUsersResult, type ConfigFieldSpec } from '../services/bot-config-store.js';
 import { defaultReplyDeliveryFor, effectiveReplyDelivery, supportsTranscriptReplyDeliveryForBot } from './reply-delivery.js';
-import { resolveFeedbackTeamId, traceFeedbackPolicyForDelivery } from '../services/feedback-policy-resolver.js';
+import { resolveFeedbackTeamId, traceFeedbackPolicyForDelivery, type FeedbackPolicyLayer } from '../services/feedback-policy-resolver.js';
+import { isResolvableReviewerEntry, validateReviewerEntries, type FeedbackReviewerWarnings } from '../services/feedback-policy.js';
 import { prepareReplyCardNativeThinking, replyCardDispatchAttempt } from './turn-reply-card.js';
 import { recordRelayedTurnDelivery, RELAYED_TURN_DELIVERY_MAX_BYTES, RELAYED_TURN_DELIVERY_ROUTE } from './relayed-turn-delivery.js';
 import {
@@ -402,7 +406,8 @@ import { ensureBotChatGrantMatrix } from '../cli/exact-chat-grant-client.js';
 import { loadDaemonIpcSecret } from './daemon-ipc-auth.js';
 import { HOST_POST_MAX_BODY_BYTES, HOST_POST_PATH, hostPostContent, hostPostRequest } from './host-post-request.js';
 import type { DraftLaunchDeps } from '../workflows/v3/draft-launch.js';
-import { isSessionStopped } from './session-liveness.js';
+import { isProcessAlive, isSessionStopped } from './session-liveness.js';
+import { isWithinScratchPruneGrace, sessionListDisposition } from '../cli/session-list-liveness.js';
 import { isRemoteBackendType, isRemoteCliId, isSuspendableBackendType } from './persistent-backend.js';
 import { updateMessage, sendUserMessage, sendEphemeralCard, isCurrentBotInChat, lookupMessageChatId } from '../im/lark/client.js';
 import { deliverAuthLink, authLinkCard, AuthLinkWriteCancelledError, type AuthLinkDelivery } from './auth-link-delivery.js';
@@ -768,7 +773,7 @@ import { readPluginBytedcliOperationPresets } from './plugins/bytedcli-operation
 import { BytedcliCommandDiscoveryError } from './bytedcli-command-discovery.js';
 import { applyPluginBytedcliOperationPreset } from '../services/bytedcli-operation-preset-store.js';
 import { revokeTriggerUserAuth } from '../services/revoke-trigger-user-auth.js';
-import { tokenStoreProtection, triggerUserAuthApplies, larkUserNative, credentialSourceOf, capabilityOn, capabilitiesOf, IDENTITY_ROUTE_TOOLS, type IdentityRouteTool, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
+import { tokenStoreProtection, triggerUserAuthApplies, larkUserNative, credentialSourceOf, capabilityOn, capabilitiesOf, IDENTITY_ROUTE_TOOLS, TRIGGER_USER_AUTH_TOOLS, type IdentityRouteTool, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { platformCredentialsUrl } from '../platform/credential-grant-client.js';
 import { scanCredentialBearingMcpServers, credentialBearingMcpAdvisory } from '../services/credential-bearing-mcp.js';
 import { clampSessionTagName, defaultSessionTagName } from '../services/feed-group-tagger.js';
@@ -776,7 +781,7 @@ import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { getIdentity, resolveVerifiedUserIdentity } from '../im/lark/identity-cache.js';
 import { isValidLarkScopeSyntax } from '../utils/lark-scope-catalog.js';
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
-import { missingManagedToolsAdvisory, recallProvenIdentityContent, recallProvenIdentitySnapshot, refreshSessionIdentity, renderIdentityEnv, sessionIdentityMaterialPresent } from './cli-identity.js';
+import { missingManagedToolsAdvisory, clearSessionIdentity, recallProvenIdentityContent, recallProvenIdentitySnapshot, refreshSessionIdentity, renderIdentityEnv, sessionIdentityMaterialPresent } from './cli-identity.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
 import { renderWebhookToolCredential, webhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
 import { webhookCredentialProofHeader } from '../platform/webhook-user.js';
@@ -797,6 +802,13 @@ import {
   type OwnerFallbackLookups,
   type OwnerFallbackReason,
 } from './lark-user-owner-fallback.js';
+import {
+  botActorOwnerAuditLine,
+  hasConfiguredBotOwnerAttestation,
+  resolveConfiguredBotOwnerActor,
+  sameVerifiedBotActorOwner,
+  type VerifiedBotActorOwner,
+} from './bot-actor-owner-actor.js';
 import { pickTurnReplyTarget } from './reply-target.js';
 import { isExternalTriggerTurn, isExternallySubmittedTriggerSource } from './turn-origin.js';
 import { resolveDispatchUser } from './dispatch-user-delegation.js';
@@ -2284,6 +2296,16 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
       return jsonRes(res, 403, blocked(modelRefusal));
     }
     const identityTurnId = document.identityTurnId ?? document.turnId;
+    const initialOrigin = ds.managedTurnOrigin;
+    const initialDelegation = currentLarkToolDelegation(config.session.dataDir, sessionId, identityTurnId);
+    const botActorOwnerRequired = requestedAs === undefined && !initialDelegation
+      && hasConfiguredBotOwnerAttestation(initialOrigin?.trustedCaller);
+    const botActorOwner = botActorOwnerRequired
+      ? liveBotActorOwnerForOrigin(ds, initialOrigin) : undefined;
+    if (botActorOwnerRequired && !botActorOwner) {
+      clearConfiguredBotOwnerTurnIdentity(sessionId, identityTurnId);
+      return jsonRes(res, 403, blocked('lineage_unproven'));
+    }
     // Without `BOTMUX_AS` the call runs as the turn principal; the speakers of the turn only validate a named one.
     let policy: TriggerUserAuthConfig | undefined;
     try { policy = getBot(ds.larkAppId).config.triggerUserAuth; } catch { /* bot missing: nothing is governed */ }
@@ -2292,8 +2314,10 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
       policy, tool, sessionDataDir: config.session.dataDir, sessionId,
       origin: { identityTurnId, speakers: ds.managedTurnOrigin?.speakers },
     });
-    const principal = ds.managedTurnOrigin?.callerOpenId
-      ? { openId: ds.managedTurnOrigin.callerOpenId, turnId: identityTurnId } : undefined;
+    const principal = botActorOwner
+      ? { openId: botActorOwner.openId, turnId: identityTurnId }
+      : initialOrigin?.callerOpenId
+        ? { openId: initialOrigin.callerOpenId, turnId: identityTurnId } : undefined;
     const choice = chooseTurnSpeaker(principal, governed, requestedAs);
     // No speakers here (capability off, unattended or delegated turn): nobody can be named; otherwise the name is not among them.
     if (!choice.ok) return refuseAs(governed ? 'as_not_speaker' : 'as_unavailable');
@@ -2301,7 +2325,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     // A workflow handoff's delegation is re-checked on every use: once its
     // attempt ended or it was withdrawn, this turn's tool refuses from now on
     // (even if the stop never reached this daemon).
-    const delegation = currentLarkToolDelegation(config.session.dataDir, sessionId, identityTurnId);
+    const delegation = initialDelegation;
     if (delegation?.workflowHandoff && delegation.denialReason === 'delegation_inactive') {
       publishDelegationRefusal({
         sessionDataDir: config.session.dataDir, sessionId, turnId: identityTurnId,
@@ -2322,7 +2346,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     const currentPolicy = () => getBot(liveAppId).config.triggerUserAuth;
     const worker = ds.worker;
     const originCapability = ds.managedTurnOrigin?.capability;
-    const callerOpenId = ds.managedTurnOrigin?.callerOpenId;
+    const callerOpenId = initialOrigin?.callerOpenId;
     const executionStillCurrent = () => {
       if (strictExport()) return false;
       const origin = ds.managedTurnOrigin;
@@ -2332,6 +2356,9 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
         || (origin.identityTurnId ?? origin.turnId) !== identityTurnId
         || origin.capability !== originCapability || origin.callerOpenId !== callerOpenId
         || origin.dispatchAttempt !== document.dispatchAttempt) return false;
+      if (botActorOwnerRequired && (currentLarkToolDelegation(dataDir, sessionId, identityTurnId)
+        || !hasConfiguredBotOwnerAttestation(origin.trustedCaller)
+        || !sameVerifiedBotActorOwner(liveBotActorOwnerForOrigin(ds, origin), botActorOwner))) return false;
       try {
         if (identityModelRefusalReason(ds)) return false;
         if (requestedAs === undefined) return true;
@@ -2402,7 +2429,10 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
       if (renewals[0] === 'untracked' && isBytedcliOverseasRegion(region)) {
         await retryMissingRegionalGrant({ ...refresh, region });
       }
-      if (!executionStillCurrent() || renewals.includes('superseded')) return jsonRes(res, 403, blocked('lineage_unproven'));
+      if (!executionStillCurrent() || renewals.includes('superseded')) {
+        if (botActorOwnerRequired) clearConfiguredBotOwnerTurnIdentity(sessionId, identityTurnId);
+        return jsonRes(res, 403, blocked('lineage_unproven'));
+      }
       if (renewals.includes('denied')) return jsonRes(res, 403, blocked('bytecloud_grant_denied'));
       if (renewals.includes('regional_authorization_required')) return jsonRes(res, 403, blocked('bytecloud_region_authorization_required'));
       if (renewals.includes('codebase_authorization_required')) return jsonRes(res, 403, blocked('codebase_grant_authorization_required'));
@@ -2425,6 +2455,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
         currentPolicy, executionStillCurrent, waitMs: grantDeadline - Date.now(),
       });
       if (renewed === 'superseded' || (renewed !== 'untracked' && !executionStillCurrent())) {
+        if (botActorOwnerRequired) clearConfiguredBotOwnerTurnIdentity(sessionId, identityTurnId);
         return jsonRes(res, 403, blocked('lineage_unproven'));
       }
       if (renewed === 'unavailable') return jsonRes(res, 503, blocked('lark_grant_unavailable'));
@@ -2439,7 +2470,11 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
           message: `${hint}\n${reasonTag(consent ? 'platform_consent_missing' : 'platform_not_authorized')}` });
       }
     }
-    if (strictExport() || !executionStillCurrent()) return jsonRes(res, 403, blocked('broker_export_disabled'));
+    if (strictExport()) return jsonRes(res, 403, blocked('broker_export_disabled'));
+    if (!executionStillCurrent()) {
+      if (botActorOwnerRequired) clearConfiguredBotOwnerTurnIdentity(sessionId, identityTurnId);
+      return jsonRes(res, 403, blocked(botActorOwnerRequired ? 'lineage_unproven' : 'broker_export_disabled'));
+    }
     if (env) {
       return jsonRes(res, 200, {
         schema: CURRENT_EXECUTION_IDENTITY_SCHEMA, status: 'verified',
@@ -2554,6 +2589,14 @@ ipcRoute('POST', CURRENT_ACTOR_ROUTE, async (req, res) => {
     scheduledControlActorMode: ds => {
       try { return configuredCliExecutionMode(getBot(ds.larkAppId).config); }
       catch { return 'managed'; }
+    },
+    botActorOwnerPolicy: ds => {
+      try { return getBot(ds.larkAppId).config.triggerUserAuth; }
+      catch { return undefined; }
+    },
+    blockedOpenIds: ds => {
+      try { return getBot(ds.larkAppId).resolvedBlockedUsers; }
+      catch { return undefined; }
     },
     ...(expectedScheduledTurnId ? { expectedScheduledTurnId } : {}),
   });
@@ -3945,6 +3988,35 @@ function isPolicyOnlyRevocationResidue(
       || key === 'policyCapability' || key === 'originChannelId');
 }
 
+/** 解析 hook 上报的键候选：以已校验的 raw 主身份打头并去重，最多保留 4 个；
+ *  畸形条目忽略。候选顺序即消歧优先级（raw 直接身份优先于传输壳解包候选）。 */
+function parsePromptKeyCandidates(
+  raw: unknown,
+  primaryFingerprint: string,
+  primaryPrefix?: string,
+): PromptKeyCandidate[] {
+  const out: PromptKeyCandidate[] = [];
+  const seen = new Set<string>();
+  const push = (fp: unknown, pf: unknown): void => {
+    if (typeof fp !== 'string' || !/^[a-f0-9]{64}$/.test(fp) || seen.has(fp)) return;
+    seen.add(fp);
+    out.push({
+      fingerprint: fp,
+      ...(typeof pf === 'string' && pf.length > 0 ? { prefix: pf.slice(0, 64) } : {}),
+    });
+  };
+  push(primaryFingerprint, primaryPrefix);
+  if (Array.isArray(raw)) {
+    for (const item of raw.slice(0, 4)) {
+      if (item && typeof item === 'object') {
+        const candidate = item as Record<string, unknown>;
+        push(candidate.fingerprint, candidate.prefix);
+      }
+    }
+  }
+  return out;
+}
+
 /**
  * Host-side atomic claim/pop for the UserPromptSubmit hook（#794 方向 B）。
  *
@@ -3962,10 +4034,12 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   const body = await readJsonBody<{
     fingerprint?: unknown;
     prefix?: unknown;
+    keyCandidates?: unknown;
     nativeWakeTaskIds?: unknown;
   } & Record<string, unknown>>(req).catch(() => ({}) as {
     fingerprint?: unknown;
     prefix?: unknown;
+    keyCandidates?: unknown;
     nativeWakeTaskIds?: unknown;
   } & Record<string, unknown>);
   const ds = findActiveBySessionId(params.sessionId);
@@ -3980,6 +4054,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   const prefix = typeof body?.prefix === 'string' && body.prefix.length > 0
     ? body.prefix.slice(0, 64)
     : undefined;
+  // Hook 键候选（raw 主身份在前，至多一层 unwrapped 在后）。缺省/畸形时退化为
+  // 仅主 fingerprint/prefix 的单候选，兼容旧客户端与直接调路由的测试。
+  const keyCandidates = parsePromptKeyCandidates(body?.keyCandidates, fingerprint, prefix);
   const w = ds?.worker;
   // Presence of this field is native intent. Invalid native input must never
   // fall through to the ordinary claim/pop path and consume an IM envelope.
@@ -4037,7 +4114,14 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   }
   if (ds?.session.status === 'active' && w && !w.killed && w.connected !== false) {
     try {
-      w.send({ type: 'prompt_submitted', fingerprint, ...(prefix ? { prefix } : {}) } satisfies DaemonToWorker, () => {
+      w.send({
+        type: 'prompt_submitted',
+        fingerprint,
+        ...(prefix ? { prefix } : {}),
+        // 多候选（raw + 一层 unwrapped）时交给 worker 台账做同样的候选消歧；
+        // 单候选保持旧消息形状。
+        ...(keyCandidates.length > 1 ? { keyCandidates } : {}),
+      } satisfies DaemonToWorker, () => {
         /* best-effort notification: callback suppresses unhandled 'error' event on dead IPC */
       });
     } catch { /* IPC gone */ }
@@ -4046,8 +4130,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   // 只有全局唯一精确/前缀匹配才能领取；同正文多候选必须 fail-open，不能按队序猜。
   const turnId = ds?.managedTurnOrigin?.turnId;
   if (!turnId) return jsonRes(res, 404, { ok: false, error: 'no_active_turn' });
-  const claimed = claimPromptContextAmongTurns(params.sessionId,
-    [turnId, ...(ds?.typeAheadPromptTurnIds ?? [])], fingerprint, prefix);
+  const claimed = claimPromptContextAmongTurnsCandidates(params.sessionId,
+    [turnId, ...(ds?.typeAheadPromptTurnIds ?? [])], keyCandidates);
   if (!claimed) return jsonRes(res, 404, { ok: false, error: 'not_found' });
   if (ds?.typeAheadPromptTurnIds?.includes(claimed.turnId)) {
     ds.typeAheadPromptTurnIds = ds.typeAheadPromptTurnIds.filter(id => id !== claimed.turnId);
@@ -4248,18 +4332,81 @@ ipcRoute('POST', '/api/sessions/:sessionId/native-subagent-runtime', async (req,
   });
 });
 
+/**
+ * Decide whether the owning daemon must refuse a maintenance `/prune` request
+ * (HTTP 409) instead of closing the session.
+ *
+ * Refuses whenever the daemon still actively holds a live/booting/in-flight
+ * in-memory `DaemonSession`, whenever the session is still inside the
+ * cold-start grace window, or whenever the durable row no longer qualifies as a
+ * disposable scratch (e.g. `cliId` / `lastCliInput` / `pid` appeared after the
+ * CLI took its snapshot).
+ */
+export function __testOnly_sessionPruneRefusalReason(
+  current: Session,
+  ds: DaemonSession | undefined,
+  nowMs: number = Date.now(),
+): string | undefined {
+  if (current.status === 'closed') return undefined;
+  if (ds) {
+    if (ds.worker) return 'active_worker';
+    if (
+      ds.initialStartPending === true
+      || ds.workerReady === true
+      || ds.pendingRepo === true
+      || ds.pendingRepoCommitInFlight === true
+      || ds.worktreeCreating === true
+      || ds.pendingPrompt !== undefined
+      || ds.pendingRawInput !== undefined
+      || ds.pendingTurnId !== undefined
+      || ds.pendingAcceptedInput !== undefined
+      || ds.scheduledStagedInput !== undefined
+      || ds.currentTurnId !== undefined
+      || ds.activeInteractiveTurn !== undefined
+      || ds.startupAutoRetry !== undefined
+      || Boolean(ds.adoptedFrom)
+      || isSessionLifecycleInFlight(ds)
+      || isSessionRestartInFlight(ds)
+      || isSessionTransferring(ds)
+      || isSessionEffortChangeInFlight(ds)
+    ) {
+      return 'active_in_memory_session';
+    }
+    if (isWithinScratchPruneGrace({
+      createdAt: current.createdAt,
+      lastMessageAt: current.lastMessageAt,
+      lastActivityAt: ds.lastMessageAt,
+    }, nowMs)) {
+      return 'cold_start_grace';
+    }
+  }
+  if (isWithinScratchPruneGrace(current, nowMs)) return 'cold_start_grace';
+  if (current.cliLaunchSnapshot) return 'not_prunable_scratch';
+  const hasPid = !!(current.pid && isProcessAlive(current.pid));
+  if (sessionListDisposition(current, { hasPid, hasBackingSession: false }, nowMs) !== 'prune_scratch') {
+    return 'not_prunable_scratch';
+  }
+  return undefined;
+}
+
 // `botmux list` zombie pruning is maintenance, not explicit abandon. Serialize
 // against inbound admission and refuse if any backend-neutral durable owner
-// became unsettled after the CLI took its liveness snapshot.
+// became unsettled after the CLI took its liveness snapshot, or if the daemon
+// still holds a live/booting/in-grace/non-scratch session.
 ipcRoute('POST', '/api/sessions/:sessionId/prune', async (_req, res, params) => {
   const initial = findSessionRecord(params.sessionId);
   if (!initial) return jsonRes(res, 404, { ok: false, error: 'session_not_found' });
   const larkAppId = initial.larkAppId || cachedLarkAppId;
   if (!larkAppId) return jsonRes(res, 503, { ok: false, error: 'bot_not_found' });
   return withBotTurnMutation(larkAppId, async () => {
-    const current = findSessionRecord(params.sessionId);
+    const ds = findActiveBySessionId(params.sessionId);
+    const current = ds?.session ?? sessionStore.getSession(params.sessionId);
     if (!current) return jsonRes(res, 404, { ok: false, error: 'session_not_found' });
-    if (rejectProtectedSessionMutation(res, [current])) return;
+    if (rejectProtectedSessionMutation(res, [ds ?? current])) return;
+    const refusalReason = __testOnly_sessionPruneRefusalReason(current, ds);
+    if (refusalReason) {
+      return jsonRes(res, 409, { ok: false, error: refusalReason });
+    }
     const r = await closeSession(params.sessionId);
     jsonRes(res, r.ok ? 200 : 502, r);
   });
@@ -5623,6 +5770,37 @@ function ownerFallbackStillHolds(
     && ownerFallbackOriginStillHolds(fallback.reason, fallback.turnId, ownerFallbackLookups(ds, ds.larkAppId, fallback.turnId));
 }
 
+function liveBotActorOwnerForOrigin(
+  ds: DaemonSession | undefined,
+  origin: DaemonSession['managedTurnOrigin'],
+): VerifiedBotActorOwner | undefined {
+  if (!ds || !origin) return undefined;
+  try {
+    const liveBot = getBot(ds.larkAppId);
+    return resolveConfiguredBotOwnerActor({
+      policy: liveBot.config.triggerUserAuth,
+      trustedCaller: origin.trustedCaller,
+      callerOpenId: origin.callerOpenId,
+      speakers: origin.speakers,
+      provenanceIncomplete: origin.provenanceIncomplete,
+      blockedOpenIds: liveBot.resolvedBlockedUsers,
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+/** Revoke every personal-identity snapshot minted under a bot-owner promotion.
+ * Proven memory and the legacy single/turn files are both cleared so changing
+ * the worker identity model cannot resurrect an invalidated Owner grant. */
+function clearConfiguredBotOwnerTurnIdentity(sessionId: string, turnId: string): void {
+  for (const model of ['proven', 'single'] as const) {
+    for (const tool of TRIGGER_USER_AUTH_TOOLS) {
+      clearSessionIdentity(config.session.dataDir, sessionId, tool, turnId, model);
+    }
+  }
+}
+
 ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res, params) => {
   let body: Record<string, unknown>;
   let rawBody: Buffer;
@@ -5892,13 +6070,25 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   }
   // The turn's own principal (a person, a bot, or nobody) before any fallback.
   const turnPrincipal = choice.speaker?.openId ?? baseSender;
+  // A bound bot turn whose caller matched canonical `botActorOwnerBindings`
+  // acts as that verified human owner when explicitly opted in via
+  // `triggerUserAuth.allowBotActorOwner`.
+  const fallbackTurnId = identityTurnId ?? turnId;
+  const botActorOwner = !detachedForUser && !delegated && body.as === undefined
+    ? liveBotActorOwnerForOrigin(ds, liveOrigin)
+    : undefined;
+  if (botActorOwner) {
+    logger.info(botActorOwnerAuditLine({
+      route: 'lark-tool-identity', appId: bot.larkAppId, sessionId: params.sessionId,
+      turnId: fallbackTurnId, owner: botActorOwner,
+    }));
+  }
   // A turn nobody started (a script, a webhook, a schedule without a creator,
   // a bot dispatch the owner signed) acts as the bot owner; a turn with a
   // person keeps that person (core/lark-user-owner-fallback).
-  const fallbackTurnId = identityTurnId ?? turnId;
-  let ownerFallback: { openId: string; reason: OwnerFallbackReason; turnId: string } | undefined = ownerActorFallback && ownerOpenId
+  let ownerFallback: { openId: string; reason: OwnerFallbackReason; turnId: string } | undefined = !botActorOwner && ownerActorFallback && ownerOpenId
     ? { openId: ownerOpenId, reason: 'owner_actor', turnId: fallbackTurnId } : undefined;
-  if (!ownerFallback && ds && liveOrigin && !detachedForUser && !delegated && body.as === undefined
+  if (!botActorOwner && !ownerFallback && ds && liveOrigin && !detachedForUser && !delegated && body.as === undefined
     && (!turnPrincipal || principalIsBot({ trustedCaller: liveOrigin.trustedCaller, principalOpenId: turnPrincipal }))) {
     const decision = await decideOwnerFallback({
       bot, session: ds.session, ownerOpenId,
@@ -5926,7 +6116,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       decision: { use: 'owner', openId: ownerFallback.openId, reason: ownerFallback.reason }, result,
     }));
   };
-  const originSender = ownerFallback?.openId ?? turnPrincipal;
+  const originSender = botActorOwner?.openId ?? ownerFallback?.openId ?? turnPrincipal;
   const sender = delegated?.targetOpenId ?? originSender;
   if (!sender) {
     if (typeof logOriginAuthRefusal === 'function') {
@@ -6033,6 +6223,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     && stableAfterAwait()
     // The switch, the owner or the turn's speakers may have changed meanwhile.
     && ownerFallbackStillHolds(ds, ownerFallback)
+    && (!botActorOwner || sameVerifiedBotActorOwner(liveBotActorOwnerForOrigin(ds, ds?.managedTurnOrigin), botActorOwner))
     && (!!detachedForUser || JSON.stringify(getLarkToolDelegation(config.session.dataDir, params.sessionId, identityTurnId ?? turnId)) === JSON.stringify(delegated));
   const refusalIfChanged = () => jsonRes(res, 409, { ok: false, error: 'The current requesting user changed; retry the command' });
   if (!requestingUserStillCurrent()) return refusalIfChanged();
@@ -6185,9 +6376,17 @@ async function handleProviderAuthRequest(
     message: t('provider_auth.refused', { provider: PROVIDER_LABEL[provider as AuthProvider | 'lark-cli'], reason }, loc),
   });
   const origin = ds.managedTurnOrigin;
-  const callerOpenId = origin?.callerOpenId;
+  const originCallerOpenId = origin?.callerOpenId;
+  const botActorOwner = as === undefined ? liveBotActorOwnerForOrigin(ds, origin) : undefined;
+  const callerOpenId = botActorOwner?.openId ?? originCallerOpenId;
   if (!origin?.turnId || !callerOpenId || !isUsableOpenId(callerOpenId)) {
     return jsonRes(res, 403, { ok: false, error: 'current_actor_unverified' });
+  }
+  if (botActorOwner) {
+    logger.info(botActorOwnerAuditLine({
+      route: 'provider-auth-request', appId: ds.larkAppId, sessionId,
+      turnId: origin.identityTurnId ?? origin.turnId, owner: botActorOwner,
+    }));
   }
   const turnId = origin.identityTurnId ?? origin.turnId;
   if (!allowsPersonalIdentityForTurn(turnId, cfg.triggerUserAuth)) {
@@ -6253,18 +6452,31 @@ async function handleProviderAuthRequest(
   if (provider === 'bytedcli' && source === 'platform' && !bound) {
     return refuse('platform_credentials', 'ByteCloud identity comes from the platform and this host is not bound to it');
   }
+  const worker = ds.worker;
+  const generation = ds.workerGeneration;
+  const { turnId: executionTurnId, capability, dispatchAttempt } = origin;
+  const dataDir = config.session.dataDir;
+  const currentPolicy = () => getBot(ds.larkAppId).config.triggerUserAuth;
+  const botActorOwnerExecutionStillCurrent = () => {
+    if (!botActorOwner) return true;
+    const live = ds.managedTurnOrigin;
+    return findActiveBySessionId(sessionId) === ds && ds.session.status === 'active' && ds.worker === worker
+      && !!worker && !worker.killed && worker.connected !== false && ds.workerGeneration === generation
+      && !!live && live.turnId === executionTurnId && (live.identityTurnId ?? live.turnId) === turnId
+      && live.capability === capability && live.dispatchAttempt === dispatchAttempt
+      && live.callerOpenId === originCallerOpenId
+      && !getLarkToolDelegation(dataDir, sessionId, turnId)
+      && sameVerifiedBotActorOwner(liveBotActorOwnerForOrigin(ds, live), botActorOwner);
+  };
   if (bound) {
-    const worker = ds.worker;
-    const generation = ds.workerGeneration;
-    const { turnId: executionTurnId, capability, dispatchAttempt } = origin;
-    const dataDir = config.session.dataDir;
-    const currentPolicy = () => getBot(ds.larkAppId).config.triggerUserAuth;
     const executionStillCurrent = () => {
       const live = ds.managedTurnOrigin;
       if (findActiveBySessionId(sessionId) !== ds || ds.session.status !== 'active' || ds.worker !== worker
         || !worker || worker.killed || worker.connected === false || ds.workerGeneration !== generation
         || !live || live.turnId !== executionTurnId || (live.identityTurnId ?? live.turnId) !== turnId
-        || live.capability !== capability || live.dispatchAttempt !== dispatchAttempt || live.callerOpenId !== callerOpenId
+        || live.capability !== capability || live.dispatchAttempt !== dispatchAttempt || live.callerOpenId !== originCallerOpenId
+        || (!!botActorOwner && (!!getLarkToolDelegation(dataDir, sessionId, turnId)
+          || !sameVerifiedBotActorOwner(liveBotActorOwnerForOrigin(ds, live), botActorOwner)))
         || identityStorageModelForDaemonSession(ds) !== 'proven') return false;
       if (as === undefined) return true;
       try {
@@ -6360,16 +6572,26 @@ async function handleProviderAuthRequest(
   }
   const localBytecloudPolicyCurrent = provider === 'bytedcli' ? () => {
     try {
-      const live = getBot(ds.larkAppId).config.triggerUserAuth;
-      return capabilityOn(live, 'bytecloud') && credentialSourceOf(live, 'bytecloud') === source
+      const live = currentPolicy();
+      return botActorOwnerExecutionStillCurrent()
+        && capabilityOn(live, 'bytecloud') && credentialSourceOf(live, 'bytecloud') === source
         && (source === 'local' || !platformAuthorizeUrl());
     } catch { return false; }
   } : undefined;
+  const providerAuthorizationStillCurrent = () => botActorOwnerExecutionStillCurrent()
+    && localBytecloudPolicyCurrent?.() !== false;
+  const supersededMeegoRequest = () => ({ state: 'unavailable' as const, detail: 'authorization context changed' });
   const result = await requestProviderAuth({
     provider: provider as AuthProvider, openId, locale: loc, chatId: ds.chatId,
     ...(tenant ? { tenant: tenant as MeegoTenant } : {}),
   }, {
-    requestMeegoLogin: (person, meegoTenant) => requestMeegoLogin(person, meegoTenant, ds.larkAppId),
+    requestMeegoLogin: async (person, meegoTenant) => {
+      // Cancellation before the provider call avoids creating a fresh private
+      // challenge after the promoted owner has already lost this authority.
+      if (!providerAuthorizationStillCurrent()) return supersededMeegoRequest();
+      const request = await requestMeegoLogin(person, meegoTenant, ds.larkAppId);
+      return providerAuthorizationStillCurrent() ? request : supersededMeegoRequest();
+    },
     meegoLinkDelivered: confirmMeegoLoginLinkDelivery,
     sharedLoginConsent: {
       granted: () => sharedLoginConsented(ds.larkAppId, openId),
@@ -6387,14 +6609,18 @@ async function handleProviderAuthRequest(
     adoptBytedcliForTurn: person => adoptLocalBytedcliAuthorization({
       sessionDataDir: config.session.dataDir, sessionId, turnId: publishedTurnId,
       botConfig: cfg, senderOpenId: person,
-      currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
+      // adoption checks this reader again after its async mint, immediately
+      // before writing; an invalidated promotion becomes `superseded` there.
+      currentPolicy: () => providerAuthorizationStillCurrent() ? currentPolicy() : undefined,
     }),
     deliver: (content, command) => authLinkDeliverer(ds, localBytecloudPolicyCurrent ? getBot(ds.larkAppId).config : cfg, openId,
-      provider as AuthProvider, published, localBytecloudPolicyCurrent)(content, command),
-    isCurrent: localBytecloudPolicyCurrent,
+      provider as AuthProvider, published, providerAuthorizationStillCurrent)(content, command),
+    isCurrent: providerAuthorizationStillCurrent,
   });
-  if (localBytecloudPolicyCurrent?.() === false) {
-    return refuse('auth_policy_changed', 'the ByteCloud credential route changed; retry under the current policy');
+  if (!providerAuthorizationStillCurrent()) {
+    return refuse('auth_policy_changed', provider === 'bytedcli'
+      ? 'the ByteCloud credential route changed; retry under the current policy'
+      : 'the current owner or turn changed; retry under the current policy');
   }
   return jsonRes(res, 200, { ok: true, provider, ...result });
 }
@@ -6609,8 +6835,12 @@ for (const action of ['auth-request', 'auth-status']) {
     // authorization (core/lark-user-owner-fallback). Decided once per request;
     // requestingUser re-checks it against the live bot and the live turn.
     const fallbackTurnId = origin.identityTurnId ?? origin.turnId;
+    const initialBotActorOwner = body.as === undefined
+      && !getLarkToolDelegation(config.session.dataDir, params.sessionId, fallbackTurnId)
+      ? liveBotActorOwnerForOrigin(ds, origin)
+      : undefined;
     let ownerFallback: { openId: string; reason: OwnerFallbackReason; turnId: string; callerOpenId?: string } | undefined;
-    if (boundTool && body.as === undefined
+    if (boundTool && body.as === undefined && !initialBotActorOwner
       && !getLarkToolDelegation(config.session.dataDir, params.sessionId, fallbackTurnId)) {
       const ownerOpenId = getOwnerOpenId(ds.larkAppId);
       const frozen = { turnId: fallbackTurnId, ...(origin.callerOpenId ? { callerOpenId: origin.callerOpenId } : {}) };
@@ -6640,7 +6870,11 @@ for (const action of ['auth-request', 'auth-status']) {
         && !(ownerFallback?.reason === 'owner_actor' && ownerFallbackLive(liveOrigin))) return undefined;
       const grant = currentLarkToolDelegation(config.session.dataDir, params.sessionId, liveIdentityTurnId);
       if (!grant) {
-        if (body.as === undefined && ownerFallbackLive(liveOrigin)) return ownerFallback!.openId;
+        if (body.as === undefined) {
+          const botActorOwner = liveBotActorOwnerForOrigin(ds, liveOrigin);
+          if (botActorOwner) return botActorOwner.openId;
+          if (ownerFallbackLive(liveOrigin)) return ownerFallback!.openId;
+        }
         // `BOTMUX_AS` names the speaker asked; else the turn principal.
         const principal = liveOrigin.callerOpenId ? { openId: liveOrigin.callerOpenId, turnId: liveIdentityTurnId } : undefined;
         const speaker = chooseTurnSpeaker(principal, speakersOf(liveOrigin), body.as);
@@ -6658,10 +6892,17 @@ for (const action of ['auth-request', 'auth-status']) {
     if (!callerOpenId) return denyCurrentActor('caller_unavailable');
     // The owner's authorization for a turn nobody started: its entry always
     // goes to the owner privately, never into the conversation.
-    const actingAsOwner = !!ownerFallback && callerOpenId === ownerFallback.openId;
-    if (actingAsOwner && action === 'auth-request') {
+    const actingAsOwnerFallback = !!ownerFallback && callerOpenId === ownerFallback.openId;
+    const actingAsBotActorOwner = !!initialBotActorOwner && callerOpenId === initialBotActorOwner.openId;
+    const actingAsOwner = actingAsOwnerFallback || actingAsBotActorOwner;
+    if (actingAsOwnerFallback && action === 'auth-request') {
       logger.info(ownerFallbackAuditLine({ appId: ds.larkAppId, sessionId: params.sessionId, turnId: fallbackTurnId,
         decision: { use: 'owner', openId: ownerFallback!.openId, reason: ownerFallback!.reason }, result: 'auth_request' }));
+    } else if (actingAsBotActorOwner && action === 'auth-request') {
+      logger.info(botActorOwnerAuditLine({
+        route: 'auth-request', appId: ds.larkAppId, sessionId: params.sessionId,
+        turnId: fallbackTurnId, owner: initialBotActorOwner,
+      }));
     }
     const originCallerOpenId = origin.callerOpenId;
     const turnId = origin.turnId;
@@ -15999,18 +16240,62 @@ botConfigPutRoute<{ executionConcurrency?: unknown }>('/api/bot-execution-concur
   respond: value => ({ ok: true, executionConcurrency: value ?? null }),
 });
 
+async function inspectFeedbackReviewerWarnings(
+  appId: string,
+  feedback: FeedbackPolicyLayer | null,
+  chatId?: string,
+): Promise<FeedbackReviewerWarnings | undefined> {
+  if (!feedback?.reviewers?.length) return;
+  let emails = validateReviewerEntries(feedback.reviewers).filter(isResolvableReviewerEntry);
+  if (!emails.length) return;
+
+  try {
+    const bot = getBot(appId).config;
+    if (bot.apiOnly) return;
+    if (chatId) {
+      // The chat layer can inherit enablement and audience. Only inspect the
+      // saved list entries that still come from this chat's effective layer.
+      const trace = traceFeedbackPolicyForDelivery({ dataDir: config.session.dataDir, larkAppId: appId, chatId, bot });
+      if (trace.effective?.audience !== 'reviewers' || trace.sources.reviewers !== 'chat') return;
+      const effectiveReviewers = new Set(trace.effective.reviewers);
+      emails = emails.filter(email => effectiveReviewers.has(email));
+      if (!emails.length) return;
+    } else if (feedback.enabled !== true || feedback.audience !== 'reviewers') {
+      return;
+    }
+
+    // The config has already been written. Bound the time spent waiting for
+    // the advisory lookup independently of the contact client's retry policy.
+    const result = await runWithAbortDeadline('feedback reviewer lookup', 3000,
+      () => resolveAllowedUsersWithMap(appId, emails));
+    const definitive = new Set(result.definitiveMisses);
+    const unresolved = emails.filter(email => definitive.has(email));
+    const transient = emails.filter(email => !definitive.has(email) && result.entryStatus.get(email) === 'transient');
+    if (unresolved.length || transient.length) return { unresolved, transient };
+  } catch {
+    return { unresolved: [], transient: emails };
+  }
+}
+
+async function feedbackSaveResponse(appId: string, feedback: FeedbackPolicyLayer | null, chatId?: string) {
+  const reviewerWarnings = await inspectFeedbackReviewerWarnings(appId, feedback, chatId);
+  return { ok: true, feedback, ...(reviewerWarnings && { reviewerWarnings }) };
+}
+
 botConfigPutRoute<{ feedback?: unknown }>('/api/bot-feedback', 'feedback', {
   normalize: (body, spec) => optionalTextField(spec, body.feedback),
-  respond: value => ({ ok: true, feedback: value }),
+  respond: value => feedbackSaveResponse(cachedLarkAppId, value as FeedbackPolicyLayer | null),
 });
 
 ipcRoute('PUT', '/api/chat-feedback/:chatId', requireBoundBot(async (req, res, params) => {
-  const body = await readJsonBodyOrBadJson<{ feedback?: unknown }>(req, res);
+  const appId = cachedLarkAppId;
+  const body = await readJsonBodyOrBadJson<{ feedback?: FeedbackPolicyLayer | null }>(req, res);
   if (body === BAD_JSON) return;
-  const feedback = body.feedback === null || body.feedback === undefined ? null : body.feedback;
-  const result = await setChatFeedbackPolicy(cachedLarkAppId, decodeURIComponent(params.chatId), feedback as any);
+  const feedback = body.feedback ?? null;
+  const chatId = decodeURIComponent(params.chatId);
+  const result = await setChatFeedbackPolicy(appId, chatId, feedback);
   if (!result.ok) return jsonRes(res, result.reason === 'bot_not_registered' ? 404 : 400, { ok: false, error: result.reason });
-  jsonRes(res, 200, { ok: true, feedback });
+  jsonRes(res, 200, await feedbackSaveResponse(appId, feedback, chatId));
 }, NOT_BOUND_BODY.okFalse));
 
 ipcRoute('PUT', '/api/chat-pin-streaming-card/:chatId', requireBoundBot(async (req, res, params) => {

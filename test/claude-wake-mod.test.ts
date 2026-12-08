@@ -116,6 +116,8 @@ describe('supportsClaudeNativeWakeMod', () => {
     '2.1.333',
     '2.1.336',
     '2.1.336 (Claude Code)',
+    '2.1.337',
+    '2.1.337 (Claude Code)',
   ])('enables the wake Mod on verified release %s', (version) => {
     expect(supportsClaudeNativeWakeMod(version)).toBe(true);
   });
@@ -124,7 +126,7 @@ describe('supportsClaudeNativeWakeMod', () => {
     undefined,
     '',
     '2.1.331',
-    '2.1.337',
+    '2.1.338',
     '2.2.336',
     '3.1.336',
     'not-a-version',

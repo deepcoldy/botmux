@@ -1,3 +1,4 @@
+import { selectOncallCategory } from './helpers/oncall-category.js';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -72,6 +73,8 @@ async function open(origin = source) {
   const result = await handleOncallGroupAction({ operator: { open_id: 'ou_actor' }, context: { open_chat_id: origin.chatId, open_message_id: origin.messageId },
     action: { value: { action: 'oncall_group_create' } } } as any, appId);
   expect(result.toast.type).toBe('info');
+  await selectOncallCategory(mocks.reply.mock.calls.at(-1)![2], appId, 'ou_actor', origin.chatId,
+    await mocks.reply.mock.results.at(-1)!.value, '34');
   return new OncallFormStore(dir).pendingNativeSubmissions(appId).find(d => d.source.sessionId === origin.sessionId)!;
 }
 function submitted(d: any) {
@@ -265,6 +268,7 @@ describe('native submission completion', () => {
       vi.setSystemTime(started + 1000);
       const b = await open(other);
       expect(a.id).not.toBe(b.id);
+      mocks.update.mockClear();
       submitted(b);
       const channel = new URL(a.nativeSubmission!.attempts[0]!.sourceLocation).searchParams.get('bizFrom');
       expect(channel).toMatch(/^botmux_[a-f0-9]{24}$/);
@@ -294,6 +298,7 @@ describe('native submission completion', () => {
     submitted(d);
     rows[0].source_location = 'https://oncall.example.test/';
     rows[0].source_type = 'lark';
+    mocks.update.mockClear();
     await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
     expect(mocks.update).not.toHaveBeenCalled();
@@ -313,6 +318,7 @@ describe('native submission completion', () => {
     rows[0].source_type = new URL(attempt.sourceLocation).searchParams.get('bizFrom');
     rows[0].source_location = 'https://oncall.example.test/';
     rows[0].create_time = new Date(started + 1000).toISOString();
+    mocks.update.mockClear();
     await reconcileAndDeliver();
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
     expect(mocks.update).not.toHaveBeenCalled();
@@ -352,6 +358,7 @@ describe('native submission completion', () => {
   });
   it('stops looking for unconfirmed sidebar submissions when the draft expires', async () => {
     await open();
+    mocks.update.mockClear();
     vi.setSystemTime(started + 24 * 60 * 60_000);
     fetcher.mockClear();
     await reconcileAndDeliver();
@@ -531,7 +538,7 @@ describe('platform completion protocol', () => {
     vi.stubEnv('BOTMUX_PUBLIC_URL', 'https://dashboard.example.test/prefix');
     expect(buildDashboardUrls({ host: 'localhost', port: 7891 }).url).toBe('https://sso.example.test/');
     const d = await open();
-    const card = JSON.parse(mocks.reply.mock.calls[0]![2]);
+    const card = JSON.parse(mocks.update.mock.calls.at(-1)![2]);
     const button = card.body.elements.at(-1).columns[0].elements[0];
     const hosted = new URL(new URL(button.behaviors[0].default_url).searchParams.get('url')!);
     expect(hosted.href).toMatch(/^https:\/\/dashboard\.example\.test\/prefix\/oncall\/sidebar\//);
@@ -630,7 +637,7 @@ describe('platform completion protocol', () => {
     mocks.remote = remote;
     expect(buildDashboardUrls({ host: 'localhost', port: 7891 }).url).toBe(`https://${remote}.example.test/`);
     const d = await open();
-    const button = JSON.parse(mocks.reply.mock.calls[0]![2]).body.elements.at(-1).columns[0].elements[0];
+    const button = JSON.parse(mocks.update.mock.calls.at(-1)![2]).body.elements.at(-1).columns[0].elements[0];
     expect(button.behaviors[0].default_url).toBe(d.nativeFormLink);
     expect(d.nativeSubmission.attempts[0]!.hostedSourceLocation).toBeUndefined();
   });

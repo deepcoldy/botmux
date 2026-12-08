@@ -13,6 +13,7 @@ import { buildCardBodyElements, cardUsageFooterSegment, cardUsageRuntimeSegment,
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from './turn-reply-card-size.js';
 import { markGroupContextCardPurpose } from './group-context-card.js';
 import { repairCardStrongPunctuation } from './card-strong-punctuation.js';
+import { protectCardMarkdownUrls } from './card-markdown-urls.js';
 import { buildNextStepElement, NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
 import { buildRecapElement } from './turn-recap-card.js';
 import { buildTaskProgressElements, TASK_PROGRESS_TURN_ELEMENT_ID } from './task-progress-elements.js';
@@ -92,9 +93,13 @@ function publicText(text: string): string {
 }
 
 /** Model narration is markdown prose rendered by Feishu, like the reply body:
- * apply the same strong-emphasis punctuation repair (tool output stays raw). */
+ * apply the same strong-emphasis punctuation repair and URL protection
+ * (tool output stays raw). */
 function narrationText(text: string): string {
-  return repairCardStrongPunctuation(publicText(text));
+  const withoutMentions = text.replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, '[mention]');
+  return protectCardMarkdownUrls(
+    repairCardStrongPunctuation(stripCardMarkdownImages(withoutMentions)),
+  ).replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 /** Match the tool categories used by CoT, including Codex's exec command names. */

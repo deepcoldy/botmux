@@ -49,6 +49,12 @@ import {
 } from '../../services/owner-group-follow-policy.js';
 import { OWNER_GROUP_FOLLOW_PRESETS, missingOwnerGroupFollowRules } from './owner-group-follow-rules.js';
 import { FeedbackExtensionPanel } from './feedback-extension-panel.js';
+import type { FeedbackPolicyLayer, FeedbackPolicyTrace } from '../../services/feedback-policy-resolver.js';
+import type { FeedbackReviewerWarnings } from '../../services/feedback-policy.js';
+import {
+  addReviewersFromInput, applyOncallFeedbackPreset, buildFeedbackPolicyPayload, feedbackDraftPolicy, filterFeedbackReviewerWarnings, makeReasonKey, parseFeedbackDraft,
+  MAX_FEEDBACK_REASONS, MAX_FEEDBACK_REVIEWERS, MAX_NEW_FEEDBACK_REASON_LENGTH, ONCALL_FEEDBACK_PRESET_REASONS, type FeedbackDraft,
+} from './feedback-policy-editor.js';
 import { CodexProfilePicker } from './codex-profile-picker.js';
 import { afterNextPaint } from './deferred-task.js';
 import { LazyTabPanel } from './lazy-tab-panel.js';
@@ -1826,7 +1832,7 @@ export const BOT_PROFILE_SHARED_PARTS = {
   SandboxPathsSection,
   SlashCommandPermissionsSection,
   CardBehaviorSection,
-  FeedbackSettingsSection,
+  FeedbackSettingsSection: FeedbackSection,
   LongTaskReminderSection,
   LocalAddressSection,
   BrandSection,
@@ -1957,6 +1963,12 @@ export function BotDefaultsCard(props: {
   const supportsOncall = !bot.apiOnly && bot.brand !== 'lark';
   const tabs = botProfileTabs(caps).filter(tab => supportsOncall || tab !== 'oncall');
   const [oncallStatus, setOncallStatus] = useState<OncallSummaryState>();
+  const [feedbackSaving, setFeedbackSaving] = useState(false);
+  const [feedbackReviewerWarnings, setFeedbackReviewerWarnings] = useState<FeedbackReviewerWarnings>();
+  const feedbackProps = {
+    bot, patchBot, savePending: feedbackSaving, setSavePending: setFeedbackSaving,
+    reviewerWarnings: feedbackReviewerWarnings, onReviewerWarnings: setFeedbackReviewerWarnings,
+  };
   const activeTab = tabs.includes(props.activeTab) ? props.activeTab : tabs[0];
   const oncallPanel = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -2076,6 +2088,10 @@ export function BotDefaultsCard(props: {
             <section className="bd-tile oncall-v2-automation" id={botDefaultsSectionDomId('oncall-auto-start')}>
               <AutoStartControls bot={bot} putCardPref={putCardPref} flat />
             </section>
+            <section className="bd-tile bd-tile-wide oncall-v2-feedback" id={botDefaultsSectionDomId('oncall-feedback')}>
+              <FeedbackSection {...feedbackProps} active={activeTab === 'oncall'} variant="oncall"
+                onOpenAdvanced={() => props.onLocate('feedback')} />
+            </section>
             <section className="bd-tile bd-tile-wide oncall-v2-panel" id={botDefaultsSectionDomId('oncall-self-improve')}>
               <OncallImprovementSection key={bot.larkAppId} bot={bot} patchBot={patchBot} active={activeTab === 'oncall'}
                 onSummary={setOncallStatus} />
@@ -2149,7 +2165,7 @@ export function BotDefaultsCard(props: {
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('card-behavior')}><CardBehaviorSection {...sectionProps.cardBehavior} bot={bot} putCardPref={putCardPref} saveReactionEmojis={props.saveReactionEmojis} reactionSave={props.reactionSave} saveCardVisibility={props.saveCardVisibility} visibilitySave={props.visibilitySave} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('long-task-reminder')}><LongTaskReminderSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('session-tag')}><SessionTagSection bot={bot} patchBot={patchBot} /></section>
-            <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('feedback')}><FeedbackSettingsSection {...sectionProps.feedback} bot={bot} patchBot={patchBot} active={props.activeTab === 'cards'} /></section>
+            <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('feedback')}><FeedbackSection {...sectionProps.feedback} {...feedbackProps} active={props.activeTab === 'cards'} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('oncall')}><OncallSettingsSection bot={bot} patchBot={patchBot} active={props.activeTab === 'cards'} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('reply-style')}><ReplyStyleSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('local-address')}><LocalAddressSection bot={bot} patchBot={patchBot} putCardPref={putCardPref} /></section>
@@ -3181,120 +3197,416 @@ function OncallSettingsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
   return <OncallGroupSettings {...props} chats={chats} />;
 }
 
-function FeedbackSettingsSection(props: { supportsChatOverrides?:boolean; supportsExtensions?:boolean; bot: BotDefaultsRow; patchBot: PatchBot; active: boolean }) {
+const FEEDBACK_AUDIENCES = ['requester', 'reviewers', 'everyone'] as const;
+
+function FeedbackReviewerWarningNotice({ warnings }: { warnings?: FeedbackReviewerWarnings }) {
+  const tr = useT();
+  if (!warnings) return null;
+  return <div className="bd-feedback-warning" role="alert">
+    {warnings.unresolved.length > 0 && <p>{tr('botDefaults.feedbackReviewerUnresolved', { emails: warnings.unresolved.join(', ') })}</p>}
+    {warnings.transient.length > 0 && <p>{tr('botDefaults.feedbackReviewerTransient', { emails: warnings.transient.join(', ') })}</p>}
+  </div>;
+}
+
+function FeedbackSection(props: {
+  supportsChatOverrides?: boolean;
+  supportsExtensions?: boolean;
+  bot: BotDefaultsRow;
+  patchBot: PatchBot;
+  active: boolean;
+  variant?: 'cards' | 'oncall';
+  onOpenAdvanced?(): void;
+  savePending?: boolean;
+  setSavePending?(pending: boolean): void;
+  reviewerWarnings?: FeedbackReviewerWarnings;
+  onReviewerWarnings?(warnings: FeedbackReviewerWarnings | undefined): void;
+}) {
   const sendJson = useContext(BotProfileRequestContext);
   const tr = useT();
-  const enabled = props.bot.feedback?.enabled === true;
-  const [on, setOn] = useState(enabled);
-  const [json, setJson] = useState(JSON.stringify(props.bot.feedback ?? { enabled: true }, null, 2));
+  const oncall = props.variant === 'oncall';
+  const wecom = isWecomSource(props.bot);
+  const appId = providerBotKey(props.bot);
+  const url = `/api/bots/${encodeURIComponent(appId)}/feedback`;
+  const audienceName = useId();
+  const audienceLabel = useId();
+  const reviewerErrorId = useId();
+  const reviewerHelpId = useId();
+
+  const savedJson = JSON.stringify(props.bot.feedback ?? { enabled: false }, null, 2);
+  const savedDraft = useMemo(() => parseFeedbackDraft(JSON.parse(savedJson)), [savedJson]);
+  const [editedDraft, setEditedDraft] = useState<FeedbackDraft | null>(null);
+  const draft = editedDraft ?? savedDraft;
+  const [editedJson, setEditedJson] = useState<string | null>(null);
+  const syncedJson = editedDraft ? JSON.stringify(feedbackDraftPolicy(draft), null, 2) : savedJson;
+  const json = editedJson ?? syncedJson;
+  const jsonDirty = json !== syncedJson;
   const [status, setStatus] = useState<StatusMessage>(null);
-  const [busy, setBusy] = useState(false);
-  const [chatId, setChatId] = useState('');
-  const chats = useBotChats(providerBotKey(props.bot), props.active&&props.supportsChatOverrides!==false);
-  const [preview, setPreview] = useState<Record<string, unknown> | null>(null);
-  const [previewFailed, setPreviewFailed] = useState(false);
-  const [chatStatus, setChatStatus] = useState<StatusMessage>(null);
-  const previewVersion = useRef(0);
-  useEffect(() => () => { previewVersion.current += 1; }, []);
-  const resetChatPreview = useCallback(() => {
-    previewVersion.current += 1;
-    setPreview(null);
-    setPreviewFailed(false);
-    setChatStatus(null);
-  }, []);
+  const [statusAtJson, setStatusAtJson] = useState(false);
+  const [localBusy, setLocalBusy] = useState(false);
+  const busy = props.savePending ?? localBusy;
+  const setBusy = props.setSavePending ?? setLocalBusy;
+  const [reviewerInput, setReviewerInput] = useState('');
+  const [reviewerErrors, setReviewerErrors] = useState({ invalid: [] as string[], limitExceeded: false });
+  const [reasonInput, setReasonInput] = useState('');
+  const [localReviewerWarnings, setLocalReviewerWarnings] = useState<FeedbackReviewerWarnings>();
+  const warnings = filterFeedbackReviewerWarnings(props.reviewerWarnings ?? localReviewerWarnings,
+    draft.enabled && draft.audience === 'reviewers' ? draft.reviewers : []);
+  const presetReasons = ONCALL_FEEDBACK_PRESET_REASONS.map(({ key }) => ({ key, label: tr(`botDefaults.feedbackPreset.${key}`) }));
+  const full = draft.reasons.length >= MAX_FEEDBACK_REASONS;
+
   useEffect(() => {
-    setOn(props.bot.feedback?.enabled === true);
-    setJson(JSON.stringify(props.bot.feedback ?? { enabled: true }, null, 2));
-    resetChatPreview();
-  }, [props.bot.feedback, resetChatPreview]);
-  async function save(nextOn = on): Promise<void> {
-    setBusy(true); setStatus(null);
-    try {
-      let policy: Record<string, unknown> = { enabled: false };
-      if (nextOn) {
-        const parsed = JSON.parse(json);
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('高级 JSON 必须是对象');
-        policy = { ...parsed, enabled: true };
-      }
-      const res = await sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/feedback`, { feedback: JSON.stringify(policy) });
-      if (!res.ok) throw new Error(responseErrorText(res));
-      props.patchBot(providerBotKey(props.bot), { feedback: res.body.feedback ?? null });
-      setStatus({ text: '✓ 已保存', ok: true });
-    } catch (e: any) { setStatus({ text: `✗ ${caughtErrorText(e)}` }); }
-    finally { setBusy(false); }
+    setEditedDraft(null);
+    setEditedJson(null);
+    setReviewerInput('');
+    setReviewerErrors({ invalid: [], limitExceeded: false });
+    setReasonInput('');
+  }, [appId, savedJson]);
+
+  function edit(patch: Partial<FeedbackDraft>) {
+    setEditedDraft({ ...draft, enabled: true, ...patch });
+    setStatus(null);
   }
-  async function loadPreview(): Promise<void> {
-    const version = ++previewVersion.current;
-    setPreview(null);
-    setPreviewFailed(false);
-    try {
-      const query = new URLSearchParams({ chatId: chatId.trim() });
-      const response = await fetch(`/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/feedback/effective?${query}`);
-      if (!response.ok) throw new Error();
-      const body = await response.json();
-      if (body?.ok !== true || !body.trace || typeof body.trace !== 'object' || Array.isArray(body.trace)
-        || typeof body.trace.reason !== 'string' || !Object.hasOwn(body.trace, 'effective')) throw new Error();
-      if (version === previewVersion.current) setPreview(body.trace);
-    } catch {
-      if (version === previewVersion.current) setPreviewFailed(true);
-    }
+
+  function addReviewers() {
+    const result = addReviewersFromInput(draft.reviewers, reviewerInput, wecom ? 'wecom' : 'lark');
+    if (result.reviewers.length > draft.reviewers.length) edit({ reviewers: result.reviewers });
+    setReviewerErrors(result);
+    setReviewerInput(result.invalid.join(', '));
   }
-  async function saveChat(): Promise<void> {
-    if (!chatId.trim()) return;
-    const version = previewVersion.current;
-    setBusy(true); setChatStatus(null);
+
+  function addReason() {
+    const label = reasonInput.trim();
+    if (!label || full) return;
+    const key = makeReasonKey(label, new Set([...draft.reasons, ...presetReasons].map(reason => reason.key)));
+    edit({ reasons: [...draft.reasons, { key, label }] });
+    setReasonInput('');
+  }
+
+  function removeReason(key: string) {
+    edit({ reasons: draft.reasons.filter(reason => reason.key !== key) });
+  }
+
+  async function save(policy: FeedbackPolicyLayer) {
+    setBusy(true);
+    setStatus(null);
     try {
-      const feedback = JSON.parse(json);
-      const res = await sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/chats/${encodeURIComponent(chatId.trim())}/feedback`, { feedback });
-      if (!res.ok) throw new Error(responseErrorText(res));
-      if (res.body?.ok !== true) throw new Error(tr('botDefaults.feedbackSaveUnconfirmed'));
-      if (version === previewVersion.current) {
-        setChatStatus({ text: '✓ 聊天覆盖已保存', ok: true });
-        void loadPreview();
-      }
-    } catch (e) {
-      if (version === previewVersion.current) setChatStatus({ text: `✗ ${caughtErrorText(e)}` });
+      const res = await sendJson('PUT', url, { feedback: JSON.stringify(policy) });
+      if (!res.ok || res.body?.ok === false) throw new Error(responseErrorText(res));
+      const feedback = res.body?.feedback ?? null;
+      const receiptWarnings = filterFeedbackReviewerWarnings(res.body?.reviewerWarnings, parseFeedbackDraft(feedback).reviewers);
+      (props.onReviewerWarnings ?? setLocalReviewerWarnings)(receiptWarnings);
+      props.patchBot(appId, { feedback });
+      setEditedDraft(null);
+      setEditedJson(null);
+      setReviewerInput('');
+      setReviewerErrors({ invalid: [], limitExceeded: false });
+      setReasonInput('');
+      setStatus({ text: tr('botDefaults.feedbackSaved'), ok: true });
+    } catch (error) {
+      setStatus({ text: tr('botDefaults.feedbackSaveFailed', { detail: caughtErrorText(error) }) });
     } finally {
       setBusy(false);
     }
   }
+
+  function saveDraft() {
+    setStatusAtJson(false);
+    const result = buildFeedbackPolicyPayload(draft);
+    if (result.ok) void save(result.payload);
+    else setStatus({ text: tr(result.error) });
+  }
+
+  function applyJson() {
+    setStatusAtJson(true);
+    let parsed: FeedbackPolicyLayer;
+    try {
+      const value = JSON.parse(json);
+      if (!value || typeof value !== 'object' || Array.isArray(value) ||
+        (value.enabled !== undefined && typeof value.enabled !== 'boolean')) throw new Error();
+      parsed = { enabled: true, ...value };
+    } catch {
+      setStatus({ text: tr('botDefaults.feedbackJsonInvalid') });
+      return;
+    }
+    const result = buildFeedbackPolicyPayload(parseFeedbackDraft(parsed));
+    if (!result.ok) {
+      setStatus({ text: tr(result.error) });
+      return;
+    }
+    if (!parsed.enabled) void save({ enabled: false });
+    else void save(parsed.audience === 'reviewers' ? parsed : { ...parsed, reviewers: [] });
+  }
+
   return (
-    <>
-    <section className="bd-section" aria-busy={busy}>
-      <h3 className="bd-section-title">
-        <FieldTitle help={tr('botDefaults.sectionFeedbackHelp')}>{tr('botDefaults.sectionFeedback')}</FieldTitle>
-      </h3>
-      <div>
-        <ToggleRow checked={on} disabled={busy} title={tr('botDefaults.sectionFeedback')} help={null} description={tr('botDefaults.sectionFeedbackDesc')} onChange={checked => { resetChatPreview(); setOn(checked); void save(checked); }} />
-        {props.active&&props.supportsExtensions!==false && <FeedbackExtensionPanel appId={providerBotKey(props.bot)} />}
+    <section className="bd-feedback-editor" aria-busy={busy}>
+      <div className="bd-feedback-head">
+        <div>
+          {oncall ? (
+            <h3 className="bd-section-title"><FieldTitle help={tr('botDefaults.sectionFeedbackHelp')}>{tr('botDefaults.oncallFeedbackTitle')}</FieldTitle></h3>
+          ) : (
+            <h3 className="bd-section-title"><FieldTitle help={tr('botDefaults.sectionFeedbackHelp')}>{tr('botDefaults.sectionFeedback')}</FieldTitle></h3>
+          )}
+          <p>{tr('botDefaults.sectionFeedbackDesc')}</p>
+        </div>
+        {oncall && <button type="button" className="bd-feedback-preset-action" data-action="apply-oncall-feedback-preset"
+          disabled={busy} onClick={() => edit(applyOncallFeedbackPreset(draft, presetReasons))}>{tr('botDefaults.feedbackApplyPreset')}</button>}
+        <ToggleRow className="bd-feedback-toggle" checked={draft.enabled} disabled={busy} title={tr('botDefaults.feedbackEnable')}
+          dataAction="toggle-feedback" onChange={enabled => edit({ enabled })} />
       </div>
-      <StatusSpan status={status} />
-      {on ? (
+      {!draft.enabled && <p className="bd-feedback-note">{tr(oncall ? 'botDefaults.feedbackOncallDisabledPreview' : 'botDefaults.feedbackDisabledPreview')}</p>}
+      <div className={draft.enabled ? 'bd-feedback-fields' : 'bd-feedback-fields is-disabled-preview'}>
+        <div className="bd-feedback-field">
+          <h4 id={audienceLabel}><FieldTitle>{tr('botDefaults.feedbackAudience')}</FieldTitle></h4>
+          <div className="bd-feedback-segmented" role="radiogroup" aria-labelledby={audienceLabel} data-field="feedback-audience">
+            {FEEDBACK_AUDIENCES.map(audience => <label key={audience}>
+              <input type="radio" name={audienceName} value={audience} checked={draft.audience === audience} disabled={busy}
+                onClick={() => { if (!draft.enabled && draft.audience === audience) edit({ audience }); }}
+                onChange={() => { edit({ audience }); setReviewerErrors({ invalid: [], limitExceeded: false }); }} />
+              <span>{tr(`botDefaults.feedbackAudience.${audience}`)}</span>
+            </label>)}
+          </div>
+          {(oncall || props.bot.defaultOncall?.enabled) && draft.audience === 'requester' &&
+            <p className="bd-feedback-note">{tr('botDefaults.feedbackOncallAudienceHint')}</p>}
+        </div>
+        {draft.audience === 'reviewers' && <div className="bd-feedback-field">
+          <h4><FieldTitle>{tr('botDefaults.feedbackAudience.reviewers')}</FieldTitle></h4>
+          {draft.reviewers.length > 0 && <ul className="bd-feedback-chips">
+            {draft.reviewers.map(reviewer => {
+              const unresolved = warnings?.unresolved.includes(reviewer);
+              return <li key={reviewer} className={unresolved ? 'is-warning' : undefined}>
+                {unresolved && <span className="bd-feedback-warning-icon" aria-hidden="true">⚠</span>}
+                <span>{reviewer}</span>
+                <button type="button" disabled={busy} aria-label={tr('botDefaults.feedbackRemove', { label: reviewer })}
+                  onClick={() => {
+                    edit({ reviewers: draft.reviewers.filter(entry => entry !== reviewer) });
+                    setReviewerErrors({ invalid: [], limitExceeded: false });
+                  }}>×</button>
+              </li>;
+            })}
+          </ul>}
+          <form className="bd-feedback-entry" onSubmit={event => { event.preventDefault(); addReviewers(); }}>
+            <input type="text" data-input="feedback-reviewer" aria-label={tr('botDefaults.feedbackAudience.reviewers')}
+              aria-describedby={`${reviewerHelpId} ${reviewerErrorId}`} aria-invalid={reviewerErrors.invalid.length > 0 || reviewerErrors.limitExceeded}
+              disabled={busy} value={reviewerInput} placeholder={tr(wecom ? 'botDefaults.feedbackWecomReviewerPlaceholder' : 'botDefaults.feedbackReviewerPlaceholder')}
+              onChange={event => {
+                setReviewerInput(event.currentTarget.value);
+                setReviewerErrors({ invalid: [], limitExceeded: false });
+              }}
+              onPaste={event => {
+                const pasted = event.clipboardData.getData('text');
+                if (!/[\r\n]/.test(pasted)) return;
+                event.preventDefault();
+                const input = event.currentTarget;
+                const start = input.selectionStart ?? reviewerInput.length;
+                const end = input.selectionEnd ?? start;
+                setReviewerInput(reviewerInput.slice(0, start) + pasted.trim().replace(/[\r\n]+/g, ' ') + reviewerInput.slice(end));
+                setReviewerErrors({ invalid: [], limitExceeded: false });
+              }} />
+            <button type="submit" data-action="add-feedback-reviewers" disabled={busy || !reviewerInput.trim()}>{tr('botDefaults.feedbackAdd')}</button>
+          </form>
+          <p id={reviewerHelpId} className="bd-feedback-note">{tr(wecom ? 'botDefaults.feedbackWecomReviewerBatchHint' : 'botDefaults.feedbackReviewerBatchHint')}</p>
+          <div id={reviewerErrorId} className="bd-feedback-error" aria-live="polite">
+            {reviewerErrors.invalid.length > 0 && <p>{tr(wecom ? 'botDefaults.feedbackWecomReviewersInvalid' : 'botDefaults.feedbackReviewersInvalid', { entries: reviewerErrors.invalid.join(', ') })}</p>}
+            {reviewerErrors.limitExceeded && <p>{tr('botDefaults.feedbackReviewerLimit', { max: MAX_FEEDBACK_REVIEWERS })}</p>}
+          </div>
+          <FeedbackReviewerWarningNotice warnings={warnings} />
+        </div>}
+        <div className="bd-feedback-field">
+          <div className="bd-feedback-field-head">
+            <h4><FieldTitle>{tr('botDefaults.feedbackReasons')}</FieldTitle></h4>
+            <span className="bd-feedback-count">{tr('botDefaults.feedbackReasonCount', { count: draft.reasons.length, max: MAX_FEEDBACK_REASONS })}</span>
+          </div>
+          <div className="bd-feedback-presets">
+            {presetReasons.map(reason => {
+              const selected = draft.reasons.some(entry => entry.key === reason.key);
+              return <button key={reason.key} type="button" aria-pressed={selected} disabled={busy || (full && !selected)}
+                onClick={() => selected ? removeReason(reason.key) : edit({ reasons: [...draft.reasons, reason] })}>{reason.label}</button>;
+            })}
+          </div>
+          {draft.reasons.length > 0 && <ul className="bd-feedback-chips">
+            {draft.reasons.map(({ key, label }) => <li key={key}><span>{label}</span>
+              <button type="button" disabled={busy} aria-label={tr('botDefaults.feedbackRemove', { label })}
+                onClick={() => removeReason(key)}>×</button>
+            </li>)}
+          </ul>}
+          <form className="bd-feedback-entry" onSubmit={event => { event.preventDefault(); addReason(); }}>
+            <input type="text" data-input="feedback-custom-reason" aria-label={tr('botDefaults.feedbackCustomReason')}
+              value={reasonInput} placeholder={tr('botDefaults.feedbackCustomReasonPlaceholder', { max: MAX_NEW_FEEDBACK_REASON_LENGTH })}
+              disabled={busy || full} maxLength={MAX_NEW_FEEDBACK_REASON_LENGTH}
+              onChange={event => setReasonInput(event.currentTarget.value)} />
+            <button type="submit" data-action="add-feedback-reason" disabled={busy || full || !reasonInput.trim()}>{tr('botDefaults.feedbackAddReason')}</button>
+          </form>
+          <div className="bd-feedback-checks">
+            <label><input type="checkbox" checked={draft.commentEnabled} disabled={busy}
+              onChange={event => edit({ commentEnabled: event.currentTarget.checked })} />{tr('botDefaults.feedbackComment')}</label>
+            {draft.commentEnabled && <label><input type="checkbox" checked={draft.commentRequired} disabled={busy}
+              onChange={event => edit({ commentRequired: event.currentTarget.checked })} />{tr('botDefaults.feedbackCommentRequired')}</label>}
+            <label><input type="checkbox" checked={draft.allowReselect} disabled={busy}
+              onChange={event => edit({ allowReselect: event.currentTarget.checked })} />{tr('botDefaults.feedbackReselect')}</label>
+          </div>
+        </div>
+      </div>
+      <div className="bd-feedback-actions">
+        <button type="button" className="primary" data-action="save-feedback-policy" disabled={busy || jsonDirty || !editedDraft} onClick={saveDraft}>
+          {tr(busy ? 'botDefaults.feedbackSaving' : 'botDefaults.feedbackSave')}
+        </button>
+        <StatusSpan status={(statusAtJson ? null : status) ??
+          (editedDraft && !jsonDirty && !busy ? { text: tr('botDefaults.feedbackUnsaved') } : null)} />
+        {oncall && <button type="button" className="bd-feedback-link" data-action="open-feedback-advanced"
+          onClick={props.onOpenAdvanced}>{tr('botDefaults.feedbackOpenAdvanced')}</button>}
+      </div>
+      {!oncall && <>
         <details className="bd-feedback-advanced">
-          <summary>{props.supportsChatOverrides===false?tr('botDefaults.wecom.advancedConfig'):'高级配置（JSON 与聊天覆盖）'}</summary>
+          <summary><span>{tr('botDefaults.feedbackAdvanced')}</span></summary>
           <div className="bd-feedback-advanced-body">
-            {props.supportsChatOverrides===false?<p className="hint">{tr('botDefaults.wecom.reviewersHint')}</p>:null}
-            <label className="bd-row"><FieldTitle help="用于自定义反馈按钮、文案、负向原因和是否允许改选。不了解 JSON 配置时保持默认即可。">高级 JSON</FieldTitle><textarea className="bd-feedback-json" value={json} disabled={busy} rows={6} onChange={e => setJson(e.target.value)} /></label>
-            <div className="actions"><button type="button" className="primary" disabled={busy} onClick={() => void save()}>保存反馈配置</button></div>
-            {props.supportsChatOverrides!==false?<div className="bd-feedback-chat-override">
-              <h4><FieldTitle help="让同一个 bot 在不同飞书聊天中使用不同反馈规则；聊天配置优先于 bot 默认配置。只有各群规则不同时才需要设置。">每聊天覆盖</FieldTitle></h4>
-              <p className="hint">仅当这个 bot 在不同聊天中需要不同反馈规则时设置。</p>
-              <label className="bd-row"><span>聊天</span><select value={chatId} onChange={e => { resetChatPreview(); setChatId(e.target.value); }}><option value="">选择聊天</option>{chats.map(chat => <option key={chat.chatId} value={chat.chatId}>{chat.name || chat.chatId}</option>)}</select></label>
-              {chatId.trim() ? (
-                <>
-                  <div className="actions"><button type="button" disabled={busy} onClick={() => void saveChat()}>保存聊天覆盖</button><button type="button" disabled={busy} onClick={() => void loadPreview()}>生效预览</button></div>
-                  <StatusSpan status={chatStatus} />
-                  {previewFailed ? <p className="hint-warn" role="alert">{tr('botDefaults.feedbackPreviewFailed')}</p> : null}
-                  {preview ? <pre className="code-block">{JSON.stringify(preview, null, 2)}</pre> : null}
-                </>
-              ) : null}
-            </div>:null}
+            {wecom && <p className="bd-feedback-note">{tr('botDefaults.wecom.reviewersHint')}</p>}
+            {jsonDirty && <p className="bd-feedback-note">{tr('botDefaults.feedbackJsonUnsaved')}</p>}
+            <textarea className="bd-feedback-json" data-input="feedback-default-json" aria-label={tr('botDefaults.feedbackAdvanced')}
+              value={json} disabled={busy} rows={6} onChange={event => {
+                const value = event.currentTarget.value;
+                setEditedJson(value === syncedJson ? null : value);
+                setStatus(null);
+              }} />
+            <div className="bd-feedback-actions">
+              <button type="button" className="primary" data-action="save-feedback-json" disabled={busy} onClick={applyJson}>{tr('botDefaults.feedbackApplyJson')}</button>
+              {jsonDirty && <button type="button" disabled={busy} onClick={() => { setEditedJson(null); setStatus(null); }}>{tr('botDefaults.feedbackDiscardJson')}</button>}
+              <StatusSpan status={statusAtJson ? status : null} />
+            </div>
           </div>
         </details>
-      ) : null}
+        {props.supportsChatOverrides !== false && <ChatFeedbackOverrides key={appId} appId={appId} active={props.active} savedJson={savedJson} />}
+        {props.active && props.supportsExtensions !== false && <FeedbackExtensionPanel appId={appId} />}
+      </>}
     </section>
-    </>
   );
+}
+
+function ChatFeedbackOverrides({ appId, active, savedJson }: { appId: string; active: boolean; savedJson: string }) {
+  const tr = useT();
+  const chats = useBotChats(appId, active);
+  const [chatId, setChatId] = useState('');
+  const headingId = useId();
+  return <section className="bd-feedback-advanced bd-feedback-chat-overrides" aria-labelledby={headingId}>
+    <h4 id={headingId}><FieldTitle>{tr('botDefaults.feedbackChatOverrides')}</FieldTitle></h4>
+    <div className="bd-feedback-advanced-body">
+      <p className="bd-feedback-note">{tr('botDefaults.feedbackChatHelp')}</p>
+      <label className="bd-feedback-field">
+        <span>{tr('botDefaults.feedbackChat')}</span>
+        <select data-input="feedback-chat" value={chatId} onChange={event => setChatId(event.currentTarget.value)}>
+          <option value="">{tr('botDefaults.feedbackSelectChat')}</option>
+          {chats.map(chat => <option key={chat.chatId} value={chat.chatId}>{chat.name || chat.chatId}</option>)}
+        </select>
+      </label>
+      {chatId && <ChatFeedbackEditor key={chatId} appId={appId} chatId={chatId} savedJson={savedJson} />}
+    </div>
+  </section>;
+}
+
+function ChatFeedbackEditor({ appId, chatId, savedJson }: { appId: string; chatId: string; savedJson: string }) {
+  const sendJson = useContext(BotProfileRequestContext);
+  const tr = useT();
+  const url = `/api/bots/${encodeURIComponent(appId)}`;
+  const [chatJson, setChatJson] = useState<string | null>(null);
+  const [preview, setPreview] = useState<FeedbackPolicyTrace | null>(null);
+  const [previewFailed, setPreviewFailed] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [refresh, setRefresh] = useState(0);
+  const [showPreview, setShowPreview] = useState(false);
+  const [status, setStatus] = useState<StatusMessage>(null);
+  const [busy, setBusy] = useState(false);
+  const json = chatJson ?? JSON.stringify(preview?.layers?.chat ?? null, null, 2);
+  const [reviewerWarnings, setReviewerWarnings] = useState<FeedbackReviewerWarnings>();
+  const warnings = useMemo(() => {
+    if (!reviewerWarnings) return;
+    try {
+      const layer = JSON.parse(json) as FeedbackPolicyLayer | null;
+      // The saved layer may inherit enabled and audience. Only explicit
+      // overrides that turn reviewing off should suppress its receipt.
+      if (layer && layer.enabled !== false && (layer.audience === undefined || layer.audience === 'reviewers')) {
+        return filterFeedbackReviewerWarnings(reviewerWarnings, parseFeedbackDraft(layer).reviewers);
+      }
+    } catch {
+      // The save control reports invalid JSON when the user submits it.
+    }
+  }, [json, reviewerWarnings]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setPreviewFailed(false);
+    const query = new URLSearchParams({ chatId });
+    void (async () => {
+      try {
+        const response = await fetch(`${url}/feedback/effective?${query}`, { signal: controller.signal });
+        if (!response.ok) throw new Error();
+        const body = await response.json();
+        if (body?.ok !== true || !body.trace || typeof body.trace !== 'object' ||
+          typeof body.trace.reason !== 'string' || !Object.hasOwn(body.trace, 'effective')) throw new Error();
+        if (!controller.signal.aborted) setPreview(body.trace);
+      } catch {
+        if (!controller.signal.aborted) setPreviewFailed(true);
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    })();
+    return () => controller.abort();
+  }, [url, chatId, refresh, savedJson]);
+
+  async function saveChat() {
+    let feedback: unknown;
+    try {
+      feedback = JSON.parse(json);
+      if (feedback !== null && (typeof feedback !== 'object' || Array.isArray(feedback))) throw new Error();
+    } catch {
+      setStatus({ text: tr('botDefaults.feedbackChatJsonInvalid') });
+      return;
+    }
+    setBusy(true);
+    setStatus(null);
+    try {
+      const res = await sendJson('PUT', `${url}/chats/${encodeURIComponent(chatId)}/feedback`, { feedback });
+      if (!res.ok) throw new Error(responseErrorText(res));
+      if (res.body?.ok !== true) throw new Error(tr('botDefaults.feedbackSaveUnconfirmed'));
+      setReviewerWarnings(filterFeedbackReviewerWarnings(res.body.reviewerWarnings, parseFeedbackDraft(feedback).reviewers));
+      setStatus({ text: tr('botDefaults.feedbackChatSaved'), ok: true });
+      setChatJson(JSON.stringify(feedback, null, 2));
+      setRefresh(value => value + 1);
+    } catch (error) {
+      setStatus({ text: tr('botDefaults.feedbackSaveFailed', { detail: caughtErrorText(error) }) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const sources = [...new Set(Object.values(preview?.sources ?? {}))].map(source => tr(`botDefaults.feedbackSource.${source}`));
+  return <>
+    <div className="bd-feedback-effective" aria-live="polite">
+      <strong>{tr('botDefaults.feedbackEffective')}</strong>
+      {loading ? <span>{tr('common.loading')}</span> :
+        previewFailed ? <span className="bd-feedback-error" role="alert">{tr('botDefaults.feedbackPreviewFailed')}</span> :
+        preview && <span>{tr(`botDefaults.feedbackEffective.${preview.reason}`)} · {sources.join(' / ') || tr('botDefaults.feedbackSource.default')}</span>}
+    </div>
+    <label className="bd-feedback-field">
+      <span>{tr('botDefaults.feedbackChatJson')}</span>
+      <textarea className="bd-feedback-json" data-input="feedback-chat-json" value={json} rows={6}
+        disabled={busy || loading} onChange={event => { setChatJson(event.currentTarget.value); setStatus(null); }} />
+    </label>
+    <div className="bd-feedback-actions">
+      <button type="button" data-action="load-effective-feedback" disabled={busy || loading || previewFailed || !preview}
+        onClick={() => { setChatJson(JSON.stringify(preview?.effective ?? { enabled: false }, null, 2)); setStatus(null); }}>
+        {tr('botDefaults.feedbackLoadEffective')}
+      </button>
+      <button type="button" className="primary" data-action="save-chat-feedback" disabled={busy || loading || (!preview && chatJson === null)}
+        onClick={() => void saveChat()}>{tr('botDefaults.feedbackSaveChat')}</button>
+      <button type="button" data-action="preview-chat-feedback" disabled={busy || loading} onClick={() => {
+        setShowPreview(true);
+        setRefresh(value => value + 1);
+      }}>{tr('botDefaults.feedbackPreview')}</button>
+      <StatusSpan status={status} />
+    </div>
+    <FeedbackReviewerWarningNotice warnings={warnings} />
+    {showPreview && preview && !previewFailed && !loading && <pre className="code-block">{JSON.stringify(preview, null, 2)}</pre>}
+  </>;
 }
 
 type QuotaFallbackKind = 'usage' | 'rate';
@@ -7597,6 +7909,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   const delegateOnMention = policy?.delegateOnMention !== false;
   const allowSpeakerSwitch = policy?.allowSpeakerSwitch === true;
   const gitCommitIdentity = policy?.gitCommitIdentity === true;
+  const allowBotActorOwner = policy?.allowBotActorOwner === true;
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [info, setInfo] = useState<{
@@ -7731,7 +8044,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
     if (!applied) setPolicyRefresh(value => value + 1);
   }
 
-  function policyWith(next: { capabilities?: typeof capabilities; credentialSource?: typeof credentialSource; delegateOnMention?: boolean; allowSpeakerSwitch?: boolean; gitCommitIdentity?: boolean; bytecloudExecution?: typeof execution }) {
+  function policyWith(next: { capabilities?: typeof capabilities; credentialSource?: typeof credentialSource; delegateOnMention?: boolean; allowSpeakerSwitch?: boolean; gitCommitIdentity?: boolean; allowBotActorOwner?: boolean; bytecloudExecution?: typeof execution }) {
     const { legacyCapabilities: _legacy, ...preserved } = policy ?? {};
     return {
       ...preserved,
@@ -7742,6 +8055,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
       delegateOnMention: next.delegateOnMention ?? delegateOnMention,
       allowSpeakerSwitch: next.allowSpeakerSwitch ?? allowSpeakerSwitch,
       gitCommitIdentity: next.gitCommitIdentity ?? gitCommitIdentity,
+      allowBotActorOwner: next.allowBotActorOwner ?? allowBotActorOwner,
       ...(legacyScope && !next.capabilities ? { legacyCapabilities: true } : {}),
     };
   }
@@ -8073,6 +8387,14 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
             title={tr('botDefaults.triggerUserAuthGitCommitIdentity')}
             help={tr('botDefaults.triggerUserAuthGitCommitIdentityHelp')}
             onChange={checked => saveWith({ gitCommitIdentity: checked })}
+          />
+          <ToggleRow
+            checked={allowBotActorOwner}
+            disabled={busy}
+            dataAction="toggle-trigger-user-auth-allow-bot-actor-owner"
+            title={tr('botDefaults.triggerUserAuthAllowBotActorOwner')}
+            help={tr('botDefaults.triggerUserAuthAllowBotActorOwnerHelp')}
+            onChange={checked => saveWith({ allowBotActorOwner: checked })}
           />
           <p className="bd-section-note">{tr(strict ? 'botDefaults.bytecloudBrokerAuthNote' : 'botDefaults.triggerUserAuthCapabilityNote')}</p>
           {capabilities.includes('bytecloud') && !strict ? (
