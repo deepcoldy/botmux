@@ -6,6 +6,7 @@ import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-c
 import { createApiToken, revokeApiToken } from '../src/dashboard/api-tokens.js';
 import {
   DURABLE_API_TOKEN_PREFIX,
+  DURABLE_API_TOKEN_SEEN_PREFIX,
   createDurableApiTokenStore,
   migrateLocalApiTokensIntoDurable,
 } from '../src/services/durable-api-token-store.js';
@@ -142,44 +143,146 @@ describe('migrateLocalApiTokensIntoDurable (R2-P2-3 upgrade path)', () => {
     second.store.close();
   });
 
-  it('R5-P1: migrated rows are GC-exempt and never re-imported after retention', async () => {
+  it('R6-P1: seen ledger survives normal GC deletion and blocks re-import', async () => {
     const { store, tokensPath, clock } = setup();
     const legacy = createApiToken({
       name: 'never-expires', scopes: ['status:read'], ttl: 'never',
       tokensPath, now: () => clock.value,
     });
+    const seenKey = `${DURABLE_API_TOKEN_SEEN_PREFIX}${legacy.record.id}`;
+    const tokenKey = `${DURABLE_API_TOKEN_PREFIX}${legacy.record.id}`;
 
     const first = await migrateLocalApiTokensIntoDurable({ store, ownerId: 'm:1', tokensPath });
     expect(first.imported).toBe(1);
+    expect(await store.readAuxiliaryState(seenKey)).toBeDefined();
+
     const durable = createDurableApiTokenStore({
       store, ownerId: 'dashboard:1', now: () => clock.value, sleep: async () => undefined,
     });
     expect(await durable.verify(legacy.token)).toMatchObject({ ok: true });
-
     await durable.revoke(legacy.record.id);
+
     const second = await migrateLocalApiTokensIntoDurable({ store, ownerId: 'm:2', tokensPath });
     expect(second.imported).toBe(0);
-    expect(await durable.verify(legacy.token)).toEqual({ ok: false, reason: 'revoked' });
+    expect(second.existing).toBe(1);
 
-    // Advance past the 30-day retention grace and run the unified GC. The
-    // migrated row is the permanent ledger and must be retained.
+    // Advance past the 30-day retention grace and run the unified GC. The token
+    // row is deleted, but the beforeDelete hook materializes/preserves the seen
+    // ledger evidence first.
     clock.value += 31 * 24 * 60 * 60_000;
     const gc = createDurableAuxiliaryGc({ store, ownerId: 'gc:1', now: () => clock.value });
     const sweep = await gc.sweepOnce();
-    expect(sweep.byNamespace['api-token']?.deleted ?? 0).toBe(0);
-    const row = await store.readAuxiliaryState(`${DURABLE_API_TOKEN_PREFIX}${legacy.record.id}`);
-    expect(row).toBeDefined();
-    expect((row?.value as { migrated?: boolean }).migrated).toBe(true);
+    expect(sweep.byNamespace['api-token']?.deleted ?? 0).toBe(1);
+    expect(await store.readAuxiliaryState(tokenKey)).toBeUndefined();
+    expect(await store.readAuxiliaryState(seenKey)).toBeDefined();
 
-    // A later Dashboard restart / CLI migration must not re-import the frozen
-    // local active record and resurrect the durable revocation.
+    // A later migration must skip the id via the permanent seen ledger.
     const third = await migrateLocalApiTokensIntoDurable({ store, ownerId: 'm:3', tokensPath });
     expect(third.imported).toBe(0);
     expect(third.existing).toBe(1);
     const restarted = createDurableApiTokenStore({
       store, ownerId: 'dashboard:2', now: () => clock.value, sleep: async () => undefined,
     });
-    expect(await restarted.verify(legacy.token)).toEqual({ ok: false, reason: 'revoked' });
+    expect(await restarted.verify(legacy.token)).toEqual({ ok: false, reason: 'invalid' });
+
+    store.close();
+  });
+
+  it('R6-P1-corrupt: corrupt token row removed by forensic GC leaves seen evidence', async () => {
+    const { store, tokensPath, clock } = setup();
+    const legacy = createApiToken({
+      name: 'corrupt-migrated', scopes: ['status:read'], ttl: 'never',
+      tokensPath, now: () => clock.value,
+    });
+    const seenKey = `${DURABLE_API_TOKEN_SEEN_PREFIX}${legacy.record.id}`;
+    const tokenKey = `${DURABLE_API_TOKEN_PREFIX}${legacy.record.id}`;
+
+    const first = await migrateLocalApiTokensIntoDurable({ store, ownerId: 'm:1', tokensPath });
+    expect(first.imported).toBe(1);
+    const durable = createDurableApiTokenStore({
+      store, ownerId: 'dashboard:1', now: () => clock.value, sleep: async () => undefined,
+    });
+    await durable.revoke(legacy.record.id);
+
+    // Overwrite the migrated token row with a corrupt higher-revision envelope.
+    const corruptLease = await store.acquireSessionLease({
+      sessionKey: tokenKey, ownerId: 'corrupt-writer', leaseDurationMs: 10_000,
+    });
+    if (corruptLease.kind !== 'acquired') throw new Error('expected lease');
+    const corruptWrite = await store.writeAuxiliaryState({
+      lease: corruptLease.lease,
+      expectedRevision: 2,
+      value: { version: 1, type: 'botmux.api-token', id: legacy.record.id } as unknown as Parameters<typeof store.writeAuxiliaryState>[0]['value'],
+    });
+    expect(corruptWrite.kind).toBe('written');
+    await store.releaseSessionLease(corruptLease.lease);
+
+    // Corrupt forensic retention is 24h from the row's updatedAt.
+    clock.value += 24 * 60 * 60_000 + 1;
+    const gc = createDurableAuxiliaryGc({ store, ownerId: 'gc:1', now: () => clock.value });
+    const sweep = await gc.sweepOnce();
+    expect(sweep.byNamespace['api-token']?.deleted ?? 0).toBe(1);
+    expect(await store.readAuxiliaryState(tokenKey)).toBeUndefined();
+    // The safe-delete hook persisted the seen evidence before removing the row.
+    expect(await store.readAuxiliaryState(seenKey)).toBeDefined();
+
+    const remigrated = await migrateLocalApiTokensIntoDurable({ store, ownerId: 'm:2', tokensPath });
+    expect(remigrated.imported).toBe(0);
+    const restarted = createDurableApiTokenStore({
+      store, ownerId: 'dashboard:2', now: () => clock.value, sleep: async () => undefined,
+    });
+    expect(await restarted.verify(legacy.token)).toEqual({ ok: false, reason: 'invalid' });
+
+    store.close();
+  });
+
+  it('R6-P1-gc-backstop: GC materializes missing seen evidence before deleting a token row', async () => {
+    const { store, tokensPath, clock } = setup();
+    const legacy = createApiToken({
+      name: 'seen-write-fails', scopes: ['status:read'], ttl: 'never',
+      tokensPath, now: () => clock.value,
+    });
+    const seenKey = `${DURABLE_API_TOKEN_SEEN_PREFIX}${legacy.record.id}`;
+    const tokenKey = `${DURABLE_API_TOKEN_PREFIX}${legacy.record.id}`;
+
+    // Fail ONLY the first seen-ledger write (after the token row committed).
+    const baseWrite = store.writeAuxiliaryState.bind(store);
+    let failSeenOnce = true;
+    store.writeAuxiliaryState = (async (input: Parameters<typeof store.writeAuxiliaryState>[0]) => {
+      if (failSeenOnce && input.lease.sessionKey.startsWith(DURABLE_API_TOKEN_SEEN_PREFIX)) {
+        failSeenOnce = false;
+        throw new Error('injected seen-ledger outage');
+      }
+      return baseWrite(input);
+    }) as typeof store.writeAuxiliaryState;
+
+    const first = await migrateLocalApiTokensIntoDurable({ store, ownerId: 'm:1', tokensPath });
+    expect(first.imported).toBe(1);
+    expect(first.failed).toBe(1); // seen evidence not persisted yet
+    expect(await store.readAuxiliaryState(tokenKey)).toBeDefined();
+    expect(await store.readAuxiliaryState(seenKey)).toBeUndefined();
+
+    // Revoke the token durably, then let retention GC remove the token row.
+    const durable = createDurableApiTokenStore({
+      store, ownerId: 'dashboard:1', now: () => clock.value, sleep: async () => undefined,
+    });
+    await durable.revoke(legacy.record.id);
+    clock.value += 31 * 24 * 60 * 60_000;
+
+    const gc = createDurableAuxiliaryGc({ store, ownerId: 'gc:1', now: () => clock.value });
+    const sweep = await gc.sweepOnce();
+    expect(sweep.byNamespace['api-token']?.deleted ?? 0).toBe(1);
+    expect(await store.readAuxiliaryState(tokenKey)).toBeUndefined();
+    // The GC beforeDelete hook persisted the seen evidence before the delete.
+    expect(await store.readAuxiliaryState(seenKey)).toBeDefined();
+
+    // Re-migration must not resurrect the frozen local active record.
+    const remigrated = await migrateLocalApiTokensIntoDurable({ store, ownerId: 'm:2', tokensPath });
+    expect(remigrated.imported).toBe(0);
+    const restarted = createDurableApiTokenStore({
+      store, ownerId: 'dashboard:2', now: () => clock.value, sleep: async () => undefined,
+    });
+    expect(await restarted.verify(legacy.token)).toEqual({ ok: false, reason: 'invalid' });
 
     store.close();
   });

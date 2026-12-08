@@ -809,4 +809,93 @@ describe('durable-api-token-store', () => {
 
     store.close();
   }, 30_000);
+
+  // Kimi R5 P2: the first in-flight verify for an id may have no prior mirror
+  // entry (first connection setup racing a terminal observation). The newer
+  // terminal verdict must still fence the delayed stale active read, while
+  // unauthenticated unknown-id traffic stays isolated by the flood test.
+  async function runEmptyMirrorRace(kind: 'revoked' | 'missing' | 'corrupt'): Promise<void> {
+    const clock = { value: 1_750_000_000_000 };
+    const store = createTempStore(clock);
+    const seeded = createDurableApiTokenStore({
+      store, ownerId: 'seed:1', now: () => clock.value, sleep: async () => undefined,
+    });
+    const victim = createDurableApiTokenStore({
+      store, ownerId: 'victim:1', now: () => clock.value, sleep: async () => undefined,
+    });
+
+    const created = await seeded.create({ name: `race-${kind}`, scopes: ['sessions:read'], ttl: '24h' });
+    const id = created.record.id;
+    const key = durableApiTokenKey(id);
+    const activeRow = await store.readAuxiliaryState(key);
+    expect(activeRow?.revision).toBe(1);
+
+    let resolveStaleRead: (row: unknown) => void = () => undefined;
+    const staleRead = new Promise<unknown>(resolve => { resolveStaleRead = resolve; });
+    const baseRead = store.readAuxiliaryState.bind(store);
+    let armed = false;
+    store.readAuxiliaryState = (async (k: string) => {
+      if (k === key && armed) {
+        armed = false;
+        return staleRead;
+      }
+      return baseRead(k);
+    }) as typeof store.readAuxiliaryState;
+
+    // The victim has never run verify/create/poll: both its maps are empty.
+    armed = true;
+    const staleVerify = victim.verify(created.token);
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    if (kind === 'revoked') {
+      const revoker = createDurableApiTokenStore({
+        store, ownerId: 'revoker:1', now: () => clock.value, sleep: async () => undefined,
+      });
+      await revoker.revoke(id);
+    } else if (kind === 'missing') {
+      const lease = await store.acquireSessionLease({ sessionKey: key, ownerId: 'gc-writer', leaseDurationMs: 10_000 });
+      if (lease.kind !== 'acquired') throw new Error('expected lease');
+      const deleted = await store.deleteAuxiliaryState!({ lease: lease.lease, expectedRevision: activeRow!.revision });
+      expect(deleted.kind).toBe('deleted');
+      await store.releaseSessionLease(lease.lease);
+    } else {
+      const lease = await store.acquireSessionLease({ sessionKey: key, ownerId: 'corrupt-writer', leaseDurationMs: 10_000 });
+      if (lease.kind !== 'acquired') throw new Error('expected lease');
+      const written = await store.writeAuxiliaryState({
+        lease: lease.lease,
+        expectedRevision: activeRow!.revision,
+        value: { version: 1, type: 'botmux.api-token', id: 'tok_0000000000000000' } as DurableJson,
+      });
+      expect(written.kind).toBe('written');
+      await store.releaseSessionLease(lease.lease);
+    }
+
+    const newerVerify = await victim.verify(created.token);
+    if (kind === 'revoked') {
+      expect(newerVerify).toEqual({ ok: false, reason: 'revoked' });
+    } else {
+      expect(newerVerify).toEqual({ ok: false, reason: 'invalid' });
+    }
+
+    resolveStaleRead(activeRow);
+    const staleResult = await staleVerify;
+    expect(staleResult.ok).toBe(true);
+    // The terminal fence must suppress the stale active snapshot even though no
+    // live mirror entry existed before the race.
+    expect(victim.isCachedTokenLive(id)).toBe(false);
+
+    store.close();
+  }
+
+  it('R6-mirror-empty-revoked: first in-flight stale read cannot build live after revoke', async () => {
+    await runEmptyMirrorRace('revoked');
+  });
+
+  it('R6-mirror-empty-missing: first in-flight stale read cannot build live after row deletion', async () => {
+    await runEmptyMirrorRace('missing');
+  });
+
+  it('R6-mirror-empty-corrupt: first in-flight stale read cannot build live after corruption', async () => {
+    await runEmptyMirrorRace('corrupt');
+  });
 });

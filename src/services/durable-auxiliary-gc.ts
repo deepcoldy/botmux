@@ -8,6 +8,7 @@ import type {
 import { API_TOKEN_RETENTION_MS } from '../dashboard/api-tokens.js';
 import {
   DURABLE_API_TOKEN_PREFIX,
+  ensureApiTokenSeenEvidence,
   parseDurableApiTokenRecord,
 } from './durable-api-token-store.js';
 import { normalizeReplicaId } from './durable-replica-pool.js';
@@ -68,6 +69,17 @@ export interface DurableAuxiliaryGcNamespacePolicy {
     now: number,
     policy: { retentionGraceMs: number; corruptRetentionMs: number },
   ): boolean;
+  /**
+   * Optional safety step run after the expiry re-check and immediately before
+   * deleting a row. If it throws, the deletion is skipped and retried on a later
+   * sweep (the row stays in place). Used by the api-token namespace to persist
+   * the permanent seen-ledger evidence before a token row is removed.
+   */
+  beforeDelete?: (input: {
+    store: DurableCoordinationStore;
+    record: DurableAuxiliaryStateRecord;
+    ownerId: string;
+  }) => Promise<void>;
 }
 
 function asObject(value: unknown): Record<string, unknown> | undefined {
@@ -297,13 +309,6 @@ function apiTokenExpiry(record: DurableAuxiliaryStateRecord, now: number, graceM
   } catch {
     return corruptExpired(record, now, corruptMs);
   }
-  // Migrated legacy rows double as the permanent "this local id was imported"
-  // ledger: they must survive retention so a later migration run cannot re-import
-  // the frozen local record (which may predate a durable revocation) after the
-  // row would otherwise have been pruned. The set is bounded by legacy tokens.
-  if (parsed.migrated === true) {
-    return false;
-  }
   // Never prune active credentials (including non-expiring tokens with expiresAt === null).
   if (parsed.revokedAt !== null && parsed.revokedAt + graceMs <= now) {
     return true;
@@ -367,6 +372,14 @@ export function createDefaultAuxiliaryGcNamespaces(options?: {
       retentionGraceMs: API_TOKEN_RETENTION_GRACE_MS,
       corruptRetentionMs,
       isExpired: (rec, now, policy) => apiTokenExpiry(rec, now, policy.retentionGraceMs, policy.corruptRetentionMs),
+      // Safe deletion order: persist the permanent seen-ledger evidence for the
+      // token id BEFORE the token row is removed (normal retention or corrupt
+      // forensic GC), so a later migration can never re-import the frozen local
+      // record after the durable row is gone.
+      beforeDelete: async ({ store, record, ownerId }) => {
+        const tokenId = record.stateKey.slice(API_TOKEN_GC_PREFIX.length);
+        await ensureApiTokenSeenEvidence(store, tokenId, `aux-gc-seen:${ownerId}`);
+      },
     },
   ];
 }
@@ -480,6 +493,7 @@ export function createDurableAuxiliaryGc(input: {
   maxDeletesPerPass?: number;
   pageLimit?: number;
   maxPagesPerNamespace?: number;
+  onWarn?: (message: string) => void;
 }) {
   const ownerId = boundedOwnerId(input.ownerId);
   const now = input.now ?? Date.now;
@@ -685,6 +699,20 @@ export function createDurableAuxiliaryGc(input: {
                 continue;
               }
               if (!(await ensureGcLease())) break;
+              if (ns.beforeDelete) {
+                try {
+                  await ns.beforeDelete({ store: input.store, record: latest, ownerId });
+                } catch (hookError) {
+                  // Safety pre-delete step failed (e.g. seen-ledger write): keep
+                  // the row and retry on a later sweep rather than deleting the
+                  // only evidence.
+                  input.onWarn?.(`gc beforeDelete hook failed for ${latest.stateKey}: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
+                  stats.skippedConflict += 1;
+                  totalSkippedConflict += 1;
+                  lastHandledKey = rec.stateKey;
+                  continue;
+                }
+              }
               const delRes = await deleteAuxiliaryState.call(input.store, {
                 lease: keyLease.lease,
                 expectedRevision: latest.revision,
@@ -781,6 +809,7 @@ export function startDurableAuxiliaryGcRuntime(input: {
     ownerId: input.ownerId,
     ...(input.namespaces ? { namespaces: input.namespaces } : {}),
     ...(input.now ? { now: input.now } : {}),
+    ...(input.onWarn ? { onWarn: input.onWarn } : {}),
   });
 
   let stopped = false;
