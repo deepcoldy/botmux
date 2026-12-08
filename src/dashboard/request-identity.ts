@@ -24,6 +24,7 @@ import type { IncomingMessage } from 'node:http';
 import type { DashboardAuthIdentity } from './h5-auth.js';
 import type { TerminalDashboardActor } from './terminal-control.js';
 import { decideDashboardAuth, decideWorkbenchH5Auth, type AuthDecision } from './auth.js';
+import type { PlatformBinding } from '../platform/binding.js';
 
 export interface DashboardRequestIdentity extends TerminalDashboardActor {
   kind: 'legacy-dashboard' | 'platform-dashboard' | DashboardAuthIdentity['kind'];
@@ -83,8 +84,10 @@ export interface DashboardIdentityInput {
   scopesHeader: string | string[] | undefined;
   /** 已绑定平台的 machineId；未绑定为 null。 */
   platformMachineId: string | null;
-  /** machineId → 平台 actor 作用域（HMAC，调用方与 liveness 检查共用同一实现）。 */
-  platformActorScope: (machineId: string) => string;
+  /** 发起本请求的平台 URL（多平台时用于隔离 actor scope）。 */
+  platformUrl?: string | null;
+  /** machineId + 可选平台 URL → 平台 actor 作用域。 */
+  platformActorScope: (machineId: string, platformUrl?: string) => string;
   /** 活跃 token → legacy authSessionId（HMAC）。 */
   legacyAuthSessionId: (token: string) => string;
   /** 已解析的 H5 会话身份（无则 null）。 */
@@ -161,6 +164,95 @@ export function platformAuthSessionsToRevoke(
 }
 
 /**
+ * Liveness for platform-issued terminal/preview capabilities. These credentials
+ * are presented independently of the request cookie, so the cookie-oriented
+ * bridge gate cannot revoke them: their authSessionId must be checked against
+ * the same durable pending-removal state here.
+ *
+ * URL-scoped sessions are revoked only by their exact URL+machine identity.
+ * Legacy scopes contain just machineId, so any pending row for that machine
+ * kills the ambiguous legacy session. An unreadable pending store (`null`)
+ * fails closed for every matching platform session. Siblings with another
+ * machineId remain live.
+ */
+export function isPlatformDashboardAuthSessionLiveForBindings(input: {
+  authSessionId: string;
+  bindings: readonly PlatformBinding[];
+  pendingRemovals: ReadonlyArray<{ platformUrl?: string; machineId: string }> | null;
+  platformActorScope: (machineId: string, platformUrl?: string) => string;
+}): boolean {
+  const { authSessionId, bindings, pendingRemovals, platformActorScope } = input;
+  const pendingFor = (binding: PlatformBinding, legacy: boolean): boolean => {
+    if (pendingRemovals === null) return true;
+    return pendingRemovals.some(pending => pending.machineId === binding.machineId
+      && (legacy || !pending.platformUrl || pending.platformUrl === binding.platformUrl));
+  };
+  // Check exact URL scopes before ambiguous legacy scopes. A same-machine
+  // sibling's legacy match must not make a revoked URL-scoped session live.
+  for (const binding of bindings) {
+    const scope = platformActorScope(binding.machineId, binding.platformUrl);
+    if (isPlatformDashboardAuthSessionId(authSessionId, scope)) {
+      return !pendingFor(binding, false);
+    }
+  }
+  for (const binding of bindings) {
+    const legacyScope = platformActorScope(binding.machineId);
+    if (isPlatformDashboardAuthSessionId(authSessionId, legacyScope)) {
+      return !pendingFor(binding, true);
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolve which platform binding a Dashboard request belongs to, with the
+ * fail-closed gate for tunnel-bridged requests.
+ *
+ * A request arriving over a platform data bridge carries the bridge's exact
+ * identity (loopback peer port → tunnel registration). That bridge can outlive
+ * the control tunnel and the remote-unbound delete: if the binding row is gone,
+ * or its exact identity is in the durable pending-removal set (the local delete
+ * kept failing), the request must NOT inherit platform identity even though the
+ * platform-injected cookie/role headers are still present. Direct local requests
+ * (no bridge peer) fall back to the current primary binding.
+ *
+ * Extracted from the dashboard request closure so the gate is covered by unit
+ * tests against the production decision instead of only by a 10k-line server.
+ */
+export interface PlatformRequestBindingInput {
+  peer: { machineId: string; platformUrl?: string } | null;
+  bindings: PlatformBinding[];
+  /** Durable pending removals; null means the store exists but is untrusted. */
+  pendingRemovals?: ReadonlyArray<{ platformUrl?: string; machineId: string }> | null;
+  primary: PlatformBinding | null;
+}
+
+export interface PlatformRequestBindingResolution {
+  binding: PlatformBinding | null;
+  /** False when a bridged request cannot be attributed to a live, non-revoked binding. */
+  trusted: boolean;
+}
+
+export function resolvePlatformRequestBinding(
+  input: PlatformRequestBindingInput,
+): PlatformRequestBindingResolution {
+  const { peer, bindings, primary } = input;
+  if (!peer) return { binding: primary, trusted: true };
+  const peerBinding = bindings.find(binding =>
+    binding.machineId === peer.machineId
+    && (!peer.platformUrl || binding.platformUrl === peer.platformUrl),
+  ) ?? null;
+  if (!peerBinding) return { binding: null, trusted: false };
+  if (input.pendingRemovals === null) return { binding: peerBinding, trusted: false };
+  const revoked = (input.pendingRemovals ?? []).some(pending =>
+    pending.machineId === peerBinding.machineId
+    && (!pending.platformUrl || pending.platformUrl === peerBinding.platformUrl),
+  );
+  if (revoked) return { binding: peerBinding, trusted: false };
+  return { binding: peerBinding, trusted: true };
+}
+
+/**
  * 身份优先级：legacy 管理 cookie > 平台注入角色 > H5 会话。
  *
  * 中心化平台通过「剥掉浏览器 Cookie 头、注入本机活跃 cookie」证明自己的边界，
@@ -176,7 +268,7 @@ export function resolveDashboardIdentity(input: DashboardIdentityInput): Dashboa
       ? rawRole
       : undefined;
     if (platformRole && input.platformMachineId) {
-      const machineScope = input.platformActorScope(input.platformMachineId);
+      const machineScope = input.platformActorScope(input.platformMachineId, input.platformUrl ?? undefined);
       // 操作者 union_id：数组头（重复注入）视为缺失，与 roleHeader 同一 fail-safe。
       // 平台未注入时（老版本平台、或免登录只读）退回 machine+role，保持原行为。
       const rawActor = input.actorHeader;

@@ -25443,14 +25443,14 @@ switch (command) {
     break;
   }
   case 'bind': {
-    // `botmux bind <code>` — 把本机绑定到中心化平台
+    // `botmux bind <platform-url>|<code>` — URL 登录或一次性凭证绑定
     const { cmdBind } = await import('./platform/bind.js');
     await cmdBind(process.argv.slice(3));
     break;
   }
   case 'unbind': {
     const { cmdUnbind } = await import('./platform/bind.js');
-    await cmdUnbind();
+    await cmdUnbind(process.argv.slice(3));
     break;
   }
   case 'device': {
