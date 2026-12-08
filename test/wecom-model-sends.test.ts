@@ -553,3 +553,43 @@ describe('R6 review fixes: policy-only re-emit and proactive byte budget', () =>
     expect(messages.map(m => (m.text.match(/x/g) ?? []).length).reduce((a, b) => a + b, 0)).toBe(3000);
   });
 });
+
+describe('R7 review fix: failed progress emission retries on the next identical poll', () => {
+  async function runRetryScenario(mode: 'unified' | 'legacy', marker: string) {
+    const pol: any = mode === 'unified'
+      ? { disableStreamingCard: false, replyCardMode: 'unified' }
+      : { disableStreamingCard: false, replyCardMode: 'legacy' };
+    const h = harness(pol);
+    await h.start();
+    (h.core as any).progress = vi.fn(async () => ({
+      turnId: 'turn', workerGeneration: 1, dispatchAttempt: 1,
+      entries: [{ kind: 'text', text: marker }],
+    }));
+    if (mode === 'unified') {
+      h.transport.reply.mockRejectedValueOnce(new Error('transient card reject'));
+    } else {
+      h.transport.send.mockRejectedValueOnce(new Error('transient send reject'));
+    }
+    // Tick 1: emission fails once; the new presentation must be rolled back.
+    await h.bridge.tick();
+    const taskAfterFail = Object.values(h.bridge.state.tasks)[0] as any;
+    expect(taskAfterFail.progressText).not.toContain(marker);
+    // Tick 2: transport recovered -> the identical progress is emitted.
+    await h.bridge.tick();
+    // Tick 3: unchanged presentation -> no duplicate emission.
+    await h.bridge.tick();
+    return h;
+  }
+
+  it('unified card: retries a rejected frame on the next poll and does not duplicate', async () => {
+    const h = await runRetryScenario('unified', 'RETRY_ME_CARD_4851');
+    const frames = h.frames().filter(f => f.text?.includes('RETRY_ME_CARD_4851'));
+    expect(frames).toHaveLength(1);
+  });
+
+  it('legacy separate message: retries a rejected send on the next poll and does not duplicate', async () => {
+    const h = await runRetryScenario('legacy', 'RETRY_ME_LEGACY_4851');
+    const sends = h.sends().filter(e => e.text.includes('RETRY_ME_LEGACY_4851'));
+    expect(sends).toHaveLength(1);
+  });
+});

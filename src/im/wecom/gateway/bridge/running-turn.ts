@@ -62,7 +62,7 @@ export async function whileRunning(bridge: WecomBridge, task: Task, asks: AskDis
   const progressValid = !!progress
     && progress.turnId === task.triggerId
     && (!task.progressGeneration || progress.workerGeneration >= task.progressGeneration);
-  let prepared: { presentation: string; changed: boolean; hadPrevious: boolean } | undefined;
+  let prepared: { presentation: string; changed: boolean; hadPrevious: boolean; previous: string } | undefined;
   if (progressValid && progress) {
     prepared = prepareProgressText(bridge, task, progress, policy);
   }
@@ -99,11 +99,21 @@ export async function whileRunning(bridge: WecomBridge, task: Task, asks: AskDis
     return;
   }
   if (progressValid && prepared?.changed && (prepared.presentation || prepared.hadPrevious)) {
-    await emitProgressFrame(bridge, task, prepared.presentation, policy, {
-      // The model dispatch already wrote this tick's card frame (composed with
-      // the same fresh progress presentation): do not write a second frame.
-      suppressCardFrame: modelCardFrameWritten,
-    });
+    try {
+      await emitProgressFrame(bridge, task, prepared.presentation, policy, {
+        // The model dispatch already wrote this tick's card frame (composed with
+        // the same fresh progress presentation): do not write a second frame.
+        suppressCardFrame: modelCardFrameWritten,
+      });
+    } catch (error) {
+      // Emission failed transiently (platform reject/timeout). prepare() already
+      // advanced task.progressText to the new presentation; roll it back so the
+      // next identical poll sees changed=true and retries the frame instead of
+      // permanently skipping this progress update. The error still propagates to
+      // the tick boundary's existing non-poisoned swallow.
+      task.progressText = prepared.previous;
+      throw error;
+    }
   }
   if (progress) {
     await bridge.reminders.longTask(task, progress);
@@ -215,7 +225,7 @@ function prepareProgressText(
   task: Task,
   progress: WecomProgress,
   policy: WecomBridgePolicy,
-): { presentation: string; changed: boolean; hadPrevious: boolean } {
+): { presentation: string; changed: boolean; hadPrevious: boolean; previous: string } {
   task.progressGeneration = progress.workerGeneration;
   if (progress.model) {
     task.model = progress.model;
@@ -233,12 +243,15 @@ function prepareProgressText(
   task.lastProgressAtMs = progress.lastProgressAtMs
     ?? (signature !== task.observedProgressSignature ? Date.now() : task.lastProgressAtMs);
   task.observedProgressSignature = signature;
+  const previous = task.progressText ?? '';
   const hadPrevious = Boolean(task.progressText);
   const changed = presentation !== task.progressText;
   if (wecomProgressEnabled(policy)) {
+    // Committed before emission so model card frames composed later this tick
+    // carry it; if emission fails the caller rolls this back to `previous`.
     task.progressText = presentation;
   }
-  return { presentation, changed, hadPrevious };
+  return { presentation, changed, hadPrevious, previous };
 }
 
 /**
