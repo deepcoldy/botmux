@@ -538,6 +538,21 @@ export interface DashboardGlobalConfig {
   /** When true, dashboard GET/HEAD pages and JSON APIs are public read-only;
    *  mutations still require the active dashboard token. */
   publicReadOnly?: boolean;
+  /**
+   * Default-OFF trust expansion for local direct access. When true, Dashboard
+   * requests whose TCP peer is this host itself (the whole 127/8 loopback
+   * range, `::1`, or one of the host's own interface addresses) are resolved
+   * as the legacy owner without the management cookie/token — including the
+   * host-terminal WebSocket upgrade, which shares the identity seam. Read live
+   * per request by dashboard.ts; flipped from the Dashboard Settings access
+   * section. The static default is `BOTMUX_DASHBOARD_TRUST_LOCAL_PEER=false`.
+   * Caveat: admission requires BOTH a local TCP peer and a raw Host authority
+   * containing an explicit local literal (loopback, localhost, or a current
+   * interface address). Public/forwarded hostnames and BOTMUX_PUBLIC_URL do
+   * not qualify. A local reverse proxy/tunnel is admitted only if it also
+   * rewrites Host to such a local literal; otherwise cookie/token auth applies.
+   */
+  trustLocalPeer?: boolean;
   /** When true, terminal buttons on Feishu cards use Feishu's sidebar web_url
    *  wrapper. Default false opens the terminal URL directly. */
   openTerminalInFeishu?: boolean;
@@ -830,6 +845,7 @@ function readDashboard(raw: unknown): DashboardGlobalConfig | undefined {
   const d = raw as Record<string, unknown>;
   const out: DashboardGlobalConfig = {};
   if (typeof d.publicReadOnly === 'boolean') out.publicReadOnly = d.publicReadOnly;
+  if (typeof d.trustLocalPeer === 'boolean') out.trustLocalPeer = d.trustLocalPeer;
   if (typeof d.openTerminalInFeishu === 'boolean') out.openTerminalInFeishu = d.openTerminalInFeishu;
   if (typeof d.taskProgressInCard === 'boolean') out.taskProgressInCard = d.taskProgressInCard;
   if (typeof d.taskProgressMinSteps === 'number'

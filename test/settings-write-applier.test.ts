@@ -46,6 +46,7 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     groupNamePrefix: '',
     worktreeRoot: '',
     publicReadOnly: false,
+    trustLocalPeer: false,
     openTerminalInFeishu: false,
     enableLocalCliOpen: false,
     localCliOpenMode: 'attach',
@@ -230,6 +231,20 @@ describe('applySettingsWrite happy paths', () => {
     expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ publicReadOnly: true });
     expect(deps.mergeMaintenanceConfig).not.toHaveBeenCalled();
     expect(deps.resolveDashboardSettings).toHaveBeenCalledOnce();
+  });
+
+  it('writes trustLocalPeer toggle and rejects non-boolean values', async () => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ trustLocalPeer: true }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ trustLocalPeer: true });
+
+    const badString = await applySettingsWrite({ trustLocalPeer: 'true' }, makeDeps());
+    expect(badString.ok).toBe(false);
+    if (!badString.ok) expect(badString.error).toBe('invalid_trustLocalPeer');
+
+    const badNumber = await applySettingsWrite({ trustLocalPeer: 1 }, makeDeps());
+    expect(badNumber.ok).toBe(false);
   });
 
   it('writes openTerminalInFeishu toggle', async () => {

@@ -1,3 +1,4 @@
+import { selectOncallCategory } from './helpers/oncall-category.js';
 import { loadOncallPresetOptions } from '../src/services/oncall-preset-options.js';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -59,6 +60,12 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers(); rmSync(dir, { recursive: true, force: true }); });
 function draft() { return new OncallFormStore(dir).open({ appId: 'app', ownerOpenId: 'ou_owner', source, choices: { regions: { cn: [category] } }, region: 'cn', typeId: 34, priority: 'P2', description: 'question', visibility: 'thread', messageId: 'om_public' }); }
 
+async function choosePublishedCategory(chatId: string) {
+  await selectOncallCategory(mocks.reply.mock.calls.at(-1)![2], 'app', 'ou_owner', chatId,
+    await mocks.reply.mock.results.at(-1)!.value, '34');
+  return JSON.parse(mocks.update.mock.calls.at(-1)![2]);
+}
+
 describe('delivered Oncall cards across intake configuration changes', () => {
   beforeEach(() => {
     mocks.bot.config.oncallGroup.privateIntakeChatIds = ['oc_source'];
@@ -66,8 +73,7 @@ describe('delivered Oncall cards across intake configuration changes', () => {
     mocks.bot.config.oncallGroup.forwardMode = 'merge';
   });
   const migratedSource = () => new OncallGroupStore(dir).findSource('app', 'om_dm_entry')!;
-  function submitEvent() {
-    const card = JSON.parse(mocks.reply.mock.calls[0]![2]);
+  function submitEvent(card: any) {
     const form = card.body.elements.find((element: any) => element.tag === 'form');
     const value = form.elements.at(-1).columns[0].elements[0].behaviors[0].value;
     const submit = event('oncall_group_form_botmux_submit', { id: value.draftId, version: value.version, messageId: 'om_public' });
@@ -103,7 +109,7 @@ describe('delivered Oncall cards across intake configuration changes', () => {
     const read = fetcher.getMockImplementation()!;
     fetcher.mockImplementation((url: string, init?: RequestInit) => init?.method === 'POST'
       ? Promise.resolve(response({ oncall_flow_id: '123', open_chat_id: 'oc_created' })) : read(url, init));
-    const row = JSON.parse(mocks.reply.mock.calls[0]![2]).body.elements.at(-1);
+    const row = (await choosePublishedCategory('oc_dm')).body.elements.at(-1);
     expect(row.columns.map((column: any) => column.elements[0].text.content)).toEqual(['确认发起人工 Oncall', '取消']);
     const value = row.columns[0].elements[0].behaviors[0].value;
     const submit = event(value.action, { id: value.draftId, version: value.version, messageId: 'om_public' });
@@ -140,8 +146,9 @@ describe('delivered Oncall cards across intake configuration changes', () => {
         : { region: { cn: [category] } });
     });
     await handleOncallGroupAction(event('oncall_group_create'), 'app');
-    const submit = submitEvent();
-    const elements = JSON.parse(mocks.reply.mock.calls[0]![2]).body.elements;
+    const card = await choosePublishedCategory('oc_dm');
+    const submit = submitEvent(card);
+    const elements = card.body.elements;
     const form = elements.find((element: any) => element.tag === 'form');
     expect(JSON.stringify(form)).not.toContain('oncall_private_summary');
     const choice = form.elements.find((element: any) => element.name === 'oncall_field_1');
@@ -305,7 +312,7 @@ describe('private Oncall intake', () => {
     expect((await handleOncallGroupAction(act('oncall_group_create'), 'app')).toast.type).toBe('info');
     expect(mocks.detail).not.toHaveBeenCalled();
     expect(mocks.reply.mock.calls[0]?.slice(0, 2)).toEqual(['app', dm.messageId]);
-    const formCard = JSON.parse(mocks.reply.mock.calls[0]![2]);
+    const formCard = await choosePublishedCategory('oc_dm');
     const form = formCard.body.elements.find((element: { tag: string }) => element.tag === 'form');
     expect(form).toBeUndefined();
     expect(JSON.stringify(formCard)).not.toContain('oncall_private_summary');
@@ -456,7 +463,7 @@ describe('private Oncall intake', () => {
       return response({ region: { cn: [category] } });
     });
     expect((await handleOncallGroupAction(act('oncall_group_create'), 'app')).toast.type).toBe('info');
-    const card = JSON.parse(mocks.reply.mock.calls[0]![2]);
+    const card = await choosePublishedCategory('oc_dm');
     const [open, cancel] = card.body.elements.at(-1).columns.map((column: any) => column.elements[0].behaviors[0]);
     const page = new URL(new URL(open.default_url).searchParams.get('url')!);
     expect(page.searchParams.get('query')).toBe(expected || '申请人工 Oncall');
@@ -480,6 +487,7 @@ describe('private Oncall intake', () => {
     const forms = new OncallFormStore(dir);
     const open = () => handleOncallGroupAction(act('oncall_group_create'), 'app');
     expect((await open()).toast.type).toBe('info');
+    await choosePublishedCategory('oc_dm');
     const first = forms.pendingNativeSubmissions('app')[0]!;
     const token = first.nativeSubmission!.attempts[0]!.sidebarLink!.token;
     mocks.detail.mockResolvedValue({ items: [{ message_id: 'om_public_question', chat_id: 'oc_source',
@@ -518,7 +526,7 @@ describe('private Oncall intake', () => {
     const { act } = setupPrivateIntake();
     mocks.bot.config.oncallGroup.forwardMode = 'none';
     await handleOncallGroupAction(act('oncall_group_create'), 'app');
-    const card = JSON.parse(mocks.reply.mock.calls[0]![2]);
+    const card = await choosePublishedCategory('oc_dm');
     const current = card.body.elements.at(-1).columns[0].elements[0].behaviors[0].value;
     mocks.sourceMembers.mockResolvedValue(new Set());
     const submit = act('oncall_group_form_botmux_submit', { id: current.draftId, version: current.version, messageId: 'om_public' });
@@ -543,7 +551,7 @@ describe('private Oncall intake', () => {
     const { act } = setupPrivateIntake();
     mocks.bot.config.oncallGroup.forwardMode = 'none';
     await handleOncallGroupAction(act('oncall_group_create'), 'app');
-    const card = JSON.parse(mocks.reply.mock.calls[0]![2]);
+    const card = await choosePublishedCategory('oc_dm');
     const current = card.body.elements.at(-1).columns[0].elements[0].behaviors[0].value;
     mocks.sourceMembers.mockReset().mockResolvedValueOnce(new Set(['ou_owner'])).mockResolvedValueOnce(new Set());
     const submit = act('oncall_group_form_botmux_submit', { id: current.draftId, version: current.version, messageId: 'om_public' });
@@ -558,7 +566,7 @@ describe('private Oncall intake', () => {
     const { act } = setupPrivateIntake();
     mocks.bot.config.oncallGroup.forwardMode = 'none';
     await handleOncallGroupAction(act('oncall_group_create'), 'app');
-    const card = JSON.parse(mocks.reply.mock.calls[0]![2]);
+    const card = await choosePublishedCategory('oc_dm');
     const current = card.body.elements.at(-1).columns[0].elements[0].behaviors[0].value;
     mocks.bot.config.oncallGroup.flowMode = 'direct';
     const submit = act('oncall_group_form_botmux_submit', { id: current.draftId, version: current.version, messageId: 'om_public' });
@@ -616,6 +624,7 @@ describe('personal Oncall form callbacks', () => {
       : { code: 0, data: { user: { user_id: 'real_user', email: 'actual@example.test' } } });
     const callback = event('oncall_group_create'); callback.operator.user_id = 'real_user'; callback.operator.tenant_key = 'tenant';
     await handleOncallGroupAction(callback, 'app');
+    await choosePublishedCategory(source.chatId);
     const d = draft();
     const submit = event('oncall_group_form_submit', d); submit.operator = callback.operator;
     fetcher.mockImplementation(async (url: string, options) => options?.method === 'POST'
@@ -859,6 +868,18 @@ describe('topic classification card and group handoff', () => {
     expect(current.visibility).toBe('thread'); expect(current.messageId).toBe('om_public');
     return current;
   }
+  it('waits for an explicit category even when the region has only one option', async () => {
+    const d = await open();
+    const elements = JSON.parse(mocks.reply.mock.calls[0]![2]).body.elements;
+    const picker = elements[1].columns[1].elements[0];
+    expect(picker.options).toHaveLength(1);
+    expect(picker.placeholder.content).toBe('请选择问题分类');
+    expect(picker.initial_option).toBeUndefined();
+    expect(elements.at(-1).columns[0].elements[0].disabled).toBe(true);
+    expect(fetcher.mock.calls.some(([url]) => url.includes('/workflow/'))).toBe(false);
+    const submit = await handleOncallFormAction(event('oncall_group_form_submit', d), 'app');
+    expect(submit.toast.content).toContain('请完成问题区域和分类选择');
+  });
   it('publishes a second ordinary card in the same topic and restricts interaction to its initiator', async () => {
     const d = await open();
     expect(mocks.reply).toHaveBeenCalledWith('app', 'om_reply', expect.any(String), 'interactive', true, d.id);
@@ -942,19 +963,20 @@ describe('preloaded custom-form confirmation', () => {
         config: url.endsWith('/11') ? '[]' : '[{"base":{"key":"custom","type":"input"}}]' }
         : { region: { cn: [category, plain] } }));
     const result = await handleOncallGroupAction(event('oncall_group_create'), 'app'); expect(result.toast.type).toBe('info');
+    await choosePublishedCategory(source.chatId);
     return new OncallFormStore(dir).open({ appId: 'app', ownerOpenId: 'ou_owner', source, choices: { regions: { cn: [category, plain] } },
       region: 'cn', priority: 'P2', description: 'question' });
   }
   const primary = (raw: string) => JSON.parse(raw).body.elements.at(-1).columns[0].elements[0];
   const latest = (d: any) => new OncallFormStore(dir).use('app', d.id, 'ou_owner', async d => ({ ...d }));
   it('publishes the confirmation itself as a native sidebar URL, before any submit callback', async () => {
-    const d = await openPrepared(); const button = primary(mocks.reply.mock.calls[0][2]);
+    const d = await openPrepared(); const button = primary(mocks.update.mock.calls.at(-1)![2]);
     expect(button).toMatchObject({ type: 'primary', disabled: false }); expect(button.behaviors[0].value).toBeUndefined();
     const outer = new URL(button.behaviors[0].default_url); const page = new URL(outer.searchParams.get('url')!);
     expect(outer.searchParams.get('mode')).toBe('sidebar-semi');
     expect(Object.fromEntries(page.searchParams)).toMatchObject({ type: '34', region: 'cn', level: 'P2', query: 'question' });
     expect(d.nativeFormLink).toBe(button.behaviors[0].default_url); expect(d.nativeEntry).toBeUndefined();
-    expect(mocks.reply).toHaveBeenCalledOnce(); expect(mocks.update).not.toHaveBeenCalled();
+    expect(mocks.reply).toHaveBeenCalledOnce(); expect(mocks.update).toHaveBeenCalledOnce();
     expect(new OncallGroupStore(dir).getRequest(source)).toBeUndefined();
     expect(fetcher.mock.calls.every(call => call[1]?.method !== 'POST')).toBe(true);
   });
@@ -1010,14 +1032,15 @@ describe('Botmux custom Oncall form', () => {
       return response({ region: { cn: [category, plain], global: [regional] } });
     });
     expect((await handleOncallGroupAction(event('oncall_group_create'), 'app')).toast.type).toBe('info');
+    await choosePublishedCategory(source.chatId);
     return draftForCurrentSource();
   }
   function draftForCurrentSource() {
     return new OncallFormStore(dir).open({ appId: 'app', ownerOpenId: 'ou_owner', source, choices: { regions: { cn: [category] } },
       region: 'cn', typeId: 34, priority: 'P2', description: 'question' });
   }
-  function readCard(d: ReturnType<typeof draftForCurrentSource>, updated = false) {
-    const publish = d.visibility === 'thread' ? (updated ? mocks.update : mocks.reply) : mocks.ephemeral;
+  function readCard(d: ReturnType<typeof draftForCurrentSource>) {
+    const publish = d.visibility === 'thread' ? mocks.update : mocks.ephemeral;
     const card = JSON.parse(publish.mock.calls.at(-1)![d.visibility === 'thread' ? 2 : 3]);
     const elements = card.body?.elements ?? card.elements;
     return { draft: d, card: { ...card, elements }, form: elements.find((element: any) => element.tag === 'form') };
@@ -1028,13 +1051,13 @@ describe('Botmux custom Oncall form', () => {
     const result = await handleOncallFormAction(change, 'app');
     expect(result.toast.type).toBe('info');
     await result.afterAck?.();
-    return readCard(draftForCurrentSource(), true);
+    return readCard(draftForCurrentSource());
   }
   const formButtons = (form: any) => form.elements.at(-1).columns.map((column: any) => column.elements[0]);
   it('submits both configured fields once, then publishes the group link and forwards the conversation', async () => {
     const shown = readCard(await open());
     expect(mocks.reply).toHaveBeenCalledOnce();
-    expect(mocks.update).not.toHaveBeenCalled();
+    expect(mocks.update).toHaveBeenCalledOnce();
     expect(creates()).toHaveLength(0);
     expect(shown.card.elements.find((element: any) => element.tag === 'column_set').columns.map((column: any) => column.elements[0].initial_option))
       .toEqual(['cn', '34', 'P2']);
@@ -1306,8 +1329,11 @@ describe('Botmux custom Oncall form', () => {
     const stale = await handleOncallFormAction(submit, 'app');
     expect(stale.toast.type).toBe('info');
     const otherRegion = await select(ordinary.draft, 'region', 'global');
-    expect(otherRegion.draft).toMatchObject({ region: 'global', typeId: 36 });
-    expect(otherRegion.form.elements.slice(0, -1)).toMatchObject([{ label: { content: '参考编号' } }]);
+    expect(otherRegion.draft.region).toBe('global');
+    expect(otherRegion.draft.typeId).toBeUndefined();
+    expect(otherRegion.form).toBeUndefined();
+    const regional = await select(otherRegion.draft, 'category', '36');
+    expect(regional.form.elements.slice(0, -1)).toMatchObject([{ label: { content: '参考编号' } }]);
     expect(mocks.update.mock.calls.every(([, messageId]) => messageId === shown.draft.messageId)).toBe(true);
     expect(mocks.reply).toHaveBeenCalledOnce();
     expect(creates()).toHaveLength(0);
@@ -1333,7 +1359,7 @@ describe('Botmux custom Oncall form', () => {
     const changed = await handleOncallFormAction(submit, 'app');
     expect(changed.toast.content).toContain('表单配置已变更');
     await changed.afterAck();
-    const refreshed = readCard(draftForCurrentSource(), true);
+    const refreshed = readCard(draftForCurrentSource());
     expect(refreshed.form).toBeUndefined();
     expect(refreshed.card.body.elements.at(-1).columns[0].elements[0].behaviors[0].default_url).toContain('/client/web_url/open');
     expect(creates()).toHaveLength(0);
@@ -1545,6 +1571,7 @@ describe('Botmux custom Oncall form', () => {
       await cancel.afterAck?.();
       mocks.reply.mockResolvedValueOnce('om_second_form');
       await handleOncallGroupAction(event('oncall_group_create'), 'app');
+      await choosePublishedCategory(source.chatId);
       return draftForCurrentSource();
     })();
     const secondDraft = await secondDraftPromise;

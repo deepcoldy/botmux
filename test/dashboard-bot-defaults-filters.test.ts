@@ -253,13 +253,19 @@ describe('BotDefaultsPage summary and filters', () => {
     });
   }
 
-  it('exposes both Oncall automation forms and their rule editors ahead of daily self-improvement', async () => {
+  it('exposes Oncall automation and answer feedback ahead of daily self-improvement', async () => {
     await mount();
     await click({ id: 'bd-tab-oncall' });
     const panel = renderer.root.findByProps({ id: 'bd-panel-oncall' });
     expect(panel.props.hidden).toBe(false);
     expect(panel.findAll(node => node.type === 'section' && node.props.id?.startsWith('bd-section-oncall-')).map(node => node.props.id))
-      .toEqual(['bd-section-oncall-owner-group-follow', 'bd-section-oncall-auto-start', 'bd-section-oncall-self-improve']);
+      .toEqual([
+        'bd-section-oncall-owner-group-follow', 'bd-section-oncall-auto-start',
+        'bd-section-oncall-feedback', 'bd-section-oncall-self-improve',
+      ]);
+    const feedback = tile('oncall-feedback');
+    expect(feedback.findByProps({ 'data-action': 'apply-oncall-feedback-preset' })).toBeDefined();
+    expect(feedback.findByProps({ 'data-field': 'feedback-audience' })).toBeDefined();
     const follow = tile('oncall-owner-group-follow');
     expect(follow.findAllByType('details')).toHaveLength(0);
     for (const list of ['includeRules', 'excludeRules']) {
