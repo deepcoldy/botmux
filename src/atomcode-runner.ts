@@ -1,10 +1,17 @@
 #!/usr/bin/env node
 /** Long-lived Botmux framed stdin bridge around AtomCode's native ACP sessions. */
-import { resolve } from 'node:path';
+import { lstatSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, resolve } from 'node:path';
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
 import { MinimaxTurnBudget, parseMinimaxTurnTimeout } from './services/minimax-turn-budget.js';
 import { writeMinimaxFinal } from './services/minimax-final-control.js';
-import { AtomcodeAcpSession, parseAtomcodeIdleTimeout } from './services/atomcode-acp.js';
+import {
+  AtomcodeAcpSession,
+  normalizeAtomcodeAcpMcpServers,
+  parseAtomcodeIdleTimeout,
+  type AtomcodeAcpMcpServer,
+  type AtomcodeMcpServersInput,
+} from './services/atomcode-acp.js';
 import { AtomcodeCotCollector, batchAtomcodeCotEntries } from './services/atomcode-cot.js';
 import { bridgeAtomcodeForm, bridgeAtomcodePermission } from './services/atomcode-user-input.js';
 import { isIgnorableStreamError } from './utils/stdio-epipe-guard.js';
@@ -14,16 +21,53 @@ const FRAME_PREFIX = '::botmux-atomcode:';
 // src/adapters/cli/runner-input.ts (the worker rejects over-cap frames before
 // writing them). This is the receiving backstop for writers that bypass it.
 const MAX_INPUT_FRAME_BYTES = 4 * 1024 * 1024;
+const MAX_MCP_SERVERS_JSON_BYTES = 64 * 1024;
+const ATOMCODE_MCP_SERVERS_ENV = 'BOTMUX_ATOMCODE_MCP_SERVERS_JSON';
 const FRAME_TURN_ID_MAX_CHARS = 256;
 const FRAME_TURN_ID_KEYS = ['turnId', 'replyTurnId'] as const;
 const FRAME_DISPATCH_ATTEMPT_KEYS = ['dispatchAttempt', 'replyDispatchAttempt'] as const;
 const output = new RunnerControlWriter();
 const values = new Map<string, string>();
+const addDirs: string[] = [];
+const seenAddDirs = new Set<string>();
 // CLI dispatch keeps the hidden token in argv when re-execing a standalone binary.
 const argOffset = process.argv[2] === '__atomcode-runner' ? 3 : 2;
 for (let i = argOffset; i < process.argv.length; i += 2) {
   const key = process.argv[i];
   const value = process.argv[i + 1];
+  if (value === undefined) {
+    output.error('Invalid atomcode runner arguments\n');
+    process.exit(2);
+  }
+  if (key === '--add-dir') {
+    const trimmed = value.trim();
+    if (!trimmed || /[\x00-\x1f\x7f]/.test(value) || trimmed.startsWith('-') || !isAbsolute(trimmed)) {
+      output.error('atomcode runner: invalid --add-dir\n');
+      process.exit(2);
+    }
+    try {
+      lstatSync(trimmed);
+      const st = statSync(trimmed);
+      if (!st.isDirectory()) {
+        output.error('atomcode runner: invalid --add-dir (not a directory)\n');
+        process.exit(2);
+      }
+    } catch {
+      output.error('atomcode runner: invalid --add-dir (directory does not exist)\n');
+      process.exit(2);
+    }
+    let resolvedDir: string;
+    try {
+      resolvedDir = realpathSync(trimmed);
+    } catch {
+      resolvedDir = resolve(trimmed);
+    }
+    if (!seenAddDirs.has(resolvedDir)) {
+      seenAddDirs.add(resolvedDir);
+      addDirs.push(resolvedDir);
+    }
+    continue;
+  }
   if (![
     '--atomcode-bin',
     '--data-dir',
@@ -34,7 +78,8 @@ for (let i = argOffset; i < process.argv.length; i += 2) {
     '--permission',
     '--turn-timeout-ms',
     '--idle-timeout-ms',
-  ].includes(key) || value === undefined) {
+    '--mcp-servers-json',
+  ].includes(key)) {
     output.error('Invalid atomcode runner arguments\n');
     process.exit(2);
   }
@@ -62,11 +107,44 @@ if (!executable || !['full', 'smart'].includes(permission)) {
   process.exit(2);
 }
 
+const rawMcpServersJson = values.get('--mcp-servers-json') ?? process.env[ATOMCODE_MCP_SERVERS_ENV];
+// Scrub immediately so no helper or child process in this runner can inherit dynamic MCP secrets.
+delete process.env[ATOMCODE_MCP_SERVERS_ENV];
+let mcpServers: AtomcodeAcpMcpServer[] | undefined;
+if (rawMcpServersJson !== undefined && rawMcpServersJson.trim() !== '') {
+  if (Buffer.byteLength(rawMcpServersJson, 'utf8') > MAX_MCP_SERVERS_JSON_BYTES) {
+    output.error('atomcode runner: --mcp-servers-json exceeds limit\n');
+    process.exit(2);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawMcpServersJson);
+  } catch {
+    // Do not echo SyntaxError.message: V8/Bun include raw JSON snippets that may contain headers/tokens.
+    output.error('atomcode runner: invalid --mcp-servers-json (invalid JSON)\n');
+    process.exit(2);
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    output.error('atomcode runner: invalid --mcp-servers-json (expected JSON object or array)\n');
+    process.exit(2);
+  }
+  try {
+    mcpServers = normalizeAtomcodeAcpMcpServers(parsed as AtomcodeMcpServersInput);
+  } catch (err) {
+    output.error(`atomcode runner: invalid --mcp-servers-json (${err instanceof Error ? err.message : String(err)})\n`);
+    process.exit(2);
+  }
+}
+
 const cwd = resolve(values.get('--cwd') ?? process.cwd());
 const nativeEnv: NodeJS.ProcessEnv = {
   ...process.env,
   ...(values.has('--data-dir') ? { ATOMCODE_HOME: values.get('--data-dir') } : {}),
 };
+// Keep dynamic MCP server configs (which may hold headers/tokens) out of the child's ambient env.
+delete nativeEnv[ATOMCODE_MCP_SERVERS_ENV];
+delete nativeEnv.BOTMUX_MCP_GATEWAY_HTTP_TOKEN;
+delete nativeEnv.BOTMUX_MCP_GATEWAY_TOKEN;
 
 // Reuse one session-scoped ACP process across consecutive turns and release its
 // native .lease lock automatically after idleTimeoutMs of inactivity.
@@ -75,6 +153,8 @@ const session = new AtomcodeAcpSession({
   executable,
   cwd,
   env: nativeEnv,
+  ...(addDirs.length > 0 ? { additionalDirectories: addDirs } : {}),
+  ...(mcpServers?.length ? { mcpServers } : {}),
   nativeSessionId,
   model: values.get('--model'),
   effort: values.get('--effort'),

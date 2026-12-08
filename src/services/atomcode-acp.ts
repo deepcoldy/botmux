@@ -1,3 +1,4 @@
+import { isAbsolute } from 'node:path';
 import { spawnOwnedModelProcess } from './constrained-invocation/native-process.js';
 import { applySessionOwnerEnv } from '../utils/child-env.js';
 import { isNativeReasoningEffort } from './native-reasoning-observation.js';
@@ -73,6 +74,47 @@ export interface AtomcodeAcpTurnOptions {
   onInteractionPending?: (waiting: boolean) => void;
 }
 
+export interface AtomcodeAcpEnvVar {
+  name: string;
+  value: string;
+}
+
+export interface AtomcodeAcpHttpHeader {
+  name: string;
+  value: string;
+}
+
+export interface AtomcodeAcpStdioMcpServer {
+  name: string;
+  command: string;
+  args: string[];
+  env: AtomcodeAcpEnvVar[];
+}
+
+export interface AtomcodeAcpHttpMcpServer {
+  name: string;
+  type: 'http';
+  url: string;
+  headers: AtomcodeAcpHttpHeader[];
+}
+
+export type AtomcodeAcpMcpServer = AtomcodeAcpStdioMcpServer | AtomcodeAcpHttpMcpServer;
+
+export interface AtomcodeMcpServerConfig {
+  name?: string;
+  type?: 'stdio' | 'http' | 'sse' | 'streamable-http' | 'streamableHttp' | 'streamable_http';
+  command?: string;
+  args?: readonly string[];
+  env?: Record<string, string | undefined> | readonly AtomcodeAcpEnvVar[];
+  url?: string;
+  headers?: Record<string, string | undefined> | readonly AtomcodeAcpHttpHeader[];
+}
+
+export type AtomcodeMcpServersInput =
+  | readonly AtomcodeMcpServerConfig[]
+  | Record<string, AtomcodeMcpServerConfig>
+  | undefined;
+
 export interface AtomcodeAcpRuntime {
   model?: string;
   reasoningEffort?: CodexReasoningEffort;
@@ -83,6 +125,10 @@ export interface AtomcodeAcpSessionOptions {
   cwd: string;
   env: NodeJS.ProcessEnv;
   nativeSessionId?: string;
+  /** Additional workspace directories passed to `session/new`, `session/resume`, and `session/load`. */
+  additionalDirectories?: readonly string[];
+  /** Dynamic MCP servers normalized into AtomCode's ACP wire schema (`http` and `stdio`; `sse` rejected). */
+  mcpServers?: AtomcodeMcpServersInput;
   model?: string;
   effort?: string;
   permission: 'full' | 'smart';
@@ -117,8 +163,167 @@ export interface AtomcodeLiveConfigResult {
   reason?: 'cli_next_turn';
 }
 
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
 const isObject = (value: unknown): value is Json =>
   !!value && typeof value === 'object' && !Array.isArray(value);
+
+function normalizeMcpNameValuePairs(
+  raw: Record<string, string | undefined> | readonly { name: string; value: string }[] | undefined,
+  fieldLabel: 'env' | 'headers',
+  serverName: string,
+): Array<{ name: string; value: string }> {
+  if (raw === undefined) return [];
+  const checkPair = (name: unknown, value: unknown, detailLabel: string): { name: string; value: string } => {
+    if (
+      typeof name !== 'string'
+      || !name.trim()
+      || CONTROL_CHAR_RE.test(name)
+      || typeof value !== 'string'
+      || (fieldLabel === 'headers' && CONTROL_CHAR_RE.test(value))
+    ) {
+      throw new Error(`atomcode_acp_mcp_invalid_${fieldLabel}: server "${serverName}" ${detailLabel} is invalid`);
+    }
+    return { name, value };
+  };
+  if (Array.isArray(raw)) {
+    return raw.map((entry, idx) => {
+      if (!isObject(entry)) {
+        throw new Error(`atomcode_acp_mcp_invalid_${fieldLabel}: server "${serverName}" entry #${idx + 1} must be { name, value }`);
+      }
+      return checkPair(entry.name, entry.value, `entry #${idx + 1}`);
+    });
+  }
+  if (!isObject(raw)) {
+    throw new Error(`atomcode_acp_mcp_invalid_${fieldLabel}: server "${serverName}" ${fieldLabel} must be a record or array`);
+  }
+  const result: Array<{ name: string; value: string }> = [];
+  for (const [name, value] of Object.entries(raw)) {
+    if (value === undefined) continue;
+    result.push(checkPair(name, value, `entry "${name}"`));
+  }
+  return result;
+}
+
+/** Convert MCP server records or arrays into AtomCode's exact ACP wire schema:
+ *  - Stdio: `{ name, command, args, env: [{ name, value }] }`
+ *  - HTTP: `{ name, type: 'http', url, headers: [{ name, value }] }`
+ *
+ *  AtomCode 5.2.9 advertises `mcpCapabilities: { http: true, sse: false }`, so
+ *  `type: 'sse'` is strictly rejected rather than silently dropped on the wire. */
+export function normalizeAtomcodeAcpMcpServers(input: AtomcodeMcpServersInput): AtomcodeAcpMcpServer[] {
+  if (input === undefined || input === null) return [];
+  const entries: Array<{ fallbackName?: string; config: AtomcodeMcpServerConfig }> = Array.isArray(input)
+    ? input.map(config => ({ config }))
+    : isObject(input)
+      ? Object.entries(input).map(([key, config]) => ({ fallbackName: key, config }))
+      : (() => { throw new Error('atomcode_acp_mcp_invalid_input'); })();
+
+  const seenNames = new Set<string>();
+  return entries.map(({ fallbackName, config }, index) => {
+    if (!isObject(config)) {
+      throw new Error(`atomcode_acp_mcp_invalid_server: entry #${index + 1} must be an object`);
+    }
+    const rawName = typeof config.name === 'string' && config.name.trim()
+      ? config.name.trim()
+      : typeof fallbackName === 'string' && fallbackName.trim()
+        ? fallbackName.trim()
+        : '';
+    if (!rawName) {
+      throw new Error(`atomcode_acp_mcp_missing_name: entry #${index + 1} requires a non-empty name`);
+    }
+    if (CONTROL_CHAR_RE.test(rawName)) {
+      throw new Error(`atomcode_acp_mcp_invalid_name: entry #${index + 1} contains control characters`);
+    }
+    if (seenNames.has(rawName)) {
+      throw new Error(`atomcode_acp_mcp_duplicate_name: "${rawName}"`);
+    }
+    seenNames.add(rawName);
+
+    if (config.type === 'sse') {
+      throw new Error(`atomcode_acp_mcp_sse_unsupported: "${rawName}" uses unsupported transport "sse" (AtomCode ACP supports http and stdio only)`);
+    }
+
+    const hasCommand = typeof config.command === 'string' && config.command.trim().length > 0;
+    const hasUrl = typeof config.url === 'string' && config.url.trim().length > 0;
+    const isStdioType = config.type === 'stdio';
+    const isHttpType = config.type === 'http'
+      || config.type === 'streamable-http'
+      || config.type === 'streamableHttp'
+      || config.type === 'streamable_http';
+
+    if ((hasCommand && hasUrl) || (isStdioType && hasUrl)) {
+      throw new Error(`atomcode_acp_mcp_ambiguous_server: "${rawName}" cannot specify both command/stdio and url`);
+    }
+
+    if (isHttpType || (!hasCommand && hasUrl && config.type === undefined)) {
+      if (!hasUrl) {
+        throw new Error(`atomcode_acp_mcp_missing_url: "${rawName}" requires a non-empty url`);
+      }
+      const trimmedUrl = config.url!.trim();
+      if (CONTROL_CHAR_RE.test(trimmedUrl)) {
+        throw new Error(`atomcode_acp_mcp_invalid_url: "${rawName}" url contains control characters`);
+      }
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(trimmedUrl);
+      } catch {
+        throw new Error(`atomcode_acp_mcp_invalid_url: "${rawName}" url must be a valid http(s) URL`);
+      }
+      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+        throw new Error(`atomcode_acp_mcp_invalid_url: "${rawName}" url protocol must be http: or https:`);
+      }
+      const headers = normalizeMcpNameValuePairs(config.headers, 'headers', rawName);
+      return {
+        name: rawName,
+        type: 'http' as const,
+        url: trimmedUrl,
+        headers,
+      };
+    }
+
+    if (config.type !== undefined && config.type !== 'stdio') {
+      throw new Error(`atomcode_acp_mcp_unsupported_type: "${rawName}" has unsupported type "${String(config.type)}"`);
+    }
+    if (!hasCommand) {
+      throw new Error(`atomcode_acp_mcp_missing_command: "${rawName}" requires a non-empty command or url`);
+    }
+    const trimmedCommand = config.command!.trim();
+    if (CONTROL_CHAR_RE.test(trimmedCommand)) {
+      throw new Error(`atomcode_acp_mcp_invalid_command: "${rawName}" command contains control characters`);
+    }
+    const args: string[] = [];
+    if (config.args !== undefined) {
+      if (!Array.isArray(config.args) || config.args.some(arg => typeof arg !== 'string')) {
+        throw new Error(`atomcode_acp_mcp_invalid_args: "${rawName}" args must be an array of strings`);
+      }
+      args.push(...config.args);
+    }
+    const env = normalizeMcpNameValuePairs(config.env, 'env', rawName);
+    return {
+      name: rawName,
+      command: trimmedCommand,
+      args,
+      env,
+    };
+  });
+}
+
+function normalizeAtomcodeAdditionalDirectories(dirs?: readonly string[]): string[] | undefined {
+  if (!dirs?.length) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of dirs) {
+    if (typeof raw !== 'string' || CONTROL_CHAR_RE.test(raw)) continue;
+    const trimmed = raw.trim();
+    if (!trimmed || !isAbsolute(trimmed)) continue;
+    const normalized = trimmed === '/' ? '/' : (trimmed.replace(/\/+$/, '') || '/');
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+  }
+  return out.length > 0 ? out : undefined;
+}
 
 function atomcodeAcpConfigOption(options: readonly Json[], id: string, category: string): Json | undefined {
   return options.find(option => option.id === id)
@@ -212,6 +417,8 @@ interface OpenConnectionOptions {
   cwd: string;
   env: NodeJS.ProcessEnv;
   nativeSessionId?: string;
+  additionalDirectories?: readonly string[];
+  mcpServers?: readonly AtomcodeAcpMcpServer[];
   model?: string;
   effort?: string;
   permission: 'full' | 'smart';
@@ -472,17 +679,24 @@ class AtomcodeAcpConnection {
       if (init.protocolVersion !== 1) throw new Error('atomcode_acp_version_unsupported');
       conn.canClose = isObject(init.agentCapabilities?.sessionCapabilities?.close);
 
+      const wireMcpServers = opts.mcpServers?.length ? [...opts.mcpServers] : [];
+      const wireAdditionalDirs = opts.additionalDirectories?.length
+        ? [...opts.additionalDirectories]
+        : undefined;
+
       if (opts.nativeSessionId) {
         conn.sessionId = opts.nativeSessionId;
         const canResume = isObject(init.agentCapabilities?.sessionCapabilities?.resume);
         const canLoad = init.agentCapabilities?.loadSession === true;
         if (!canResume && !canLoad) throw new Error('atomcode_acp_resume_unsupported');
         const method = canResume ? 'session/resume' : 'session/load';
-        const control = await conn.resumeWithLeaseWait(method, {
+        const resumeParams: Json = {
           sessionId: conn.sessionId,
           cwd: opts.cwd,
-          mcpServers: [],
-        }, signal, result => {
+          mcpServers: wireMcpServers,
+          ...(wireAdditionalDirs ? { additionalDirectories: wireAdditionalDirs } : {}),
+        };
+        const control = await conn.resumeWithLeaseWait(method, resumeParams, signal, result => {
           // Observe synchronously inside handleMessage so coalesced post-response
           // config_option_update frames in the same stdout chunk apply in wire order.
           if (result.sessionId === undefined || result.sessionId === conn.sessionId) {
@@ -493,7 +707,12 @@ class AtomcodeAcpConnection {
           throw new Error('atomcode_acp_resume_mismatch');
         }
       } else {
-        const control = await conn.request('session/new', { cwd: opts.cwd, mcpServers: [] }, REQUEST_TIMEOUT_MS, result => {
+        const newParams: Json = {
+          cwd: opts.cwd,
+          mcpServers: wireMcpServers,
+          ...(wireAdditionalDirs ? { additionalDirectories: wireAdditionalDirs } : {}),
+        };
+        const control = await conn.request('session/new', newParams, REQUEST_TIMEOUT_MS, result => {
           if (typeof result.sessionId === 'string' && result.sessionId) {
             conn.sessionId = result.sessionId;
             // Pre-response notifications belong before the response in wire order;
@@ -1209,6 +1428,8 @@ class AtomcodeAcpConnection {
  *  `atomcode resume` stays unblocked. */
 export class AtomcodeAcpSession {
   private readonly idleTimeoutMs: number;
+  private readonly mcpServers: AtomcodeAcpMcpServer[];
+  private readonly additionalDirectories?: string[];
   private readonly lifecycle = new AbortController();
   private readonly closingConnections = new Set<AtomcodeAcpConnection>();
   private nativeSessionId?: string;
@@ -1231,6 +1452,8 @@ export class AtomcodeAcpSession {
 
   constructor(private readonly opts: AtomcodeAcpSessionOptions) {
     this.nativeSessionId = opts.nativeSessionId;
+    this.mcpServers = normalizeAtomcodeAcpMcpServers(opts.mcpServers);
+    this.additionalDirectories = normalizeAtomcodeAdditionalDirectories(opts.additionalDirectories);
     this.desiredModel = opts.model?.trim() || undefined;
     this.desiredEffort = opts.effort?.trim() || undefined;
     const rawIdle = opts.idleTimeoutMs ?? DEFAULT_ATOMCODE_IDLE_RELEASE_MS;
@@ -1471,6 +1694,8 @@ export class AtomcodeAcpSession {
             cwd: this.opts.cwd,
             env: this.opts.env,
             nativeSessionId: this.nativeSessionId,
+            ...(this.additionalDirectories?.length ? { additionalDirectories: this.additionalDirectories } : {}),
+            ...(this.mcpServers.length ? { mcpServers: this.mcpServers } : {}),
             model: openModel,
             effort: openEffort,
             permission: this.opts.permission,
