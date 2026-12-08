@@ -12,13 +12,108 @@
  * woken by a message never opened an idle stretch and was never compacted.
  */
 import type { DaemonSession } from './types.js';
+import type { ForkWorkerOptions, WorkerForkAdmission } from './worker-pool.js';
 import { noteReplyCardTurnStarted } from './reply-card-turn-start.js';
 import { noteIdleAutoCompactTurnStarted } from './idle-auto-compact.js';
 
 export interface ReforkTurnStart {
-  /** The fork was not accepted: drop this turn's idle auto-compact arm, so a
-   *  later message-less cold start does not time its boot as this turn. */
+  /** worker-pool's boolean only says the input was handled; this callback is
+   *  the authoritative accepted/deferred/rejected decision. */
+  onForkAdmission(admission: WorkerForkAdmission): void;
+  /** Record the fork return value. True without a synchronous admission can
+   *  still be preparing asynchronously (for example protected-egress DNS). */
+  markForkReturned(forkAccepted: boolean): void;
+  /** Adoption has a separate result enum and no WorkerForkAdmission callback. */
+  markAccepted(): void;
+  /** Explicit local failure path: drop this turn's arm if it is still current. */
   releaseIdleCompactArm(): void;
+  /** Outer early-return/finally fence. A deferred fork still owns its arm until
+   *  the terminal admission arrives, and an accepted turn keeps it. */
+  releaseIdleCompactArmIfUnadmitted(): void;
+}
+
+/** Add idle-compact observation without replacing an existing admission owner.
+ *  When the only callback is ours, tell forkWorker to keep its usual resume
+ *  import settlement instead of treating observation as ownership. */
+export function observeForkAdmission(
+  options: ForkWorkerOptions,
+  observer: (admission: WorkerForkAdmission) => void,
+): void {
+  const previousOnAdmission = options.onAdmission;
+  if (!previousOnAdmission) options.preserveResumeImportSettlement = true;
+  options.onAdmission = admission => {
+    observer(admission);
+    previousOnAdmission?.(admission);
+  };
+}
+
+function trackIdleCompactArm(
+  ds: DaemonSession,
+  arm: DaemonSession['idleAutoCompactArm'],
+): ReforkTurnStart {
+  let forkReturned = false;
+  let forkAccepted = false;
+  let accepted = false;
+  let deferred = false;
+  let released = false;
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    // The arm object is this turn's identity. A newer turn always replaces it,
+    // so a late rejection from an older deferred replay cannot clear the new
+    // turn's arm. Do NOT fence this by workerGeneration: one logical fork can
+    // reserve several generations, and capacity/quarantine replay may drop the
+    // reservation observer. If this exact arm is still current, the rejection
+    // is the only terminal decision it will get.
+    if (arm && ds.idleAutoCompactArm === arm) ds.idleAutoCompactArm = undefined;
+  };
+  return {
+    onForkAdmission(admission) {
+      if (admission === 'accepted') {
+        accepted = true;
+        return;
+      }
+      if (admission === 'deferred') {
+        deferred = true;
+        return;
+      }
+      if (accepted) return;
+      release();
+    },
+    markForkReturned(acceptedByBoolean) {
+      forkAccepted = acceptedByBoolean;
+      forkReturned = true;
+    },
+    markAccepted() {
+      accepted = true;
+    },
+    releaseIdleCompactArm: release,
+    releaseIdleCompactArmIfUnadmitted() {
+      if (accepted || deferred) return;
+      // true + no admission is an asynchronous preparation, not a refusal.
+      // Its terminal callback still owns this arm; false/throw and an early
+      // return before the fork have no such pending launch.
+      if (forkReturned && forkAccepted) return;
+      release();
+    },
+  };
+}
+
+function noteAndTrackIdleCompactArm(
+  ds: DaemonSession,
+  turnId: string,
+  persist: () => void,
+  now: number,
+): ReforkTurnStart {
+  const armed = noteIdleAutoCompactTurnStarted(ds, turnId, now);
+  const arm = ds.idleAutoCompactArm;
+  try {
+    if (armed) persist();
+  } catch (error) {
+    if (arm && ds.idleAutoCompactArm === arm) ds.idleAutoCompactArm = undefined;
+    throw error;
+  }
+  return trackIdleCompactArm(ds, arm);
 }
 
 export function noteReforkTurnStarted(
@@ -41,19 +136,12 @@ export function noteReforkTurnStarted(
   ds.currentImageKey = undefined;
   // This is a botmux turn: the idle edge after it opens a warm stretch. Last,
   // so a failed save cannot skip the steps above.
-  if (noteIdleAutoCompactTurnStarted(ds, turnId, now)) persist();
-  const arm = ds.idleAutoCompactArm;
-  return {
-    releaseIdleCompactArm: () => {
-      if (arm && ds.idleAutoCompactArm === arm) ds.idleAutoCompactArm = undefined;
-    },
-  };
+  return noteAndTrackIdleCompactArm(ds, turnId, persist, now);
 }
 
 /**
- * A new session's opening turn, once its fork was accepted. A fresh session
- * has no earlier card, silence marker or image to clear, so only the idle
- * auto-compact registration applies: without it a session that ran a single
+ * A new session's opening turn. A fresh session has no earlier card, silence
+ * marker or image to clear, so only the idle auto-compact registration applies: without it a session that ran a single
  * long turn was never compacted until its second turn.
  */
 export function noteOpeningTurnStarted(
@@ -61,6 +149,6 @@ export function noteOpeningTurnStarted(
   turnId: string,
   persist: () => void,
   now = Date.now(),
-): void {
-  if (noteIdleAutoCompactTurnStarted(ds, turnId, now)) persist();
+): ReforkTurnStart {
+  return noteAndTrackIdleCompactArm(ds, turnId, persist, now);
 }

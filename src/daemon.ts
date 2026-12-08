@@ -746,7 +746,7 @@ import {
 } from './core/session-ready-handshake.js';
 import { loadOrCreateDashboardSecret, loadPersistedToken } from './dashboard/auth.js';
 import { noteReplyCardTurnStarted } from './core/reply-card-turn-start.js';
-import { noteOpeningTurnStarted, noteReforkTurnStarted } from './core/refork-turn-start.js';
+import { noteOpeningTurnStarted, noteReforkTurnStarted, observeForkAdmission } from './core/refork-turn-start.js';
 import { daemonIpcAuthHeaders, fetchDaemonIpc, loadDaemonIpcSecret } from './core/daemon-ipc-auth.js';
 import {
   authorizeSessionScopedIpc,
@@ -26855,6 +26855,14 @@ function forkReservedInitialSession(
   // caller's object identity so durablePrimaryWorkerAdmission can observe the
   // deferred path and hold the Inbox claim until the final admission result.
   const admissionOpts = forkOptions;
+  let openingAdmission: WorkerForkAdmission | undefined;
+  let openingTurn: ReturnType<typeof noteOpeningTurnStarted> | undefined;
+  if (turnId) {
+    observeForkAdmission(admissionOpts, admission => {
+      openingAdmission = admission;
+      openingTurn?.onForkAdmission(admission);
+    });
+  }
   try {
     accepted = forkWorker(ds, input, turnId ? {
       turnId,
@@ -26915,8 +26923,14 @@ function forkReservedInitialSession(
     clearInitialStartBuffers(ds);
     return false;
   }
-  // The opening turn bypasses beginNewTurn too: register it for idle auto-compact.
-  if (turnId) noteOpeningTurnStarted(ds, turnId, () => sessionStore.updateSession(ds.session));
+  // The opening turn bypasses beginNewTurn too. A synchronous refusal is not a
+  // launch; true without an admission may still be preparing asynchronously and
+  // must stay registered until its accepted/deferred/rejected callback.
+  if (turnId && openingAdmission !== 'rejected') {
+    openingTurn = noteOpeningTurnStarted(ds, turnId, () => sessionStore.updateSession(ds.session));
+    openingTurn.markForkReturned(accepted);
+    if (openingAdmission) openingTurn.onForkAdmission(openingAdmission);
+  }
   rememberLastCliInput(ds, userPrompt, input, turnId);
   if (turnId && trustedCaller) {
     setActiveInteractiveTurn(ds, turnId, trustedCaller);
@@ -34345,6 +34359,7 @@ async function handleThreadReplyAdmittedInner(
   let initialStartClaimToken: string | undefined;
   let initialStartClaimWaitsForQueuedAck = false;
   let retainInitialStartClaim = false;
+  let reforkTurn: ReturnType<typeof noteReforkTurnStarted> | undefined;
   // The opening marker has a separate one-shot lifetime from the route gate.
   // Keep its lease until an actual worker/durable queue accepts the turn; the
   // outer finally below covers builder/ack failures and every silent early return.
@@ -35558,7 +35573,7 @@ async function handleThreadReplyAdmittedInner(
     advancePendingStreamingCardTurn(ds, parsed.messageId);
     // The new-turn bookkeeping beginNewTurn does outside the live card
     // (this branch bypasses it); shared with the doc-comment re-fork.
-    const reforkTurn = noteReforkTurnStarted(ds, parsed.messageId, () => sessionStore.updateSession(ds.session));
+    reforkTurn = noteReforkTurnStarted(ds, parsed.messageId, () => sessionStore.updateSession(ds.session));
     try {
       persistStreamCardState(ds);
     } catch (error) {
@@ -35652,6 +35667,8 @@ async function handleThreadReplyAdmittedInner(
         const recoverThroughCodexLedger = isCodexAppCliId(
           ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? dsBotCfgForFork.cliId,
         );
+        const queuedForkOptions: ForkWorkerOptions = {};
+        observeForkAdmission(queuedForkOptions, admission => reforkTurn?.onForkAdmission(admission));
         const queuedReforkAccepted = forkWorker(
           ds,
           recoverThroughCodexLedger ? '' : (ds.session.queuedActivationInput ?? ''),
@@ -35663,7 +35680,9 @@ async function handleThreadReplyAdmittedInner(
               ? { trustedCaller: ds.session.queuedActivationInput.trustedCaller }
               : {}),
           },
+          queuedForkOptions,
         );
+        reforkTurn?.markForkReturned(queuedReforkAccepted);
         // A user-triggered refork ends the post-restart recovery silence. This
         // queued path returns without rememberLastCliInput (the ordinary place
         // that clears suppressRecoveryCard), so without this line the flag
@@ -35694,12 +35713,15 @@ async function handleThreadReplyAdmittedInner(
     if (retainedQueuedActivation) {
       await stageCurrentBehindQueuedActivation();
       try {
+        const retainedForkOptions: ForkWorkerOptions = {};
+        observeForkAdmission(retainedForkOptions, admission => reforkTurn?.onForkAdmission(admission));
         const retainedReforkAccepted = forkWorker(ds, retainedQueuedActivation, {
           resume: ds.hasHistory,
           turnId: ds.session.queuedActivationTurnId,
           dispatchAttempt: ds.session.queuedActivationDispatchAttempt,
           ...(retainedQueuedActivation.trustedCaller ? { trustedCaller: retainedQueuedActivation.trustedCaller } : {}),
-        });
+        }, retainedForkOptions);
+        reforkTurn?.markForkReturned(retainedReforkAccepted);
         // Same recovery-silence contract as the queuedActivationPending branch
         // above: only an ACCEPTED fork (true, same predicate as the main
         // refork path) means the user has intervened and clears
@@ -35937,6 +35959,8 @@ async function handleThreadReplyAdmittedInner(
               }
             : {}),
         }) === 'accepted';
+        if (reforkAccepted) reforkTurn?.markAccepted();
+        reforkTurn?.markForkReturned(reforkAccepted);
       } else {
         // R4-B1: freeze the admission-time steer authorization onto this opening
         // payload — but ONLY for a genuine interactive current turn, never a
@@ -35948,6 +35972,8 @@ async function handleThreadReplyAdmittedInner(
         if (reforkTrustedCaller && !queuedHasDurableTail) {
           wrappedInput.trustedCaller = reforkTrustedCaller;
         }
+        const forkOptions = primaryAdmission?.options ?? {};
+        observeForkAdmission(forkOptions, admission => reforkTurn?.onForkAdmission(admission));
         reforkAccepted = forkWorker(ds, wrappedInput, {
           // See `hadPriorCliInput` above — an opening on a CLI that never took any
           // input cold-spawns rather than `--resume`-ing an empty session.
@@ -35981,14 +36007,15 @@ async function handleThreadReplyAdmittedInner(
                 },
               }
             : {}),
-        }, primaryAdmission?.options);
+        }, forkOptions);
+        reforkTurn?.markForkReturned(reforkAccepted);
       }
       primaryAdmission?.markForkReturned();
       await primaryAdmission?.waitIfMarginal();
     } catch (e) {
       rollbackXpiSharedCwdAdmission(ds, xpiAdmission, parsed.messageId);
       if (openingTurn) releaseClaimedInitialUserTurn();
-      reforkTurn.releaseIdleCompactArm();
+      reforkTurn?.releaseIdleCompactArmIfUnadmitted();
       throw e;
     }
     // refork 成功才算本轮已交给 CLI。fork 抛错（rethrow）或返回 false（quarantine /
@@ -35997,7 +36024,7 @@ async function handleThreadReplyAdmittedInner(
     if (!reforkAccepted
       || (ds.session.xpiSharedCwdAdmissionGroupId && !xpiAdmissionAcquired)) {
       rollbackXpiSharedCwdAdmission(ds, xpiAdmission, parsed.messageId);
-      reforkTurn.releaseIdleCompactArm();
+      reforkTurn?.releaseIdleCompactArm();
       if (threadTrustedCaller) {
         const queued = queueXpiSharedCwdTurn({
           ds,
@@ -36067,6 +36094,10 @@ async function handleThreadReplyAdmittedInner(
     }
   }
   } finally {
+    // Every early return/throw after the re-fork turn bookkeeping bypasses the
+    // explicit fork-failure branches above. Only an accepted or still-deferred
+    // fork keeps its arm; a late terminal rejection withdraws the exact arm.
+    reforkTurn?.releaseIdleCompactArmIfUnadmitted();
     // Includes prompt-builder / acknowledgement failures and current-generation
     // early returns. Accepted queue branches settle or release the lease above.
     releaseClaimedInitialUserTurn();
@@ -37265,8 +37296,11 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
         sessionStore.updateSession(ds.session);
         if (ds.adoptedFrom) {
           if (forkAdoptWorker(ds, { payload: wrappedInput, turnId }) !== 'accepted') {
+            reforkTurn.releaseIdleCompactArm();
             throw new Error('adopt worker fork did not accept document comment input');
           }
+          reforkTurn.markAccepted();
+          reforkTurn.markForkReturned(true);
           acceptDocCommentSession(ds);
         } else {
           let forkAdmission: WorkerForkAdmission | undefined;
@@ -37275,18 +37309,26 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
             wrappedInput,
             { resume: ds.hasHistory, turnId },
             {
-              onAdmission: admission => { forkAdmission = admission; },
+              onAdmission: admission => {
+                forkAdmission = admission;
+                reforkTurn.onForkAdmission(admission);
+              },
               deferDuringDeviceIsolation: false,
             },
           );
+          reforkTurn.markForkReturned(forked);
           if (!forked || forkAdmission === undefined || forkAdmission === 'rejected') {
+            // This entry has always required a synchronous admission; an
+            // undefined callback is a failure here even if the boolean is true.
+            reforkTurn.releaseIdleCompactArm();
             throw new Error('worker fork did not accept document comment input');
           }
           acceptDocCommentSession(ds);
         }
       } catch (error) {
         // Not handed to a new CLI: this turn's idle auto-compact arm goes too.
-        reforkTurn.releaseIdleCompactArm();
+        // An accepted/deferred fork keeps it if later projection work throws.
+        reforkTurn.releaseIdleCompactArmIfUnadmitted();
         throw error;
       }
       markDocCommentActivityAfterAdmission(ds, turnId);
