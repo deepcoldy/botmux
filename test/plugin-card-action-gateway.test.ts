@@ -501,6 +501,101 @@ describe('plugin card action gateway', () => {
     expect(provenance.get('om_schema_only')?.pluginId).toBe('plugin-a');
   });
 
+  it('rebinds on a localized i18n_elements replacement card (locale → elements map)', async () => {
+    // Kimi R20-addendum 6251478789 item 2: Card 1.0 localized cards carry
+    // `i18n_elements: { zh_cn: [...], en_us: [...] }`; the R20 predicate only
+    // looked at a top-level `elements` array and missed the replacement, so
+    // ownership stayed on A while B actually replaced the visible card.
+    const a = makeRecord('plugin-a', { actions: ['a.old'] });
+    const b = makeRecord('plugin-b', { actions: ['shared.next', 'b.i18n.next'] });
+    const provenance = new MemoryCardActionProvenanceStore();
+    provenance.record({ messageId: 'om_i18n_card', larkAppId: 'cli_a', pluginId: 'plugin-a', source: 'cli-send' });
+    const recordProvenance = vi.fn((input: any) => provenance.record(input));
+
+    const localizedCard = {
+      config: { wide_screen_mode: true },
+      i18n_elements: {
+        zh_cn: [
+          { tag: 'button', text: { tag: 'plain_text', content: '中文动作' },
+            behaviors: [{ type: 'callback', value: { action: 'b.i18n.next' } }] },
+        ],
+        en_us: [
+          { tag: 'button', text: { tag: 'plain_text', content: 'English action' },
+            behaviors: [{ type: 'callback', value: { action: 'b.i18n.next' } }] },
+        ],
+      },
+    };
+    const request = vi.fn(async () => new Response(JSON.stringify({
+      schemaVersion: 1, ack: { card: localizedCard },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    const fallback = vi.fn(async () => ({ fallback: true }));
+    const gateway = createPluginCardActionGateway({
+      resolvePluginIds: () => ['plugin-a', 'plugin-b'],
+      readRegistry: () => registryOf(a, b),
+      readServiceState: pluginId => onlineState(pluginId, pluginId === 'plugin-b' ? 43211 : 43210),
+      readToken: () => 'secret',
+      request,
+      fallback,
+      readProvenance: messageId => provenance.get(messageId),
+      recordProvenance,
+    });
+
+    const ack = await gateway.dispatch(
+      { action: { value: { action: 'shared.next' } }, open_message_id: 'om_i18n_card' } as any,
+      'cli_a',
+    );
+    expect(ack).toMatchObject({ card: { type: 'raw' } });
+    expect(recordProvenance).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: 'om_i18n_card', pluginId: 'plugin-b', source: 'plugin-card-response', rebind: true,
+    }));
+    expect(provenance.get('om_i18n_card')).toMatchObject({ pluginId: 'plugin-b' });
+
+    // The localized replacement's legacy name-only control now reaches B.
+    request.mockClear();
+    await gateway.dispatch(
+      { action: { tag: 'button', name: 'b.i18n.next' }, open_message_id: 'om_i18n_card' } as any,
+      'cli_a',
+    );
+    expect(fallback).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledOnce();
+    expect(String(request.mock.calls[0]![0])).toBe('http://127.0.0.1:43211/botmux/card-actions/v1');
+    expect(JSON.parse(String(request.mock.calls[0]![1].body)).actionName).toBe('b.i18n.next');
+  });
+
+  it('does not rebind on a malformed elements array whose entries are null', async () => {
+    // Kimi R20-addendum 6251478789 item 3: `body.elements: [null]` is a
+    // non-empty array but contains no renderable element (no string tag).
+    // The length-only R20 predicate treated it as a real replacement and
+    // moved ownership to B while the message kept showing the old card.
+    const a = makeRecord('plugin-a', { actions: ['a.old'] });
+    const b = makeRecord('plugin-b', { actions: ['shared.next'] });
+    const provenance = new MemoryCardActionProvenanceStore();
+    provenance.record({ messageId: 'om_null_elements', larkAppId: 'cli_a', pluginId: 'plugin-a', source: 'cli-send' });
+    const recordProvenance = vi.fn((input: any) => provenance.record(input));
+    const request = vi.fn(async () => new Response(JSON.stringify({
+      schemaVersion: 1,
+      ack: { card: { schema: '2.0', body: { elements: [null] } } },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    const gateway = createPluginCardActionGateway({
+      resolvePluginIds: () => ['plugin-a', 'plugin-b'],
+      readRegistry: () => registryOf(a, b),
+      readServiceState: pluginId => onlineState(pluginId, pluginId === 'plugin-b' ? 43211 : 43210),
+      readToken: () => 'secret',
+      request,
+      fallback: vi.fn(async () => ({ fallback: true })),
+      readProvenance: messageId => provenance.get(messageId),
+      recordProvenance,
+    });
+
+    const ack = await gateway.dispatch(
+      { action: { value: { action: 'shared.next' } }, open_message_id: 'om_null_elements' } as any,
+      'cli_a',
+    );
+    expect(ack).toMatchObject({ card: { type: 'raw' } });
+    expect(recordProvenance).not.toHaveBeenCalled();
+    expect(provenance.get('om_null_elements')?.pluginId).toBe('plugin-a');
+  });
+
   it('does not route form-control name events through the action.name fallback', async () => {
     // Runtime half of the form-control name boundary: input/select/date-picker events carry the control
     // tag and a field `name`; that name is a form field key, not a selector.

@@ -331,11 +331,20 @@ export interface RecordUnifiedReplyCardProvenanceInput {
   /** A legacy identity-schema replay: suppress the owner write entirely. */
   legacyBridge?: boolean;
   /**
-   * The send was served from a turn-ledger replay (no actual create/PATCH
-   * delivery happened). A replay must NOT rebind ownership: only a real final
-   * content replacement may move the binding to the new plugin.
+   * Ledger replay marker for this delivery. When true the turn ledger served
+   * an existing final record and the reply-store effect did not run; even when
+   * publication evidence is present, the write must stay first-owner
+   * immutable and must NOT rebind. The cli passes `replyDelivery.replayed`.
    */
   deliveryReplayed?: boolean;
+  /**
+   * Explicit evidence that the reply-store actually invoked the Lark
+   * create/patch transport for THIS delivery (a real card content
+   * publication). Mandatory: progress text saves, the `finalDelivered`
+   * idempotent early-return and ledger replays perform no create/PATCH and
+   * must not establish or move ownership (Kimi R20-addendum 6251478789 P2-1).
+   */
+  contentPublished?: boolean;
   /** Inject a store (tests); defaults to the process singleton. */
   store?: CardActionProvenanceStore;
 }
@@ -343,8 +352,8 @@ export interface RecordUnifiedReplyCardProvenanceInput {
 /**
  * Record card-sender provenance for the unified reply-card lifecycle
  * (`replyStore` create/PATCH branch in cli.ts). This is the tested seam for
- * the wiring that previously lived as an inline `recordCliCardProvenance(...,
- * { rebind: effectiveResponseKind === 'final' })` call. Best-effort at the
+ * the wiring that previously lived as an inline
+ * `recordCliCardProvenance(..., { rebind: ... })` call. Best-effort at the
  * call site; the click path fails closed to the built-in fallback when no
  * host-visible record exists.
  */
@@ -355,6 +364,11 @@ export function recordUnifiedReplyCardProvenance(
   const pluginId = input.pluginId?.trim() ?? '';
   if (!pluginId || !messageId.startsWith('om_')) return undefined;
   if (input.legacyBridge === true) return undefined;
+  // Explicit transport evidence is mandatory: only a delivery whose reply-store
+  // actually invoked the Lark create/PATCH callback publishes card content and
+  // may establish or move ownership. A missing/false flag covers progress saves
+  // and the `finalDelivered` idempotent early-return (Kimi R20-addendum P2-1).
+  if (input.contentPublished !== true) return undefined;
   const store = input.store ?? getCardActionProvenanceStore();
   return store.record({
     messageId,
@@ -362,7 +376,7 @@ export function recordUnifiedReplyCardProvenance(
     pluginId,
     source: 'cli-send',
     // Only an actual (non-replayed) final delivery replaces the turn card
-    // content and may rebind; progress and ledger replays stay immutable.
+    // content and may rebind; progress keeps first-owner immutability.
     rebind: input.responseKind === 'final' && input.deliveryReplayed !== true,
   });
 }

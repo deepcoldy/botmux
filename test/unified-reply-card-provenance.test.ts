@@ -62,14 +62,16 @@ describe('recordUnifiedReplyCardProvenance (unified reply-card final rebind)', (
 
     // A establishes the first unified card ownership (final create/PATCH).
     const first = recordUnifiedReplyCardProvenance({
-      messageId: MESSAGE, pluginId: 'plugin-a', larkAppId: APP, responseKind: 'final', store,
+      messageId: MESSAGE, pluginId: 'plugin-a', larkAppId: APP, responseKind: 'final',
+      contentPublished: true, store,
     });
     expect(first).toMatchObject({ conflict: false, record: { pluginId: 'plugin-a' } });
     expect(store.get(MESSAGE)).toMatchObject({ pluginId: 'plugin-a', source: 'cli-send' });
 
     // B's final delivery PATCHes the same turn message with B's card content.
     const second = recordUnifiedReplyCardProvenance({
-      messageId: MESSAGE, pluginId: 'plugin-b', larkAppId: APP, responseKind: 'final', store,
+      messageId: MESSAGE, pluginId: 'plugin-b', larkAppId: APP, responseKind: 'final',
+      contentPublished: true, store,
     });
     expect(second).toMatchObject({ conflict: false, record: { pluginId: 'plugin-b' } });
     expect(store.get(MESSAGE)).toMatchObject({ pluginId: 'plugin-b' });
@@ -86,35 +88,56 @@ describe('recordUnifiedReplyCardProvenance (unified reply-card final rebind)', (
     expect(requests[0]!.action).toBe('demo.pick');
   });
 
-  it('does not rebind on a ledger replay (no actual create/PATCH)', () => {
+  it('does not write/rebind on a ledger replay or without actual content publication', () => {
     const store = new MemoryCardActionProvenanceStore();
     // A owns the card, then B's real final PATCH moved ownership to B.
     recordUnifiedReplyCardProvenance({
-      messageId: MESSAGE, pluginId: 'plugin-a', larkAppId: APP, responseKind: 'final', store,
+      messageId: MESSAGE, pluginId: 'plugin-a', larkAppId: APP, responseKind: 'final',
+      contentPublished: true, store,
     });
     recordUnifiedReplyCardProvenance({
-      messageId: MESSAGE, pluginId: 'plugin-b', larkAppId: APP, responseKind: 'final', store,
+      messageId: MESSAGE, pluginId: 'plugin-b', larkAppId: APP, responseKind: 'final',
+      contentPublished: true, store,
     });
     expect(store.get(MESSAGE)?.pluginId).toBe('plugin-b');
 
-    // A's retry is served from the ledger replay (deliveryReplayed=true, no
-    // new PATCH): the seam must NOT rebind back to A even though kind=final.
+    // A's retry is served from the ledger replay (deliveryReplayed=true): no
+    // new create/PATCH, so the seam writes nothing and B keeps ownership.
     const replay = recordUnifiedReplyCardProvenance({
       messageId: MESSAGE, pluginId: 'plugin-a', larkAppId: APP,
-      responseKind: 'final', deliveryReplayed: true, store,
+      responseKind: 'final', deliveryReplayed: true, contentPublished: false, store,
     });
-    expect(replay?.conflict).toBe(true);
+    expect(replay).toBeUndefined();
+    expect(store.get(MESSAGE)?.pluginId).toBe('plugin-b');
+
+    // A final call whose reply-store update hit the finalDelivered early-return
+    // (no send/patch transport invoked) has no contentPublished evidence.
+    const noPublish = recordUnifiedReplyCardProvenance({
+      messageId: MESSAGE, pluginId: 'plugin-a', larkAppId: APP,
+      responseKind: 'final', contentPublished: false, store,
+    });
+    expect(noPublish).toBeUndefined();
+    expect(store.get(MESSAGE)?.pluginId).toBe('plugin-b');
+
+    // The evidence flag is mandatory: an omitted flag (older/direct caller)
+    // must not be treated as a publication either.
+    const omitted = recordUnifiedReplyCardProvenance({
+      messageId: MESSAGE, pluginId: 'plugin-a', larkAppId: APP, responseKind: 'final', store,
+    });
+    expect(omitted).toBeUndefined();
     expect(store.get(MESSAGE)?.pluginId).toBe('plugin-b');
   });
 
   it('keeps first-owner immutability for progress deliveries (no rebind)', () => {
     const store = new MemoryCardActionProvenanceStore();
     recordUnifiedReplyCardProvenance({
-      messageId: MESSAGE, pluginId: 'plugin-a', larkAppId: APP, responseKind: 'final', store,
+      messageId: MESSAGE, pluginId: 'plugin-a', larkAppId: APP, responseKind: 'final',
+      contentPublished: true, store,
     });
     // A progress update from B must not move the binding.
     const progress = recordUnifiedReplyCardProvenance({
-      messageId: MESSAGE, pluginId: 'plugin-b', larkAppId: APP, responseKind: 'progress', store,
+      messageId: MESSAGE, pluginId: 'plugin-b', larkAppId: APP, responseKind: 'progress',
+      contentPublished: true, store,
     });
     expect(progress?.conflict).toBe(true);
     expect(store.get(MESSAGE)?.pluginId).toBe('plugin-a');
@@ -124,13 +147,14 @@ describe('recordUnifiedReplyCardProvenance (unified reply-card final rebind)', (
     const store = new MemoryCardActionProvenanceStore();
     const legacy = recordUnifiedReplyCardProvenance({
       messageId: MESSAGE, pluginId: 'plugin-b', larkAppId: APP, responseKind: 'final',
-      legacyBridge: true, store,
+      legacyBridge: true, contentPublished: true, store,
     });
     expect(legacy).toBeUndefined();
     expect(store.get(MESSAGE)).toBeUndefined();
 
     const plain = recordUnifiedReplyCardProvenance({
-      messageId: MESSAGE, pluginId: undefined, larkAppId: APP, responseKind: 'final', store,
+      messageId: MESSAGE, pluginId: undefined, larkAppId: APP, responseKind: 'final',
+      contentPublished: true, store,
     });
     expect(plain).toBeUndefined();
     expect(store.get(MESSAGE)).toBeUndefined();

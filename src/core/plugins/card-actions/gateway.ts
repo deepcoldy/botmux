@@ -337,22 +337,25 @@ const recordProvenanceBestEffort = (
 };
 
 /** A replacement-card ack must carry actual renderable element content. A
- *  bare marker like `{schema:'2.0'}` (or an empty object) is not a visible
- *  card replacement; committing ownership on it would move name-only routing
- *  to the responder while the message still shows the old card (Kimi R19
- *  schema-only ACK rebind). Card 2.0 puts elements under `body.elements`;
- *  Card 1.0 carries `elements` at the top level. */
-const hasNonEmptyElements = (value: unknown): boolean => Array.isArray(value) && value.length > 0;
+ *  bare marker like `{schema:'2.0'}`, an empty array, or `[null]` is not a
+ *  visible card replacement; committing ownership on it would move name-only
+ *  routing to the responder while the message still shows the old card
+ *  (Kimi R19/R20 schema-only and malformed-elements rebind). Card 2.0 puts
+ *  elements under `body.elements`; Card 1.0 carries top-level `elements`;
+ *  localized Card 1.0 uses `i18n_elements` as a locale → elements-object map. */
+const isCardRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+const hasRenderableElements = (value: unknown): boolean =>
+  Array.isArray(value) && value.some(item => isCardRecord(item) && typeof item.tag === 'string');
+const hasRenderableI18nElements = (value: unknown): boolean =>
+  isCardRecord(value) && Object.values(value).some(localeElements => hasRenderableElements(localeElements));
 const isRenderableCardData = (data: unknown): boolean => {
-  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
-  const card = data as Record<string, unknown>;
-  if (hasNonEmptyElements(card.elements) || hasNonEmptyElements(card.i18n_elements)) return true;
-  const body = card.body;
-  if (body && typeof body === 'object' && !Array.isArray(body)) {
-    const bodyCard = body as Record<string, unknown>;
-    if (hasNonEmptyElements(bodyCard.elements) || hasNonEmptyElements(bodyCard.i18n_elements)) {
-      return true;
-    }
+  if (!isCardRecord(data)) return false;
+  if (hasRenderableElements(data.elements) || hasRenderableI18nElements(data.i18n_elements)) return true;
+  const body = data.body;
+  if (isCardRecord(body)
+      && (hasRenderableElements(body.elements) || hasRenderableI18nElements(body.i18n_elements))) {
+    return true;
   }
   return false;
 };

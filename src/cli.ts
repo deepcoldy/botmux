@@ -17834,6 +17834,11 @@ async function cmdSend(
       if (replyRecord && replyKey) {
         if (replyRecord.chatId !== targetChatId) throw new Error('Reply-card destination changed; send refused');
         let delivered: Awaited<ReturnType<typeof replyStore.update>> | undefined;
+        // Set only when the reply-store actually invokes the Lark create/PATCH
+        // transport for this delivery. The store's finalDelivered idempotent
+        // early-return and progress-text saves do not publish plugin card
+        // content and must not establish/rebind provenance.
+        let unifiedContentPublished = false;
         let undeliveredProgressHint = '进度已保存到本轮记录；请用 botmux send --response-kind final 发送完整答复。';
         resolveActualDeliveredTargetForLedger = () => replyCardDeliveredTarget;
         const replyDelivery = await executeTurnPrimary(turnRequestIdentity, async providerUuid => {
@@ -17858,14 +17863,20 @@ async function cmdSend(
             deliveredTarget: () => deferredTopicRootMessageIdForOutput
               ? { mode: 'thread', rootMessageId: deferredTopicRootMessageIdForOutput }
               : sendTarget,
-            send: (body, uuid) => dispatchPrimaryUnlocked(body, 'interactive', undefined, completionProposalRecord ? completionProposalCardDispatchUuid(completionProposalRecord) : (uuid ?? providerUuid)),
-            patch: (id, body) => patchPublishedGroupCard(appId, targetChatId, id, body, replyRecord.rootId,
+            send: (body, uuid) => {
+              unifiedContentPublished = true;
+              return dispatchPrimaryUnlocked(body, 'interactive', undefined, completionProposalRecord ? completionProposalCardDispatchUuid(completionProposalRecord) : (uuid ?? providerUuid));
+            },
+            patch: (id, body) => {
+              unifiedContentPublished = true;
+              return patchPublishedGroupCard(appId, targetChatId, id, body, replyRecord.rootId,
               effectiveResponseKind === 'final' ? groupContextAuthorOrigin : undefined,
               async (lookup) => {
                 await revalidateIsolatedOriginBeforeEffect(lookup);
                 revalidateVcMeetingManagedSend();
                 beginScheduledProviderEffect();
-              }),
+              });
+            },
             isWithdrawn: error => error instanceof MessageWithdrawnError,
             render: record => {
               const botCfg = getBot(appId).config;
@@ -17922,20 +17933,24 @@ async function cmdSend(
         // The unified reply-card lifecycle (create OR PATCH of the turn card)
         // delivers through replyStore.update's send/patch callbacks and bypasses
         // dispatchPrimary's provenance write. Record the card-sender binding via
-        // the tested seam: a final delivery replaces the turn card content and
-        // therefore rebinds to this plugin (a later plugin's final PATCH moves
-        // ownership); progress keeps first-owner immutability; legacy replays
-        // skip. Best-effort: a provenance failure must not fail the delivery.
-        try {
-          recordUnifiedReplyCardProvenance({
-            messageId,
-            pluginId: pluginCardActionId,
-            larkAppId: appId ?? s.larkAppId ?? '',
-            responseKind: effectiveResponseKind,
-            legacyBridge: replyDelivery.matchedLegacy === true,
-            deliveryReplayed: replyDelivery.replayed === true,
-          });
-        } catch { /* absence fails closed at click */ }
+        // the tested seam ONLY for a final delivery that actually created/patched
+        // card content (the transport flag): progress text saves and the
+        // finalDelivered idempotent early-return publish nothing new and must
+        // not write/rebind ownership. A real final PATCH rebinds to the new
+        // content plugin; ledger replays skip. Best-effort: never fail delivery.
+        if (effectiveResponseKind === 'final' && unifiedContentPublished) {
+          try {
+            recordUnifiedReplyCardProvenance({
+              messageId,
+              pluginId: pluginCardActionId,
+              larkAppId: appId ?? s.larkAppId ?? '',
+              responseKind: effectiveResponseKind,
+              legacyBridge: replyDelivery.matchedLegacy === true,
+              deliveryReplayed: replyDelivery.replayed === true,
+              contentPublished: unifiedContentPublished,
+            });
+          } catch { /* absence fails closed at click */ }
+        }
       } else {
         const standaloneCard = responseKind === undefined ? replyCardJson
           : markGroupContextCardPurpose(replyCardJson, responseKind === 'progress' ? 'runtime' : 'message');
