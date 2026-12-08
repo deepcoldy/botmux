@@ -935,6 +935,28 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
     expect(await response.json()).toMatchObject({ ok: false, error: 'auth_policy_changed' });
   });
 
+  it('a successful promoted botActorOwner Meego request keeps manual retry and arms no auto-continuation (R5 P2)', async () => {
+    meegoAuthorizationContinuation.dispose();
+    const policy: TriggerUserAuthConfig = {
+      enabled: true, tools: ['bytedcli'], credentialSource: 'local', allowBotActorOwner: true,
+    };
+    promoteBotOwnerAuth(policy); // promotion stays current: no mid-flight revocation
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const body = await (await ask()).json() as Record<string, unknown>;
+    expect(body).toMatchObject({ ok: true, provider: 'meego', status: 'delivered', delivery: 'dm' });
+    // The promoted turn's recorded caller is the source bot (senderType 'bot');
+    // the continuation core cannot recover a human caller for it (no_human_caller),
+    // so auto-resume must stay off and #4822's authorize-then-manual-retry path
+    // must be preserved: no agent promise, old footer, no armed wait.
+    const autoKey = t('provider_auth.meego_auto_continue');
+    expect(body.message).not.toContain(autoKey);
+    expect(String(dm.mock.calls[0][2])).toContain(t('auth_link.meego_footer'));
+    expect(String(dm.mock.calls[0][2])).not.toContain(t('auth_link.meego_footer_auto_continue'));
+    expect(meegoAuthorizationContinuation.loginCompleted('ou_boundowner', undefined)).toBe(0);
+    expect(meegoAuthorizationContinuation.consentGranted('cli_test', 'ou_boundowner')).toBe(0);
+    meegoAuthorizationContinuation.dispose();
+  });
+
   it('revokes a promoted owner local ByteCloud request while its status lookup is in flight', async () => {
     const policy: TriggerUserAuthConfig = {
       enabled: true, tools: ['bytedcli'], credentialSource: 'local', allowBotActorOwner: true,

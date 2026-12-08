@@ -6577,8 +6577,12 @@ async function handleProviderAuthRequest(
         && (source === 'local' || !platformAuthorizeUrl());
     } catch { return false; }
   } : undefined;
-  // The continuation is admitted as the turn principal, so only their own authorization resumes the turn.
-  const autoContinue = provider === 'meego' && openId === callerOpenId;
+  // The continuation is admitted as the turn principal, so only their own
+  // authorization resumes the turn. A promoted botActorOwner turn is excluded:
+  // its recorded turn caller is the source bot, which the continuation core
+  // cannot resolve as a human caller (no_human_caller); #4822 keeps the
+  // authorize-then-manual-retry semantics for that identity shape.
+  const autoContinue = provider === 'meego' && openId === callerOpenId && !botActorOwner;
   // Freeze the human-activity baseline and the request window BEFORE the async
   // login/delivery await: a steer arriving inside it must supersede the wait,
   // and a completion event firing before registration must be reconciled.
