@@ -94,7 +94,7 @@ describe('bots.json cliConfigDir', () => {
 describe('resolveSessionCliConfigDir (daemon auxiliary entries)', () => {
   it('prefers the frozen session dir over the live Bot config', () => {
     expect(resolveSessionCliConfigDir({
-      cliId: 'codex', sessionCliConfigDir: '/frozen-a', botCliConfigDir: '/bot-b',
+      cliId: 'codex', agentFrozen: true, sessionCliConfigDir: '/frozen-a', botCliConfigDir: '/bot-b',
     })).toBe('/frozen-a');
   });
 
@@ -107,11 +107,61 @@ describe('resolveSessionCliConfigDir (daemon auxiliary entries)', () => {
     })).toBe('/bot-home');
   });
 
-  it('inherits the live Bot dir only while the session still inherits the Bot launch shape', () => {
+  it('inherits the live Bot dir only for a never-frozen ordinary session', () => {
     expect(resolveSessionCliConfigDir({ cliId: 'codex', botCliConfigDir: '/bot-a' })).toBe('/bot-a');
+    expect(resolveSessionCliConfigDir({ cliId: 'codex', agentFrozen: false, botCliConfigDir: '/bot-a' })).toBe('/bot-a');
+  });
+
+  it('keeps the CLI default for a frozen default-home session after the Bot gains a dir', () => {
+    // R3 blocker: a session that froze with no explicit dir froze the DEFAULT
+    // home; a later Bot cliConfigDir must not redirect slash discovery/local open.
     expect(resolveSessionCliConfigDir({
-      cliId: 'codex', botCliConfigDir: '/bot-a', cliLaunchSnapshot: { cliId: 'codex' },
+      cliId: 'codex', agentFrozen: true, botCliConfigDir: '/new-bot-home',
     })).toBeUndefined();
+    // A frozen explicit dir still wins.
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex', agentFrozen: true, sessionCliConfigDir: '/old-home', botCliConfigDir: '/new-bot-home',
+    })).toBe('/old-home');
+  });
+
+  it('uses an Entry-Agent snapshot own cliConfigDir as the frozen authority', () => {
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex',
+      botCliConfigDir: '/bot-home',
+      cliLaunchSnapshot: { cliConfigDir: '/entry-agent-home' },
+    })).toBe('/entry-agent-home');
+    // Snapshot dir outranks a session field in the auxiliary resolution.
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex',
+      sessionCliConfigDir: '/session-home',
+      cliLaunchSnapshot: { cliConfigDir: '/entry-agent-home' },
+    })).toBe('/entry-agent-home');
+  });
+
+  it('treats an explicit snapshot null as no config dir and never inherits the Bot dir', () => {
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex',
+      botCliConfigDir: '/bot-home',
+      cliLaunchSnapshot: { cliConfigDir: null },
+    })).toBeUndefined();
+  });
+
+  it('does not back-fill the Bot dir for a historical /cli snapshot without cliConfigDir', () => {
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex',
+      agentFrozen: true,
+      botCliConfigDir: '/bot-home',
+      cliLaunchSnapshot: {},
+    })).toBeUndefined();
+    // The session's own frozen dir still applies for a historical snapshot.
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex',
+      sessionCliConfigDir: '/session-home',
+      cliLaunchSnapshot: {},
+    })).toBe('/session-home');
+  });
+
+  it('never inherits the Bot dir for instance bindings or adopted sessions', () => {
     expect(resolveSessionCliConfigDir({
       cliId: 'codex', botCliConfigDir: '/bot-a', cliInstanceBinding: { codexHome: '/pool' },
     })).toBeUndefined();

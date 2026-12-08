@@ -53,15 +53,22 @@ export function normalizeCliConfigDir(raw: unknown): string | undefined {
 /** Facts about a session needed to resolve its effective config directory. */
 export interface SessionCliConfigDirInput {
   cliId?: string;
-  /** `Session.cliConfigDir`: frozen at first launch/fork. */
+  /** `Session.agentFrozen`: the session has frozen its launch identity. */
+  agentFrozen?: boolean;
+  /** `Session.cliConfigDir`: explicit dir frozen at first launch/fork. */
   sessionCliConfigDir?: string;
   /** Codex named-profile home frozen at creation. */
   codexProfileHome?: string;
-  /** Live `BotConfig.cliConfigDir` for sessions that have not frozen yet. */
+  /** Live `BotConfig.cliConfigDir`; only inherited by never-frozen sessions. */
   botCliConfigDir?: string;
   adoptedFrom?: unknown;
-  /** A per-session `/cli` selection gives the session its own launch shape. */
-  cliLaunchSnapshot?: unknown;
+  /**
+   * Per-session `/cli` or Entry-Agent launch snapshot. An Entry-Agent snapshot
+   * freezes its own `cliConfigDir` (string); an explicit `null` means this
+   * choice uses the CLI default and must not inherit the Bot dir; a field
+   * omitted by historical snapshots keeps the session-frozen fallback.
+   */
+  cliLaunchSnapshot?: { cliConfigDir?: string | null } | null;
   /** A pooled instance binding owns its own home. */
   cliInstanceBinding?: unknown;
 }
@@ -71,16 +78,35 @@ export interface SessionCliConfigDirInput {
  * entries that build commands or discover files outside the worker spawn path
  * (local terminal opener, `/list-slash-command` discovery).
  *
- * Precedence mirrors `sessionAgentConfig` in worker-pool: the frozen session
- * dir wins; a frozen Codex profile home is the Codex fallback; a session that
- * still inherits the Bot launch shape (no adopt, `/cli` snapshot or instance
- * binding) inherits the live Bot config dir. Returns undefined for CLIs that do
- * not honor `cliConfigDir` or when no directory is configured.
+ * Precedence mirrors the worker launch/freeze semantics in worker-pool: a
+ * per-session launch snapshot's own dir (or its explicit null) is the
+ * authority for `/cli`/Entry-Agent choices; the explicitly frozen session dir
+ * and frozen Codex profile home follow; a session that already froze its
+ * launch identity keeps the root it froze (an unset dir means the CLI default
+ * was frozen for a default-home session and must stay the default); only a
+ * never-frozen ordinary session inherits the live Bot config dir. Adopted
+ * sessions and pooled instance bindings never inherit the Bot dir.
  */
 export function resolveSessionCliConfigDir(input: SessionCliConfigDirInput): string | undefined {
   if (!cliSupportsConfigDir(input.cliId)) return undefined;
   if (input.adoptedFrom) return undefined;
-  return input.sessionCliConfigDir
-    ?? (input.cliId === 'codex' ? input.codexProfileHome : undefined)
-    ?? (!(input.cliLaunchSnapshot || input.cliInstanceBinding) ? input.botCliConfigDir : undefined);
+
+  // A per-session launch snapshot is the frozen authority for its CLI choice.
+  if (input.cliLaunchSnapshot) {
+    const snapshotDir = input.cliLaunchSnapshot.cliConfigDir;
+    if (typeof snapshotDir === 'string' && snapshotDir.trim()) return snapshotDir;
+    // Explicit null: this /cli/Entry choice deliberately has no config dir.
+    if (snapshotDir === null) return undefined;
+    // Historical snapshot without the field: fall through to the session's
+    // frozen dir/profile, but the Bot fallback below stays disabled.
+  }
+
+  // Explicitly frozen session directory. An unset value here means the CLI
+  // default was frozen for a default-home session and must not be back-filled
+  // from a Bot config changed after the session was created.
+  if (input.sessionCliConfigDir) return input.sessionCliConfigDir;
+  if (input.cliId === 'codex' && input.codexProfileHome) return input.codexProfileHome;
+
+  if (input.agentFrozen || input.cliInstanceBinding || input.cliLaunchSnapshot) return undefined;
+  return input.botCliConfigDir;
 }

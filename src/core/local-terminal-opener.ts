@@ -77,6 +77,7 @@ function effectiveCliConfig(ds: DaemonSession): EffectiveCliConfig {
     // (no native id yet) carries CODEX_HOME/CLAUDE_CONFIG_DIR too.
     cliConfigDir: resolveSessionCliConfigDir({
       cliId,
+      agentFrozen: ds.session.agentFrozen,
       sessionCliConfigDir: ds.session.cliConfigDir,
       codexProfileHome: ds.session.codexProfileHome,
       botCliConfigDir: botCfg?.cliConfigDir,

@@ -8925,6 +8925,7 @@ export async function handleCommand(
         // (or Claude config dir) lists the default account's commands.
         const adapterConfigDir = resolveSessionCliConfigDir({
           cliId: effectiveCliId,
+          agentFrozen: ds?.session.agentFrozen,
           sessionCliConfigDir: ds?.session.cliConfigDir,
           codexProfileHome: ds?.session.codexProfileHome,
           botCliConfigDir: botCfg?.cliConfigDir,
