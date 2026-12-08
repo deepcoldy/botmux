@@ -15,6 +15,7 @@ import { REPLY_FOOTER_KEYS } from '../../services/reply-footer.js';
 import { DEFAULT_LONG_TASK_REMINDER } from '../../services/long-task-reminder-policy.js';
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../../core/session-owner-reminder-config.js';
 import { SESSION_TAG_DEFAULT_TIMEOUT_MS } from '../../services/session-tag-contract.js';
+import { buildQoderModelChoiceLabels } from '../../services/qoder-model-catalog.js';
 
 /** Bot 配置页的分类 tab。放在这个轻量模块里：⌘K 索引（入口包）要按它生成条目，页面本身很重。 */
 export type BotDefaultsTab = 'common' | 'oncall' | 'sessions' | 'security' | 'cards' | 'advanced';
@@ -104,7 +105,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
   },
   {
     id: 'working-dir', tab: 'common', titleKey: 'botDefaults.sectionWorkingDir',
-    fieldKeys: ['botDefaults.groupWorkingDir', 'botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify', 'botDefaults.workingDirField'],
+    fieldKeys: ['botDefaults.groupWorkingDir', 'botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify', 'botDefaults.workingDirField', 'botDefaults.oncallTraceDirField'],
   },
   {
     id: 'oncall-owner-group-follow', tab: 'oncall', titleKey: 'botDefaults.oncallV2FollowSection',
@@ -597,7 +598,7 @@ export type BotDefaultsRow = {
   agentSelectionKey?: string;
   /** CLI config profile dir (claude-code: CLAUDE_CONFIG_DIR); null/absent = CLI default. */
   cliConfigDir?: string | null;
-  defaultOncall?: { enabled?: boolean; workingDir?: string; since?: number };
+  defaultOncall?: { enabled?: boolean; workingDir?: string; since?: number; traceDir?: string };
   defaultWorkingDir?: string | null;
   /** 「仓库选择卡片」形态的工作目录，与 defaultWorkingDir 互斥。 */
   workingDir?: string | null;
@@ -1088,15 +1089,23 @@ export function resolveCatalogModelValue(value: string, capabilities: readonly M
   return ids.size === 1 ? [...ids][0]! : value;
 }
 
-export function catalogModelLabels(models: readonly string[], capabilities: readonly ModelCapabilities[] = []): Record<string, string> {
+export function catalogModelLabels(
+  models: readonly string[],
+  capabilities: readonly ModelCapabilities[] = [],
+  cliKey?: string,
+): Record<string, string> {
+  const staticLabels = cliKey === 'qodercli' ? buildQoderModelChoiceLabels(models) : undefined;
   const names = new Map(capabilities.map(entry => [entry.slug, entry.displayName]));
+  const resolveName = (slug: string) => names.get(slug)
+    || (staticLabels && Object.prototype.hasOwnProperty.call(staticLabels, slug) ? staticLabels[slug] : undefined)
+    || slug;
   const counts = new Map<string, number>();
   for (const slug of models) {
-    const name = names.get(slug) || slug;
+    const name = resolveName(slug);
     counts.set(name, (counts.get(name) ?? 0) + 1);
   }
   return Object.fromEntries(models.map(slug => {
-    const name = names.get(slug) || slug;
+    const name = resolveName(slug);
     return [slug, counts.get(name)! > 1 ? `${name} (${slug})` : name];
   }));
 }

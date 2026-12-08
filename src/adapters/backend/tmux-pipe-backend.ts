@@ -1633,6 +1633,13 @@ export class TmuxPipeBackend implements SessionBackend {
     return this.sendSpecialKeys(submitKey);
   }
 
+  /** Deliver one explicit bracketed-paste frame (`ESC[200~ ... ESC[201~`)
+   *  without pressing Enter, preserving embedded newlines regardless of the
+   *  pane's current `?2004` mode. */
+  sendBracketedPaste(text: string): boolean {
+    return this.pasteBuffer(text, true);
+  }
+
   /** The framed paste is one tmux command batch; Enter follows as a second,
    * back-to-back tmux call. Send ESC markers as literal keys: newer servers
    * sanitize ESC inside buffers.
@@ -1652,7 +1659,7 @@ export class TmuxPipeBackend implements SessionBackend {
    * process runs between the two calls, and writeInput's history receipt
    * still decides whether the input was submitted. */
   submitBracketedPaste(text: string): boolean {
-    if (!this.pasteBuffer(text, true)) return false;
+    if (!this.sendBracketedPaste(text)) return false;
     return this.guardedSend('send-keys (submit)', () => {
       if (this.nativeStatusRelayWitness) {
         this.runPinned(this.pinnedLiteralCommands('\r'));

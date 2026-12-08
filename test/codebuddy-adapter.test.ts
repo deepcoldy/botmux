@@ -239,6 +239,23 @@ describe('CodeBuddy Code adapter: input submission', () => {
     await expect(launchedAdapter().writeInput(composer.pty, '/compact')).resolves.toBeUndefined();
   });
 
+  it('uses explicit bracketed paste on persistent backends when sendBracketedPaste is available', async () => {
+    const calls: string[] = [];
+    const pty: PtyHandle = {
+      cliCwd: cwd,
+      write: (data: string) => { calls.push(`write:${JSON.stringify(data)}`); },
+      sendBracketedPaste: (text: string) => { calls.push(`bracketed:${text}`); },
+      pasteText: (text: string) => { calls.push(`paste:${text}`); },
+      sendSpecialKeys: (...keys: string[]) => {
+        calls.push(`keys:${keys.join(' ')}`);
+        appendFileSync(codebuddyTranscriptPath(SID, cwd, env), userRecord('a\nb'));
+      },
+    };
+    const result = await launchedAdapter().writeInput(pty, 'a\nb');
+    expect(result).toMatchObject({ submitted: true });
+    expect(calls).toEqual(['bracketed:a\nb', 'keys:Enter']);
+  });
+
   it('uses the backend paste on tmux rather than typing escape bytes', async () => {
     const calls: string[] = [];
     const pty: PtyHandle = {

@@ -176,8 +176,12 @@ function planSwitch(ds: DaemonSession, trigger: QuotaFallbackChainTrigger): Plan
  *  Keep handoff on an allowlist so a future usage-only kind degrades to topic
  *  history instead of being presented to the next agent as a raw transcript. */
 const CONVERSATION_TRANSCRIPT_KINDS: ReadonlySet<TranscriptKind> = new Set([
-  'claude', 'codex', 'coco', 'cursor', 'traex', 'pi', 'grok', 'kimi', 'antigravity',
+  'claude', 'codex', 'coco', 'cursor', 'traex', 'pi', 'grok', 'kimi', 'antigravity', 'qoder-jsonl',
 ]);
+
+export function isConversationTranscriptKind(kind: TranscriptKind): boolean {
+  return CONVERSATION_TRANSCRIPT_KINDS.has(kind);
+}
 
 function previousTranscriptPath(ds: DaemonSession, cliId: CliId): string | undefined {
   try {
@@ -189,7 +193,7 @@ function previousTranscriptPath(ds: DaemonSession, cliId: CliId): string | undef
       larkAppId: ds.larkAppId,
       fresh: true,
     });
-    return resolved && CONVERSATION_TRANSCRIPT_KINDS.has(resolved.kind) ? resolved.path : undefined;
+    return resolved && isConversationTranscriptKind(resolved.kind) ? resolved.path : undefined;
   } catch {
     return undefined;
   }

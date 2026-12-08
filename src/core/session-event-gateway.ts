@@ -115,8 +115,9 @@ export class SessionEventGateway {
     // An ephemeral workflow's first prompt can be observed under the launcher's
     // binding before its goal is dispatched. Only a recorded continuation of
     // this worker's runtime lets that observation mark the live runtime ready.
+    const continuedRuntimeObservation = ['active_runtime', 'native_reasoning', 'claude_effort', 'model_fallback', 'codex_service_tier'].includes(type);
     const continued = !!state.activeRuntime && !sameRuntime(state.activeRuntime, runtime) && sameWorker(state.worker, channel)
-      && (this.admitContinuedPromptReady && type === 'prompt_ready' && !context.scope.execution
+      && ((continuedRuntimeObservation || (this.admitContinuedPromptReady && type === 'prompt_ready')) && !context.scope.execution
         ? this.store.runtimeContinues(this.session, runtime, state.activeRuntime, channel)
         : this.store.continuedExecution(this.session, runtime, channel, context.scope.execution));
     if (!recovery && !observation && sameWorker(state.worker, channel) && (sameRuntime(state.activeRuntime, runtime) || continued) && state.lifecycle !== 'closed' && state.lifecycle !== 'closing') {

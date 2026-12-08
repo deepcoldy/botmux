@@ -6,6 +6,26 @@ import {
 import type { CardUsageSnapshot } from '../im/lark/md-card.js';
 import type { DaemonSession } from './types.js';
 
+/**
+ * The model the current spawn was actually launched with during the window
+ * after a fresh respawn invalidates the previous generation's activeModel and
+ * before the new CLI emits a live observation.
+ *
+ * Precedence mirrors the non-live branch of `resolveExpectedStatuslineModel`
+ * in worker-pool: a one-shot `spawnModelOverride` (a per-trigger /restart
+ * model choice) outranks the persisted `session.model` record —
+ * `recordLaunchModel` deliberately never stamps the override into
+ * `session.model` — then the session record, then the frozen init config
+ * while the stale fence is down. The latched `activeModel` is intentionally
+ * absent here; callers add it as the last-resort historical-seed fallback.
+ */
+export function resolveStaleWindowLaunchModel(ds: DaemonSession): string | undefined {
+  return ds.spawnModelOverride?.trim()
+    || ds.session.model?.trim()
+    || (ds.statuslineActiveModelStale ? undefined : ds.initConfig?.model?.trim())
+    || undefined;
+}
+
 /** Attach known runtime identity even when usage metrics are hidden/missing.
  * Never expose tokens.model: some CLIs put internal routing IDs there. This
  * does not read transcripts or infer effort from arbitrary model-name suffixes. */
@@ -14,7 +34,15 @@ export function withCardRuntimeIdentity(
   snapshot: CardUsageSnapshot,
   effectiveCliId: CliId | undefined = ds.session.cliId,
 ): CardUsageSnapshot {
-  const runtimeModel = ds.activeModel?.trim() || ds.session.model?.trim();
+  const activeModel = ds.activeModel?.trim();
+  // Match resolveExpectedStatuslineModel: after a fresh respawn invalidates
+  // the previous CLI's activeModel (or seeds pre-restart transcript/DB history
+  // before the new CLI emits a live turn), prefer the explicit launch model.
+  // The latched activeModel stays as the fallback when no launch model is
+  // configured (historical-seed sessions).
+  const runtimeModel = ds.statuslineActiveModelStale || ds.activeModelFromSeed
+    ? resolveStaleWindowLaunchModel(ds) || activeModel
+    : activeModel || ds.session.model?.trim();
   const candidate = ds.nativeReasoningObservation;
   const observed = candidate && candidate.cliId === effectiveCliId && candidate.nativeSessionId === ds.session.cliSessionId
     && candidate.workerGeneration === ds.workerGeneration

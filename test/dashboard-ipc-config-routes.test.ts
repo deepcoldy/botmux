@@ -4,7 +4,7 @@
  * 校验失败、成功写盘与响应形状。期望值来自重构前基线的逐字对比（重构前后 4085 次请求的
  * 响应与 bots.json 落盘内容完全一致）。
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -282,6 +282,40 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     const enabled = await save({ autoWorktreeNotify: true });
     expect(await enabled.json()).toMatchObject({ defaultWorkingDirAutoWorktreeNotify: true });
     expect(persistedBot()).not.toHaveProperty('defaultWorkingDirAutoWorktreeNotify');
+  });
+
+  it('validates, creates, echoes, preserves and clears the Oncall trace directory through IPC', async () => {
+    const route = '/api/bot-working-dir-mode';
+    const traceDir = join(dir, 'new-trace');
+    const save = (extra: object) => put(route, JSON.stringify({ mode: 'oncall', workingDir: dir, ...extra }));
+    const before = readFileSync(configPath, 'utf8');
+    for (const [extra, error] of [
+      [{ traceDir: null }, 'invalid_trace_dir'],
+      [{ traceDir, createTraceDir: 'true' }, 'invalid_create_trace_dir'],
+      [{ traceDir: '/' }, 'invalid_trace_dir'],
+      [{ traceDir }, 'traceDir_not_found'],
+    ] as const) {
+      const response = await save(extra);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ ok: false, error });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+    }
+    expect(existsSync(traceDir)).toBe(false);
+    const created = await save({ traceDir: ` ${traceDir} `, createTraceDir: true });
+    expect(created.status).toBe(200);
+    expect(await created.json()).toMatchObject({ ok: true, resolvedTraceDir: realpathSync(traceDir), defaultOncall: { traceDir } });
+    expect(statSync(traceDir).mode & 0o777).toBe(0o700);
+    const defaults = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+    expect(await defaults.json()).toMatchObject({ defaultOncall: { traceDir } });
+    for (const extra of [{ mode: 'off' }, { mode: 'default', traceDir: 'ignored' }, {}]) {
+      expect(await (await save(extra)).json()).toMatchObject({ ok: true, defaultOncall: { traceDir } });
+      expect(persistedBot().defaultOncall.traceDir).toBe(traceDir);
+    }
+    const cleared = await (await save({ traceDir: '  ', createTraceDir: true })).json();
+    expect(cleared.ok).toBe(true);
+    expect(cleared.defaultOncall).not.toHaveProperty('traceDir');
+    expect(persistedBot().defaultOncall).not.toHaveProperty('traceDir');
+    expect(existsSync(traceDir)).toBe(true);
   });
 
   it('triggers a task board card refresh after a successful steward config PUT', async () => {

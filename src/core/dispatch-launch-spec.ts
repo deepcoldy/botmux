@@ -1,6 +1,7 @@
 import type { BackendType } from '../adapters/backend/types.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { CLAUDE_STATIC_FALLBACK_MARKER } from '../adapters/cli/claude-model-catalog.js';
+import { QODER_STATIC_FALLBACK_MARKER } from '../services/qoder-model-catalog.js';
 import { cliLaunchAcceptsReasoningEffort, isCodexReasoningEffort, type CodexReasoningEffort } from '../services/codex-reasoning-effort.js';
 import { botAcceptsLaunchModel } from './launch-model-capability.js';
 
@@ -25,11 +26,12 @@ export async function resolveDispatchLaunchSpec(input: {
   const effectiveModel = model ?? input.target.model?.trim();
   if (!effectiveModel) return { ok: false, error: '指定 --reasoning-effort 时目标 Bot 必须有可解析的 model。' };
   const catalog = await input.detectModels().catch(() => null);
-  // R22：带静态回退标记的目录是「picker 自定义项 + 项目静态内置表」的离线
-  // 回退，不是运行时权威 live 目录（标记由 Claude 探测器在端点/磁盘来源均
-  // 缺失时附加）。dispatch 的显式 model 启动校验不得据此放行静态模型。
-  const catalogIsStaticFallback = Array.isArray(catalog)
-    && (catalog as unknown as Record<string, unknown>)[CLAUDE_STATIC_FALLBACK_MARKER] === true;
+  // R22：带静态回退标记的目录是离线静态回退（Claude 端点/磁盘来源缺失或
+  // Qoder `--list-models` 不可用），不是运行时权威 live 目录。dispatch 的
+  // 显式 model 启动校验不得据此放行静态模型。
+  const catalogRecord = Array.isArray(catalog) ? (catalog as unknown as Record<string, unknown>) : undefined;
+  const catalogIsStaticFallback = catalogRecord?.[CLAUDE_STATIC_FALLBACK_MARKER] === true
+    || catalogRecord?.[QODER_STATIC_FALLBACK_MARKER] === true;
   if (catalogIsStaticFallback || !catalog?.includes(effectiveModel)) return { ok: false, error: `目标 Bot 的实时 model catalog 不包含 ${effectiveModel}。` };
   const requestedEffort = effort as CodexReasoningEffort | undefined;
   // Pi applies the bot default when a conversation starts, without freezing
