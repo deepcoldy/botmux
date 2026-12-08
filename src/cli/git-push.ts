@@ -52,7 +52,11 @@ export async function runGitPushClient(options: GitPushClientOptions): Promise<n
     const local = async (args: readonly string[], max = BYTEDCLI_EXEC_LIMITS.inputBytes, allowMissing = false) => {
       const result = await runBoundedBytedcliChild({ executable: options.realGit, argv: [...globals,
         '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], cwd: options.cwd ?? process.cwd(),
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, signal: controller.signal, timeoutMs: 30_000, outputLimitBytes: max });
+        // Host Git configs are masked in mixed-mode sessions. Override only
+        // these local children; the broker and other CLI calls keep their env.
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_SYSTEM: '/dev/null', GIT_CONFIG_GLOBAL: '/dev/null' },
+        signal: controller.signal, timeoutMs: 30_000, outputLimitBytes: max });
       if (result.exitCode !== 0 && !(allowMissing && result.exitCode === 1)) fail('git_push_local_preparation_failed');
       return result;
     };

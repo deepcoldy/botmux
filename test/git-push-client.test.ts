@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -11,6 +11,7 @@ import { BYTEDCLI_EXEC_LIMITS } from '../src/cli/bytedcli-exec-protocol.js';
 
 const roots: string[] = [], servers: Server[] = [];
 afterEach(async () => {
+  vi.unstubAllEnvs();
   for (const server of servers.splice(0)) { server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())); }
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
@@ -71,6 +72,46 @@ describe.skipIf(process.platform === 'win32')('mixed-mode Git push client', () =
     const port = await host((body, _req, res) => { request = body; reply(body, res); });
     expect(await run(f, port, ['push']).result).toBe(0);
     expect(parseBytedcliOperation(request.argv).resources.branch).toBe('topic/test');
+  });
+  it.each(['GIT_CONFIG_SYSTEM', 'GIT_CONFIG_GLOBAL'])('pushes with unreadable inherited %s without changing the caller environment', async key => {
+    const f = fixture(); writeFileSync(join(f.root, 'file.txt'), 'new'); f.git('add', '.'); f.git('commit', '-m', 'new');
+    const commit = f.git('rev-parse', 'HEAD'), blockedConfig = join(f.root, 'blocked-config');
+    // A directory cannot be read as a config file, including when CI runs as root.
+    mkdirSync(blockedConfig);
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '0');
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null');
+    vi.stubEnv(key, blockedConfig);
+    let request: any;
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    const invocation = run(f, port, ['push', '-u', 'origin', 'HEAD:topic/test']);
+    expect(await invocation.result).toBe(0);
+    expect(invocation.stderr()).toBe('');
+    const op = parseBytedcliOperation(request.argv, request.inputs);
+    expect(op.resources).toEqual({ repo: 'ecom/mix', branch: 'topic/test', commit });
+    expect(op.stagedInputs).toHaveLength(1);
+    expect(f.git('rev-parse', 'refs/remotes/origin/topic/test')).toBe(commit);
+    expect(f.git('config', '--get', 'branch.topic/test.remote')).toBe('origin');
+    expect(f.git('config', '--get', 'branch.topic/test.merge')).toBe('refs/heads/topic/test');
+    expect(process.env[key]).toBe(blockedConfig);
+    expect(process.env.GIT_CONFIG_NOSYSTEM).toBe('0');
+  });
+  it('ignores host push defaults while subsequent native Git calls retain their global config', async () => {
+    const f = fixture(), globalConfig = join(f.root, 'host.gitconfig');
+    const hostUrl = 'https://other.example.com/host/repo.git';
+    writeFileSync(globalConfig, `[push]\n\tdefault = matching\n[remote "origin"]\n\turl = ${hostUrl}\n`);
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '0');
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_GLOBAL', globalConfig);
+    let request: any;
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    expect(await run(f, port, ['push']).result).toBe(0);
+    expect(parseBytedcliOperation(request.argv).resources).toEqual({ repo: 'ecom/mix', branch: 'topic/test', commit: f.base });
+    const native = spawnSync('/usr/bin/git', ['config', '--global', '--get', 'remote.origin.url'],
+      { cwd: f.root, env: process.env, encoding: 'utf8' });
+    expect(native.status).toBe(0);
+    expect(native.stdout.trim()).toBe(hostUrl);
+    expect(process.env.GIT_CONFIG_GLOBAL).toBe(globalConfig);
   });
   it.each([
     ['push', '--force', 'origin'], ['push', '--delete', 'origin', 'master'], ['push', '--mirror'],
