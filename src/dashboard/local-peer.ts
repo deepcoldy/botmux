@@ -1,33 +1,44 @@
 /**
- * "Is this request coming from this very machine?" — the trust signal behind
- * local owner auto-login.
+ * Local passwordless owner admission.
  *
- * The dashboard owner normally proves itself with the management cookie
- * (`botmux_dashboard_token`). This predicate lets a request that physically
- * originates on this host skip that step: its TCP peer address is either a
- * loopback literal or one of this host's own interface addresses.
+ * Two independent request facts must both be local before the dashboard may
+ * synthesize an owner identity:
+ *   1. the TCP peer (`req.socket.remoteAddress`) is loopback or a current host
+ *      interface address;
+ *   2. the raw HTTP `Host` authority is an explicit local literal (loopback,
+ *      `localhost`, or a current host interface address).
  *
- * SECURITY: only `req.socket.remoteAddress` may feed this. Never trust
- * `X-Forwarded-For` / `Forwarded` — those are client-spoofable, and a
- * `localhost`-bound reverse proxy would also present as loopback, so the
- * caller must not route external traffic through such a proxy if it wants
- * this guarantee.
+ * The Host check is what keeps DNS rebinding from turning a remote web origin
+ * into a local owner. Never substitute Forwarded/X-Forwarded-Host here, and do
+ * not add BOTMUX_PUBLIC_URL: passwordless access is intentionally limited to
+ * local-literal authorities. Public hostnames and reverse proxies must keep
+ * using the management cookie/token or platform identity paths.
+ *
+ * Interface addresses are re-read for every admission decision. A cached NIC
+ * snapshot is not an authorization authority: DHCP can release an address and
+ * assign it to another machine while the cache is still alive.
  */
+import { isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
 
-/** Lowercase, drop the `%zone` suffix, and un-map IPv4-mapped IPv6 (`::ffff:a.b.c.d`). */
-function normalizePeerAddress(addr: string): string {
+/**
+ * Normalize a raw, unscoped IP literal. Scoped non-loopback addresses fail
+ * closed: an IPv6 link-local address is meaningful only together with its
+ * interface scope, so stripping `%zone` can equate peers on different links.
+ */
+function normalizeIpAddress(addr: string): string | undefined {
   let out = addr.trim().toLowerCase();
-  const zone = out.indexOf('%');
-  if (zone !== -1) out = out.slice(0, zone);
-  if (out.startsWith('::ffff:')) out = out.slice('::ffff:'.length);
-  return out;
+  if (!out || out.includes('%')) return undefined;
+  if (out.startsWith('::ffff:')) {
+    const mapped = out.slice('::ffff:'.length);
+    if (isIP(mapped) === 4) out = mapped;
+  }
+  return isIP(out) === 0 ? undefined : out;
 }
 
 /**
- * IPv4 loopback is the whole `127.0.0.0/8` block on Linux/macOS/Windows, not
- * only `127.0.0.1`. `networkInterfaces()` only reports the primary loopback
- * literal, so the range is matched explicitly; IPv6 loopback is `::1`.
+ * IPv4 loopback is the whole `127.0.0.0/8` block, not only `127.0.0.1`.
+ * `networkInterfaces()` normally reports just the primary loopback literal.
  */
 function isLoopbackLiteral(normalized: string): boolean {
   if (normalized === '::1') return true;
@@ -35,44 +46,86 @@ function isLoopbackLiteral(normalized: string): boolean {
   return firstOctet === '127';
 }
 
-let cachedAt = 0;
-let cachedAddresses: ReadonlySet<string> = new Set();
-
-/** This host's own addresses (loopback + every interface). Cached briefly; DHCP can move them. */
-function hostAddresses(): ReadonlySet<string> {
-  const now = Date.now();
-  if (now - cachedAt < 30_000 && cachedAddresses.size > 0) return cachedAddresses;
-  const addrs = new Set<string>(['127.0.0.1', '::1']);
+/** Current, unscoped addresses configured on this host. No authentication cache. */
+function readLocalHostAddresses(): ReadonlySet<string> {
+  const addresses = new Set<string>();
   for (const entries of Object.values(networkInterfaces())) {
-    for (const entry of entries ?? []) addrs.add(normalizePeerAddress(entry.address));
+    for (const entry of entries ?? []) {
+      const normalized = normalizeIpAddress(entry.address);
+      if (normalized) addresses.add(normalized);
+    }
   }
-  cachedAt = now;
-  cachedAddresses = addrs;
-  return addrs;
+  return addresses;
 }
 
-/** True when `remoteAddress` (a raw `req.socket.remoteAddress`) names this host. */
-export function isLocalPeer(remoteAddress: string | undefined): boolean {
+type LocalHostAddressSource = () => ReadonlySet<string>;
+
+/** True when `remoteAddress` names this host in the supplied current snapshot. */
+export function isLocalPeer(
+  remoteAddress: string | undefined,
+  hostAddresses: ReadonlySet<string> = readLocalHostAddresses(),
+): boolean {
   if (!remoteAddress) return false;
-  const normalized = normalizePeerAddress(remoteAddress);
-  return isLoopbackLiteral(normalized) || hostAddresses().has(normalized);
+  const normalized = normalizeIpAddress(remoteAddress);
+  return !!normalized && (isLoopbackLiteral(normalized) || hostAddresses.has(normalized));
 }
 
 /**
- * Switch-gated composition for every auth seam (HTTP identity/gate and the
- * host-terminal WS upgrade share it). The feature is default-off: only an
- * explicit `true` from the Dashboard setting / config enables the local-peer
- * trust signal. Any other value (`undefined`, `false`) fails closed.
+ * Parse only the authority shapes eligible for passwordless local access.
+ * Everything else — DNS names (apart from exact `localhost`), userinfo, paths,
+ * malformed ports, unbracketed IPv6 and scoped literals — fails closed.
+ */
+function localAuthorityHostname(authority: string | undefined): string | undefined {
+  const value = authority?.trim().toLowerCase() ?? '';
+  if (!value || value.length > 256 || value.includes('%')) return undefined;
+
+  let hostname: string;
+  let port: string | undefined;
+  if (value.startsWith('[')) {
+    const close = value.indexOf(']');
+    if (close < 0) return undefined;
+    hostname = value.slice(1, close);
+    const rest = value.slice(close + 1);
+    if (rest && !rest.startsWith(':')) return undefined;
+    port = rest ? rest.slice(1) : undefined;
+  } else {
+    const match = /^([^:]+)(?::([0-9]{1,5}))?$/.exec(value);
+    if (!match) return undefined;
+    hostname = match[1];
+    port = match[2];
+  }
+  if (port !== undefined) {
+    if (!/^\d{1,5}$/.test(port)) return undefined;
+    const parsedPort = Number(port);
+    if (parsedPort < 1 || parsedPort > 65_535) return undefined;
+  }
+  if (hostname === 'localhost') return hostname;
+  return normalizeIpAddress(hostname);
+}
+
+/** Raw Host must itself be an explicit local literal; public/forwarded hosts do not qualify. */
+function isLocalDashboardAuthority(
+  authority: string | undefined,
+  hostAddresses: ReadonlySet<string>,
+): boolean {
+  const hostname = localAuthorityHostname(authority);
+  if (!hostname) return false;
+  return hostname === 'localhost' || isLoopbackLiteral(hostname) || hostAddresses.has(hostname);
+}
+
+/**
+ * Switch-gated composition shared by HTTP identity/gate and host-terminal WS.
+ * The optional source is the test seam; production re-reads networkInterfaces
+ * once per decision and uses that same snapshot for both peer and Host checks.
  */
 export function localPeerRequestAllowed(
   trustLocalPeer: boolean | undefined,
   remoteAddress: string | undefined,
+  hostAuthority: string | undefined,
+  hostAddressSource: LocalHostAddressSource = readLocalHostAddresses,
 ): boolean {
-  return trustLocalPeer === true && isLocalPeer(remoteAddress);
-}
-
-/** Test hook: drop the interface-address cache. */
-export function __resetLocalPeerCacheForTest(): void {
-  cachedAt = 0;
-  cachedAddresses = new Set();
+  if (trustLocalPeer !== true) return false;
+  const hostAddresses = hostAddressSource();
+  return isLocalPeer(remoteAddress, hostAddresses)
+    && isLocalDashboardAuthority(hostAuthority, hostAddresses);
 }

@@ -729,8 +729,25 @@ function dashboardTrustLocalPeerEnabled(): boolean {
   return readGlobalConfig().dashboard?.trustLocalPeer ?? config.dashboard.trustLocalPeer;
 }
 
+/**
+ * The single passwordless-local admission decision for HTTP and WS. Only the
+ * raw socket peer and raw Host participate; forwarded/public hostnames are not
+ * part of this trust signal. Main HTTP requests compute this once and pass the
+ * same boolean to identity resolution and the request gate.
+ */
+function dashboardLocalPeerRequestAllowed(req: IncomingMessage): boolean {
+  return localPeerRequestAllowed(
+    dashboardTrustLocalPeerEnabled(),
+    req.socket.remoteAddress,
+    req.headers.host,
+  );
+}
+
 /** P1-7：身份判定只此一处（legacy > 平台角色 > H5），门禁选择也只读它的结论。 */
-function dashboardRequestIdentity(req: IncomingMessage): DashboardRequestIdentity | null {
+function dashboardRequestIdentity(
+  req: IncomingMessage,
+  localPeer = dashboardLocalPeerRequestAllowed(req),
+): DashboardRequestIdentity | null {
   const peer = platformTunnelIdentityForPeer(req.socket);
   const bindings = readPlatformBindings();
   // A data stream may outlive its control socket, and a remote-unbound delete
@@ -758,9 +775,10 @@ function dashboardRequestIdentity(req: IncomingMessage): DashboardRequestIdentit
     platformActorScope: platformDashboardActorScope,
     legacyAuthSessionId: legacyDashboardAuthSessionId,
     h5: dashboardH5Auth.resolve(req),
-    // 本机直连免 token 是默认关的信任面扩张：只有开关显式开启且 TCP 对端是本机时，
-    // 才把 localPeer 信号交给身份解析合成 legacy owner。
-    localPeer: localPeerRequestAllowed(dashboardTrustLocalPeerEnabled(), req.socket.remoteAddress),
+    // 本机直连免 token 是默认关的信任面扩张：只有开关显式开启、TCP 对端与
+    // 原始 Host 都明确指向本机时，才合成 legacy owner。主 HTTP 入口把同一份
+    // 判定结果同时交给身份与 gate；其它 HTTP/WS 调用方由默认参数现算。
+    localPeer,
   });
 }
 
@@ -5135,7 +5153,8 @@ const server = createServer(async (req, res) => {
 
     const isApiTokenRequest = apiTokenGate.kind === 'allow';
     const activeToken = currentDashboardToken();
-    const requestIdentity = isApiTokenRequest ? null : dashboardRequestIdentity(req);
+    const localPeer = isApiTokenRequest ? false : dashboardLocalPeerRequestAllowed(req);
+    const requestIdentity = isApiTokenRequest ? null : dashboardRequestIdentity(req, localPeer);
     const globalDashboardConfig = readGlobalConfig().dashboard;
     const publicReadOnly = globalDashboardConfig?.publicReadOnly
       ?? config.dashboard.publicReadOnly;
@@ -5161,7 +5180,7 @@ const server = createServer(async (req, res) => {
           tokenFromRequest: authedToken(req, url, activeToken),
           activeToken,
           publicReadOnly,
-          localPeer: localPeerRequestAllowed(dashboardTrustLocalPeerEnabled(), req.socket.remoteAddress),
+          localPeer,
         });
     const { legacyAuthed, allowOwnerActor, canManageHost, workbenchOnlyIdentity, decision } = gateResult;
     // Private platform diagnostics have a JSON 403 gate even when the generic

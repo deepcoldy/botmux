@@ -546,8 +546,11 @@ export interface DashboardGlobalConfig {
    * host-terminal WebSocket upgrade, which shares the identity seam. Read live
    * per request by dashboard.ts; flipped from the Dashboard Settings access
    * section. The static default is `BOTMUX_DASHBOARD_TRUST_LOCAL_PEER=false`.
-   * Caveat: a local reverse proxy/tunnel forwarding external traffic presents
-   * as loopback and is therefore treated as local.
+   * Caveat: admission requires BOTH a local TCP peer and a raw Host authority
+   * containing an explicit local literal (loopback, localhost, or a current
+   * interface address). Public/forwarded hostnames and BOTMUX_PUBLIC_URL do
+   * not qualify. A local reverse proxy/tunnel is admitted only if it also
+   * rewrites Host to such a local literal; otherwise cookie/token auth applies.
    */
   trustLocalPeer?: boolean;
   /** When true, terminal buttons on Feishu cards use Feishu's sidebar web_url

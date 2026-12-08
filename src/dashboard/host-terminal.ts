@@ -654,8 +654,8 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     // 走 dashboardRequestIdentity → resolveDashboardIdentity）：
     //  - cookie 有效但身份不是 legacy（平台隧道注入角色）→ 拒，防终端分享 guest 拿宿主 shell；
     //  - cookie 缺席但身份解析成 legacy-dashboard → 只可能是「本机直连免 token」开关开启后
-    //    由 TCP 对端本机信号合成的 owner（resolveDashboardIdentity 的 localOwnerAuthed），
-    //    WS 升级与 HTTP 门禁共用这一个身份结论，不再额外要求一枚浏览器 cookie。
+    //    由 TCP 对端 + 原始 Host 双本机信号合成的 owner（resolveDashboardIdentity 的
+    //    localOwnerAuthed），WS 升级与 HTTP 门禁共用这一个身份结论，不再额外要求浏览器 cookie。
     const legacyIdentity = deps.isLegacyManagementRequest(req);
     if (!cookieAuthed && !legacyIdentity) return false;
     if (!legacyIdentity) {

@@ -93,11 +93,11 @@ export interface DashboardIdentityInput {
   /** 已解析的 H5 会话身份（无则 null）。 */
   h5: DashboardAuthIdentity | null;
   /**
-   * 请求的 TCP 对端是否就是本机（loopback 或本机任一网卡地址）。
+   * 请求是否已通过本机免 token admission（TCP 对端与原始 Host 均为本机字面量）。
    *
    * 为 true 时，即使浏览器没有管理 cookie，也把它当成本机 owner —— 本机直连
-   * Dashboard 无需再走 `?t=<token>`。判定只能用 `req.socket.remoteAddress`，
-   * 不信任任何可伪造的转发头（见 dashboard/local-peer.ts）。
+   * Dashboard 无需再走 `?t=<token>`。原始信号只能来自 req.socket.remoteAddress
+   * 与 req.headers.host，不信任转发头或公网域名（见 dashboard/local-peer.ts）。
    */
   localPeer?: boolean;
 }
@@ -365,20 +365,26 @@ export function resolveDashboardRequestGate(input: {
   tokenFromRequest: string | undefined;
   activeToken: string | null;
   publicReadOnly: boolean;
-  /** TCP 对端是否本机（见 {@link DashboardIdentityInput.localPeer}）。 */
+  /** 是否通过本机免 token admission（见 {@link DashboardIdentityInput.localPeer}）。 */
   localPeer?: boolean;
 }): DashboardRequestGate {
   const legacyAuthed = input.identity?.kind === 'legacy-dashboard';
   const platformIdentity = input.identity?.kind === 'platform-dashboard';
-  // 本机直连：把活跃 token 当作「已出示的管理凭据」，让宽门禁放行 /api/settings 等
-  // 管理面路由。身份侧的 legacy 合成在 resolveDashboardIdentity 里，两者同源。
-  const localPeerOwner = !!input.localPeer && !!input.activeToken && !platformIdentity;
+  // A local-peer signal can manufacture a credential ONLY after identity
+  // resolution succeeded and produced a legacy owner. In particular, an
+  // untrusted/revoked platform bridge resolves to null and must stay denied.
+  const localPeerOwner = legacyAuthed && input.localPeer === true && !!input.activeToken;
+  // Distinguish a credential the requester genuinely presented (valid cookie or
+  // ?t=) from the active token we synthesize for passwordless local access.
+  // Only the synthetic case may suppress the normal ?t= cookie exchange.
+  const independentlyAuthenticated = !!input.activeToken && input.tokenFromRequest === input.activeToken;
+  const syntheticLocalPeerCredential = localPeerOwner && !independentlyAuthenticated;
   // 只有平台跳板那枚注入 cookie 需要压制：它认证的是机器，不是用户权限。
   // H5 cookie 不该压制——压了就把「同时握有正确 ?t= / 管理 cookie」的浏览器
   // 降级成 workbench-only，正是 P1-7。
   const presentedToken = platformIdentity
     ? undefined
-    : localPeerOwner
+    : syntheticLocalPeerCredential
     ? (input.activeToken ?? undefined)
     : input.tokenFromRequest;
   const managementCredential = !!presentedToken && !!input.activeToken
@@ -410,7 +416,7 @@ export function resolveDashboardRequestGate(input: {
       // hasTokenParam 为真，他只要在 URL 上随便带个 `?t=x` 就会被回吐**本机真实
       // 管理 token** —— 那是长期落盘凭证，撤销协管授权也不会失效，等于永久后门。
       // 协管者本就不需要这条 cookie 引导：他的身份来自平台反代注入的 cookie。
-      hasTokenParam: (platformManages || localPeerOwner) ? false : input.hasTokenParam,
+      hasTokenParam: (platformManages || syntheticLocalPeerCredential) ? false : input.hasTokenParam,
       activeToken: input.activeToken ?? '',
       publicReadOnly: input.publicReadOnly,
     });
