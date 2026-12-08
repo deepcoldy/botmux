@@ -95,8 +95,14 @@ export function antigravityPreviewSuppressedByFinalSend(input: {
   );
 }
 
-/** 此自动交付只接收 Antigravity 的明确进度标记，不改变其它 CLI 的 opt-in。 */
+/** Antigravity 后台任务/子代理等待正文：始终自动交付，不依赖 followUpReply 开关。 */
 export function isAntigravityBackgroundReply(cliId: string | undefined, msg: BackgroundReply): boolean {
-  return cliId === 'antigravity' && (msg.backgroundProgress === true || msg.antigravityProgress === true)
+  return cliId === 'antigravity' && msg.backgroundProgress === true
+    && msg.progress === true && msg.source === 'text' && msg.turnReply !== true;
+}
+
+/** Antigravity 普通工具调用前播报：归入 bot 的 followUpReply 开关控制。 */
+export function isAntigravityOrdinaryProgress(cliId: string | undefined, msg: BackgroundReply): boolean {
+  return cliId === 'antigravity' && msg.antigravityProgress === true
     && msg.progress === true && msg.source === 'text' && msg.turnReply !== true;
 }

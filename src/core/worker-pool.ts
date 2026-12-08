@@ -25,7 +25,7 @@ import { dutyStreamingCardSuppressed, isDutyOwnerTurn, isDutyTurn } from '../uti
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted } from './recovery-outcome.js';
 import { finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 import { canonicalPathNearest } from './cli-identity.js';
-import { isAntigravityBackgroundReply } from '../services/antigravity-background-reply.js';
+import { isAntigravityBackgroundReply, isAntigravityOrdinaryProgress } from '../services/antigravity-background-reply.js';
 import { freezeBytedcliHostLayout } from './bytedcli-host-layout.js';
 import { bytecloudExportBlocked, persistBytedcliStrictSession, bytedcliStrictMarkerRoot } from './bytedcli-strict-session.js';
 import { markBytedcliStrictSession, acceptBytedcliWorkerContainment } from './bytedcli-broker-containment.js';
@@ -39296,16 +39296,19 @@ function setupWorkerHandlers(
         // Replied under that message, which the reply quotes, so the card
         // omits the question. Presentation only: the turn's lifecycle is
         // unchanged.
-        const automaticAntigravityProgress = isAntigravityBackgroundReply(effectiveCliId, msg);
-        const backgroundProgress = automaticAntigravityProgress && msg.backgroundProgress === true;
-        if (!automaticAntigravityProgress && !ds.adoptedFrom && effectiveCliId !== 'codex') {
+        const backgroundProgress = isAntigravityBackgroundReply(effectiveCliId, msg);
+        const antigravityProgress = isAntigravityOrdinaryProgress(effectiveCliId, msg);
+        if (!backgroundProgress && !antigravityProgress && !ds.adoptedFrom && effectiveCliId !== 'codex') {
           logger.warn(`[${t}] Ignored absorbed_reply from a session that cannot fold input`);
           break;
         }
         // Opt-in per bot, read live: turning it off stops posting at once.
+        // Antigravity background waiting replies remain automatic because the
+        // turn pauses for background work; ordinary pre-tool progress follows
+        // the same followUpReply switch as Codex.
         let followUpReply = false;
         try { followUpReply = getBot(ds.larkAppId).config.followUpReply === true; } catch { /* bot gone */ }
-        if (!automaticAntigravityProgress && !followUpReply) {
+        if (!backgroundProgress && !followUpReply) {
           logger.info(`[${t}] Follow-up reply not posted: followUpReply is off`);
           break;
         }
@@ -39323,17 +39326,28 @@ function setupWorkerHandlers(
         const answer = msg.answer.length > ABSORBED_REPLY_MAX_CHARS
           ? `${truncateUtf16WellFormed(msg.answer, ABSORBED_REPLY_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}`
           : msg.answer;
-        const cardJson = buildContextualReplyCard({
-          title: tr(msg.progress ? 'card.mid_turn_progress'
-            : msg.source === 'thinking' ? 'card.absorbed_reply_thinking' : 'card.absorbed_reply', undefined, loc),
-          assistantText: repairReplyMarkdown(answer),
-          assistantLabel: sessionCliDisplayName(ds, botCfg),
-          recipientOpenId: daemonCardFooterRecipientOpenId(ds),
-          brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
-          locale: loc,
-          workingDir: ds.workingDir,
-          localHomeLinkMode: daemonCardLocalHomeLinkMode(ds),
-        });
+        // Mid-turn progress matches `botmux send --response-kind progress`: a
+        // plain body-only card without the heavy contextual title/label chrome.
+        // Folded follow-up answers keep the contextual header so users can tell
+        // which folded message or thinking summary was answered.
+        const cardJson = msg.progress
+          ? buildCanonicalFinalReplyCard({
+              markdown: repairReplyMarkdown(answer),
+              brand: '',
+              locale: loc,
+              workingDir: ds.workingDir,
+              localHomeLinkMode: daemonCardLocalHomeLinkMode(ds),
+            })
+          : buildContextualReplyCard({
+              title: tr(msg.source === 'thinking' ? 'card.absorbed_reply_thinking' : 'card.absorbed_reply', undefined, loc),
+              assistantText: repairReplyMarkdown(answer),
+              assistantLabel: sessionCliDisplayName(ds, botCfg),
+              recipientOpenId: daemonCardFooterRecipientOpenId(ds),
+              brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
+              locale: loc,
+              workingDir: ds.workingDir,
+              localHomeLinkMode: daemonCardLocalHomeLinkMode(ds),
+            });
         // Where the turn's own final goes: the inbound message captured for
         // this turn, not the session's current reply target, which a later
         // turn may have moved (a topic thread's root, or a newer quote).
@@ -39350,7 +39364,6 @@ function setupWorkerHandlers(
           const stillWanted = () => {
             if (!progressDeliveryIsCurrent(ds, progressDelivery)) return false;
             if (!ownsLifecycleMutation() || managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) return false;
-            if (automaticAntigravityProgress) return true;
             try { return getBot(ds.larkAppId).config.followUpReply === true; } catch { return false; }
           };
           const result = await deliverWithRetry(
@@ -39359,7 +39372,7 @@ function setupWorkerHandlers(
             (attempt, err) => logger.warn(`[${t}] Progress reply attempt ${attempt} failed: ${err instanceof Error ? err.message : String(err)}`),
           );
           if (!result.delivered) logger.warn(`[${t}] Progress reply for turn ${msg.turnId.substring(0, 8)} not delivered`);
-          if (result.delivered && automaticAntigravityProgress) {
+          if (result.delivered && antigravityProgress) {
             try {
               if (!worker.killed) worker.send({
                 type: 'absorbed_reply_delivered', turnId: msg.turnId,
