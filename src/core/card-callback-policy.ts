@@ -85,6 +85,24 @@ function findDisallowedBehavior(
   return null;
 }
 
+// Card 2.0 `behaviors` interaction arrays are lists of behavior objects
+// discriminated by `type` (`callback` / `open_url`). Opaque component data
+// (for example a chart's `chart_spec`) may reuse the field name `behaviors` for
+// arbitrary values — plain strings, tagged data rows, etc. — so the strict
+// per-item schema check below only applies to arrays that actually look like a
+// behavior list. Every callback-shaped record anywhere in the tree is still
+// validated unconditionally by the recursive walk (action whitelist and
+// key/root_id fences), so this scope narrowing does not weaken the callback
+// security boundary; the mixed-sibling masking closure still triggers because
+// every masked attack array contains the allowed `callback` item.
+const BEHAVIOR_LIST_ITEM_TYPES = new Set(['callback', 'open_url']);
+function isBehaviorList(value: unknown): value is unknown[] {
+  return Array.isArray(value)
+    && value.some(item => isRecord(item)
+      && typeof item.type === 'string'
+      && BEHAVIOR_LIST_ITEM_TYPES.has(item.type));
+}
+
 function walkCardCallback(
   value: unknown,
   path: string,
@@ -156,13 +174,10 @@ function walkCardCallback(
   if (action && !allowedPluginAction) return `${path}.value.action`;
 
   for (const [key, child] of Object.entries(value)) {
-    // The strict per-item behaviors check applies to Card 2.0 interaction
-    // components, which always carry a string `tag`. Opaque component data
-    // (for example a chart's `chart_spec`) may contain arbitrary fields named
-    // `behaviors`; treating those as interaction arrays rejects valid display
-    // cards. Callback-shaped content nested in such data is still caught by
-    // the unconditional recursive checks below.
-    if (key === 'behaviors' && typeof value.tag === 'string') {
+    // Strict per-item validation only for genuine Card 2.0 behavior arrays;
+    // opaque data subtrees that happen to use a `behaviors` field are left to
+    // the generic recursive checks (see isBehaviorList).
+    if (key === 'behaviors' && isBehaviorList(child)) {
       const behaviorViolation = findDisallowedBehavior(child, `${path}.behaviors`, policy);
       if (behaviorViolation) return behaviorViolation;
     }

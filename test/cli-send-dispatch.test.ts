@@ -595,13 +595,17 @@ describe('normalizeInteractiveCardInput', () => {
   });
 
   it('accepts display cards whose opaque data contains a behaviors field', () => {
-    // R2 P2-2 regression: chart_spec is opaque display data; a nested
-    // `behaviors` array of plain strings must not be read as interaction schema.
+    // R2/R3 P2-2 regression: chart_spec is opaque display data; nested
+    // `behaviors` arrays of plain strings must not be read as interaction
+    // schema, including when the data row carries its own string `tag`.
     const card = {
       schema: '2.0',
       body: { elements: [{
         tag: 'chart',
-        chart_spec: { data: { values: [{ category: 'A', value: 1, behaviors: ['hover'] }] } },
+        chart_spec: { data: { values: [
+          { category: 'A', value: 1, behaviors: ['hover'] },
+          { tag: 'prod', category: 'B', value: 2, behaviors: ['hover'] },
+        ] } },
       }] },
     };
     const result = normalizeInteractiveCardInput(JSON.stringify(card), {

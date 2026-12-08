@@ -351,13 +351,18 @@ describe('Card 2.0 forms with behaviors-based submit and reset', () => {
   );
 
   it('keeps opaque component data with a behaviors field on the accepted path', () => {
-    // R2 P2-2: `chart_spec` is free-form display data; a nested field named
+    // R2/R3 P2-2: `chart_spec` is free-form display data; a nested field named
     // `behaviors` holding plain strings is not a Card 2.0 interaction array.
+    // The data rows may themselves carry a string `tag` (e.g. `tag: 'prod'`),
+    // so the component/opaque boundary cannot be inferred from `tag` alone.
     const chartCard = {
       schema: '2.0',
       body: { elements: [{
         tag: 'chart',
-        chart_spec: { data: { values: [{ category: 'A', value: 1, behaviors: ['hover'] }] } },
+        chart_spec: { data: { values: [
+          { category: 'A', value: 1, behaviors: ['hover'] },
+          { tag: 'prod', category: 'B', value: 2, behaviors: ['hover'] },
+        ] } },
       }] },
     };
     expect(findDisallowedCardCallback(chartCard, 'card', pluginPolicy)).toBeNull();
