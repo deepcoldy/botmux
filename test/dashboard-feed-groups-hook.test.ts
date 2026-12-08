@@ -204,6 +204,30 @@ describe('useFeedGroups — 授权', () => {
     h.unmount();
   });
 
+  it('多 bot 混合失败的 user_login_required 携带 loginAppId 时，openLogin 定向到该 bot', async () => {
+    // R4 P2-2：聚合 401 只给笼统 user_login_required 时，auth-url 默认选配置
+    // 第一的 bot（可能正是应用 scope 错误的那个）；服务端回传真正需 OAuth 的
+    // bot loginAppId，前端必须用它拼 auth-url。
+    const onAuthError = vi.fn();
+    handler = call => {
+      if (call.url.startsWith('/api/feed-groups/auth-url')) return jsonResponse({ authUrl: 'https://feishu.test/auth' });
+      return jsonResponse(
+        { ok: false, error: 'user_login_required', message: '请授权', loginAppId: 'cli_other' },
+        false,
+        401,
+      );
+    };
+    const h = mountHook({ onAuthError });
+    await flush();
+    expect(h.feed.needsFeishuAuth).toBe(true);
+    expect(h.feed.appId).toBe('');
+    await act(async () => { await h.feed.openLogin(); });
+    expect(calls.at(-1)!.url).toBe('/api/feed-groups/auth-url?larkAppId=cli_other');
+    expect(h.feed.authUrl).toBe('https://feishu.test/auth');
+    expect(onAuthError).not.toHaveBeenCalled();
+    h.unmount();
+  });
+
   it('授权链接出现后每秒轮询，一旦读取成功就关闭弹层并刷新列表；轮询失败则弹层保留', async () => {
     vi.useFakeTimers();
     let listOk = false;

@@ -7,7 +7,7 @@ vi.mock('../src/utils/user-token.js', () => ({
 }));
 
 import { resolveOwnerUserToken } from '../src/utils/user-token.js';
-import { addChatToFeedGroup, createFeedGroup, FeedGroupApiError, isFeedGroupUserAuthCode, isFeedGroupUserAuthError, listFeedGroups } from '../src/dashboard/feed-groups.js';
+import { addChatToFeedGroup, createFeedGroup, FEED_GROUP_INVALID_DIRECTORY, FeedGroupApiError, isFeedGroupUserAuthCode, isFeedGroupUserAuthError, listFeedGroups } from '../src/dashboard/feed-groups.js';
 
 const bot = { larkAppId: 'cli_test', larkAppSecret: 'secret', brand: 'feishu' as const };
 
@@ -140,5 +140,28 @@ describe('dashboard native Feishu feed groups', () => {
     await expect(listFeedGroups(bot, fetcher)).rejects.toMatchObject<Partial<FeedGroupApiError>>({
       code: 'feed_group_invalid_response',
     });
+  });
+
+  it.each([
+    ['empty object', {}],
+    ['code only', { code: 0 }],
+    ['empty data', { code: 0, data: {} }],
+    ['groups not array', { code: 0, data: { groups: {} } }],
+    ['null entry', { code: 0, data: { groups: [null] } }],
+    ['non-object entry', { code: 0, data: { groups: ['x'] } }],
+    ['numeric group_id', { code: 0, data: { groups: [{ group_id: 123, name: 'x' }] } }],
+    ['missing name', { code: 0, data: { groups: [{ group_id: 'g1' }] } }],
+    ['empty group_id', { code: 0, data: { groups: [{ group_id: '', name: 'x' }] } }],
+  ])('rejects structurally invalid success envelope (%s) instead of an authoritative empty list', async (_label, envelope) => {
+    const fetcher = vi.fn().mockResolvedValue(response(envelope, 200));
+    await expect(listFeedGroups(bot, fetcher)).rejects.toMatchObject<Partial<FeedGroupApiError>>({
+      code: FEED_GROUP_INVALID_DIRECTORY,
+      status: 502,
+    });
+  });
+
+  it('accepts a genuine empty groups array as an empty directory', async () => {
+    const fetcher = vi.fn().mockResolvedValue(response({ code: 0, data: { groups: [] } }, 200));
+    await expect(listFeedGroups(bot, fetcher)).resolves.toEqual([]);
   });
 });

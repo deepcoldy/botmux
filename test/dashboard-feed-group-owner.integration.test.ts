@@ -124,6 +124,25 @@ beforeAll(async () => {
               msg: 'Access denied. One of the following scopes is required: im:feed_group_v1:read',
             }), { status: 200 });
           }
+          if (mode === 'mixed-auth') {
+            // 有序混合失败：配置顺序第一的 cli_feed_owner（Bearer first）是应用
+            // scope 错误 99991672（非用户授权）；第二的 cli_other_feed_owner
+            // （Bearer second）是 user token 过期 99991677（真正需 OAuth 的 B）；
+            // 其余 bot 也返回用户 token 失效，避免聚合被健康 bot 的成功列表提前返回。
+            const authHeader = new Headers(init?.headers).get('authorization');
+            if (authHeader === 'Bearer first') {
+              return new Response(JSON.stringify({ code: 99991672, msg: 'app scope not granted' }), { status: 200 });
+            }
+            return new Response(JSON.stringify({ code: 99991677, msg: 'token expire' }), { status: 200 });
+          }
+          if (mode === 'upstream-401-app-scope') {
+            return new Response(JSON.stringify({ code: 99991672, msg: 'app scope missing' }), { status: 401 });
+          }
+          if (mode === 'upstream-204') {
+            // 204 是无 body 状态码：必须用 null body 构造（传 '' 会让 Response
+            // 构造器抛 TypeError，并被下面的 marker catch 吞掉回落默认夹具）。
+            return new Response(null, { status: 204 });
+          }
         } catch { /* 无标记文件时走默认夹具 */ }
         const auth = new Headers(init?.headers).get('authorization');
         const name = {
@@ -263,6 +282,47 @@ describe('Dashboard feed groups with per-person OAuth tokens', () => {
       expect(response.headers.get('x-botmux-auth-scope')).toBeNull();
       expect(body).toMatchObject({ ok: false, error: 'feishu_99991672' });
       expect(String(body.message)).toContain('scope');
+    });
+  });
+
+  it('targets OAuth at the auth-recoverable bot when mixed per-bot failures occur in config order', async () => {
+    // R4 P2-2：A=cli_feed_owner（配置第一）应用 scope 错误 99991672；
+    // B=cli_other_feed_owner（第二）user token 过期 99991677。聚合 401 必须
+    // 回传 B 的 loginAppId；前端据此请求 auth-url 时，OAuth 待办必须绑定 B
+    // 的 owner（ou_other_app_owner），而不是默认选配置第一的 A。
+    await withMockMode('mixed-auth', async () => {
+      const list = await request('/api/feed-groups');
+      const listBody = await list.json();
+      expect(list.status).toBe(401);
+      expect(list.headers.get('x-botmux-auth-scope')).toBe('feishu-user');
+      expect(listBody).toMatchObject({ ok: false, error: 'user_login_required', loginAppId: secondAppId });
+
+      const auth = await request(`/api/feed-groups/auth-url?larkAppId=${encodeURIComponent(listBody.loginAppId)}`);
+      const authBody = await auth.json();
+      expect(auth.status).toBe(200);
+      const state = new URL(authBody.authUrl).searchParams.get('state')!;
+      const pending = JSON.parse(readFileSync(join(dataDir, 'oauth-pending', `${state}.json`), 'utf8'));
+      expect(pending.appId).toBe(secondAppId);
+      expect(pending.openId).toBe(secondOwnerId);
+    });
+  });
+
+  it('maps a non-user-auth upstream 401 on the per-app route to 502 without the Dashboard auth scope', async () => {
+    await withMockMode('upstream-401-app-scope', async () => {
+      const response = await request(`/api/feed-groups?larkAppId=${appId}`);
+      const body = await response.json();
+      expect(response.status).toBe(502);
+      expect(response.headers.get('x-botmux-auth-scope')).toBeNull();
+      expect(body).toMatchObject({ ok: false, error: 'feishu_99991672' });
+    });
+  });
+
+  it('maps an upstream 204 empty body on the per-app route to 502 with the parse error code', async () => {
+    await withMockMode('upstream-204', async () => {
+      const response = await request(`/api/feed-groups?larkAppId=${appId}`);
+      const body = await response.json();
+      expect(response.status).toBe(502);
+      expect(body).toMatchObject({ ok: false, error: 'feed_group_invalid_response' });
     });
   });
 

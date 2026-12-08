@@ -15,7 +15,17 @@ import { t } from './ui.js';
 export type LoadFailure =
   | { kind: 'network' }
   | { kind: 'dashboard-auth' }
-  | { kind: 'http'; status: number; code?: string; message?: string };
+  | {
+      kind: 'http';
+      status: number;
+      code?: string;
+      message?: string;
+      /**
+       * 服务端归一「飞书用户授权缺失」401 时携带的、真正需要重新授权的 bot
+       * appId（多 bot 混合失败时用于把 auth-url 指向正确的 bot）。
+       */
+      authAppId?: string;
+    };
 
 export type LoadResult<T> = { ok: true; body: T } | { ok: false; failure: LoadFailure };
 
@@ -31,12 +41,14 @@ export function classifyHttpFailure(status: number, body: unknown): LoadFailure 
   const record = body && typeof body === 'object' ? body as Record<string, unknown> : {};
   const code = nonEmptyString(record.error);
   const message = nonEmptyString(record.message);
+  const authAppId = nonEmptyString(record.loginAppId);
   if (status === 401 && (!code || DASHBOARD_AUTH_ERROR_CODES.has(code))) return { kind: 'dashboard-auth' };
   return {
     kind: 'http',
     status,
     ...(code ? { code } : {}),
     ...(message ? { message } : {}),
+    ...(authAppId ? { authAppId } : {}),
   };
 }
 

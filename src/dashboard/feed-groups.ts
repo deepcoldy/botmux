@@ -120,12 +120,14 @@ async function readFeedGroupEnvelope(response: Response): Promise<ApiEnvelope> {
     parsed = await response.json();
   } catch (error) {
     if (error instanceof SyntaxError && !response.ok) return {};
+    // 上游响应无法解析/传输中断属于网关失败：用 502，不能继承上游的 200/204
+    // 成功状态——204 的无 body 语义会把这里构造的错误体整个吞掉。
     throw new FeedGroupApiError(
       error instanceof SyntaxError
         ? '飞书标签接口返回了无法解析的响应。'
         : '飞书标签接口响应体读取中断，请重试。',
       error instanceof SyntaxError ? 'feed_group_invalid_response' : 'feed_group_stream_failed',
-      response.status || 502,
+      502,
     );
   }
   return (parsed ?? {}) as ApiEnvelope;
@@ -163,6 +165,34 @@ async function userApi(
   return (envelope.data ?? envelope) as Record<string, unknown>;
 }
 
+/** 成功信封结构不合法（groups 缺失/非数组、条目或 id/name 类型错误）。 */
+export const FEED_GROUP_INVALID_DIRECTORY = 'feed_group_invalid_directory';
+
+/**
+ * 严格校验一页 `/im/v1/groups` 成功响应。契约与同域
+ * `src/services/chat-feed-groups.ts` 的 groups() 一致：`groups` 必须是数组，
+ * 每个条目必须是对象且 `group_id`（非空字符串）/`name`（字符串）合法。
+ * 合法的空数组 `{ groups: [] }` 正常返回 []；结构畸形一律抛错，绝不能把
+ * 缺失/非法条目过滤成「权威空列表」——那会让 Dashboard 把已有标签显示成空。
+ */
+function parseFeedGroupPage(data: Record<string, unknown>): FeedGroup[] {
+  if (!Array.isArray(data.groups)) {
+    throw new FeedGroupApiError('飞书标签接口返回的分组目录格式不正确（缺少 groups 数组）。', FEED_GROUP_INVALID_DIRECTORY, 502);
+  }
+  const page: FeedGroup[] = [];
+  for (const raw of data.groups) {
+    if (!raw || typeof raw !== 'object') {
+      throw new FeedGroupApiError('飞书标签接口返回了非法的分组条目。', FEED_GROUP_INVALID_DIRECTORY, 502);
+    }
+    const item = raw as Record<string, unknown>;
+    if (typeof item.group_id !== 'string' || !item.group_id || typeof item.name !== 'string') {
+      throw new FeedGroupApiError('飞书标签接口返回的分组条目缺少有效的 group_id 或 name。', FEED_GROUP_INVALID_DIRECTORY, 502);
+    }
+    page.push({ groupId: item.group_id, name: item.name, type: String(item.type ?? 'normal') });
+  }
+  return page;
+}
+
 /** List all live native Feishu/Lark conversation labels for the authorized user. */
 export async function listFeedGroups(
   bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl'>,
@@ -173,12 +203,7 @@ export async function listFeedGroups(
   for (let page = 0; page < 20; page++) {
     const query = new URLSearchParams({ page_size: '50', page_token: pageToken });
     const data = await userApi(bot, `/open-apis/im/v1/groups?${query}`, { method: 'GET' }, fetchImpl);
-    for (const raw of Array.isArray(data.groups) ? data.groups : []) {
-      if (!raw || typeof raw !== 'object') continue;
-      const item = raw as Record<string, unknown>;
-      if (typeof item.group_id !== 'string' || typeof item.name !== 'string') continue;
-      groups.push({ groupId: item.group_id, name: item.name, type: String(item.type ?? 'normal') });
-    }
+    groups.push(...parseFeedGroupPage(data));
     if (data.has_more !== true || typeof data.page_token !== 'string' || !data.page_token) break;
     pageToken = data.page_token;
   }

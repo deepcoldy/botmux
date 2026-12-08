@@ -78,6 +78,23 @@ describe('loadJson — 失败分类', () => {
     });
   });
 
+  it('user_login_required 401 携带 loginAppId 时透传到 failure.authAppId', async () => {
+    respond = () => jsonResponse(
+      { ok: false, error: 'user_login_required', message: '缺授权', loginAppId: 'cli_other' },
+      401,
+    );
+    await expect(loadJson('/api/feed-groups')).resolves.toEqual({
+      ok: false,
+      failure: {
+        kind: 'http',
+        status: 401,
+        code: 'user_login_required',
+        message: '缺授权',
+        authAppId: 'cli_other',
+      },
+    });
+  });
+
   it('5xx / 2xx 但 ok:false / 2xx 但不是 JSON → http', async () => {
     respond = () => htmlResponse(502);
     await expect(loadJson('/api/x')).resolves.toEqual({ ok: false, failure: { kind: 'http', status: 502 } });

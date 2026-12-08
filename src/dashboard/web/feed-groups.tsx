@@ -107,7 +107,12 @@ export function useFeedGroups(options: UseFeedGroupsOptions) {
   }, [authUrl]);
 
   async function openLogin(): Promise<void> {
-    const query = appId ? `?larkAppId=${encodeURIComponent(appId)}` : '';
+    // 成功加载过的列表用其 appId；失败态（多 bot 混合失败的 user_login_required
+    // 401）用服务端回传的、真正需要重新授权的 bot loginAppId，避免 auth-url
+    // 默认选到配置顺序第一但属应用 scope 错误的 bot。
+    const failureAppId = failure?.kind === 'http' ? failure.authAppId : undefined;
+    const targetAppId = appId || failureAppId || '';
+    const query = targetAppId ? `?larkAppId=${encodeURIComponent(targetAppId)}` : '';
     const response = await fetch(`/api/feed-groups/auth-url${query}`);
     const body = await response.json().catch(() => ({}));
     if (!response.ok || !body.authUrl) {
