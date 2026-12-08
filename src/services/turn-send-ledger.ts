@@ -614,9 +614,20 @@ export class TurnSendLedger {
         // its idempotency key instead of minting a second provider effect.
         this.assertPublicationRetry(publication);
       }
+      // The fallback provider idempotency key is derived from the request
+      // fingerprint. Across the identity-schema v1→v2 upgrade the same logical
+      // send must keep the OLD uuid (Feishu dedupes on it), otherwise a
+      // receipt-lost upgrade retry with no persisted publication/final would
+      // be accepted as a new message (R17 provider-uuid divergence). When the
+      // caller supplies the frozen v1 legacy identity, derive the key from that
+      // stable fingerprint; the ledger's per-turn fingerprint fence still
+      // rejects a different plugin/request identity before any dispatch, so
+      // collapsing the plugin dimension in the legacy base cannot merge A/B
+      // sends of the same turn.
+      const uuidFingerprint = legacyFingerprint !== undefined ? legacyFingerprint : fingerprint;
       const providerUuid = kind === 'final'
         ? publication?.providerUuid ?? options.providerUuid ??
-          `bts_${createHash('sha256').update(`${this.id(key)}:${fingerprint}`).digest('hex').slice(0, 32)}`
+          `bts_${createHash('sha256').update(`${this.id(key)}:${uuidFingerprint}`).digest('hex').slice(0, 32)}`
         : undefined;
       options.beforeDispatch?.();
       if (kind === 'final' && (publication || options.fenced || this.handoffFenced(key))) {

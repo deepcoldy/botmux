@@ -15639,7 +15639,7 @@ async function cmdSend(
   // handler rather than exposing a self-reported write primitive.
   const recordCliCardProvenance = async (
     messageId: string,
-    opts: { legacyBridge?: boolean } = {},
+    opts: { legacyBridge?: boolean; rebind?: boolean } = {},
   ): Promise<void> => {
     if (!pluginCardActionId || !messageId.startsWith('om_')) return;
     if (opts.legacyBridge === true) return;
@@ -15650,6 +15650,12 @@ async function cmdSend(
         larkAppId: appId ?? s.larkAppId ?? '',
         pluginId: pluginCardActionId,
         source: 'cli-send',
+        // The unified reply-card lifecycle PATCHes the SAME turn message with
+        // the final card content; when a later plugin's final replaces an
+        // earlier plugin's card in that message, the visible content owner moves
+        // and the binding must rebind after the successful delivery. Fresh
+        // standalone sends/replays keep first-owner immutability.
+        ...(opts.rebind === true ? { rebind: true } : {}),
       });
       if (result?.conflict) {
         console.error(
@@ -17923,8 +17929,12 @@ async function cmdSend(
         // dispatchPrimary's provenance write. Record the card-sender binding
         // here for plugin-card sends so legacy action.name clicks route back to
         // this plugin after a create or an existing-card content replacement.
+        // A final delivery replaces the turn card content, so use rebind
+        // semantics (a later plugin's final PATCH moves ownership); progress
+        // deliveries and legacy replays keep the immutable/skip behavior.
         await recordCliCardProvenance(messageId, {
           legacyBridge: replyDelivery.matchedLegacy === true,
+          rebind: effectiveResponseKind === 'final',
         });
       } else {
         const standaloneCard = responseKind === undefined ? replyCardJson

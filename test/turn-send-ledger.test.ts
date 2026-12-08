@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { TurnSendLedger, turnSendLedgerSessionDir } from '../src/services/turn-send-ledger.js';
+import { buildTurnRequestIdentity, buildLegacyTurnRequestIdentity } from '../src/core/turn-request-identity.js';
 
 const key = {
   larkAppId: 'cli_test',
@@ -863,6 +864,51 @@ describe('TurnSendLedger legacy identity fingerprint bridge', () => {
       });
       expect(second).toMatchObject({ messageId: 'om_old_card', replayed: true, matchedLegacy: true });
       expect(secondDispatch).not.toHaveBeenCalled();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the provider idempotency UUID stable across v1→v2 upgrade without a persisted record', async () => {
+    // R18 (R17 provider-uuid divergence): an upgrade-era v1 send whose Feishu
+    // effect was accepted but whose ledger receipt is lost (record gone) must
+    // retry with the SAME bts_ uuid the old code derived from the v1 identity,
+    // so Feishu dedupes instead of accepting a duplicate final.
+    const root = mkdtempSync(join(tmpdir(), 'ledger-uuid-upgrade-'));
+    try {
+      const ledger = new TurnSendLedger(root);
+      const uuidKey = { ...key, turnId: 'turn_uuid_upgrade' };
+      const identityInput = {
+        content: 'upgrade card',
+        destination: { mode: 'lark-im', larkAppId: 'cli_test', sessionId: 'session_test', chatId: 'oc_1' },
+        addressing: { mentions: [] },
+        presentation: { customCard: true },
+        controls: {},
+        attachments: { images: [], files: [], videos: [] },
+        pluginCardActionId: 'plugin-b',
+      };
+      const legacyV1 = buildLegacyTurnRequestIdentity(identityInput);
+      const currentV2 = buildTurnRequestIdentity(identityInput);
+      expect(legacyV1).toContain('"version":1');
+      expect(currentV2).toContain('"version":2');
+
+      // Old build: v1 canonical identity as rendered content.
+      const firstDispatch = vi.fn(async () => 'om_old_accepted');
+      await ledger.execute(uuidKey, 'final', legacyV1, firstDispatch, { fenced: true });
+      const oldUuid = firstDispatch.mock.calls[0]?.[0] as string;
+      expect(oldUuid).toMatch(/^bts_[0-9a-f]{32}$/);
+
+      // Receipt loss: the ledger record is gone (no publication/final to reuse).
+      rmSync(ledger.recordPath(uuidKey), { force: true });
+
+      // New build retry: v2 current identity + frozen v1 legacy base.
+      const retryDispatch = vi.fn(async () => 'om_old_accepted');
+      await ledger.execute(uuidKey, 'final', currentV2, retryDispatch, {
+        fenced: true,
+        legacyRenderedContent: legacyV1,
+      });
+      const retryUuid = retryDispatch.mock.calls[0]?.[0] as string;
+      expect(retryUuid).toBe(oldUuid);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
