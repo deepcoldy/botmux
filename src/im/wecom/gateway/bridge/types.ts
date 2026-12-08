@@ -142,10 +142,6 @@ export interface Task {
    * turn's final answer is out — the end of the turn reads it (answer-delivery.ts).
    */
   modelSends?: ModelSends;
-  /** A gateway progress frame was deferred by the shared 2s card throttle
-   *  (a model frame wrote the same card moments earlier in the same tick);
-   *  the next tick must write it even if the rendered text is unchanged. */
-  progressFramePending?: boolean;
 }
 
 /** A task's own record of the messages its model sent (Task.modelSends). */

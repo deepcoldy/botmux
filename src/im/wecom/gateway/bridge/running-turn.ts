@@ -12,7 +12,7 @@ import { type WecomProgress, renderWecomProgress } from '../presentation.js';
 import { wecomProgressEnabled } from '../../config/message-config.js';
 import { splitWecomText, clipWecomStream } from '../text-chunks.js';
 import { deliverLatchedNotice } from './outbox.js';
-import { composeStreamFrame, dispatchModelSends, modelCardFrameDue } from './model-sends.js';
+import { composeStreamFrame, dispatchModelSends } from './model-sends.js';
 import type { WecomBridge } from '../bridge.js';
 import type { Task, WecomBridgePolicy } from './types.js';
 
@@ -45,20 +45,33 @@ export async function whileRunning(bridge: WecomBridge, task: Task, asks: AskDis
     && bridge.options.transport.sendCard) {
     await dispatchAsks(bridge, task, asks);
   }
-  try {
-    await dispatchModelSends(bridge, task);
-  } catch (error) {
-    // One failed poll skips this tick's model messages only; they are listed again next tick.
-    if (bridge.poisoned) {
-      throw error;
-    }
-  }
+  const policy = bridge.policy();
+  // Fetch and prepare the turn's execution progress BEFORE model sends compose
+  // their card frames, so a model frame written this tick already carries the
+  // freshest progress text and the two writers do not emit two frames within
+  // the card interval in one tick.
   let progress: WecomProgress | undefined;
   try {
     if (!task.peer) {
       progress = await bridge.options.core.progress?.(task.sessionId!, task.triggerId!);
     }
   } catch { /* external cores can lack this optional authenticated endpoint */ }
+  const progressValid = !!progress
+    && progress.turnId === task.triggerId
+    && (!task.progressGeneration || progress.workerGeneration >= task.progressGeneration);
+  let prepared: { text: string; changed: boolean; hadText: boolean } | undefined;
+  if (progressValid && progress) {
+    prepared = prepareProgressText(task, progress, policy);
+  }
+  let modelCardFrameWritten = false;
+  try {
+    modelCardFrameWritten = await dispatchModelSends(bridge, task);
+  } catch (error) {
+    // One failed poll skips this tick's model messages only; they are listed again next tick.
+    if (bridge.poisoned) {
+      throw error;
+    }
+  }
   if (task.revoked || task.delivered || !bridge.taskAllowed(task)) {
     if (!task.revoked) {
       bridge.revoke(task);
@@ -66,7 +79,6 @@ export async function whileRunning(bridge: WecomBridge, task: Task, asks: AskDis
     await interruptTurn(bridge, task);
     return;
   }
-  const policy = bridge.policy();
   const fallback = policy.quotaFallbackBot;
   // A target that does not accept this connection (peer trust), or whose
   // gateway is not running, is not asked: the turn is not interrupted,
@@ -83,10 +95,12 @@ export async function whileRunning(bridge: WecomBridge, task: Task, asks: AskDis
     await handOverToPeer(bridge, task, fallback, progress.limit.key);
     return;
   }
-  if (progress
-    && progress.turnId === task.triggerId
-    && (!task.progressGeneration || progress.workerGeneration >= task.progressGeneration)) {
-    await recordProgress(bridge, task, progress, policy);
+  if (progressValid && prepared?.changed && (prepared.text || prepared.hadText)) {
+    await emitProgressFrame(bridge, task, prepared.text, policy, {
+      // The model dispatch already wrote this tick's card frame (composed with
+      // the same fresh progress text): do not write a second frame.
+      suppressCardFrame: modelCardFrameWritten,
+    });
   }
   if (progress) {
     await bridge.reminders.longTask(task, progress);
@@ -184,21 +198,24 @@ async function handOverToPeer(
 }
 
 /**
- * A progress report of the task's own turn: recorded, and shown on the
- * task's stream (or, in legacy mode, as messages) when its text changed and
- * progress streaming is on.
+ * Bookkeeping for one core progress poll and render the visible text. Publishes
+ * the sanitized text into `task.progressText` BEFORE model sends compose their
+ * frames this tick, so a model card frame includes the freshest progress.
+ * Returns whether the rendered text changed versus the previous poll.
  */
-async function recordProgress(
-  bridge: WecomBridge,
+function prepareProgressText(
   task: Task,
   progress: WecomProgress,
   policy: WecomBridgePolicy,
-): Promise<void> {
+): { text: string; changed: boolean; hadText: boolean } {
   task.progressGeneration = progress.workerGeneration;
   if (progress.model) {
     task.model = progress.model;
   }
-  const text = bridge.sanitize(renderWecomProgress(progress, policy), policy);
+  // Raw rendered text; outbound sanitization happens at frame emission /
+  // composition with the policy current at write time (so a mid-turn privacy
+  // switch is honored even for text prepared earlier in the tick).
+  const text = renderWecomProgress(progress, policy);
   const signature = createHash('sha256')
     .update(JSON.stringify([
       progress.workerGeneration,
@@ -210,48 +227,59 @@ async function recordProgress(
   task.lastProgressAtMs = progress.lastProgressAtMs
     ?? (signature !== task.observedProgressSignature ? Date.now() : task.lastProgressAtMs);
   task.observedProgressSignature = signature;
-  // Once the model's final closed the stream card (in-card or via the
-  // overflow separate path), nothing more is written to it.
-  const cardClosed = task.modelSends?.finalInCard === true || task.modelSends?.cardClosed === true;
-  const progressChanged = text !== task.progressText;
-  const wantsCardFrame = wecomProgressEnabled(policy)
-    && !cardClosed
-    && (progressChanged || task.progressFramePending === true)
-    && Boolean(text || task.progressText);
-  if (wantsCardFrame) {
-    if (policy.replyCardMode === 'legacy') {
-      for (const part of splitWecomText(clipWecomStream(text || '正在处理…'))) {
-        if (task.revoked || !bridge.taskAllowed(task)) {
-          break;
-        }
-        await bridge.options.transport.send(bridge.recipient(task), bridge.sanitize(part));
-      }
-    } else if (!modelCardFrameDue(task)) {
-      // A model frame (dispatchModelSends earlier in this same tick) or a
-      // previous progress frame just wrote the shared card inside the 2s
-      // interval. Defer this frame; progressFramePending makes the next tick
-      // write it even if the rendered progress text did not change.
-      task.progressFramePending = true;
-    } else {
-      // The card also carries the progress the model sent itself (model-sends.ts);
-      // composition re-sanitizes with the current policy and tail-clips.
-      await bridge.replyTask(task, composeStreamFrame(bridge, { ...task, progressText: text }), {
-        streamId: task.streamId,
-        finish: false,
-      });
-      task.progressFramePending = false;
-      task.modelSends ??= { settled: {}, card: [], separate: [] };
-      task.modelSends.lastCardAt = Date.now();
-      // An acknowledged frame on the task's stream: the card exists
-      // and the end of the turn must close it (confirmedAdmissionNotice).
-      if (!task.streamFrameAcknowledged) {
-        task.streamFrameAcknowledged = true;
-        bridge.save();
-      }
-    }
-  }
+  const changed = text !== task.progressText;
+  const hadText = Boolean(task.progressText);
   if (wecomProgressEnabled(policy)) {
     task.progressText = text;
+  }
+  return { text, changed, hadText };
+}
+
+/**
+ * Emit the progress frame for this tick. In legacy mode progress goes out as
+ * separate messages; in card mode it updates the shared stream card. When the
+ * model dispatch already wrote this tick's card frame (`suppressCardFrame`),
+ * that frame was composed with the same fresh text, so no second frame is
+ * written — the 2s card budget is a per-tick writer coordination, not a
+ * cross-tick throttle (each tick's changed progress must still appear).
+ */
+async function emitProgressFrame(
+  bridge: WecomBridge,
+  task: Task,
+  text: string,
+  policy: WecomBridgePolicy,
+  opts: { suppressCardFrame: boolean },
+): Promise<void> {
+  const cardClosed = task.modelSends?.finalInCard === true || task.modelSends?.cardClosed === true;
+  if (!wecomProgressEnabled(policy) || cardClosed) {
+    return;
+  }
+  const safeText = bridge.sanitize(text, policy);
+  if (policy.replyCardMode === 'legacy') {
+    for (const part of splitWecomText(clipWecomStream(safeText || '正在处理…'))) {
+      if (task.revoked || !bridge.taskAllowed(task)) {
+        break;
+      }
+      await bridge.options.transport.send(bridge.recipient(task), bridge.sanitize(part));
+    }
+    return;
+  }
+  if (opts.suppressCardFrame) {
+    return;
+  }
+  // The card also carries the progress the model sent itself (model-sends.ts);
+  // composition re-sanitizes with the current policy and tail-clips.
+  await bridge.replyTask(task, composeStreamFrame(bridge, { ...task, progressText: safeText }), {
+    streamId: task.streamId,
+    finish: false,
+  });
+  task.modelSends ??= { settled: {}, card: [], separate: [] };
+  task.modelSends.lastCardAt = Date.now();
+  // An acknowledged frame on the task's stream: the card exists
+  // and the end of the turn must close it (confirmedAdmissionNotice).
+  if (!task.streamFrameAcknowledged) {
+    task.streamFrameAcknowledged = true;
+    bridge.save();
   }
 }
 

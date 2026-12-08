@@ -307,12 +307,15 @@ function recordSettled(bridge: WecomBridge, task: Task, response: TriggerRespons
     task.silent = true;
   }
   // The model delivered its final answer itself with `botmux send --response-kind
-  // final` and ended with empty output (BOTMUX_NOTHING_TO_SEND). The delivered
-  // final text is the turn's observable answer: adopt it as task.result so the
-  // rolling summary, /summary observations, Dashboard history and the
-  // "输出摘要" card do not report an empty/silent turn. Sanitize with the
+  // final`. That delivered text is the turn's observable answer for summary /
+  // /summary / Dashboard history / the output-summary card: adopt it on a
+  // completed turn even when the core output also carried text (that output is
+  // suppressed by deliverAnswer because the model already sent the final), and
+  // never overwrite the interrupted/failed state messages. Sanitize with the
   // current policy, exactly like the normal output path.
-  if (!visible && task.modelSends?.final === 'delivered' && task.modelSends.finalText) {
+  if (response.state === 'completed'
+    && task.modelSends?.final === 'delivered'
+    && task.modelSends.finalText) {
     task.result = bridge.sanitize(task.modelSends.finalText, bridge.policy());
     task.silent = false;
   }

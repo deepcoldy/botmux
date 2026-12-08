@@ -61,14 +61,27 @@ export function modelCardFrameDue(task: Task, now: number = Date.now()): boolean
   return now - (task.modelSends?.lastCardAt ?? 0) >= WECOM_MODEL_SEND_CARD_INTERVAL_MS;
 }
 
-/** Drop oldest cached card texts until the newest entries fit the cache budget. */
+/** Drop oldest cached card texts until the newest entries fit the cache budget.
+ *  A single oversized newest entry keeps its deliverable tail instead of being
+ *  dropped wholesale (the frame itself is tail-clipped per frame anyway). */
 function trimModelCardCache(card: string[]): string[] {
   let bytes = 0;
+  const kept: string[] = [];
   for (let index = card.length - 1; index >= 0; index--) {
-    bytes += Buffer.byteLength(card[index], 'utf8');
-    if (bytes > MODEL_CARD_CACHE_MAX_BYTES) return card.slice(index + 1);
+    const entry = card[index] ?? '';
+    const size = Buffer.byteLength(entry, 'utf8');
+    if (bytes + size <= MODEL_CARD_CACHE_MAX_BYTES) {
+      kept.push(entry);
+      bytes += size;
+      continue;
+    }
+    const remaining = MODEL_CARD_CACHE_MAX_BYTES - bytes;
+    if (remaining > 0) {
+      kept.push(clipWecomStreamTail(entry, remaining));
+    }
+    break;
   }
-  return card;
+  return kept.reverse();
 }
 
 /**
@@ -208,16 +221,33 @@ async function writeCard(
 ): Promise<boolean> {
   const sends = record(task);
   const policy = bridge.policy();
-  for (const send of [...batch, ...final ? [final] : []]) {
+  const newSends = [...batch, ...final ? [final] : []];
+  for (const send of newSends) {
     sends.settled[send.id] = { kind: send.kind, state: 'attempted', via: 'card' };
   }
-  // The ordered cache gains the new progress texts; the frame is composed from
-  // the candidate list so a rejected frame leaves the persisted cache untouched.
+  const previousCard = sends.card;
   const nextCard = [...sends.card, ...batch.map(send => bridge.sanitize(send.text, policy))];
   const text = final
     ? clipWecomStreamTail(renderFinal(bridge, task, final.text), WECOM_CARD_FRAME_MAX_BYTES)
     : composeStreamFrame(bridge, { ...task, modelSends: { ...sends, card: nextCard } });
+  // Persist the candidate composition BEFORE the platform call: if the process
+  // dies after the platform accepted the frame, restart keeps the composition
+  // (the attempted message is reported uncertain and is never re-sent).
+  sends.card = trimModelCardCache(nextCard);
   bridge.save();
+  // Every new BATCH message must be fully visible in the emitted frame. Tail
+  // clipping must not turn a model message into one marked delivered via card
+  // while its text was actually cut away; such a batch goes out as separate
+  // messages instead. (The final path is bounded by the caller's byte check.)
+  const batchVisible = batch.every(send => text.includes(bridge.sanitize(send.text, policy)));
+  if (!batchVisible) {
+    for (const send of newSends) {
+      delete sends.settled[send.id];
+    }
+    sends.card = previousCard;
+    bridge.save();
+    return false;
+  }
   let state: Entry['state'];
   try {
     await bridge.replyTask(task, text, { streamId: task.streamId, finish: !!final });
@@ -226,15 +256,18 @@ async function writeCard(
     state = error instanceof WecomDeliveryUncertainError ? 'uncertain' : 'rejected';
   }
   if (state === 'rejected') {
-    // Nothing reached the card: forget the attempt, the card is gone for good.
-    for (const send of [...batch, ...final ? [final] : []]) {
+    // Nothing reached the card: forget the attempt, restore the old cache, the
+    // card is gone for good and the messages go out as their own.
+    for (const send of newSends) {
       delete sends.settled[send.id];
     }
+    sends.card = previousCard;
     task.proactive = true;
     bridge.save();
     return false;
   }
-  sends.card = trimModelCardCache(nextCard);
+  // delivered or uncertain: keep the persisted candidate card (an uncertain
+  // frame may have reached the platform, so its composition must survive).
   sends.lastCardAt = Date.now();
   task.streamFrameAcknowledged = true;
   if (final) {
@@ -244,11 +277,11 @@ async function writeCard(
       sends.finalText = final.text;
     }
   }
-  for (const send of [...batch, ...final ? [final] : []]) {
+  for (const send of newSends) {
     sends.settled[send.id].state = state;
   }
   bridge.save();
-  for (const send of [...batch, ...final ? [final] : []]) {
+  for (const send of newSends) {
     await report(bridge, task, send.id, outcomeOf(sends.settled[send.id]));
   }
   return true;
@@ -293,13 +326,17 @@ async function deliverFinalOverflow(
  * new ones delivered in order. Progress for the open card waits, in order, for
  * the card's next frame time; nothing after it goes out before it.
  */
-export async function dispatchModelSends(bridge: WecomBridge, task: Task): Promise<void> {
+export async function dispatchModelSends(bridge: WecomBridge, task: Task): Promise<boolean> {
   const core = bridge.options.core;
   if (!core.sends || !core.settleSend || task.peer || !task.sessionId || !task.triggerId) {
-    return;
+    return false;
   }
   const pending = await core.sends(task.sessionId, task.triggerId);
   let batch: NativeGatewaySendSnapshot[] = [];
+  // Whether a card frame was successfully written this tick; the gateway
+  // progress writer suppresses its own frame in the same tick when true, since
+  // the model frame already composes the freshest progress text.
+  let cardFrameWritten = false;
   /** Write the waiting card progress; false when it must wait for the next frame time. */
   const flush = async (): Promise<boolean> => {
     if (!batch.length) {
@@ -310,7 +347,9 @@ export async function dispatchModelSends(bridge: WecomBridge, task: Task): Promi
     }
     const taken = batch;
     batch = [];
-    if (!await writeCard(bridge, task, taken)) {
+    if (await writeCard(bridge, task, taken)) {
+      cardFrameWritten = true;
+    } else {
       for (const send of taken) {
         await deliverSeparate(bridge, task, send);
       }
@@ -319,7 +358,7 @@ export async function dispatchModelSends(bridge: WecomBridge, task: Task): Promi
   };
   for (const send of pending) {
     if (bridge.halted) {
-      return;
+      return cardFrameWritten;
     }
     const prior = task.modelSends?.settled[send.id];
     if (prior) {
@@ -336,24 +375,27 @@ export async function dispatchModelSends(bridge: WecomBridge, task: Task): Promi
     }
     if (!await flush()) {
       // Order holds: nothing goes out before the progress waiting for the card.
-      return;
+      return cardFrameWritten;
     }
     if (send.kind === 'final' && modelStreamCardOpen(task)) {
       if (!modelCardFrameDue(task)) {
-        return;
+        return cardFrameWritten;
       }
       // A final whose rendered form exceeds the card frame budget must not be
       // clipped into a "delivered" card frame: close the card on progress and
       // send the full answer as chunked separate messages.
       if (Buffer.byteLength(renderFinal(bridge, task, send.text), 'utf8') > WECOM_CARD_FRAME_MAX_BYTES) {
         await deliverFinalOverflow(bridge, task, send);
+        cardFrameWritten = true;
         continue;
       }
       if (await writeCard(bridge, task, [], send)) {
+        cardFrameWritten = true;
         continue;
       }
     }
     await deliverSeparate(bridge, task, send);
   }
   await flush();
+  return cardFrameWritten;
 }

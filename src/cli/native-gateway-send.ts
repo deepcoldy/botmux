@@ -39,7 +39,8 @@ export const NATIVE_GATEWAY_SEND_HELP = [
   '  botmux send "进度或答复"                       发一条纯文字消息到当前聊天',
   '  botmux send --response-kind final "完整答复"   本轮最终答复，只发一次',
   '  botmux send --response-kind auxiliary "补充"   最终答复之后的补充',
-  '  正文也可以用 stdin（<<\'EOF\'）或 --content-file <path> 传入。',
+  '  正文也可以用 stdin（echo … | botmux send - 或 heredoc）或 --content-file <path> 传入；',
+  '  --response-kind=final、--content-file=<path> 的等号形式同样支持。',
   '  只支持纯文字：附件、卡片、@ 提及、跨群发送等飞书功能在企业微信会话里不可用。',
 ].join('\n');
 
@@ -61,20 +62,38 @@ export async function runNativeGatewaySend(args: string[], deps: NativeGatewaySe
   const values = new Map<string, string>();
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
-    if (VALUE_FLAGS.has(arg)) {
-      const value = args[index + 1];
+    // Support both `--flag value` and `--flag=value` (the shared botmux send
+    // parser accepts the equals form too; keep the two syntaxes from drifting).
+    let name = arg;
+    let inlineValue: string | undefined;
+    if (arg.startsWith('--') && arg.includes('=')) {
+      const eq = arg.indexOf('=');
+      name = arg.slice(0, eq);
+      inlineValue = arg.slice(eq + 1);
+    }
+    if (VALUE_FLAGS.has(name)) {
+      let value = inlineValue;
       if (value === undefined) {
-        deps.err(`botmux send: ${arg} 需要一个值。\n${NATIVE_GATEWAY_SEND_HELP}`);
+        value = args[index + 1];
+        if (value === undefined) {
+          deps.err(`botmux send: ${name} 需要一个值。\n${NATIVE_GATEWAY_SEND_HELP}`);
+          return 2;
+        }
+        index++;
+      }
+      if (value === '') {
+        deps.err(`botmux send: ${name} 的值不能为空。\n${NATIVE_GATEWAY_SEND_HELP}`);
         return 2;
       }
-      values.set(arg, value);
-      index++;
-    } else if (IGNORED_FLAGS.has(arg)) {
+      values.set(name, value);
+    } else if (IGNORED_FLAGS.has(name)) {
       continue;
     } else if (arg.startsWith('--')) {
-      deps.err(`botmux send: 企业微信会话不支持 ${arg}，只能发纯文字。\n${NATIVE_GATEWAY_SEND_HELP}`);
+      deps.err(`botmux send: 企业微信会话不支持 ${name}，只能发纯文字。\n${NATIVE_GATEWAY_SEND_HELP}`);
       return 2;
     } else {
+      // A bare `-` is the stdin marker (as in the shared send parser); other
+      // single-dash tokens stay positional so text like `-5 degrees` survives.
       positionals.push(arg);
     }
   }
@@ -88,7 +107,11 @@ export async function runNativeGatewaySend(args: string[], deps: NativeGatewaySe
   try {
     text = contentFile !== undefined
       ? deps.readFile(contentFile)
-      : positionals.length ? positionals.join(' ') : await deps.readStdin();
+      : positionals.length === 1 && positionals[0] === '-'
+        ? await deps.readStdin()
+        : positionals.length
+          ? positionals.join(' ')
+          : await deps.readStdin();
   } catch {
     deps.err(`botmux send: 读不到 --content-file ${contentFile}`);
     return 2;

@@ -82,7 +82,9 @@ function harness(policy: Partial<WecomBridgePolicy>, stateFile?: string) {
       await bridge.receive({ messageId: 'm1', userId: 'alice', conversationId: 'room', chatType: 'group', text, attachments: [], replyContext: { requestId: 'm1' } });
       await bridge.tick();
     },
-    end: (content: string) => { result = { ok: true, state: 'completed', output: { content } }; },
+    end: (content: string, state: 'completed' | 'interrupted' | 'failed' = 'completed') => {
+      result = { ok: true, state, output: { content } };
+    },
     later: (ms: number) => vi.setSystemTime(Date.now() + ms),
     frames: () => events.filter((e): e is Extract<Event, { kind: 'reply' }> => e.kind === 'reply'),
     sends: () => events.filter((e): e is Extract<Event, { kind: 'send' }> => e.kind === 'send'),
@@ -358,7 +360,7 @@ describe('R2 review fixes: long finals, privacy policy, shared card throttle, re
     expect(frame).not.toContain('secret-4851');
   });
 
-  it('defers the gateway progress frame that would write the same card right after a model frame in one tick', async () => {
+  it('coalesces model and gateway progress into one card frame in the same tick (no double frame)', async () => {
     const h = harness(CARD);
     await h.start();
     (h.core as any).progress = vi.fn(async () => ({
@@ -370,20 +372,32 @@ describe('R2 review fixes: long finals, privacy policy, shared card throttle, re
     const framesBefore = h.frames().length;
     await h.bridge.tick();
     const newFrames = h.frames().slice(framesBefore);
-    // Exactly one card frame this tick: the model frame; the auto progress is
-    // deferred by the shared 2s interval instead of a second frame ~ms later.
+    // Exactly one card frame this tick; progress is prepared before model sends
+    // compose, so the merged frame carries BOTH the model and the auto progress.
     expect(newFrames).toHaveLength(1);
     expect(newFrames[0].text).toContain('MODEL_PROGRESS_4851');
-    expect(newFrames[0].text).not.toContain('AUTO_PROGRESS_4851');
-    const task = Object.values(h.bridge.state.tasks)[0];
-    expect(task.progressFramePending).toBe(true);
-    // After the interval the deferred progress frame is flushed and merges both parts.
-    h.later(WECOM_MODEL_SEND_CARD_INTERVAL_MS);
+    expect(newFrames[0].text).toContain('AUTO_PROGRESS_4851');
+    // A second tick with unchanged progress text writes no duplicate frame.
+    const framesAfterFirst = h.frames().length;
     await h.bridge.tick();
-    const last = h.frames().at(-1)!.text;
-    expect(last).toContain('AUTO_PROGRESS_4851');
-    expect(last).toContain('MODEL_PROGRESS_4851');
-    expect(Object.values(h.bridge.state.tasks)[0].progressFramePending).toBe(false);
+    expect(h.frames().length).toBe(framesAfterFirst);
+  });
+
+  it('keeps emitting changed gateway progress on consecutive ticks (no cross-tick throttle regression)', async () => {
+    // The wecom-silent-turn contract: each manual tick with a new progress text
+    // produces its own frame even when ticks are milliseconds apart.
+    const h = harness(CARD);
+    await h.start();
+    const progressTexts = ['步骤 1', '步骤 2'];
+    let call = 0;
+    (h.core as any).progress = vi.fn(async () => ({
+      turnId: 'turn', workerGeneration: 1, dispatchAttempt: 1,
+      entries: [{ kind: 'text', text: progressTexts[Math.min(call++, progressTexts.length - 1)] }],
+    }));
+    await h.bridge.tick();
+    await h.bridge.tick();
+    const progressFrames = h.frames().filter(f => f.finish === false && f.text !== '正在处理…');
+    expect(progressFrames.map(f => f.text)).toEqual(['步骤 1', '步骤 2']);
   });
 
   it('adopts a delivered model final into task.result so summary/history/output see the answer', async () => {
@@ -398,8 +412,7 @@ describe('R2 review fixes: long finals, privacy policy, shared card throttle, re
     expect(task.result).toContain('最终答复正文_ADOPT_4851');
   });
 
-  it('still sends feedback/controls cards for a legacy silent record whose delivered final has no finalText', async () => {
-    const h = harness({
+  it('still sends feedback/controls cards for a legacy silent record whose delivered final has no finalText', async () => {    const h = harness({
       disableStreamingCard: true,
       replyCardActions: true,
       feedback: {
@@ -425,5 +438,49 @@ describe('R2 review fixes: long finals, privacy policy, shared card throttle, re
     const cardTaskIds = h.sendCard.mock.calls.map(call => (call[1] as { task_id?: string })?.task_id ?? '');
     expect(cardTaskIds.some(id => id.endsWith('-final'))).toBe(true);
     expect(cardTaskIds.some(id => id.endsWith('-controls'))).toBe(true);
+  });
+});
+
+describe('R3 review fixes: finalText adoption terminal state and CLI syntax', () => {
+  it('adopts the delivered final on a completed turn even when core output also has un-delivered text', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    h.model('final', 'DELIVERED_FINAL_R3_4851');
+    await h.bridge.tick();
+    h.end('另一段未投递的核心总结 CORE_SUMMARY_R3');
+    await h.bridge.tick();
+    const task = Object.values(h.bridge.state.tasks)[0];
+    expect(task.result).toContain('DELIVERED_FINAL_R3_4851');
+    expect(task.result).not.toContain('CORE_SUMMARY_R3');
+  });
+
+  it('keeps the interrupted state message instead of overwriting it with a delivered final', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    h.model('final', 'FINAL_BEFORE_STOP_R3');
+    await h.bridge.tick();
+    h.end('', 'interrupted');
+    await h.bridge.tick();
+    const task = Object.values(h.bridge.state.tasks)[0];
+    expect(task.result).toBe('任务已停止。');
+  });
+});
+
+describe('R3 review fixes: card visibility invariant and parser syntax', () => {
+  it('sends a model progress as its own message when a huge progress line would clip it out of the card frame', async () => {
+    const h = harness(CARD);
+    await h.start();
+    (h.core as any).progress = vi.fn(async () => ({
+      turnId: 'turn', workerGeneration: 1, dispatchAttempt: 1,
+      entries: [{ kind: 'text', text: '自'.repeat(7000) }], // ~21KB, fills the 20KB frame tail
+    }));
+    const sent = h.model('progress', 'CRITICAL_MODEL_MARKER_4851');
+    await h.bridge.tick();
+    const outcome = await sent.outcome();
+    // The model message must be confirmed via a separate message, not a card
+    // frame whose tail clip removed it.
+    expect(outcome.status).toBe('delivered');
+    expect(h.sends().some(e => e.text.includes('CRITICAL_MODEL_MARKER_4851'))).toBe(true);
+    expect(h.frames().some(f => f.text.includes('CRITICAL_MODEL_MARKER_4851'))).toBe(false);
   });
 });

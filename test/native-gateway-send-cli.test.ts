@@ -55,6 +55,24 @@ describe('what it hands the core', () => {
     expect(await runNativeGatewaySend(['--no-mention', '--no-quote', '--no-auto-mention', '进度'], h.deps)).toBe(0);
     expect(h.calls[0].body.text).toBe('进度');
   });
+
+  it('supports the shared parser syntax: bare `-` reads stdin and `--flag=value` forms', async () => {
+    const stdinH = harness();
+    expect(await runNativeGatewaySend(['-'], stdinH.deps)).toBe(0);
+    expect(stdinH.calls[0].body.text).toBe('from stdin');
+
+    const eqKind = harness();
+    expect(await runNativeGatewaySend(['--response-kind=final', '正文'], eqKind.deps)).toBe(0);
+    expect(eqKind.calls[0].body.responseKind).toBe('final');
+
+    const eqFile = harness();
+    expect(await runNativeGatewaySend(['--content-file=/tmp/body.md'], eqFile.deps)).toBe(0);
+    expect(eqFile.calls[0].body.text).toBe('from file');
+
+    const badEquals = harness();
+    expect(await runNativeGatewaySend(['--mention=ou_x', '正文'], badEquals.deps)).toBe(2);
+    expect(badEquals.calls).toEqual([]);
+  });
 });
 
 describe('what it refuses before asking the core', () => {

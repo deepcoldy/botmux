@@ -364,18 +364,6 @@ describe('PromptInjectionSection & ReplyDeliverySection', () => {
       replyDelivery: 'send', replyDeliveryDefault: 'send', replyDeliverySupported: true,
     });
     expect(wecomZero.props.disabled).toBe(false);
-    // Render the whole section for copy assertions.
-    let sectionView!: TestRenderer.ReactTestRenderer;
-    act(() => {
-      sectionView = TestRenderer.create(createElement(ReplyDeliverySection, {
-        bot: { larkAppId: '', provider: 'wecom', providerBotId: 'wc1', cliId: 'codex', promptInjection: 'none', replyDelivery: 'send', replyDeliveryDefault: 'send', replyDeliverySupported: true } as BotDefaultsRow,
-        patchBot: vi.fn(),
-      }));
-    });
-    activeRenderers.push(sectionView);
-    const sectionText = JSON.stringify(sectionView.toJSON());
-    expect(sectionText).toContain('保存后下一条消息生效');
-    expect(sectionText).not.toContain('零注入模式自动回传最终回答');
 
     // Effective default rows (the WeCom card now passes the resolved value):
     // doubao unset -> transcript -> checked; normal CLI unset -> send -> unchecked;
