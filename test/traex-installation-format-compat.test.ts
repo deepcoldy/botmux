@@ -154,10 +154,12 @@ describe('installation formatting does not change cache compatibility', () => {
     expect(precheckTraexRuntime(f.input).state).toBe('compatible');
   });
 
-  it('keeps a changed installation value blocked at the scheduler precheck', async () => {
+  it('keeps a changed installation value out of compatible at the scheduler precheck', async () => {
     const f = fixture(); await running(f.input);
     writeFileSync(f.installation, JSON.stringify({ ...metadata, version: 'different' }, null, 2));
-    expect(precheckTraexRuntime(f.input).state).toBe('blocked');
+    // Not format-compatible. The scheduler may still dispatch as followable
+    // (the worker follows the verified in-flight content), never as compatible.
+    expect(precheckTraexRuntime(f.input).state).toBe('followable');
   });
 });
 

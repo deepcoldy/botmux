@@ -18,7 +18,7 @@
  * Only after all three succeed may the caller exec the CLI.
  */
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, basename, join } from 'node:path';
 import { TRAEX_DOMAIN_KEY_ENV_KEY, TRAEX_OCCUPANT_ID_ENV_KEY } from '../utils/child-env.js';
 
 import { readProcessStartIdentity } from '../utils/process-identity.js';
@@ -60,6 +60,7 @@ import {
   captureTraexExecutableIdentity,
   comboKeyFromHashes,
   defaultTraexSnapshotRoot,
+  loadVerifiedTraexSnapshot,
   materializeTraexSnapshot,
   readTraexSnapshotProvenance,
   releaseDirForExecutable,
@@ -68,6 +69,7 @@ import {
   traexSnapshotFormatStamp,
   type TraexRuntimeContent,
   type TraexReleaseIdentity,
+  type TraexSnapshot,
 } from './traex-runtime-snapshot.js';
 
 type SnapshotFormatProof = {
@@ -240,6 +242,10 @@ export interface TraexRuntimeGateInput {
   workerStart?: string;
   daemonPid: number;
   daemonStart?: string;
+  /** Diagnostics only: owning bot session/app, persisted with the occupant so
+   *  a blocked start can render `botmux suspend <sessionId>`. */
+  sessionId?: string;
+  larkAppId?: string;
   /** Operator pinned an explicit executable: still occupies the domain and is
    *  still gated, it is only exempt from automatic switching. */
   fixedPath?: boolean;
@@ -248,6 +254,11 @@ export interface TraexRuntimeGateInput {
   fixedExecutablePath?: string;
   /** Override the default: snapshots are materialised unless fixedPath is set. */
   materialize?: boolean;
+  /** Opt-in cohort-following. The low-level default stays strict (block on any
+   *  incompatible occupant) so existing callers/tests keep their fail-closed
+   *  contract. Production worker entry points pass `true`: if every blocker is
+   *  the same verified content, follow it with zero wait instead of blocking. */
+  followCohort?: boolean;
   /** Test seam forwarded to materializeTraexSnapshot for deterministic source
    *  mutation between capture and copy. Production callers omit it. */
   __testOnly_onCaptured?: (identity: TraexReleaseIdentity, attempt: number) => Promise<void> | void;
@@ -285,6 +296,11 @@ export interface TraexRuntimeLease {
    *  exec (adopt/reattach). Its content identity is unknown until backfilled,
    *  so it blocks incompatible starts and must never authorize one. */
   occupancyOnly?: boolean;
+  /** This start followed an already-running, byte-verified snapshot instead of
+   *  the current disk install. The worker must NOT inherit the disk install
+   *  identity into its spawn attestation: doing so would mark the followed
+   *  (older) content as `current` and it would never upgrade. */
+  followedCohort?: boolean;
   /** Attach the real CLI birth identity after exec. Never releases the slot.
    *  `identity` backfills content and source-install proof for a record
    *  registered without them (adopt/reattach); it never replaces a proven key. */
@@ -378,6 +394,27 @@ function sleep(ms: number): Promise<void> {
     const timer = setTimeout(resolve, ms);
     timer.unref?.();
   });
+}
+
+/**
+ * Default upper bound for a start to wait for an incompatible runtime to exit.
+ *
+ * The gate must never wait without a deadline: a stale occupant used to pin
+ * every session in the domain forever (`waitMs: Infinity`). A bounded wait
+ * turns that into a visible failure the caller can report, which is strictly
+ * better than a silent permanent block. Tune with
+ * BOTMUX_TRAEX_RUNTIME_GATE_WAIT_MS.
+ */
+export const DEFAULT_TRAEX_RUNTIME_GATE_WAIT_MS = 60_000;
+
+/** Resolve the bounded start-gate budget. Invalid/negative values fall back to
+ *  the default; `0` keeps the documented "single attempt" semantics. */
+export function resolveTraexRuntimeGateWaitMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.BOTMUX_TRAEX_RUNTIME_GATE_WAIT_MS;
+  if (raw === undefined || raw.trim() === '') return DEFAULT_TRAEX_RUNTIME_GATE_WAIT_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_TRAEX_RUNTIME_GATE_WAIT_MS;
+  return Math.floor(parsed);
 }
 
 function errorText(err: unknown): string {
@@ -511,12 +548,100 @@ function leaseFor(
 }
 
 /**
+ * Decide whether a blocked start may safely FOLLOW the content that is already
+ * running instead of waiting for the disk install.
+ *
+ * Following is safe only when every live blocker proves the SAME non-empty
+ * content identity: identical bytes may share the skills cache, which is the
+ * exact invariant #3273 protects. Any unknown (`comboKey === ''`), multiple
+ * distinct keys, or a pinned launch disqualifies following (the caller keeps
+ * the bounded wait).
+ *
+ * The follow target is located from a blocker's verified `snapshotDir`, or —
+ * for reattached runtimes whose content was backfilled without one — from
+ * `/proc/<pid>/exe` when it points inside the snapshot root. The mutable
+ * install path is never a follow target; `loadVerifiedTraexSnapshot` re-proves
+ * the path, manifest, stat and bytes.
+ */
+async function selectFollowCohortTarget(
+  blockers: readonly TraexRuntimeBlocker[],
+  opts: { snapshotsRoot: string; fixedPath?: boolean },
+): Promise<TraexSnapshot | undefined> {
+  if (opts.fixedPath === true || blockers.length === 0) return undefined;
+  const keys = new Set<string>();
+  for (const blocker of blockers) {
+    if (!blocker.comboKey) return undefined;
+    keys.add(blocker.comboKey);
+  }
+  if (keys.size !== 1) return undefined;
+  const comboKey = [...keys][0];
+  const candidates: string[] = [];
+  for (const blocker of blockers) {
+    if (blocker.snapshotDir) candidates.push(blocker.snapshotDir);
+  }
+  for (const blocker of blockers) {
+    if (blocker.pid === undefined) continue;
+    try {
+      const running = readRunningExeIdentity(blocker.pid);
+      if (running) candidates.push(dirname(running.path));
+    } catch { /* An unreadable running image just removes this candidate. */ }
+  }
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
+    const snapshot = await loadVerifiedTraexSnapshot({
+      snapshotDir: candidate,
+      expectedComboKey: comboKey,
+      snapshotsRoot: opts.snapshotsRoot,
+    });
+    if (snapshot) return snapshot;
+  }
+  return undefined;
+}
+
+/** A follow target is only usable if it is a real content-addressed snapshot
+ *  directory: a direct child of the snapshot root named by the content key.
+ *  This mirrors `loadVerifiedTraexSnapshot`'s trust boundary without hashing. */
+function isVerifiableSnapshotDir(dir: string, comboKey: string, snapshotsRoot: string): boolean {
+  if (!comboKey) return false;
+  try {
+    const realRoot = realpathSync(snapshotsRoot);
+    const realDir = realpathSync(dir);
+    return dirname(realDir) === realRoot && basename(realDir) === comboKey;
+  } catch {
+    return false;
+  }
+}
+
+/** Cheap (no hashing) proof that the scheduler could hand this occupant to the
+ *  worker's cohort-following path: a recorded snapshot dir, or a live CLI whose
+ *  `/proc/<pid>/exe` resolves into the snapshot root under the content key. */
+function hasVerifiableFollowSource(
+  occupant: { snapshotDir?: string; cliPid?: number },
+  comboKey: string,
+  snapshotsRoot: string,
+): boolean {
+  if (occupant.snapshotDir && isVerifiableSnapshotDir(occupant.snapshotDir, comboKey, snapshotsRoot)) return true;
+  if (occupant.cliPid !== undefined) {
+    const running = readRunningExeIdentity(occupant.cliPid);
+    if (running && isVerifiableSnapshotDir(dirname(running.path), comboKey, snapshotsRoot)) return true;
+  }
+  return false;
+}
+
+/**
  * Reserve the right to exec the release currently at `releaseDir`.
  *
  * `blocked` means an incompatible runtime still occupies the shared cache. The
  * caller MUST keep the input and retry; it must not substitute a different
  * binary. `error` means the gate could not be consulted and the caller MUST
  * refuse to start.
+ *
+ * Before treating `blocked` as a wait, the gate tries cohort-following: if all
+ * blockers run the same verified content, this start uses that exact snapshot
+ * (zero wait, same safety invariant). Only genuinely incompatible/unknown
+ * occupancy falls through to the bounded wait.
  */
 export async function acquireTraexRuntimeLease(
   input: TraexRuntimeGateInput,
@@ -637,6 +762,10 @@ export async function acquireTraexRuntimeLease(
   const deadline = now() + Math.max(0, input.waitMs ?? 0);
   const pollMs = Math.max(50, input.pollMs ?? 500);
   let reportedSignature: string | undefined;
+  /** Blocker signature whose follow target was already hash-verified. Avoids
+   *  re-hashing the snapshot on every 500ms tick while the same occupant set
+   *  blocks the start. */
+  let followSignatureTried: string | undefined;
   let snapshot: TraexRuntimeContent | undefined;
   let snapshotSignature: string | undefined;
   let installSignature: string | undefined;
@@ -697,6 +826,8 @@ export async function acquireTraexRuntimeLease(
       ...(input.workerStart ? { workerStart: input.workerStart } : {}),
       daemonPid: input.daemonPid,
       ...(input.daemonStart ? { daemonStart: input.daemonStart } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      ...(input.larkAppId ? { larkAppId: input.larkAppId } : {}),
       ...(input.fixedPath ? { fixedPath: true } : {}),
       now: now(),
     });
@@ -706,24 +837,73 @@ export async function acquireTraexRuntimeLease(
       return { kind: 'granted', lease };
     }
     if (decision.decision === 'blocked') {
+      // Follow the exact content already running when it is the only proven
+      // identity in the domain. This is zero-wait and preserves the invariant:
+      // the follower runs the same bytes as the occupants it shares the cache
+      // with. A pinned launch, unknown occupant or mixed versions disqualify it.
+      const followSignature = decision.blockers
+        .map(blocker => `${blocker.occupantId}:${blocker.comboKey}:${blocker.phase}:${blocker.snapshotDir ?? ''}:${blocker.pid ?? ''}`)
+        .sort()
+        .join('|');
+      const followTarget = input.followCohort === true && followSignature !== followSignatureTried
+        ? await selectFollowCohortTarget(decision.blockers, {
+            snapshotsRoot,
+            fixedPath: input.fixedPath === true,
+          })
+        : undefined;
+      followSignatureTried = followSignature;
+      if (followTarget) {
+        const followDecision = await acquireTraexRuntimeStart(domain, {
+          occupantId,
+          comboKey: followTarget.comboKey,
+          snapshotDir: followTarget.dir,
+          requireExistingOccupants: true,
+          ownershipDomainKey: domain.domainKey,
+          mirrorResidueScanPaths: traexMirrorResidueScanPaths({
+            snapshotDir: followTarget.dir,
+            releaseDir: target.releaseDir,
+          }),
+          workerPid: input.workerPid,
+          ...(input.workerStart ? { workerStart: input.workerStart } : {}),
+          daemonPid: input.daemonPid,
+          ...(input.daemonStart ? { daemonStart: input.daemonStart } : {}),
+          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+          ...(input.larkAppId ? { larkAppId: input.larkAppId } : {}),
+          now: now(),
+        });
+        if (followDecision.decision === 'start') {
+          const lease = leaseFor(domain, followTarget, occupantId, false, true);
+          lease.followedCohort = true;
+          return { kind: 'granted', lease };
+        }
+        if (followDecision.decision === 'domain-empty') {
+          // The followed runtime exited while we verified it. Re-resolve the
+          // entry and retry with the current disk content on the next tick.
+          continue;
+        }
+        // blocked/error: fall through to the normal bounded wait below.
+      }
       const signature = decision.blockers
         .map((blocker) => `${blocker.occupantId}:${blocker.comboKey}:${blocker.phase}`)
         .sort()
         .join('|');
       if (signature !== reportedSignature) {
         reportedSignature = signature;
-        input.onBlocked?.(decision.blockers, describeTraexRuntimeBlockers(decision.blockers));
+        input.onBlocked?.(decision.blockers, describeTraexRuntimeBlockers(decision.blockers, {
+          requestedComboKey: snapshot.comboKey,
+        }));
       }
       if (now() >= deadline) {
         return {
           kind: 'blocked',
           blockers: decision.blockers,
-          detail: describeTraexRuntimeBlockers(decision.blockers),
+          detail: describeTraexRuntimeBlockers(decision.blockers, { requestedComboKey: snapshot.comboKey }),
         };
       }
       await sleep(Math.min(pollMs, Math.max(0, deadline - now())));
       continue;
     }
+    if (decision.decision === 'domain-empty') continue;
     return { kind: 'error', reason: decision.reason, detail: decision.detail };
   }
 }
@@ -797,6 +977,8 @@ export interface TraexRuntimePeerLeaseInput {
   workerStart?: string;
   daemonPid: number;
   daemonStart?: string;
+  sessionId?: string;
+  larkAppId?: string;
   waitMs?: number;
   pollMs?: number;
   now?: () => number;
@@ -846,12 +1028,17 @@ export async function acquireTraexRuntimePeerLease(
       ...(input.workerStart ? { workerStart: input.workerStart } : {}),
       daemonPid: input.daemonPid,
       ...(input.daemonStart ? { daemonStart: input.daemonStart } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      ...(input.larkAppId ? { larkAppId: input.larkAppId } : {}),
       ...(parent.snapshot.snapshot === false ? { fixedPath: true } : {}),
       now: now(),
     });
     if (decision.decision === 'start') {
       const lease = leaseFor(parent.domain, parent.snapshot, occupantId);
       lease.installSignature = installSignature;
+      // A viewer of a followed cohort must attest the followed snapshot too,
+      // otherwise it would label the old content as the current install.
+      if (parent.followedCohort) lease.followedCohort = true;
       return { kind: 'granted', lease };
     }
     if (decision.decision === 'blocked') {
@@ -866,6 +1053,7 @@ export async function acquireTraexRuntimePeerLease(
       await sleep(Math.min(pollMs, Math.max(0, deadline - now())));
       continue;
     }
+    if (decision.decision === 'domain-empty') continue;
     return { kind: 'error', reason: decision.reason, detail: decision.detail };
   }
 }
@@ -967,6 +1155,7 @@ export async function acquireTraexRuntimeOccupancy(
       await sleep(Math.min(pollMs, Math.max(0, deadline - now())));
       continue;
     }
+    if (decision.decision === 'domain-empty') continue;
     return { kind: 'error', reason: decision.reason, detail: decision.detail };
   }
 }
@@ -975,6 +1164,10 @@ export type TraexRuntimePrecheck =
   | { state: 'free' }
   /** Same proven content is already running; a start is safe in parallel. */
   | { state: 'compatible'; occupants: string[] }
+  /** Every live occupant proves the SAME non-empty content and the launch is
+   *  not pinned: the worker can follow that content with zero wait. Advisory
+   *  only; the worker's gate re-verifies the snapshot before exec. */
+  | { state: 'followable'; comboKey: string; snapshotDir?: string }
   | { state: 'blocked'; blockers: TraexRuntimeBlocker[]; detail: string }
   /** The registry could not be read. Treat as blocked for scheduling. */
   | { state: 'unknown'; detail: string };
@@ -996,6 +1189,9 @@ export function precheckTraexRuntime(input: {
   traeHome?: string;
   releaseDir: string;
   executablePath?: string;
+  /** Pinned launch: the worker will not follow another content, so a
+   *  same-content domain is still a scheduling blocker. */
+  fixedPath?: boolean;
   now?: number;
   /** Private snapshot root for deterministic tests; production uses the
    *  daemon environment's shared `defaultTraexSnapshotRoot()`. */
@@ -1016,6 +1212,7 @@ export function precheckTraexRuntime(input: {
   const releaseDir = input.executablePath
     ? releaseDirForExecutable(input.executablePath)
     : input.releaseDir;
+  const snapshotsRoot = input.snapshotsRoot ?? defaultTraexSnapshotRoot();
   // Rows an older release seeded without `mirrorOnly` are tagged in memory only
   // so the scheduler does not park a domain on an already-stuck upgrade residue;
   // the persistent seed migration and reclaim happen in the spawned worker.
@@ -1030,7 +1227,7 @@ export function precheckTraexRuntime(input: {
     now,
     traexMirrorResidueScanPaths({
       releaseDir,
-      snapshotsRoot: input.snapshotsRoot ?? defaultTraexSnapshotRoot(),
+      snapshotsRoot,
     }),
   );
   const alive = mirrorReconciled.occupants.filter((occupant) => occupantLiveness(occupant, now) !== 'dead');
@@ -1083,6 +1280,25 @@ export function precheckTraexRuntime(input: {
     });
   }
   if (blockers.length > 0) {
+    // Cheap followable advisory: the install signatures did not prove a
+    // parallel start, but every live occupant still proves the SAME non-empty
+    // content and the launch is not pinned, so the worker's cohort-following
+    // path can start with zero wait. The worker re-verifies the snapshot bytes
+    // before exec; this only keeps the scheduler from forking into a definite
+    // bounded wait/exit loop.
+    if (input.fixedPath !== true) {
+      const keys = new Set(alive.map(occupant => occupant.comboKey));
+      const comboKey = keys.size === 1 ? [...keys][0] : '';
+      // Require a VERIFIABLE source: a recorded snapshot dir under the snapshot
+      // root, or a live CLI whose /proc/<pid>/exe resolves there. A bare pid is
+      // not enough: the worker would fail to load a follow target and just burn
+      // its bounded wait, so the scheduler must keep deferring.
+      const hasFollowSource = alive.some(occupant => hasVerifiableFollowSource(occupant, comboKey, snapshotsRoot));
+      if (comboKey.length > 0 && hasFollowSource) {
+        const snapshotDir = alive.find(occupant => occupant.snapshotDir)?.snapshotDir;
+        return { state: 'followable', comboKey, ...(snapshotDir ? { snapshotDir } : {}) };
+      }
+    }
     return { state: 'blocked', blockers, detail: describeTraexRuntimeBlockers(blockers) };
   }
   return { state: 'compatible', occupants: alive.map((occupant) => occupant.occupantId) };

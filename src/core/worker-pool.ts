@@ -220,6 +220,7 @@ import { readGlobalConfig, configuredProtectedMcpEnvKeys } from '../global-confi
 import { workerExitDashboardEvent } from './worker-exit-dashboard-event.js';
 import type { WorkerOwnerDiagnostic } from './worker-owner-diagnostic.js';
 import { RETIRED_RUNTIME_SUCCESSOR_COOLDOWN_MS, WORKER_EXIT_RUNTIME_RETIRED } from './retired-runtime-exit.js';
+import { classifyTraexRuntimeExit, traexRuntimeDeferredNoticeKey } from './traex-runtime-exit.js';
 import { hasUnsentInputs, unsentInputJournalFile } from '../services/unsent-input-journal.js';
 import { checkWorkerAdmission, tierWorkerAdmission, type WorkerAdmissionDecision } from './worker-budget.js';
 import { MarginalAdmissionRescue } from './admission-reclaim.js';
@@ -33201,6 +33202,11 @@ function setupWorkerHandlers(
 
       case 'traex_runtime_deferred': {
         if (!ownsLifecycleMutation()) break;
+        // A terminal deferred means the worker's bounded gate expired and it is
+        // ending this generation without ever accepting the opening turn. Clear
+        // the opening-start flag so the next user message is not buffered behind
+        // a start that can never complete.
+        if (msg.terminal) ds.initialStartPending = false;
         // The daemon may already have accounted this scheduled dispatch. The
         // worker never reached the CLI, so keep a still-parked target waiting
         // instead of letting it settle as dispatched. Best-effort: a settled
@@ -33217,7 +33223,10 @@ function setupWorkerHandlers(
               .catch(() => { /* correction is best-effort */ });
           }
         }
-        const noticeKey = `${ds.workerGeneration}:${msg.detail}`;
+        // Dedupe across respawns: the same session + blocker/request signature
+        // must produce exactly one notice even if the worker exits and a later
+        // message starts a new generation that hits the same blocker again.
+        const noticeKey = traexRuntimeDeferredNoticeKey(msg.detail);
         if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt) || ds.session.principalLane) {
           traexRuntimeDeferredNotice.delete(ds.session.sessionId);
           break;
@@ -33229,7 +33238,10 @@ function setupWorkerHandlers(
         logger.warn(`[${t}] TRAE runtime deferred: ${msg.detail}`);
         void cb.sessionReply(
           sessionAnchorId(ds),
-          tr('worker.traex_runtime_deferred', { detail: msg.detail }, localeForBot(ds.larkAppId)),
+          tr('worker.traex_runtime_deferred', {
+            detail: msg.detail,
+            suspendHint: msg.suspendHint ? `${msg.suspendHint} ` : '',
+          }, localeForBot(ds.larkAppId)),
           'text',
           ds.larkAppId,
           undefined,
@@ -40184,8 +40196,13 @@ function setupWorkerHandlers(
     } else cliNotices.dispose();
     const transferRetirement = transferRetiringWorkers.has(worker);
     const lifecycleRetirement = lifecycleRetiringWorkers.get(ds)?.has(worker) === true;
+    // Bounded gate timeout: deliberate, but must NOT auto-start a successor for
+    // the handed-over inputs (that would re-hit the same blocker). The inputs
+    // wait for the next user message / released occupant.
+    const traexBlockedExit = classifyTraexRuntimeExit(code).blocked;
     const unexpectedWorkerExit = !transferRetirement
       && !lifecycleRetirement
+      && !traexBlockedExit
       && !worker.killed
       && ds.session.status === 'active'
       && ds.worker === worker
@@ -40213,7 +40230,7 @@ function setupWorkerHandlers(
     // no lifecycle operation took it over: as deliberate as a suspend, and it
     // handed its unwritten inputs to the next worker the same way.
     const retiredRuntimeExit = code === WORKER_EXIT_RUNTIME_RETIRED;
-    const deliberateRetirement = lifecycleRetirement || retiredRuntimeExit;
+    const deliberateRetirement = lifecycleRetirement || retiredRuntimeExit || traexBlockedExit;
     const suppressDeliveryFailure = transferRetirement
       || deliberateRetirement
       || worker.killed
@@ -40262,6 +40279,7 @@ function setupWorkerHandlers(
     if (
       !transferRetirement
       && !lifecycleRetirement
+      && !traexBlockedExit
       && preReadyExit
       && !startupState.failureNotified
       && !worker.killed

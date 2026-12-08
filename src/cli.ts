@@ -25757,6 +25757,17 @@ switch (command) {
   case 'restart': await runFleetMutationCommand('restart', cmdRestart); break;
   case 'logs':    await cmdLogs(); break;
   case 'status':  await cmdStatus(); break;
+  case 'traex-runtime': {
+    const { runTraexRuntimeStatusCommand } = await import('./cli/traex-runtime-status.js');
+    const subcommand = process.argv[3];
+    if (subcommand !== 'status') {
+      process.stderr.write('usage: botmux traex-runtime status [--json] [--trae-home <dir>]\n');
+      process.exitCode = 2;
+      break;
+    }
+    process.exitCode = await runTraexRuntimeStatusCommand(process.argv.slice(4));
+    break;
+  }
   case 'config-cas': {
     try {
       if (isolatedCliProcess() || isSessionScopedCliProcess()) {

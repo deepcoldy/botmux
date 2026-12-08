@@ -1,5 +1,5 @@
 import { dirname, isAbsolute, join } from 'node:path';
-import { appendFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
@@ -20,8 +20,11 @@ import {
   shouldDeferInitialPromptForArgLimit,
   shouldDeferScheduledInitialPrompt,
   shouldTrackArgvBakedFirstPrompt,
+  buildColdStartUnsentInput,
   type PendingCliInput,
 } from '../src/utils/pending-input-queue.js';
+import { appendUnsentInputs, settleTakenUnsentInputs, takeUnsentInputs } from '../src/services/unsent-input-journal.js';
+import { classifyTraexRuntimeExit } from '../src/core/traex-runtime-exit.js';
 import {
   shouldDeferInitialPromptForReattach,
   shouldDeferInitialPromptForStartup,
@@ -114,6 +117,9 @@ function buildInitHandlerHarness(overrides: Record<string, any> = {}) {
     sandboxEnabled: () => false,
     isCodexFamilyCliId: () => false,
     spawnCli: vi.fn(async () => undefined),
+    resolveTraexRuntimeGateWaitMs: () => 0,
+    TraexRuntimeGateBlockedError: class TraexRuntimeGateBlockedError extends Error {},
+    WORKER_EXIT_TRAEX_RUNTIME_BLOCKED: 78,
     traexAutoModelRuntimeEligible: () => false,
     publishActiveRuntime: noop,
     prepareCodexNativeTitleGeneration: async () => {},
@@ -1581,5 +1587,102 @@ describe('previousSkillCatalogFingerprint / deliveredPluginSkillCatalogFingerpri
     });
     await failHarness.flush();
     expect(failHarness.scope.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
+  });
+});
+
+describe('bounded TRAE gate timeout keeps the cold-start prompt for the next message', () => {
+  it('exits 78 with the first prompt journaled, one terminal notice, and no fatal error', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'bmx-blocked-init-'));
+    const journalPath = join(dataDir, 'turn-marks', 'sess-blocked.unsent.json');
+    class BlockedError extends Error {
+      constructor(readonly detail: string, readonly blockers: any[] = []) {
+        super(detail);
+        this.name = 'TraexRuntimeGateBlockedError';
+      }
+    }
+    const sent: any[] = [];
+    const exit = vi.fn();
+    const fakeProcess = new Proxy(process, {
+      get(target, prop) {
+        if (prop === 'exit') return exit;
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const saveInitial = loadWorkerFunction<(cfg: any) => void>('saveInitialPromptForSuccessor', {
+      buildColdStartUnsentInput,
+      isCodexAppCliId: () => false,
+      unsentInputJournalPath: () => journalPath,
+      appendUnsentInputs,
+      log: () => {},
+    });
+    const blockers = [{ occupantId: 'occ', comboKey: 'a'.repeat(64), phase: 'running' as const, pid: 4242, sessionId: 'sess-blocked' }];
+    try {
+      const h = buildInitHandlerHarness({
+        process: fakeProcess,
+        spawnCli: vi.fn(async () => { throw new BlockedError('requested content b; content a', blockers); }),
+        TraexRuntimeGateBlockedError: BlockedError,
+        isTraexRuntimeGateBlockedError: (err: any) => err?.name === 'TraexRuntimeGateBlockedError',
+        WORKER_EXIT_TRAEX_RUNTIME_BLOCKED: 78,
+        saveUnsentInputsForSuccessor: vi.fn(),
+        saveInitialPromptForSuccessor: saveInitial,
+        sendAndFlush: vi.fn(async (m: any) => { sent.push(m); }),
+        teardownSandboxBestEffort: () => {},
+        cleanup: () => {},
+        formatTraexBlockerSuspendHint: () => 'release with: botmux suspend sess-blocked',
+      });
+      await h.handleInit({
+        type: 'init',
+        sessionId: 'sess-blocked',
+        chatId: 'oc_chat',
+        rootMessageId: 'om_first',
+        turnId: 'om_first',
+        workingDir: '/tmp/repo',
+        cliId: 'traex',
+        backendType: 'pty',
+        prompt: 'first message',
+        resume: false,
+        larkAppId: 'app-traex',
+        larkAppSecret: '',
+      } as any);
+
+      // The uncommitted opening prompt is journaled with its original turn id,
+      // so the next message replays it exactly once.
+      const journal = JSON.parse(readFileSync(journalPath, 'utf8')) as { inputs: any[] };
+      expect(journal.inputs).toEqual([expect.objectContaining({ content: 'first message', turnId: 'om_first' })]);
+      // Bounded timeout is a deliberate exit (78), not a crash notice.
+      expect(exit).toHaveBeenCalledWith(78);
+      expect(sent.filter(m => m.type === 'traex_runtime_deferred' && m.terminal)).toHaveLength(1);
+      expect(sent.some(m => m.type === 'error')).toBe(false);
+      // 78 must never auto-start a successor (that would re-hit the blocker).
+      expect(classifyTraexRuntimeExit(78)).toMatchObject({ deliberate: true, blocked: true, autoSuccessor: false });
+      // The daemon re-delivering the SAME init turnId must not spawn/execute a
+      // second time, and must not emit a second terminal notice.
+      const spawnCalls = (h.scope.spawnCli as any).mock.calls.length;
+      await h.handleInit({
+        type: 'init',
+        sessionId: 'sess-blocked',
+        chatId: 'oc_chat',
+        rootMessageId: 'om_first',
+        turnId: 'om_first',
+        workingDir: '/tmp/repo',
+        cliId: 'traex',
+        backendType: 'pty',
+        prompt: 'first message',
+        resume: false,
+        larkAppId: 'app-traex',
+        larkAppSecret: '',
+      } as any);
+      expect((h.scope.spawnCli as any).mock.calls.length).toBe(spawnCalls);
+      expect(sent.filter(m => m.type === 'traex_runtime_deferred' && m.terminal)).toHaveLength(1);
+      // The next worker takes the journal and delivers the opening prompt once;
+      // after settlement a later worker finds nothing (no duplicate execution).
+      const taken = takeUnsentInputs(journalPath);
+      expect(taken.inputs).toEqual([expect.objectContaining({ content: 'first message', turnId: 'om_first' })]);
+      settleTakenUnsentInputs(journalPath);
+      expect(takeUnsentInputs(journalPath).inputs).toEqual([]);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 });

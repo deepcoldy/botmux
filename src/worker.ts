@@ -341,6 +341,7 @@ import {
   shouldDeferInitialPromptForArgLimit,
   shouldStopPendingBatch,
   terminalReleasesDurableTurn,
+  buildColdStartUnsentInput,
   type PendingCliInput,
   type SpawnEffectiveInitialPrompt,
   automaticScheduledInputTask, coalesceAutomaticScheduledInputs, scheduledRecoveryInputTask, shouldDeferScheduledInitialPrompt,
@@ -377,7 +378,7 @@ import {
   STARTUP_CMD_NON_OSC_RESUBMIT_DELAY_MS as DEFAULT_STARTUP_CMD_NON_OSC_RESUBMIT_DELAY_MS,
   STARTUP_CMD_RESUBMIT_COOLDOWN_MS as DEFAULT_STARTUP_CMD_RESUBMIT_COOLDOWN_MS,
 } from './core/startup-command-recovery.js';
-import { RETIRED_RUNTIME_EXIT_GRACE_MS, WORKER_EXIT_RUNTIME_RETIRED } from './core/retired-runtime-exit.js';
+import { RETIRED_RUNTIME_EXIT_GRACE_MS, WORKER_EXIT_RUNTIME_RETIRED, WORKER_EXIT_TRAEX_RUNTIME_BLOCKED } from './core/retired-runtime-exit.js';
 import { spawnHasStartupWork } from './core/initial-native-rename.js';
 import { validateCodexConfigHome } from './services/codex-config-home.js';
 import { botInjectedEnv, buildSessionChildEnv } from './core/env-policy.js';
@@ -616,10 +617,12 @@ import {
   assertTraexOpaqueLaunchEntry,
   captureTraexRunningPidContentIdentity,
   daemonBirthIdentity,
+  resolveTraexRuntimeGateWaitMs,
   traexLaunchUsesSharedRuntimeGate,
   type TraexRuntimeBlocker,
   type TraexRuntimeLease,
 } from './services/traex-runtime-gate.js';
+import { formatTraexBlockerSuspendHint } from './services/traex-runtime-registry.js';
 import { releaseDirForExecutable } from './services/traex-runtime-snapshot.js';
 import { TRAEX_CAPACITY_ERROR_CODE, drainTraexRollout, traexResumeTargetLeftInDefaultHome, resolveTraexResumeSessionId, findTraexRolloutBySessionId, findTraexRolloutByPid, findTraexRolloutSetByPid, readLatestTraexRuntime, traexHistorySidIsOwned, traexSessionIdFromRolloutPath, traexProcessFileSource, type TraexDrainResult, type TraexRuntimeSnapshot } from './services/traex-transcript.js';
 import { bridgeCodexUserInput, postCodexAsk } from './services/codex-user-input.js';
@@ -2253,6 +2256,8 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
         workerPid: process.pid,
         workerStart: readProcessStartIdentity(process.pid),
         ...daemonBirthIdentity(),
+        sessionId: cfg.sessionId,
+        ...(cfg.larkAppId ? { larkAppId: cfg.larkAppId } : {}),
         traeHome: resolveTraexChildHome({
           baseEnv: process.env,
           envPolicy: cfg.envPolicy,
@@ -2265,7 +2270,8 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
         ...(fixedPath ? { fixedExecutablePath: resolvedEntry } : {}),
         materialize: true,
         coordinate: true,
-        waitMs: Number.POSITIVE_INFINITY,
+        followCohort: true,
+        waitMs: resolveTraexRuntimeGateWaitMs(),
         pollMs: 500,
         abort: () => closeRequested || engagement.cancelled || !rpcEngagementFence.isCurrent(engagementLease)
           ? 'spawn-superseded' : undefined,
@@ -2277,23 +2283,31 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
               occupantId: blocker.occupantId, comboKey: blocker.comboKey, phase: blocker.phase,
               ...(blocker.fixedPath ? { fixedPath: true } : {}),
               ...(blocker.pid !== undefined ? { pid: blocker.pid } : {}),
+              ...(blocker.sessionId ? { sessionId: blocker.sessionId } : {}),
+              ...(blocker.larkAppId ? { larkAppId: blocker.larkAppId } : {}),
             })),
             detail,
+            suspendHint: formatTraexBlockerSuspendHint(blockers),
             ...(cfg.turnId ? { turnId: cfg.turnId } : {}),
             ...(cfg.dispatchAttempt !== undefined ? { dispatchAttempt: cfg.dispatchAttempt } : {}),
           });
         },
       });
       if (gate.kind === 'aborted') throw new CliSpawnSupersededError();
+      if (gate.kind === 'blocked') throw new TraexRuntimeGateBlockedError(gate.detail, gate.blockers);
       if (gate.kind !== 'granted') {
-        const detail = gate.kind === 'blocked' ? gate.detail : `${gate.reason}${gate.detail ? `: ${gate.detail}` : ''}`;
+        const detail = `${gate.reason}${gate.detail ? `: ${gate.detail}` : ''}`;
         throw new Error(`TRAE runtime gate refused the RPC start: ${detail}`);
       }
       rpcLeaseContext = createTraexSpawnLeaseContext(gate.lease);
       engagement.lease = rpcLeaseContext;
       rpcLeaseContext.configuredEntry = configuredEntry;
-      rpcLeaseContext.sourceInstallIdentity = gate.lease.snapshot.sourceInstallIdentity
-        ?? resolveInstallIdentity(configuredEntry);
+      // A follower runs the old, already-verified snapshot. Copying the current
+      // disk install identity here would attest the follower as `current` and
+      // the install watcher would never upgrade it. Leave it unset.
+      rpcLeaseContext.sourceInstallIdentity = gate.lease.followedCohort
+        ? undefined
+        : gate.lease.snapshot.sourceInstallIdentity ?? resolveInstallIdentity(configuredEntry);
       assertRpcEngagementCurrent();
       cliBin = gate.lease.snapshot.traexPath;
     }
@@ -2672,6 +2686,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     log(`Codex RPC input engaged (${outcome}${wantResume ? '/resume' : '/fresh'}): app-server ${engine.wsUrl} thread ${threadId}`);
     return outcome;
   } catch (err: any) {
+    if ((typeof TraexRuntimeGateBlockedError !== 'undefined' && err instanceof TraexRuntimeGateBlockedError) || (err instanceof Error && err.name === 'TraexRuntimeGateBlockedError')) throw err;
     if (err instanceof Error && err.message.startsWith('TRAE runtime gate refused the RPC start:')) throw err;
     if (err instanceof CliSpawnSupersededError
       || !rpcEngagementFence.isCurrent(engagementLease)) {
@@ -3157,6 +3172,20 @@ class CliSpawnSupersededError extends Error {
   constructor() {
     super('CLI spawn was superseded by a newer lifecycle operation');
     this.name = 'CliSpawnSupersededError';
+  }
+}
+
+/**
+ * The shared-cache start gate waited its bounded budget and an incompatible
+ * runtime still occupied the domain. This is a deliberate terminal outcome,
+ * not a crash: the init catch preserves unwritten inputs for the next worker
+ * and reports one actionable notice, so the session stays resumable instead of
+ * hanging forever.
+ */
+class TraexRuntimeGateBlockedError extends Error {
+  constructor(readonly detail: string, readonly blockers: TraexRuntimeBlocker[] = []) {
+    super(`TRAE runtime gate stayed blocked: ${detail}`);
+    this.name = 'TraexRuntimeGateBlockedError';
   }
 }
 
@@ -4785,7 +4814,7 @@ async function prepareTraexRpcViewerLease(
     workerPid: process.pid,
     workerStart: readProcessStartIdentity(process.pid),
     ...daemonBirthIdentity(),
-    waitMs: Number.POSITIVE_INFINITY,
+    waitMs: resolveTraexRuntimeGateWaitMs(),
     abort,
   });
   if (gate.kind === 'aborted') throw new CliSpawnSupersededError();
@@ -17408,8 +17437,29 @@ function unsentInputJournalPath(): string | undefined {
 
 /** Parent exit: hand the queue's unwritten inputs to the next worker of this
  *  session. Its CLI usually outlives us (persistent pane) and never saw them. */
-function saveUnsentInputsForSuccessor(reason: string): void {
-  handOverFailedTurnRewind();
+/**
+ * A cold-start init carries its first user prompt in `cfg.prompt`, which has not
+ * entered `pendingMessages` yet. If the bounded start gate expires before any
+ * CLI exists, `saveUnsentInputsForSuccessor` alone would miss that prompt. Save
+ * it in the same successor journal so the next user message replays it exactly
+ * once. Scheduled turns are excluded: the scheduler's deferredRun owns their
+ * retry, and journaling them would double-dispatch.
+ */
+function saveInitialPromptForSuccessor(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
+  const initial = buildColdStartUnsentInput(cfg);
+  if (!initial) return;
+  if (isCodexAppCliId(cfg.cliId)) return;
+  const path = unsentInputJournalPath();
+  if (!path) return;
+  try {
+    const saved = appendUnsentInputs(path, [initial]);
+    if (saved > 0) log('Saved the uncommitted initial prompt for the session\'s next worker (traex runtime gate blocked)');
+  } catch (err) {
+    log(`Saving the initial prompt failed (traex runtime gate blocked): ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function saveUnsentInputsForSuccessor(reason: string): void {  handOverFailedTurnRewind();
   const path = unsentInputJournalPath();
   if (!path || lastInitConfig?.adoptMode || isCodexAppCliId(lastInitConfig?.cliId)) return;
   try {
@@ -45436,6 +45486,8 @@ async function spawnCliBody(
         ...(workerStart ? { workerStart } : {}),
         daemonPid: daemon.daemonPid,
         ...(daemon.daemonStart ? { daemonStart: daemon.daemonStart } : {}),
+        sessionId: cfg.sessionId,
+        ...(cfg.larkAppId ? { larkAppId: cfg.larkAppId } : {}),
       };
       const onBlocked = (blockers: TraexRuntimeBlocker[], detail: string): void => {
         log(`[traex-runtime] waiting for an incompatible TRAE runtime: ${detail}`);
@@ -45447,8 +45499,11 @@ async function spawnCliBody(
             phase: blocker.phase,
             ...(blocker.fixedPath ? { fixedPath: true } : {}),
             ...(blocker.pid !== undefined ? { pid: blocker.pid } : {}),
+            ...(blocker.sessionId ? { sessionId: blocker.sessionId } : {}),
+            ...(blocker.larkAppId ? { larkAppId: blocker.larkAppId } : {}),
           })),
           detail,
+          suspendHint: formatTraexBlockerSuspendHint(blockers),
           ...(currentBotmuxTurnId ? { turnId: currentBotmuxTurnId } : {}),
           ...(currentBotmuxDispatchAttempt !== undefined ? { dispatchAttempt: currentBotmuxDispatchAttempt } : {}),
         });
@@ -45497,7 +45552,8 @@ async function spawnCliBody(
             materialize: true,
             // Scratch is a session-private COW home: no cross-process domain.
             coordinate: !scratchRequested,
-            waitMs: Number.POSITIVE_INFINITY,
+            followCohort: !scratchRequested,
+            waitMs: resolveTraexRuntimeGateWaitMs(),
             pollMs: 500,
             abort: gateAbort,
             onBlocked,
@@ -45510,7 +45566,7 @@ async function spawnCliBody(
         throw new CliSpawnSupersededError();
       }
       if (gate.kind === 'blocked') {
-        throw new Error(`TRAE runtime gate stayed blocked: ${gate.detail}`);
+        throw new TraexRuntimeGateBlockedError(gate.detail, gate.blockers);
       }
       if (gate.kind === 'error') {
         throw new Error(`TRAE runtime gate refused the start (${gate.reason})${gate.detail ? `: ${gate.detail}` : ''}`);
@@ -45529,7 +45585,11 @@ async function spawnCliBody(
           // The source observation captured together with the frozen content.
           // Re-statting the mutable entry here would let an A→B switch between
           // the lease and attestation label the running A snapshot as "B".
-          identity: gate.lease.snapshot.sourceInstallIdentity ?? resolveInstallIdentity(configuredEntry),
+          // A cohort follower must stay unset: it runs the older snapshot on
+          // purpose and must be reclaimed/upgraded once the domain drains.
+          identity: gate.lease.followedCohort
+            ? undefined
+            : gate.lease.snapshot.sourceInstallIdentity ?? resolveInstallIdentity(configuredEntry),
         };
         traexLaunchTargetAtSpawn = {
           generation: cliSpawnGeneration,
@@ -59214,6 +59274,41 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       } catch (err: any) {
         if (err instanceof CliSpawnSupersededError) return;
         initialInputOwnershipPending = false;
+        if ((typeof TraexRuntimeGateBlockedError !== 'undefined' && err instanceof TraexRuntimeGateBlockedError) || (err instanceof Error && err.name === 'TraexRuntimeGateBlockedError')) {
+          const blocked = err as TraexRuntimeGateBlockedError;
+          // Bounded gate timeout is a deliberate terminal outcome, not a crash.
+          // Hand every unwritten input to the successor journal so the next
+          // user message replays it after the occupant is released. Exit with a
+          // dedicated code so the daemon does NOT auto-start a successor for
+          // those inputs: that would immediately hit the same blocker and turn
+          // the hang into a restart storm.
+          saveUnsentInputsForSuccessor('traex runtime gate blocked');
+          saveInitialPromptForSuccessor(msg);
+          try {
+            await sendAndFlush({
+              type: 'traex_runtime_deferred',
+              preBinding: true,
+              terminal: true,
+              blockers: blocked.blockers.map(blocker => ({
+                occupantId: blocker.occupantId,
+                comboKey: blocker.comboKey,
+                phase: blocker.phase,
+                ...(blocker.fixedPath ? { fixedPath: true } : {}),
+                ...(blocker.pid !== undefined ? { pid: blocker.pid } : {}),
+                ...(blocker.sessionId ? { sessionId: blocker.sessionId } : {}),
+                ...(blocker.larkAppId ? { larkAppId: blocker.larkAppId } : {}),
+              })),
+              detail: blocked.detail,
+              suspendHint: formatTraexBlockerSuspendHint(blocked.blockers),
+            });
+          } catch { /* best effort: the notice must never block the exit */ }
+          try { teardownSandboxBestEffort(); } catch { /* best effort */ }
+          try { cleanup(); } catch { /* best effort */ }
+          process.exit(WORKER_EXIT_TRAEX_RUNTIME_BLOCKED);
+          // Unreachable in production (exit does not return); keeps the
+          // terminal contract correct under an injected exit stub.
+          return;
+        }
         await sendFatalWorkerErrorAndExit(err);
         return;
       }

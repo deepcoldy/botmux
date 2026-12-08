@@ -3495,8 +3495,24 @@ export type WorkerToDaemonBase =
       /** RPC engages before spawnCli creates a pending runtime binding. Its
        *  wait must not borrow the previous runtime's binding as episode proof. */
       preBinding?: true;
-      blockers: Array<{ occupantId: string; comboKey: string; phase: 'starting' | 'running' | 'draining'; fixedPath?: boolean; pid?: number }>;
+      blockers: Array<{
+        occupantId: string;
+        comboKey: string;
+        phase: 'starting' | 'running' | 'draining';
+        fixedPath?: boolean;
+        pid?: number;
+        sessionId?: string;
+        larkAppId?: string;
+      }>;
       detail: string;
+      /** Content this start wanted; makes the notice show both sides. */
+      requestedComboKey?: string;
+      /** Copy-pasteable release hint (`botmux suspend <sessionId>`), or a
+       *  status-command fallback when the blocker's session is unknown. */
+      suspendHint?: string;
+      /** The bounded wait expired; the worker is ending this generation. The
+       *  daemon must not auto-start a successor for the handed-over input. */
+      terminal?: true;
       /** Turn this spawn is holding. Lets the daemon correct a scheduled run
        *  that was already accounted as dispatched but whose worker is waiting
        *  in the start gate (no input was accepted yet). */

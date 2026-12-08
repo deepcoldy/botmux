@@ -82,6 +82,11 @@ export interface TraexRuntimeOccupant {
    *  worker gate. Equal signatures merely avoid a pointless defer. */
   installSignature?: string;
   snapshotDir?: string;
+  /** Diagnostics only (never part of the compatibility decision): the bot
+   *  session that owns this runtime, so a blocked start can name the session
+   *  the operator should suspend. */
+  sessionId?: string;
+  larkAppId?: string;
   /** Install release dir for an occupancy-only record (no snapshot). Used only
    *  as the conservative "is any writer still running from here" scan path. */
   traexPath?: string;
@@ -134,6 +139,10 @@ export interface TraexStartRequest {
    * (stat stamps alone cannot detect a same-size rewrite on coarse clocks). */
   formatCompatibleSnapshots?: readonly { occupantId: string; comboKey: string; snapshotDir: string; isCurrent: () => boolean | Promise<boolean> }[];
   installSignature?: string;
+  /** Diagnostics only: owning bot session, persisted so blocker hints can name
+   *  the exact `botmux suspend <sessionId>` target. */
+  sessionId?: string;
+  larkAppId?: string;
   /** Private snapshot directory this runtime execs from, when one is used.
    *  Recorded at `starting` so a daemon crash before `markRunning` can still be
    *  reconciled by scanning for a live process under it. */
@@ -156,6 +165,12 @@ export interface TraexStartRequest {
    *  (adopt/reattach/existing endpoint). New execs must NOT set this; the
    *  worker's wrapper/forge modes do not register an occupant at all. */
   force?: boolean;
+  /** Cohort-following only: if the domain is empty after dead-record pruning,
+   *  return `domain-empty` instead of registering this (older) content. This
+   *  closes the race where the last followed runtime exits between the blocker
+   *  snapshot and the reservation, so the caller retries with current disk
+   *  content instead of pinning the domain to a stale version. */
+  requireExistingOccupants?: true;
   /** Marks the record as an already-alive runtime (see TraexRuntimeOccupant). */
   occupancyOnly?: boolean;
   now?: number;
@@ -177,11 +192,21 @@ export interface TraexRuntimeBlocker {
   phase: TraexOccupantPhase;
   fixedPath: boolean;
   pid?: number;
+  /** Diagnostics only: owning bot session/app so the caller can render an
+   *  actionable `botmux suspend <sessionId>` hint. */
+  sessionId?: string;
+  larkAppId?: string;
+  /** Verified snapshot dir this blocker runs from, when known. Used by
+   *  cohort-following to locate the exact content to follow. */
+  snapshotDir?: string;
 }
 
 export type TraexGateDecision =
   | { decision: 'start'; occupantId: string; pruned: string[] }
   | { decision: 'blocked'; blockers: TraexRuntimeBlocker[]; pruned: string[] }
+  /** A follow attempt entered the critical section but the last occupant had
+   *  already exited; the caller must re-request with the current disk content. */
+  | { decision: 'domain-empty'; pruned: string[] }
   /** The gate could not be consulted. Callers MUST refuse to start. */
   | { decision: 'error'; reason: 'lock-timeout' | 'lock-unavailable' | 'lock-error' | 'registry-corrupt' | 'registry-unreadable'; detail?: string };
 
@@ -257,6 +282,8 @@ function normalizeOccupant(value: unknown): TraexRuntimeOccupant | undefined {
     ...(typeof v.snapshotDir === 'string' ? { snapshotDir: v.snapshotDir } : {}),
     ...(typeof v.traexPath === 'string' ? { traexPath: v.traexPath } : {}),
     ...(typeof v.ownershipDomainKey === 'string' ? { ownershipDomainKey: v.ownershipDomainKey } : {}),
+    ...(typeof v.sessionId === 'string' ? { sessionId: v.sessionId } : {}),
+    ...(typeof v.larkAppId === 'string' ? { larkAppId: v.larkAppId } : {}),
     phase,
     workerPid: v.workerPid,
     ...(typeof v.workerStart === 'string' ? { workerStart: v.workerStart } : {}),
@@ -867,6 +894,9 @@ async function blockersFor(
       phase: occupant.phase,
       fixedPath: occupant.fixedPath === true,
       ...(occupant.cliPid !== undefined ? { pid: occupant.cliPid } : {}),
+      ...(occupant.snapshotDir ? { snapshotDir: occupant.snapshotDir } : {}),
+      ...(occupant.sessionId ? { sessionId: occupant.sessionId } : {}),
+      ...(occupant.larkAppId ? { larkAppId: occupant.larkAppId } : {}),
     });
   }
   return blockers;
@@ -880,7 +910,10 @@ export function contentCompatible(a: string, b: string): boolean {
   return a.length > 0 && b.length > 0 && a === b;
 }
 
-export function describeTraexRuntimeBlockers(blockers: readonly TraexRuntimeBlocker[]): string {
+export function describeTraexRuntimeBlockers(
+  blockers: readonly TraexRuntimeBlocker[],
+  opts: { requestedComboKey?: string } = {},
+): string {
   // One process may have several owner handles after persistent reattachment.
   // Group diagnostics only; never remove occupancy or collapse distinct
   // content claims in the registry to make a start look safe.
@@ -896,13 +929,27 @@ export function describeTraexRuntimeBlockers(blockers: readonly TraexRuntimeBloc
       if (blocker.phase === 'running') group.blocker = blocker;
     }
   }
-  return [...groups.values()].map(({ blocker, count }) => {
+  const requested = opts.requestedComboKey
+    ? `requested content ${opts.requestedComboKey.slice(0, 12)}; `
+    : '';
+  return requested + [...groups.values()].map(({ blocker, count }) => {
     const version = blocker.comboKey ? `content ${blocker.comboKey.slice(0, 12)}` : 'unknown content';
     const pid = blocker.pid !== undefined ? `, pid ${blocker.pid}` : '';
     const pinned = blocker.fixedPath ? ', pinned executable' : '';
     const aliases = count > 1 ? `, ${count} registrations` : '';
-    return `${version} (${blocker.phase}${pid}${pinned}${aliases})`;
+    const owner = blocker.sessionId
+      ? `, session ${blocker.sessionId}${blocker.larkAppId ? ` (${blocker.larkAppId})` : ''}`
+      : '';
+    return `${version} (${blocker.phase}${pid}${pinned}${aliases}${owner})`;
   }).join('; ');
+}
+
+/** Build a copy-pasteable release hint from the blockers' owning sessions.
+ *  Falls back to the read-only status command when no session is known. */
+export function formatTraexBlockerSuspendHint(blockers: readonly TraexRuntimeBlocker[]): string {
+  const sessions = [...new Set(blockers.map(blocker => blocker.sessionId).filter((id): id is string => !!id))];
+  if (sessions.length === 0) return 'run `botmux traex-runtime status` to locate the occupying session';
+  return `release with: ${sessions.map(id => `botmux suspend ${id}`).join(' ; ')}`;
 }
 
 /**
@@ -965,6 +1012,24 @@ export async function acquireTraexRuntimeStart(
           return false;
         });
         const prunedIds = [...pruned.pruned, ...superseded, ...mirrorReclaimed];
+        // Cohort-following entered the critical section to follow an existing
+        // occupant. If that occupant (the last one) already exited, starting the
+        // older followed content would pin an empty domain to a stale version.
+        // Persist the pruned registry AND its legacy mirror before returning so
+        // an old-protocol worker cannot re-seed a ghost occupant from the stale
+        // mirror, then let the caller retry with current disk content.
+        if (request.requireExistingOccupants === true && remaining.length === 0) {
+          try {
+            writeLegacyMirror(domain, remaining, seed.legacyOccupantIds);
+            writeRegistry(domain, { version: TRAEX_RUNTIME_REGISTRY_VERSION, occupants: remaining });
+          } catch (err) {
+            return {
+              kind: 'read-failed',
+              read: { kind: 'unreadable', detail: `domain-empty cleanup write failed: ${errorText(err)}` },
+            } as const;
+          }
+          return { kind: 'domain-empty', pruned: prunedIds } as const;
+        }
         // Cheap identity inheritance: re-registering the SAME live CLI (daemon
         // restart / reattach) must not reset its proven content to unknown just
         // because the caller only knows the pid. A record for that exact process
@@ -1012,6 +1077,8 @@ export async function acquireTraexRuntimeStart(
           ...(request.snapshotDir ? { snapshotDir: request.snapshotDir } : {}),
           ...(request.traexPath ? { traexPath: request.traexPath } : {}),
           ...(request.ownershipDomainKey ? { ownershipDomainKey: request.ownershipDomainKey } : {}),
+          ...(request.sessionId ? { sessionId: request.sessionId } : {}),
+          ...(request.larkAppId ? { larkAppId: request.larkAppId } : {}),
           // A known CLI at registration is already alive; recording it here (not
           // only in a later markRunning) gives the prune a real process to judge.
           phase: request.cliPid !== undefined ? 'running' : 'starting',
@@ -1098,6 +1165,9 @@ export async function acquireTraexRuntimeStart(
   }
   if (outcome.kind === 'blocked') {
     return { decision: 'blocked', blockers: outcome.blockers, pruned: [...outcome.pruned] };
+  }
+  if (outcome.kind === 'domain-empty') {
+    return { decision: 'domain-empty', pruned: [...outcome.pruned] };
   }
   if (outcome.kind === 'started') {
     return { decision: 'start', occupantId: request.occupantId, pruned: [...outcome.pruned] };

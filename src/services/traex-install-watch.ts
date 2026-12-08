@@ -293,6 +293,15 @@ export function observeTraexInstall(
     };
   }
 
+  // A cohort follower records the exact snapshot it exec'd but deliberately
+  // leaves `cliInstallAtSpawn` unset (the disk install is newer). Before the
+  // content-based reattach proof, the process must still be proven to run that
+  // recorded launch target; otherwise an unlinked/replaced image could be
+  // mislabelled as the old snapshot.
+  if (!installAtSpawn && launchTargetIdentity && !sameExecutableObject(running, launchTargetIdentity)) {
+    return { state: 'unknown', reason: 'launch-unproven', entry };
+  }
+
   // Persistent reattach has no launch-target attestation: its "install at
   // spawn" was read while attaching, possibly AFTER the upgrade. Recover the
   // actual running content from the verified snapshot instead. Keep

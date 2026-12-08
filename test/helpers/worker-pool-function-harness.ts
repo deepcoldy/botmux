@@ -197,6 +197,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
     'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding', 'observeCapacity', 'flushCapacityObservations', 'rejectDutyWaiter'].includes(key)) {
     return scope[key] ??= loadWorkerPoolFunction(key, scope);
   }
+  if (key === 'traexRuntimeDeferredNoticeKey') return (detail: string) => detail;
   return (globalThis as any)[key];
 }
 

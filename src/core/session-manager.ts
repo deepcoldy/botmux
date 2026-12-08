@@ -6710,10 +6710,15 @@ function scheduledTraexRuntimeBlocker(
       traeHome,
       releaseDir: releaseDirForExecutable(executablePath),
       executablePath,
+      fixedPath: !!configuredPath?.trim(),
     });
+    // Only a domain that can start now or follow the running content may fork a
+    // worker. A blocked/unknown domain stays deferred: forking would just make
+    // the worker wait out its bounded budget and exit, only to be forked again
+    // on the next scheduler tick.
+    if (check.state === 'free' || check.state === 'compatible' || check.state === 'followable') return undefined;
     if (check.state === 'blocked') return check.detail;
-    if (check.state === 'unknown') return `runtime registry unavailable: ${check.detail}`;
-    return undefined;
+    return `runtime registry unavailable: ${check.detail}`;
   } catch {
     // A missing/unresolvable binary is the worker's error to report; it must
     // not turn into an endless deferral here.

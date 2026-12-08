@@ -28,14 +28,16 @@ import {
   lstatSync,
   fstatSync,
   openSync,
+  readFileSync,
   readSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 import { withExclusiveFileLockAsync } from '../utils/file-flock.js';
 import { findProcessesRunningUnder } from '../utils/process-identity.js';
@@ -603,6 +605,75 @@ function reusableSnapshot(dir: string, identity: TraexReleaseIdentity): TraexSna
     return undefined;
   }
   return snapshotFromDir(dir, manifest, true, identity.sourceInstallIdentity, identity.sourceSignature);
+}
+
+/**
+ * Load a historical snapshot by content identity for cohort-following.
+ *
+ * A new start may follow the exact content an in-flight runtime already runs
+ * (same `comboKey`), which is safe because they share identical bytes. The
+ * path comes from the registry, so it must never be trusted blindly: the
+ * resolved directory must be a direct child of the snapshot root named by the
+ * expected key, and its manifest/stat/hash proof must all still hold. Any
+ * failure returns `undefined` (the caller then keeps the bounded wait).
+ *
+ * The returned snapshot deliberately carries NO `sourceInstallIdentity`: it is
+ * not the current disk install, and copying that identity onto the follower's
+ * attestation would make the install watcher treat the old content as current
+ * and never upgrade.
+ */
+export async function loadVerifiedTraexSnapshot(input: {
+  snapshotDir: string;
+  expectedComboKey: string;
+  snapshotsRoot?: string;
+}): Promise<TraexSnapshot | undefined> {
+  if (!input.expectedComboKey) return undefined;
+  let realRoot: string;
+  let realDir: string;
+  try {
+    realRoot = realpathSync(input.snapshotsRoot ?? defaultTraexSnapshotRoot());
+    realDir = realpathSync(input.snapshotDir);
+  } catch {
+    return undefined;
+  }
+  // Trust boundary: only a direct child of the snapshot root, named exactly by
+  // the content key. Rejects traversal, symlinked install dirs, and anything
+  // that is not a BotMux snapshot.
+  if (dirname(realDir) !== realRoot || basename(realDir) !== input.expectedComboKey) return undefined;
+  const paths = snapshotPaths(realDir);
+  try {
+    if (readFileSync(paths.complete, 'utf8').trim() !== input.expectedComboKey) return undefined;
+  } catch {
+    return undefined;
+  }
+  const manifest = readManifest(realDir);
+  if (!manifest || !traexManifestComboIsConsistent(manifest) || manifest.comboKey !== input.expectedComboKey) {
+    return undefined;
+  }
+  try {
+    const traexStat = statSync(paths.traex, { bigint: true });
+    if (`${traexStat.dev}:${traexStat.ino}` !== manifest.traex.devIno
+      || Number(traexStat.size) !== manifest.traex.size) return undefined;
+    if (manifest.helper) {
+      const helperStat = statSync(paths.helper, { bigint: true });
+      if (`${helperStat.dev}:${helperStat.ino}` !== manifest.helper.devIno
+        || Number(helperStat.size) !== manifest.helper.size) return undefined;
+    }
+    if (manifest.installation) {
+      const installationStat = statSync(paths.installation, { bigint: true });
+      if (`${installationStat.dev}:${installationStat.ino}` !== manifest.installation.devIno
+        || Number(installationStat.size) !== manifest.installation.size) return undefined;
+    }
+  } catch {
+    return undefined;
+  }
+  const hashes = {
+    traex: manifest.traex.sha256,
+    ...(manifest.helper ? { helper: manifest.helper.sha256 } : {}),
+    ...(manifest.installation ? { installation: manifest.installation.sha256 } : {}),
+  };
+  if (!(await traexSnapshotBytesStillMatch(realDir, hashes))) return undefined;
+  return snapshotFromDir(realDir, manifest, true);
 }
 
 function fileStat(path: string): ReleaseFileStat {

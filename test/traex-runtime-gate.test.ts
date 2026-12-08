@@ -38,6 +38,8 @@ import {
   abandonTraexRuntime,
   acquireTraexRuntimeStart,
   contentCompatible,
+  describeTraexRuntimeBlockers,
+  formatTraexBlockerSuspendHint,
   occupantLiveness,
   readTraexRuntimeOccupants,
   releaseTraexRuntime,
@@ -684,6 +686,7 @@ describe('traex runtime registry', () => {
     expect(legacy.occupants.some(occupant => occupant.comboKey === '')).toBe(true);
     expect(await abandonTraexRuntime(domain, 'adopted-live')).toBe(true);
   });
+
 
   it.skipIf(!sleepBin.path)('releases an adoption mirror wait after the CLI is provably gone', async () => {
     const domain = domainFor(traeHome());
@@ -1392,6 +1395,85 @@ describe('acquireTraexRuntimeLease', () => {
     await first.lease.abandon();
   });
 
+  it('follows the verified in-flight snapshot instead of blocking on a newer disk install', async () => {
+    const home = traeHome();
+    const snapshotsRoot = tempDir('botmux-traex-snapshots-');
+    const first = await acquireTraexRuntimeLease({
+      traeHome: home,
+      releaseDir: release('old'),
+      workerPid: process.pid,
+      daemonPid: process.pid,
+      snapshotsRoot,
+    });
+    expect(first.kind).toBe('granted');
+    if (first.kind !== 'granted') return;
+    await first.lease.markRunning(process.pid);
+    const followed = await acquireTraexRuntimeLease({
+      traeHome: home,
+      releaseDir: release('new'),
+      workerPid: process.pid,
+      daemonPid: process.pid,
+      snapshotsRoot,
+      followCohort: true,
+    });
+    expect(followed.kind).toBe('granted');
+    if (followed.kind === 'granted') {
+      expect(followed.lease.followedCohort).toBe(true);
+      // The follower runs the SAME bytes as the occupant it shares the cache
+      // with, and must not inherit the disk install identity (or it would
+      // never be reclaimed/upgraded once the domain drains).
+      expect(followed.lease.snapshot.comboKey).toBe(first.lease.snapshot.comboKey);
+      expect(followed.lease.snapshot.sourceInstallIdentity).toBeUndefined();
+      await followed.lease.abandon();
+    }
+    await first.lease.abandon();
+  });
+
+  it('does not follow when the only blocker is unknown', async () => {
+    const home = traeHome();
+    const snapshotsRoot = tempDir('botmux-traex-snapshots-');
+    const adopted = await acquireTraexRuntimeOccupancy({
+      traeHome: home,
+      releaseDir: release('adopted'),
+      workerPid: process.pid,
+      daemonPid: process.pid,
+      existingRuntime: true,
+    });
+    expect(adopted.kind).toBe('granted');
+    if (adopted.kind !== 'granted') return;
+    await adopted.lease.markRunning(process.pid);
+    const next = await acquireTraexRuntimeLease({
+      traeHome: home,
+      releaseDir: release('next'),
+      workerPid: process.pid,
+      daemonPid: process.pid,
+      snapshotsRoot,
+      followCohort: true,
+      waitMs: 0,
+    });
+    expect(next.kind).toBe('blocked');
+    await adopted.lease.abandon();
+  });
+
+  it('reports both content sides and a copy-pasteable suspend hint', () => {
+    const blockers = [{
+      occupantId: 'occ-1',
+      comboKey: 'a'.repeat(64),
+      phase: 'running' as const,
+      fixedPath: false,
+      pid: 4242,
+      sessionId: 'session-xyz',
+      larkAppId: 'cli_demo',
+    }];
+    const detail = describeTraexRuntimeBlockers(blockers, { requestedComboKey: 'b'.repeat(64) });
+    expect(detail).toContain('requested content bbbbbbbbbbbb');
+    expect(detail).toContain('content aaaaaaaaaaaa');
+    expect(detail).toContain('session session-xyz');
+    expect(formatTraexBlockerSuspendHint(blockers)).toBe('release with: botmux suspend session-xyz');
+    expect(formatTraexBlockerSuspendHint([{ ...blockers[0], sessionId: undefined }]))
+      .toContain('botmux traex-runtime status');
+  });
+
   it.skipIf(rootIgnoresWritePermissionBits)('fails closed when the shared cache cannot be coordinated', async () => {
     const home = traeHome();
     const resolved = resolveTraexRuntimeDomain(home);
@@ -1439,9 +1521,10 @@ describe('acquireTraexRuntimeLease', () => {
     expect(lease.kind).toBe('granted');
     if (lease.kind !== 'granted') return;
     // Same release signature => scheduler may start in parallel.
-    expect(precheckTraexRuntime({ traeHome: home, releaseDir: dir }).state).toBe('compatible');
-    // A different release signature => defer, never assume compatibility.
-    expect(precheckTraexRuntime({ traeHome: home, releaseDir: release('b') }).state).toBe('blocked');
+    expect(precheckTraexRuntime({ traeHome: home, releaseDir: dir, snapshotsRoot }).state).toBe('compatible');
+    // A different release signature => the scheduler may still dispatch: the
+    // worker follows the verified in-flight content instead of waiting.
+    expect(precheckTraexRuntime({ traeHome: home, releaseDir: release('b'), snapshotsRoot }).state).toBe('followable');
     await lease.lease.abandon();
   });
 
@@ -1496,15 +1579,17 @@ describe('runtime registry lifecycle regressions', () => {
     const signature = computeTraexInstallSignature(dir, executablePath);
     const identity = await captureTraexReleaseIdentity(dir, executablePath);
     expect(signature).toBe(identity.sourceSignature);
+    const snapshotsRoot = tempDir('botmux-traex-snapshots-');
     const lease = await acquireTraexRuntimeLease({
       traeHome: home, releaseDir: dir, executablePath,
       workerPid: process.pid, daemonPid: process.pid,
-      snapshotsRoot: tempDir('botmux-traex-snapshots-'),
+      snapshotsRoot,
     });
     expect(lease.kind).toBe('granted');
-    expect(precheckTraexRuntime({ traeHome: home, releaseDir: dir, executablePath }).state).toBe('compatible');
+    expect(precheckTraexRuntime({ traeHome: home, releaseDir: dir, executablePath, snapshotsRoot }).state).toBe('compatible');
     writeFileSync(executablePath, 'changed-main');
-    expect(precheckTraexRuntime({ traeHome: home, releaseDir: dir, executablePath }).state).toBe('blocked');
+    // The scheduler may dispatch: the worker follows the running content.
+    expect(precheckTraexRuntime({ traeHome: home, releaseDir: dir, executablePath, snapshotsRoot }).state).toBe('followable');
   });
 
   it('refreshes the source signature when reusing a snapshot after an atomic same-content replacement', async () => {

@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { isHeldBotInput } from '../src/utils/pending-input-queue.js';
+import { buildColdStartUnsentInput, isHeldBotInput } from '../src/utils/pending-input-queue.js';
 import {
   UNSENT_INPUT_MAX_AGE_MS,
   appendUnsentInputs,
@@ -34,6 +34,17 @@ describe('unsent input journal', () => {
     // Delivered: settled, so a later worker of the session finds nothing.
     settleTakenUnsentInputs(path);
     expect(takeUnsentInputs(path, { nowMs: 3_000 })).toEqual({ inputs: [], expired: [], unconfirmed: [] });
+  });
+
+  it('journals a cold-start prompt with its turn id, but never a scheduled turn', () => {
+    expect(buildColdStartUnsentInput({
+      prompt: 'first message', turnId: 'om_1', replyTurnId: 'om_0', turnCallerOpenId: 'ou_a',
+    })).toEqual({ content: 'first message', turnId: 'om_1', replyTurnId: 'om_0', turnCallerOpenId: 'ou_a' });
+    // Scheduled retries belong to the scheduler's deferredRun; journaling them
+    // would dispatch the same run twice.
+    expect(buildColdStartUnsentInput({ prompt: 'scheduled', scheduledRun: {} })).toBeUndefined();
+    expect(buildColdStartUnsentInput({ prompt: '', turnId: 'om_1' })).toBeUndefined();
+    expect(buildColdStartUnsentInput({ prompt: 'adopt', adoptMode: true })).toBeUndefined();
   });
 
   it('a taker that died before writing them leaves them unconfirmed for the next one — never typed in twice, never dropped silently', () => {

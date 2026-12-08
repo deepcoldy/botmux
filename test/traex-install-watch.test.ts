@@ -94,8 +94,25 @@ describe('observeTraexInstall', () => {
     )).toMatchObject({ state: 'unknown', reason: 'launch-unproven' });
   });
 
-  it('is current when the process runs the installed inode', () => {
-    const { entry } = tempEntry();
+  it('is unknown when a follower runs a different image than its recorded launch target', () => {
+    const { entry } = tempEntry('disk-install');
+    const { entry: other } = tempEntry('other-image');
+    const running = resolveInstallIdentity(entry)!;
+    const launchTarget = resolveInstallIdentity(other)!;
+    // Cohort follower: cliInstallAtSpawn is deliberately unset, but the exact
+    // exec'd snapshot was recorded. The process must still match that object.
+    expect(observeTraexInstall(
+      ds({
+        backendType: 'pty', credentialIsolated: false,
+        cliExe: running, cliInstallEntry: entry,
+        cliInstallAtSpawn: undefined,
+        cliLaunchTargetIdentity: launchTarget,
+      }),
+      'traex',
+    )).toMatchObject({ state: 'unknown', reason: 'launch-unproven' });
+  });
+
+  it('is current when the process runs the installed inode', () => {    const { entry } = tempEntry();
     const running = resolveInstallIdentity(entry)!;
     const result = observeTraexInstall(
       ds({ backendType: 'pty', credentialIsolated: false, cliExe: running, cliInstallEntry: entry, cliInstallAtSpawn: running }),

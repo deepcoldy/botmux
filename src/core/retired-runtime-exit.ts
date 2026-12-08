@@ -16,6 +16,15 @@
  */
 export const WORKER_EXIT_RUNTIME_RETIRED = 79;
 
+/**
+ * The worker's bounded shared-cache start gate expired with an incompatible
+ * occupant still alive. Unlike retirement (79), this MUST NOT auto-start a
+ * successor for the handed-over inputs: doing so would re-hit the same blocker
+ * and turn the hang into a restart storm. The inputs stay in the successor
+ * journal; only the next user message (or a released occupant) starts a worker.
+ */
+export const WORKER_EXIT_TRAEX_RUNTIME_BLOCKED = 78;
+
 /** How long the retired worker waits for the lifecycle operation that
  *  superseded its runtime. Close, suspend and transfer reach it in the same
  *  daemon flow as the retirement notice; this only bridges that IPC gap so

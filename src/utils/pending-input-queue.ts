@@ -652,3 +652,31 @@ export function promoteInteractiveInputPastQuotaSchedules(
   return promoteInteractiveInputPastPrefix(pending, mayControlActiveTurn,
     item => automaticScheduledInputTask(item) !== undefined, false);
 }
+
+/**
+ * Build the successor-journal entry for a cold-start init's first prompt.
+ *
+ * The opening prompt lives in `cfg.prompt` until a CLI exists, so it is not in
+ * `pendingMessages` and would be lost if the start gate expires. Journal it
+ * with its original turn identity so the next worker replays it exactly once.
+ * Scheduled turns are excluded: the scheduler's deferredRun owns their retry,
+ * and journaling them would double-dispatch.
+ */
+export function buildColdStartUnsentInput(cfg: {
+  prompt?: string;
+  scheduledRun?: unknown;
+  adoptMode?: boolean;
+  turnId?: string;
+  replyTurnId?: string;
+  linkRefMode?: PendingCliInput['linkRefMode'];
+  turnCallerOpenId?: string;
+}): PendingCliInput | undefined {
+  if (!cfg.prompt || cfg.scheduledRun || cfg.adoptMode) return undefined;
+  return {
+    content: cfg.prompt,
+    ...(cfg.turnId ? { turnId: cfg.turnId } : {}),
+    ...(cfg.replyTurnId ? { replyTurnId: cfg.replyTurnId } : {}),
+    ...(cfg.linkRefMode ? { linkRefMode: cfg.linkRefMode } : {}),
+    ...(cfg.turnCallerOpenId ? { turnCallerOpenId: cfg.turnCallerOpenId } : {}),
+  };
+}
