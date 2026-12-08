@@ -677,10 +677,18 @@ class AtomcodeAcpConnection {
         clientCapabilities: { elicitation: { form: {} } },
       });
       if (init.protocolVersion !== 1) throw new Error('atomcode_acp_version_unsupported');
-      conn.canClose = isObject(init.agentCapabilities?.sessionCapabilities?.close);
+      const sessionCapabilities = isObject(init.agentCapabilities?.sessionCapabilities)
+        ? init.agentCapabilities.sessionCapabilities
+        : undefined;
+      conn.canClose = isObject(sessionCapabilities?.close);
+      // `additionalDirectories` is a newer ACP session capability (AtomCode
+      // 5.2.9+ advertises it as an object). Gate the new wire field on the
+      // handshake so older binaries that reject unknown session params keep
+      // working; the empty case already omits the field.
+      const supportsAdditionalDirectories = isObject(sessionCapabilities?.additionalDirectories);
 
       const wireMcpServers = opts.mcpServers?.length ? [...opts.mcpServers] : [];
-      const wireAdditionalDirs = opts.additionalDirectories?.length
+      const wireAdditionalDirs = opts.additionalDirectories?.length && supportsAdditionalDirectories
         ? [...opts.additionalDirectories]
         : undefined;
 

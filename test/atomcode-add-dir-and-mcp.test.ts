@@ -24,6 +24,8 @@ import {
 } from '../src/adapters/cli/atomcode.js';
 import { resolveCommandEntry } from '../src/adapters/cli/registry.js';
 import { teardownScratchSession } from '../src/adapters/backend/scratch-sandbox.js';
+import { buildBotmuxEnvAssignments } from '../src/adapters/backend/tmux-backend.js';
+import { BOTMUX_INJECTED_ENV_KEYS } from '../src/utils/child-env.js';
 import {
   AtomcodeAcpSession,
   normalizeAtomcodeAcpMcpServers,
@@ -66,7 +68,9 @@ rl.on('line', (line) => {
   if (method === 'initialize') {
     const sessionCapabilities = mode === 'load-only'
       ? { close: {}, additionalDirectories: {} }
-      : { resume: {}, close: {}, additionalDirectories: {} };
+      : mode === 'no-adddir'
+        ? { resume: {}, close: {} }
+        : { resume: {}, close: {}, additionalDirectories: {} };
     send({
       id,
       result: {
@@ -429,6 +433,30 @@ describe('AtomCode 5.2.9 native ACP parity: --add-dir & dynamic HTTP/stdio mcpSe
         },
       })).toThrow(/atomcode_acp_mcp_sse_unsupported/);
     });
+
+    it('forwards the dynamic MCP JSON through tmux/zellij pane env assignments (default backend is tmux)', () => {
+      // The worker synthesizes BOTMUX_ATOMCODE_MCP_SERVERS_JSON into childEnv;
+      // tmux-family panes only receive BOTMUX_INJECTED_ENV_KEYS plus the
+      // explicit transport lists. Without this entry the runner never sees the
+      // dynamic servers on the production default backend (the worker wiring
+      // test above uses backendType pty and cannot catch that).
+      expect(BOTMUX_INJECTED_ENV_KEYS).toContain(ATOMCODE_MCP_SERVERS_ENV);
+      const json = JSON.stringify([
+        {
+          name: 'botmux',
+          type: 'http' as const,
+          url: 'http://127.0.0.1:44123/mcp',
+          headers: [{ name: 'Authorization', value: 'Bearer pane-secret' }],
+        },
+      ]);
+      const tokens = buildBotmuxEnvAssignments({ [ATOMCODE_MCP_SERVERS_ENV]: json });
+      const assignment = tokens.find(token => token.startsWith(`${ATOMCODE_MCP_SERVERS_ENV}=`));
+      expect(assignment).toBeDefined();
+      expect(assignment?.slice(ATOMCODE_MCP_SERVERS_ENV.length + 1)).toBe(json);
+      // The assignment is an argv token for /usr/bin/env, not shell-evaluated;
+      // the Bearer value survives byte-for-byte.
+      expect(assignment).toContain('Bearer pane-secret');
+    });
   });
 
   describe('AtomcodeAcpSession wire payloads (session/new, session/resume, session/load)', () => {
@@ -558,6 +586,49 @@ describe('AtomCode 5.2.9 native ACP parity: --add-dir & dynamic HTTP/stdio mcpSe
         mcpServers: [{ name: 'bad-sse', type: 'sse', url: 'http://127.0.0.1:9999/sse' }],
         permission: 'full',
       })).toThrow(/atomcode_acp_mcp_sse_unsupported/);
+    }, 30_000);
+
+    it('omits additionalDirectories on session/new when initialize lacks the capability (older AtomCode)', async () => {
+      const fakeBin = writeFakeAtomcodeBin(root, 'fake-atomcode-no-adddir.mjs');
+      const extraA = join(root, 'acp-no-cap-extra');
+      mkdirSync(extraA, { recursive: true });
+      const logFile = join(root, `wire-nocap-${Math.random().toString(16).slice(2)}.jsonl`);
+      const session = new AtomcodeAcpSession({
+        executable: fakeBin,
+        cwd: workDir,
+        env: {
+          ...process.env,
+          ATOMCODE_HOME: dataDir,
+          ATOMCODE_TEST_LOG: logFile,
+          ATOMCODE_TEST_MODE: 'no-adddir',
+        },
+        additionalDirectories: [extraA],
+        mcpServers: [{
+          name: 'botmux',
+          type: 'http' as const,
+          url: 'http://127.0.0.1:45556/mcp',
+          headers: { Authorization: 'Bearer acp-tok' },
+        }],
+        permission: 'full',
+        idleTimeoutMs: 0,
+      });
+      try {
+        const res = await session.runTurn({
+          content: 'hello',
+          onUserInput: async () => ({ action: 'cancel' }),
+        }, new AbortController().signal);
+        // Positive control: the no-capability fake still completes the handshake
+        // and turn, so the omitted field is the gate's doing, not a broken probe.
+        expect(res.content).toBe('atomcode-ok');
+      } finally {
+        await session.close(true);
+      }
+      const events = readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+      const newRpc = events.find(e => e.type === 'rpc' && e.method === 'session/new');
+      expect(newRpc).toBeDefined();
+      expect(Object.hasOwn(newRpc.params, 'additionalDirectories')).toBe(false);
+      expect(newRpc.params.cwd).toBe(workDir);
+      expect(newRpc.params.mcpServers).toHaveLength(1);
     }, 30_000);
   });
 
@@ -846,6 +917,7 @@ setInterval(() => {}, 1000);
       const spawnLogLine = scratchLogs.split('\n').find(l => l.includes('Spawning fresh CLI:'));
       expect(spawnLogLine).toBeDefined();
       expect(spawnLogLine).not.toContain('--add-dir');
+      expect(scratch).not.toBeNull();
       if (scratch) {
         expect(scratch.argv).not.toContain('--add-dir');
         expect(scratch.mcpServersEnv).toBeNull();
