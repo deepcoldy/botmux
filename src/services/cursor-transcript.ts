@@ -490,16 +490,16 @@ const INTERNAL_REASONING_BODY_RE = new RegExp([
   ')',
 ].join(''), 'i');
 
-/** R5 convergence (review 6247293797, executing the agreed stop-the-regex-arms-race
- *  strategy): for the 22 EXPANDED heading words added by this PR, Rule 1 strips
- *  ONLY on an explicit mirror signature — the model's own meta-monologue or the
- *  bridge silence/delivery self-protocol markers. Generic first-person narration
- *  plus a product/domain/protocol word is no longer sufficient: those sentences
- *  are often the real technical answer the user asked for. The original 22
- *  LEGACY heading words keep the released `INTERNAL_REASONING_BODY_RE` gate
- *  unchanged (the PR-new additive cognition/domain/protocol paths are removed). */
-const SENTINEL_EXPANDED_STRICT_RE =
-  /internal\s+monologue|internal\s+reasoning|paragraph\s+is\s+internal|BOTMUX_NOTHING_TO_SEND|BOTMUX_NO_REPLY|--response-kind\s+final|synthetic\s+(?:background|notification|cursor)/i;
+/** R7 convergence (reviews 6250753346 / 6250829927): for the 22 EXPANDED
+ *  heading words added by this PR, Rule 1 strips ONLY on an explicit
+ *  meta-monologue self-reference (`internal monologue` / `internal
+ *  reasoning` / `paragraph is internal`), anchored in first-person narration.
+ *  The self-silence markers (BOTMUX_NOTHING_TO_SEND / --response-kind final /
+ *  synthetic background) are excluded: R7 P2-1 showed they occur in normal
+ *  answer recommendations and flag-verification sentences. The original 22
+ *  LEGACY heading words keep the released `INTERNAL_REASONING_BODY_RE` gate. */
+const SENTINEL_META_MONOLOGUE_RE =
+  /internal\s+monologue|internal\s+reasoning|paragraph\s+is\s+internal/i;
 
 /** R6 anchoring (review 6249264996 P2-1): the strict signature must occur in
  *  the model's OWN first-person mirror narration. A bare CLI instruction
@@ -536,20 +536,17 @@ function sentinelLineUnsafe(rawLine: string): boolean {
 }
 
 /** Rule 1 positive evidence on the candidate heading's immediate body line.
- *  v6 contract (R6 review 6249264996):
- *  - EXPANDED heading words (the 22 added by this PR): the explicit mirror
- *    signature must be anchored in first-person narration
- *    (`SENTINEL_FIRST_PERSON_NARRATION_RE` + `SENTINEL_EXPANDED_STRICT_RE`),
- *    so CLI instructions / protocol definitions that merely mention a marker
- *    are not stripped.
+ *  v7 contract (R7 reviews 6250753346 / 6250829927):
+ *  - EXPANDED heading words (the 22 added by this PR): first-person mirror
+ *    narration (`SENTINEL_FIRST_PERSON_NARRATION_RE`) AND explicit
+ *    meta-monologue signature (`SENTINEL_META_MONOLOGUE_RE`).
  *  - LEGACY heading words (the original released 22): the released broad
  *    `INTERNAL_REASONING_BODY_RE` gate only.
- *  Deletion is block-scoped at the call site and the unsafe suffix is checked
- *  via the precomputed O(n) flags. */
+ *  Deletion is block-scoped at the call site. */
 function isSentinelRule1Evidence(bodyTrimmed: string, expandedHeading: boolean): boolean {
   if (expandedHeading) {
     return SENTINEL_FIRST_PERSON_NARRATION_RE.test(bodyTrimmed)
-      && SENTINEL_EXPANDED_STRICT_RE.test(bodyTrimmed);
+      && SENTINEL_META_MONOLOGUE_RE.test(bodyTrimmed);
   }
   return INTERNAL_REASONING_BODY_RE.test(bodyTrimmed);
 }
@@ -574,7 +571,7 @@ function splitIndexedLines(text: string): IndexedLine[] {
   return result;
 }
 
-function stripCursorReasoningLeak(text: string, adoptMode = false): string {
+function stripCursorReasoningLeakOnce(text: string, adoptMode = false): string {
   // `adoptMode` is the terminal `/adopt` contract: an adopted Cursor CLI is
   // botmux-unaware, so a literal leading BOTMUX_NOTHING_TO_SEND is ordinary
   // content (bridge-fallback-gate preserves sentinel text verbatim in adopt)
@@ -605,6 +602,12 @@ function stripCursorReasoningLeak(text: string, adoptMode = false): string {
   const unsafeLine = new Uint8Array(n);
   for (let k = 0; k < n; k++) {
     if (sentinelLineUnsafe(lines[k].raw)) unsafeLine[k] = 1;
+    // Cross-line constructs (e.g. `No\nfinal response was delivered.`,
+    // `NAME=\nvalue`) are invisible to per-line tests; check adjacent pairs in
+    // O(n) so Rule 2's EOF span keeps whole-span signal equivalence (R7 P2-2).
+    if (k + 1 < n && sentinelLineUnsafe(lines[k].raw + '\n' + lines[k + 1].raw)) {
+      unsafeLine[k] = 1;
+    }
   }
   const unsafeSuffix = new Uint8Array(n + 1);
   for (let k = n - 1; k >= 0; k--) {
@@ -680,15 +683,33 @@ function stripCursorReasoningLeak(text: string, adoptMode = false): string {
         const sentinelHeadingMatch = REASONING_SENTINEL_HEADING_RE.exec(heading);
         const rule1Evidence = sentinelHeadingMatch
           && isSentinelRule1Evidence(bodyTrimmed, REASONING_EXPANDED_HEADING_WORDS.has(sentinelHeadingMatch[1]));
-        if (!adoptMode && onlySentinelsSoFar && rule1Evidence
-            && unsafeSuffix[i] === 0) {
-          // R6 P2-2: delete only the proven mirror block (heading line through
-          // its immediate body line), retaining any later paragraphs (e.g. a
-          // clean answer value). Single-block-to-EOF cases trim to the sentinel.
-          const blockEnd = lines[bodyIdx].start + lines[bodyIdx].raw.length;
-          const prefix = text.slice(0, start).trimEnd();
-          const suffix = text.slice(blockEnd).trimStart();
-          return suffix.length > 0 ? `${prefix}\n\n${suffix}` : prefix;
+        if (!adoptMode && onlySentinelsSoFar && rule1Evidence) {
+          // R7 block scope (reviews 6250753346 / 6250829927): the deletion
+          // extent is the heading line through the contiguous non-empty body
+          // run (soft-wrapped lines included), NOT to EOF. Safety is checked
+          // only over this block; later paragraphs are retained and cannot
+          // veto the proven cleanup.
+          let blockLast = bodyIdx;
+          while (blockLast + 1 < n && lines[blockLast + 1].trimmed.length > 0) {
+            blockLast++;
+          }
+          let blockUnsafe = false;
+          for (let k = i; k <= blockLast; k++) {
+            if (unsafeLine[k]) { blockUnsafe = true; break; }
+          }
+          if (!blockUnsafe) {
+            const prefix = text.slice(0, start).trimEnd();
+            const nextKeep = nextNonEmpty[blockLast];
+            if (nextKeep === -1) {
+              return prefix;
+            }
+            // Start the retained suffix at the next content line's exact offset
+            // so its own leading indentation (e.g. a 4-space indented code
+            // block) is preserved; trimStart() here corrupted code structure
+            // (R7 supplementary P2).
+            const suffix = text.slice(lines[nextKeep].start);
+            return `${prefix}\n\n${suffix}`;
+          }
         }
 
         // 2) Normal reply followed by a paragraph-separated reasoning summary
@@ -712,6 +733,33 @@ function stripCursorReasoningLeak(text: string, adoptMode = false): string {
   }
 
   return text;
+}
+
+/** Repeatedly apply the single-pass Rule 1/2 strip so consecutive qualifying
+ *  mirror blocks separated by blank lines are all removed (R7 supplementary
+ *  P3a). After removal, a leading run of standalone sentinel lines is dropped
+ *  when real content remains (so the protocol token never reaches the card,
+ *  R7 main P3); a bare sentinel-only result is kept as genuine silence. */
+function stripCursorReasoningLeak(text: string, adoptMode = false): string {
+  if (adoptMode) return stripCursorReasoningLeakOnce(text, true);
+  let current = text;
+  let changed = false;
+  for (let round = 0; round < 8; round++) {
+    const next = stripCursorReasoningLeakOnce(current, false);
+    if (next === current) break;
+    current = next;
+    changed = true;
+  }
+  if (changed) {
+    const lead = /^(?:[ \t]*(?:BOTMUX_NOTHING_TO_SEND|BOTMUX_NO_REPLY)[ \t]*\r?\n)+/.exec(current);
+    if (lead) {
+      const restLines = current.slice(lead[0].length).split('\n');
+      while (restLines.length > 0 && restLines[0].trim() === '') restLines.shift();
+      const rest = restLines.join('\n');
+      if (rest.trim().length > 0) return rest;
+    }
+  }
+  return current;
 }
 
 const CURSOR_USER_QUERY_OPEN = '<user_query>';

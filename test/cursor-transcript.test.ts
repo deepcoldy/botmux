@@ -607,11 +607,8 @@ describe('drainCursorTranscript', () => {
         '**Analyzing `<botmux_routing>` Rules**',
         "I'm currently examining the `<botmux_routing>` rules for shell command timeouts.",
       ].join('\n'),
-      // Post-delivery / protocol self-monologue referencing internal protocol tokens
-      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Task Completion**\n\nI\'ve confirmed the synthetic background task for `980538` has finished.',
+      // Post-delivery explicit meta-monologue (R7 meta-only expanded contract).
       'BOTMUX_NOTHING_TO_SEND\n\n**Acknowledging Receipt and Success**\n\nMy internal monologue confirms the successful transmission of the final response.',
-      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming User Query Handling**\n\nI\'ve identified the `<user_query>` wrapper and confirmed the appropriate `BOTMUX_NOTHING_TO_SEND` output.',
-      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'ve confirmed the `--response-kind final` transmission completed.',
     ];
     for (const raw of leakedFinals) {
       writeFileSync(path, line(assistantFinal(raw)));
@@ -635,6 +632,11 @@ describe('drainCursorTranscript', () => {
       'BOTMUX_NOTHING_TO_SEND\n\n**Resolving Botmux Queue Logic**\n\nI\'ve identified the active message queue and confirmed no follow-up action is required.',
       'BOTMUX_NOTHING_TO_SEND\n\n**Uncovering Session ID**\n\nI\'ve pinpointed the connection to the `BOTMUX_TURN_ID` environment variable.',
       'BOTMUX_NOTHING_TO_SEND\n\n**Debugging Cursor\'s Shell Behavior**\n\nIt seems `AckNotification` is directly tied to `<botmux_routing>` behavior.',
+      // R7 meta-only contraction: self-silence markers without explicit
+      // meta-monologue are normal answer/verification sentences -> preserve.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Task Completion**\n\nI\'ve confirmed the synthetic background task for `980538` has finished.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming User Query Handling**\n\nI\'ve identified the `<user_query>` wrapper and confirmed the appropriate `BOTMUX_NOTHING_TO_SEND` output.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'ve confirmed the `--response-kind final` transmission completed.',
     ];
     for (const raw of convergedPreserve) {
       writeFileSync(path, line(assistantFinal(raw)));
@@ -756,15 +758,11 @@ describe('drainCursorTranscript', () => {
       )).toBe(false);
     }
 
-    // Recall guard: the high-confidence expanded-tier signatures (explicit
-    // meta-monologue / self-silence protocol markers) still strip under the
-    // R5-converged contract. Domain-only samples were moved to preserve
-    // expectations in the original Gemini test's convergedPreserve list.
+    // Recall guard under the R7 meta-only expanded contract: only the explicit
+    // meta-monologue signature (first-person anchored) still strips here; the
+    // self-silence-marker samples moved to convergedPreserve.
     const stillLeaks = [
-      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Task Completion**\n\nI\'ve confirmed the synthetic background task for `980538` has finished.',
       'BOTMUX_NOTHING_TO_SEND\n\n**Acknowledging Receipt and Success**\n\nMy internal monologue confirms the successful transmission of the final response.',
-      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming User Query Handling**\n\nI\'ve identified the `<user_query>` wrapper and confirmed the appropriate `BOTMUX_NOTHING_TO_SEND` output.',
-      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'ve confirmed the `--response-kind final` transmission completed.',
     ];
     for (const raw of stillLeaks) {
       writeFileSync(path, line(assistantFinal(raw)));
@@ -904,12 +902,15 @@ describe('drainCursorTranscript', () => {
     }
 
     // P2-2: a qualifying mirror block followed by a clean answer paragraph
-    // deletes ONLY the mirror block; the later answer survives in the event.
+    // deletes ONLY the mirror block; the later answer survives. The iterative
+    // wrapper also drops the now-orphaned leading sentinel run (R7 main P3), so
+    // the event/post text carries no protocol token.
     const mixed = 'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nMy internal monologue confirms the response.\n\nThe session id is abc-123.';
     writeFileSync(path, line(assistantFinal(mixed)));
     const rm = drainCursorTranscript(path, 0);
     expect(rm.events).toHaveLength(1);
-    expect(rm.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND\n\nThe session id is abc-123.');
+    expect(rm.events[0].text).toBe('The session id is abc-123.');
+    expect(bridgePostText(rm.events[0].text, false)).not.toContain('BOTMUX_');
     expect(isBridgeNothingToSendFinal(rm.events[0].text)).toBe(false);
     expect(shouldSuppressBridgeEmit(
       { markTimeMs: Date.now(), isLocal: false, finalText: rm.events[0].text },
@@ -932,7 +933,8 @@ describe('drainCursorTranscript', () => {
       expect(r.events[0].text).toBe(raw);
     }
 
-    // Anchored high-confidence samples still strip (recall guard for v6).
+    // v7 meta-only contraction: the synthetic/flag self-silence markers are no
+    // longer sufficient expanded-tier signatures (R7 P2-1); they stay verbatim.
     const stillLeaks = [
       'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Task Completion**\n\nI\'ve confirmed the synthetic background task for `980538` has finished.',
       'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'ve confirmed the `--response-kind final` transmission completed.',
@@ -941,9 +943,90 @@ describe('drainCursorTranscript', () => {
       writeFileSync(path, line(assistantFinal(raw)));
       const r = drainCursorTranscript(path, 0);
       expect(r.events).toHaveLength(1);
-      expect(r.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
-      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(true);
+      expect(r.events[0].text).toBe(raw);
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(false);
     }
+  });
+
+  it('R7 review 6250753346/6250829927: meta-only signatures, block extent, indent and iteration', () => {
+    // Main R7 P2-1: first-person + a self-silence marker is still a normal
+    // answer recommendation / flag verification, not meta-monologue -> keep.
+    const directAnswers = [
+      'BOTMUX_NOTHING_TO_SEND\n\n**Finalizing Response**\n\nMy answer is to use `botmux send --response-kind final`.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'ve confirmed `--response-kind final` is the correct flag.',
+    ];
+    for (const raw of directAnswers) {
+      writeFileSync(path, line(assistantFinal(raw)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe(raw);
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(false);
+    }
+
+    // Main R7 P2-2: a cross-line alert inside a Rule 2 reasoning span is
+    // caught by the adjacent-line O(n) check and preserves the whole text.
+    const rule2CrossLineAlert = 'Here is the answer.\n\n**Considering user response**\n\nThis paragraph is internal reasoning.\n\nNo\nfinal response was delivered.';
+    writeFileSync(path, line(assistantFinal(rule2CrossLineAlert)));
+    const r2 = drainCursorTranscript(path, 0);
+    expect(r2.events).toHaveLength(1);
+    expect(r2.events[0].text).toBe(rule2CrossLineAlert);
+
+    // Supplementary P2: a retained indented code block keeps both lines' 4
+    // leading spaces (the block join must not trimStart the retained suffix).
+    const indentedCode = [
+      'BOTMUX_NOTHING_TO_SEND',
+      '',
+      '**Confirming Response Status**',
+      'My internal monologue confirms the response.',
+      '',
+      "    console.log('hello')",
+      "    console.log('again')",
+    ].join('\n');
+    writeFileSync(path, line(assistantFinal(indentedCode)));
+    const rc = drainCursorTranscript(path, 0);
+    expect(rc.events).toHaveLength(1);
+    expect(rc.events[0].text).toBe("    console.log('hello')\n    console.log('again')");
+    expect(bridgePostText(rc.events[0].text, false)).not.toContain('BOTMUX_');
+
+    // Supplementary P3a soft-wrap: the contiguous non-empty body run includes
+    // the wrapped continuation line, so the whole mirror paragraph is removed.
+    const softWrap = 'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nMy internal monologue confirms the response.\nI should hide the next tool call.';
+    writeFileSync(path, line(assistantFinal(softWrap)));
+    const rs = drainCursorTranscript(path, 0);
+    expect(rs.events).toHaveLength(1);
+    expect(rs.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
+
+    // Supplementary P3a consecutive mirror blocks are all removed by iteration.
+    const twoBlocks = [
+      'BOTMUX_NOTHING_TO_SEND',
+      '',
+      '**Confirming Response Status**',
+      'My internal monologue confirms the first response.',
+      '',
+      '**Acknowledging Receipt**',
+      'My internal monologue confirms the second response.',
+    ].join('\n');
+    writeFileSync(path, line(assistantFinal(twoBlocks)));
+    const rb = drainCursorTranscript(path, 0);
+    expect(rb.events).toHaveLength(1);
+    expect(rb.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
+
+    // Supplementary P3b: a later ordinary answer containing an engineering word
+    // must not veto the earlier proven meta block; mirror removed, answer kept.
+    const laterAnswer = 'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nMy internal monologue confirms the response.\n\nThe implementation is complete.';
+    writeFileSync(path, line(assistantFinal(laterAnswer)));
+    const ra = drainCursorTranscript(path, 0);
+    expect(ra.events).toHaveLength(1);
+    expect(ra.events[0].text).toBe('The implementation is complete.');
+    expect(bridgePostText(ra.events[0].text, false)).not.toContain('BOTMUX_');
+
+    // The explicit meta-monologue signature itself still strips (recall guard).
+    const metaLeak = 'BOTMUX_NOTHING_TO_SEND\n\n**Acknowledging Receipt and Success**\n\nMy internal monologue confirms the successful transmission of the final response.';
+    writeFileSync(path, line(assistantFinal(metaLeak)));
+    const rm = drainCursorTranscript(path, 0);
+    expect(rm.events).toHaveLength(1);
+    expect(rm.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
+    expect(isBridgeNothingToSendFinal(rm.events[0].text)).toBe(true);
   });
 
   it('keeps sentinel-prefixed real delivery/status answers visible in non-adopt and adopt post text', () => {
