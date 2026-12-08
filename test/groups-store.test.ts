@@ -313,6 +313,24 @@ describe('groups-store wrappers', () => {
     expect(r[0].error).toContain('bot cannot be added');
   });
 
+  it('addBotToChat defaults response-undetermined thrown errors to unknown (R16 boundary)', async () => {
+    // Kimi R15 review probes: string codes outside any table and a fully
+    // unstructured error must NOT fall through to the text helper's rejected
+    // default — a thrown add has no definitive Feishu refusal.
+    const cases: Array<[unknown, string]> = [
+      [Object.assign(new Error('canceled'), { code: 'ERR_CANCELED' }), 'ERR_CANCELED'],
+      [Object.assign(new Error('Socket is closed'), { code: 'ERR_SOCKET_CLOSED' }), 'ERR_SOCKET_CLOSED'],
+      [new Error('unrecognized socket failure'), 'unstructured'],
+    ];
+    for (const [thrown, label] of cases) {
+      chatMembersCreateStub.mockReset();
+      chatMembersCreateStub.mockRejectedValueOnce(thrown);
+      const r = await addBotToChat('appA', 'c1', ['cli_Y']);
+      expect(r[0].ok, label).toBe(false);
+      expect(r[0].outcome, label).toBe('unknown');
+    }
+  });
+
   it('createChat returns chatId and forwards bot list (excluding creator)', async () => {
     chatCreateStub.mockResolvedValueOnce({
       code: 0,

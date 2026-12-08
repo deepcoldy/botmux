@@ -52,46 +52,10 @@ const UNKNOWN_ERROR_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
- * Node / undici transport-and-stream error CODES (string `err.code`) that mean
- * no definitive Feishu response was received: the request may have been sent
- * and possibly committed, so the join outcome is `unknown`, not `rejected`.
- * Numeric Feishu business codes are handled separately and take precedence.
- */
-const NODE_TRANSPORT_ERROR_CODES: ReadonlySet<string> = new Set([
-  'ETIMEDOUT',
-  'ESOCKETTIMEDOUT',
-  'ECONNRESET',
-  'ECONNREFUSED',
-  'ECONNABORTED',
-  'ENOTFOUND',
-  'EAI_AGAIN',
-  'EAI_NODATA',
-  'EAI_NONAME',
-  'ENETUNREACH',
-  'ENETDOWN',
-  'EHOSTUNREACH',
-  'EHOSTDOWN',
-  'EPIPE',
-  'ECANCELED',
-  'ERR_NETWORK',
-  'ERR_CONNECTION_RESET',
-  'ERR_CONNECTION_REFUSED',
-  'ERR_STREAM_PREMATURE_CLOSE',
-  'ERR_STREAM_DESTROYED',
-  'ERR_STREAM_WRITE_AFTER_END',
-  'ABORT_ERR',
-  'UND_ERR_SOCKET',
-  'UND_ERR_CONNECT_TIMEOUT',
-  'UND_ERR_HEADERS_TIMEOUT',
-  'UND_ERR_BODY_TIMEOUT',
-  'UND_ERR_DESTROYED',
-  'UND_ERR_CLOSED',
-]);
-
-/**
  * Classify a per-id add failure from its error text. This is the fallback for
- * injected deps / string-only seams; the production wrapper stamps the
- * structured outcome via {@link classifyThrownAddOutcome}.
+ * injected deps / string-only seams (where the caller only has an error
+ * string); the production wrapper classifies thrown errors structurally via
+ * {@link classifyThrownAddOutcome}, whose default is `unknown`.
  */
 export function classifyInviteFailureOutcome(error: string | undefined): InviteAddOutcome {
   const e = (error ?? '').toLowerCase();
@@ -133,30 +97,33 @@ function businessCodeOf(err: any): number | undefined {
 }
 
 /**
- * Classify a thrown add-members error from its structured shape FIRST, then
- * fall back to message patterns. Precedence:
- *  1. explicit HTTP 4xx → definitive `rejected`; HTTP 5xx → `unknown`;
- *  2. numeric Feishu business code → `rejected`;
- *  3. Node/undici string transport/stream code or AbortError name → `unknown`
- *     (no definitive response was received);
- *  4. text patterns on the error message;
- *  5. anything else thrown without a definitive answer → `unknown` (the add
- *     may have committed server-side).
+ * Classify a THROWN add-members error from its structured shape. The boundary
+ * is deliberately conservative toward `unknown`: a thrown exception means no
+ * definitive per-id API answer reached the caller, and the add may have
+ * committed server-side. Only shapes that carry an explicit Feishu refusal are
+ * `rejected`:
+ *  1. an HTTP 4xx response status (the server answered with a client rejection);
+ *  2. a numeric Feishu business code in the error / response body.
+ * HTTP 5xx, network/transport/stream/abort failures (any string code or
+ * message), and every unrecognized thrown error default to `unknown` — the
+ * classification must not depend on an exhaustive code/message table.
+ * The string-only helper {@link classifyInviteFailureOutcome} keeps its own
+ * rejected-default for injected dep results that only carry an error string.
  */
 export function classifyThrownAddOutcome(err: unknown): InviteAddOutcome {
   const e = err as any;
   const status = httpStatusOf(e);
   if (status !== undefined) {
+    // An explicit HTTP response reached us: 4xx is a definitive client/request
+    // rejection; 5xx is a server-side failure whose write outcome is uncertain
+    // (this takes precedence over any business code in the error body).
     if (status >= 400 && status < 500) return 'rejected';
     if (status >= 500 && status < 600) return 'unknown';
   }
   if (businessCodeOf(e) !== undefined) return 'rejected';
-  const code = e?.code;
-  if (typeof code === 'string' && NODE_TRANSPORT_ERROR_CODES.has(code.toUpperCase())) {
-    return 'unknown';
-  }
-  if (e?.name === 'AbortError') return 'unknown';
-  return classifyInviteFailureOutcome(errorMessageOf(err));
+  // No definitive Feishu refusal: transport/stream/abort errors, unrecognized
+  // codes/messages, and any other thrown shape all default to unknown.
+  return 'unknown';
 }
 
 /**
