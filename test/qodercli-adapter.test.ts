@@ -3,7 +3,12 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createQodercliAdapter, qoderConfigDir } from '../src/adapters/cli/qodercli.js';
+import {
+  createQodercliAdapter,
+  qoderConfigDir,
+  resolveLaunchAdditionalDirs,
+  resolveQoderAdditionalDirs,
+} from '../src/adapters/cli/qodercli.js';
 import {
   createCliAdapterSync,
   createQodercliAdapter as registryCreateQodercliAdapter,
@@ -333,5 +338,168 @@ describe('Qoder CLI adapter', () => {
       reasoningEffort: 'medium',
       reasoningEffortSource: 'selected',
     });
+  });
+
+  it('forwards sanitized --add-dir entries from additionalDirs and extraArgs with ~ expansion, dedup, and workingDir exclusion', () => {
+    const dir = makeTempDir();
+    const fakeHome = join(dir, 'home');
+    const cfgDir = join(dir, 'qoder-cfg');
+    const workspace = join(fakeHome, 'workspace');
+    const extraA = join(fakeHome, 'extra-a');
+    const extraB = join(dir, 'extra-b');
+    const extraC = join(dir, 'extra-c');
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(extraA, { recursive: true });
+    mkdirSync(extraB, { recursive: true });
+    mkdirSync(extraC, { recursive: true });
+
+    const adapter = createQodercliAdapter('/bin/true');
+    const args = adapter.buildArgs({
+      sessionId: 'sess-add-dir',
+      resume: false,
+      workingDir: workspace,
+      additionalDirs: [
+        '~/extra-a',
+        workspace, // redundant with --cwd → excluded
+        `${extraA}/`, // duplicate after canonicalization → excluded
+        extraB,
+      ],
+      extraArgs: [
+        '--model', 'ignored-override',
+        '--add-dir', extraC,
+        `--add-dir=${extraB}`, // duplicate → excluded
+        '--add-dir', '-flag-injection',
+        '--add-dir=--also-flag',
+        '--add-dir',
+      ],
+      env: { HOME: fakeHome, QODER_CONFIG_DIR: cfgDir },
+    });
+
+    const addDirValues: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === '--add-dir') addDirValues.push(args[i + 1]!);
+    }
+    expect(addDirValues).toEqual([
+      realpathSync(extraA),
+      realpathSync(extraB),
+      realpathSync(extraC),
+    ]);
+    // Fixed runner contract preserved: non-add-dir extraArgs are never forwarded.
+    expect(args).not.toContain('ignored-override');
+    expect(args).not.toContain('-flag-injection');
+    expect(args).not.toContain('--also-flag');
+  });
+
+  it('rejects forbidden, relative, control-char, non-directory, dangling-symlink, and Qoder/Botmux credential paths in --add-dir', () => {
+    const dir = makeTempDir();
+    const fakeHome = join(dir, 'home');
+    const hostQoder = join(fakeHome, '.qoder');
+    const hostQoderAuth = join(hostQoder, '.auth');
+    const botmuxHome = join(fakeHome, '.botmux');
+    const customCfgDir = join(dir, 'custom-qoder-cfg');
+    const customCfgAuth = join(customCfgDir, '.auth');
+    const allowedDir = join(fakeHome, 'projects', 'repo-b');
+    const regularFile = join(fakeHome, 'projects', 'notes.txt');
+    const symlinkToAuth = join(fakeHome, 'projects', 'sneaky-auth-link');
+    const danglingLink = join(fakeHome, 'projects', 'dangling-link');
+
+    mkdirSync(hostQoderAuth, { recursive: true });
+    mkdirSync(botmuxHome, { recursive: true });
+    mkdirSync(customCfgAuth, { recursive: true });
+    mkdirSync(allowedDir, { recursive: true });
+    writeFileSync(regularFile, 'not a dir\n');
+    symlinkSync(hostQoderAuth, symlinkToAuth);
+    symlinkSync(join(hostQoderAuth, 'missing-target'), danglingLink);
+
+    const resolved = resolveQoderAdditionalDirs({
+      additionalDirs: [
+        '',
+        '   ',
+        './relative',
+        '../parent',
+        '~other/repo',
+        `${allowedDir}\n/injected`,
+        `${allowedDir}\0null`,
+        '-evil',
+        '/',
+        '/usr',
+        '/etc',
+        '/tmp',
+        '/proc',
+        '/run',
+        '/run/lock',
+        fakeHome, // HOME itself
+        dir, // ancestor of customCfgDir & fakeHome
+        hostQoder,
+        hostQoderAuth,
+        '~/.qoder',
+        '~/.qoder/.auth',
+        customCfgDir,
+        customCfgAuth,
+        botmuxHome,
+        '~/.botmux',
+        regularFile,
+        symlinkToAuth,
+        danglingLink,
+        allowedDir,
+      ],
+      configDir: customCfgDir,
+      nativeEnv: { HOME: fakeHome, QODER_CONFIG_DIR: customCfgDir },
+    });
+
+    expect(resolved).toEqual([realpathSync(allowedDir)]);
+  });
+
+  it('resolveLaunchAdditionalDirs merges sandboxPaths readWrite+readOnly, enforces deny/sensitiveRoots/existing-dir, and skips scratch mode', () => {
+    const dir = makeTempDir();
+    const fakeHome = join(dir, 'home');
+    const botmuxHome = join(fakeHome, '.botmux');
+    const hostQoder = join(dir, 'host-qoder-custom');
+    const activeCfg = join(botmuxHome, 'bots', 'cli_1', 'qoder');
+    const workspace = join(fakeHome, 'repo-main');
+    const rwDir = join(fakeHome, 'repo-rw');
+    const roDir = join(fakeHome, 'repo-ro');
+    const deniedDir = join(fakeHome, 'repo-denied');
+    const deniedSub = join(deniedDir, 'child');
+    const missingDir = join(fakeHome, 'repo-missing');
+    const fileEntry = join(fakeHome, 'single-file.txt');
+
+    mkdirSync(hostQoder, { recursive: true });
+    mkdirSync(activeCfg, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(rwDir, { recursive: true });
+    mkdirSync(roDir, { recursive: true });
+    mkdirSync(deniedSub, { recursive: true });
+    writeFileSync(fileEntry, 'file\n');
+
+    const sandboxPaths = {
+      readWrite: [rwDir, workspace, fakeHome, '/', botmuxHome, deniedSub, missingDir],
+      readOnly: ['~/repo-ro', hostQoder, fileEntry],
+      deny: [deniedDir],
+    };
+
+    const resolved = resolveLaunchAdditionalDirs({
+      sandboxPaths,
+      scratchRequested: false,
+      home: fakeHome,
+      protectedRoots: { homeDirs: [fakeHome], botmuxHomes: [botmuxHome] },
+      workingDir: workspace,
+      configDir: activeCfg,
+      nativeEnv: { HOME: fakeHome, QODER_CONFIG_DIR: activeCfg },
+      sensitiveRoots: [hostQoder],
+    });
+
+    expect(resolved).toEqual([realpathSync(rwDir), realpathSync(roDir)]);
+
+    // Scratch mode does not consult sandboxPaths.
+    expect(resolveLaunchAdditionalDirs({
+      sandboxPaths,
+      scratchRequested: true,
+      home: fakeHome,
+      protectedRoots: { homeDirs: [fakeHome], botmuxHomes: [botmuxHome] },
+      workingDir: workspace,
+      configDir: activeCfg,
+      nativeEnv: { HOME: fakeHome, QODER_CONFIG_DIR: activeCfg },
+    })).toEqual([]);
   });
 });

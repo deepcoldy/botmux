@@ -66,6 +66,7 @@ import { contractTerminalStatus, executionObserverSupported } from '../../src/se
 import * as runtimeReservation from '../../src/services/runtime-reservation.js';
 import { isRemoteBackendType } from '../../src/core/persistent-backend.js';
 import { TmuxPipeBackend } from '../../src/adapters/backend/tmux-pipe-backend.js';
+import { migrateLegacySandboxFields } from '../../src/adapters/cli/fs-policy.js';
 import { traexQuestionFlowVisible } from '../../src/utils/traex-question-page.js';
 import { TraexTurnCompletionTracker } from '../../src/services/traex-turn-completion.js';
 import { antigravityBlockingPageTail } from '../../src/utils/antigravity-blocking-page.js';
@@ -555,6 +556,11 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // resolve to the real env builder instead of an undefined global (Bun shard
     // worker-traex-snapshot-initial-prompt exercises this arguments eval).
     if (key === 'buildSessionChildEnv') return buildSessionChildEnv;
+    // PR #4757's --add-dir wiring calls migrateLegacySandboxFields inside the
+    // pre-buildArgs block of the extracted spawnCliBody; wire the real helper
+    // so the AST-evaluated function resolves it (Bun shard
+    // worker-traex-snapshot-initial-prompt exercises this call).
+    if (key === 'migrateLegacySandboxFields') return migrateLegacySandboxFields;
   if (key === 'inputForcesSerialTurn') return inputForcesSerialTurn;
     if (key === 'promptReadinessRevision') return scope.promptReadinessRevision ??= 0;
     if (key === 'traexCatalogEmptyNoticeTurns') return scope.traexCatalogEmptyNoticeTurns ??= new WeakMap();

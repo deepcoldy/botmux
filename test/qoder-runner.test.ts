@@ -1039,4 +1039,46 @@ describe('qoder-runner', () => {
     expect(recoveryCot.some(e => e.kind === 'tool_call' && e.id === 'tc-edit-1')).toBe(true);
     expect(recoveryCot.some(e => e.kind === 'tool_result' && e.result === 'edit src/app.ts (+1/-1)')).toBe(true);
   }, HEAVY_TEST_TIMEOUT_MS);
+
+  it('deduplicates repeated --add-dir flags, forwards them on resume/fork, and rejects flag-like or control-char --add-dir', async () => {
+    const f = createFixture();
+    const extraA = join(f.root, 'extra-a');
+    const extraB = join(f.root, 'extra-b');
+    mkdirSync(extraA, { recursive: true });
+    mkdirSync(extraB, { recursive: true });
+
+    const r = startRunner(
+      [
+        '--native-session-id', 'qoder-resume-add-dir',
+        '--add-dir', extraA,
+        '--add-dir', extraA,
+        '--add-dir', extraB,
+      ],
+      { existingFixture: f },
+    );
+
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'message', content: 'ping', replyTurnId: 'turn-add-dir-resume', replyDispatchAttempt: 1 });
+    await waitForTurnSettled(() => r.h.stdout, 'turn-add-dir-resume');
+
+    r.h.child.kill('SIGTERM');
+    await r.h.closed;
+
+    const log = readLog(r.h.log);
+    const spawnEntry = log.find(e => e.type === 'spawn');
+    expect(spawnEntry?.args).toEqual([
+      '--acp',
+      '--config-dir', join(f.root, 'qoder-cfg'),
+      '--add-dir', extraA,
+      '--add-dir', extraB,
+    ]);
+    const resumeRpc = log.find(e => e.type === 'rpc' && e.msg.method === 'session/resume');
+    expect(resumeRpc?.msg.params.additionalDirectories).toEqual([extraA, extraB]);
+
+    // Reject flag-like and control-char --add-dir fail-closed with exit code 2.
+    const badFlag = startRunner(['--add-dir', '-injected'], { existingFixture: f });
+    expect((await badFlag.h.closed).code).toBe(2);
+    const badControl = startRunner(['--add-dir', `${extraA}\n/evil`], { existingFixture: f });
+    expect((await badControl.h.closed).code).toBe(2);
+  }, HEAVY_TEST_TIMEOUT_MS);
 });

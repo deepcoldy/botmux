@@ -43,6 +43,7 @@ const output = new RunnerControlWriter();
 const values = new Map<string, string>();
 const pluginDirs: string[] = [];
 const addDirs: string[] = [];
+const seenAddDirs = new Set<string>();
 let yoloFlag = false;
 let forkSessionFlag = false;
 let effortOptionalFlag = false;
@@ -77,7 +78,16 @@ for (let i = argOffset; i < process.argv.length; ) {
     continue;
   }
   if (key === '--add-dir') {
-    if (value.trim()) addDirs.push(resolve(value));
+    const trimmed = value.trim();
+    if (!trimmed || /[\x00-\x1f\x7f]/.test(value) || trimmed.startsWith('-')) {
+      output.error('qoder runner: invalid --add-dir\n');
+      process.exit(2);
+    }
+    const resolvedDir = resolve(trimmed);
+    if (!seenAddDirs.has(resolvedDir)) {
+      seenAddDirs.add(resolvedDir);
+      addDirs.push(resolvedDir);
+    }
     i += 2;
     continue;
   }

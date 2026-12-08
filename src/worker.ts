@@ -146,7 +146,7 @@ import {
   isolationPanePolicyDigest,
   type IsolationCapability,
 } from './adapters/cli/read-isolation.js';
-import { qoderConfigDir } from './adapters/cli/qodercli.js';
+import { qoderConfigDir, resolveLaunchAdditionalDirs } from './adapters/cli/qodercli.js';
 import {
   UnsafeQoderIsolatedHomeError,
   hostQoderConfigDir,
@@ -46193,6 +46193,63 @@ async function spawnCliBody(
     : isolatedQoderHome
       ? cfg.envUnset?.filter(key => key !== 'QODER_CONFIG_DIR')
       : cfg.envUnset;
+  const buildArgsBaseEnv = buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy);
+  const launchAdditionalDirs = (() => {
+    if (scratchRequested) return [];
+    const legacyMapped = migrateLegacySandboxFields({
+      sandbox: cfg.sandbox,
+      readIsolation: cfg.readIsolation,
+      sandboxReadonlyPaths: cfg.sandboxReadonlyPaths,
+      sandboxHidePaths: cfg.sandboxHidePaths,
+      readDenyExtraPaths: cfg.readDenyExtraPaths,
+      sandboxPaths: cfg.sandboxPaths,
+    });
+    const effectiveSandboxPaths = cfg.sandboxPaths ?? legacyMapped?.sandboxPaths;
+    if (!effectiveSandboxPaths) return [];
+    const effectiveEnv: NodeJS.ProcessEnv = { ...buildArgsBaseEnv };
+    for (const key of buildArgsEnvUnset ?? []) delete effectiveEnv[key];
+    Object.assign(effectiveEnv, buildArgsEnv);
+    const activeQoderConfigDir = isolatedQoderHome ?? qoderConfigDir(effectiveEnv);
+    const qoderIsolationRoots = isolatedQoderHome && isolationBotHome
+      ? resolveQoderSpawnIsolationRoots({
+          botHome: isolationBotHome,
+          hostQoderDir: qoderHostConfigDir ?? hostQoderConfigDir(hostHomeDir),
+          defaultHostQoderDir: hostQoderConfigDir(hostHomeDir),
+          rawQoderBin: cliAdapter.sandboxExtraExecPaths?.()[0] ?? cliAdapter.versionCommand?.()?.bin,
+        })
+      : null;
+    const sensitiveRoots = [
+      defaultBotmuxHome,
+      configuredBotmuxHome,
+      ...(qoderHostConfigDir ? [qoderHostConfigDir] : []),
+      ...(qoderIsolationRoots?.denyPaths ?? []),
+    ];
+    const denyPaths = [
+      ...(cfg.readDenyExtraPaths ?? []),
+      ...(cfg.sandboxHidePaths ?? []),
+      ...(credentialBoundaryActive
+        ? [
+            ...protectedPathsForHome(hostHomeDir),
+            ...buildCredentialIsolationRules({
+              homeDir: hostHomeDir,
+              botmuxHome: canonicalPathNearest(configuredBotmuxHome),
+              defaultBotmuxHome: canonicalPathNearest(defaultBotmuxHome),
+            }, protectedPathsForHome(hostHomeDir)).denyPaths,
+          ]
+        : []),
+    ];
+    return resolveLaunchAdditionalDirs({
+      sandboxPaths: effectiveSandboxPaths,
+      scratchRequested,
+      home: hostHomeDir,
+      protectedRoots: defaultProtectedRoots(),
+      workingDir: buildArgsWorkingDir,
+      configDir: activeQoderConfigDir,
+      nativeEnv: effectiveEnv,
+      sensitiveRoots,
+      denyPaths,
+    });
+  })();
   const args = cliAdapter.buildArgs({
     sessionId: effectiveAdapterSessionId,
     resume: effectiveResume,
@@ -46204,10 +46261,11 @@ async function spawnCliBody(
     resumeSessionId: effectiveCliSessionId,
     onResumeTarget: target => { nativeResumeTarget = target; },
     quietResume: codexAutoUpgrade?.stage === 'restoring',
-    baseEnv: buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy),
+    baseEnv: buildArgsBaseEnv,
     env: buildArgsEnv,
     envUnset: buildArgsEnvUnset,
     extraArgs: cliExtraArgs,
+    ...(launchAdditionalDirs.length ? { additionalDirs: launchAdditionalDirs } : {}),
     // Native session fork (Claude --fork-session / codex fork): resume the
     // source transcript but branch into a fresh CLI-minted id. Only on the
     // child's first spawn (cfg.forkSession) AND only when we actually resume —
