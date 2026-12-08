@@ -43,7 +43,7 @@ export type SessionTaskStatus =
   | { kind: 'closed'; at?: number }
   | { kind: 'needs_you'; reason: NeedsYouReason; detail?: string; at?: number }
   | { kind: 'working'; since?: number }
-  | { kind: 'delivered'; at: number; summary?: string }
+  | { kind: 'delivered'; at: number; summary?: string; background?: number }
   | { kind: 'unfinished'; remaining: number }
   | { kind: 'idle' };
 
@@ -62,6 +62,8 @@ export interface SessionTaskFacts {
   busySinceAt?: unknown;
   lastMessageAt?: unknown;
   lastTurn?: unknown;
+  backgroundOnly?: unknown;
+  backgroundTaskCount?: unknown;
   turnDeliveryBlocks?: unknown;
   openTodos?: unknown;
   /** Dashboard 内存诊断标记：本次启动恢复该会话失败（仅 dashboard 行携带）。 */
@@ -76,6 +78,10 @@ export const TURN_SUMMARY_MAX_CHARS = 120;
 
 function finiteMs(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function positiveInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined;
 }
 
 function text(value: unknown): string | undefined {
@@ -251,6 +257,17 @@ export function deriveSessionTaskStatus(input: FactsInput, now: number = Date.no
   }
   // daemon 自己举的手（失败卡、最终回复投递失败、续跑失败、审核拦截等）都是这一轮没走完。
   if (attention) return needsYou('interrupted', attention.reason, attention.at);
+  const background = positiveInt(facts.backgroundTaskCount);
+  // 前台主回合已交付、仅剩后台任务维持运行态（如残留后台 shell 持续报忙）时，任务已轮到人复核，
+  // 不再钉在 working；保留 background 计数供界面提示。no_output + 后台任务仍走下方 working。
+  if (busy && facts.backgroundOnly === true && turn?.outcome === 'delivered') {
+    return {
+      kind: 'delivered',
+      at: turn.at,
+      ...(turn.summary ? { summary: turn.summary } : {}),
+      ...(background !== undefined ? { background } : {}),
+    };
+  }
   if (busy) {
     const since = finiteMs(facts.busySinceAt);
     return since !== undefined ? { kind: 'working', since } : { kind: 'working' };
@@ -266,7 +283,12 @@ export function deriveSessionTaskStatus(input: FactsInput, now: number = Date.no
     return needsYou('interrupted', turn.errorCode, turn.at);
   }
   if (turn?.outcome === 'delivered') {
-    return turn.summary ? { kind: 'delivered', at: turn.at, summary: turn.summary } : { kind: 'delivered', at: turn.at };
+    return {
+      kind: 'delivered',
+      at: turn.at,
+      ...(turn.summary ? { summary: turn.summary } : {}),
+      ...(background !== undefined ? { background } : {}),
+    };
   }
   const remaining = remainingTodos(facts);
   if (remaining > 0) return { kind: 'unfinished', remaining };
