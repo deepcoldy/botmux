@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,26 +9,86 @@ import {
 } from '../src/core/plugins/card-action-provenance.js';
 
 describe('card action provenance store (memory)', () => {
-  it('records, reads, upserts and prunes by TTL', () => {
+  it('records, reads and refreshes the same owner by message id', () => {
     const store = new MemoryCardActionProvenanceStore();
     const now = Date.now();
-    store.record({ messageId: 'om_1', larkAppId: 'cli_a', pluginId: 'demo', source: 'cli-send', createdAt: now });
+    const first = store.record({ messageId: 'om_1', larkAppId: 'cli_a', pluginId: 'demo', source: 'cli-send', createdAt: now });
+    expect(first).toMatchObject({ conflict: false, refreshed: false });
     expect(store.get('om_1')).toMatchObject({ messageId: 'om_1', pluginId: 'demo', larkAppId: 'cli_a' });
 
-    // Upsert by message id refreshes the owner/source.
-    store.record({ messageId: 'om_1', larkAppId: 'cli_a', pluginId: 'victim', source: 'plugin-card-response', createdAt: now + 1 });
-    expect(store.get('om_1')?.pluginId).toBe('victim');
+    // A repeated write from the SAME owner refreshes source/timestamp.
+    const refresh = store.record({ messageId: 'om_1', larkAppId: 'cli_a', pluginId: 'demo', source: 'plugin-card-response', createdAt: now + 1 });
+    expect(refresh).toMatchObject({ conflict: false, refreshed: true });
+    expect(store.get('om_1')).toMatchObject({ pluginId: 'demo', source: 'plugin-card-response' });
 
     // Missing/blank keys are ignored.
-    store.record({ messageId: '  ', larkAppId: 'cli_a', pluginId: 'demo', source: 'cli-send' });
+    expect(store.record({ messageId: '  ', larkAppId: 'cli_a', pluginId: 'demo', source: 'cli-send' })).toBeUndefined();
     expect(store.get('  ')).toBeUndefined();
     expect(store.get('om_missing')).toBeUndefined();
+  });
 
-    // TTL prune removes only records older than the window.
+  it('keeps the first plugin/app owner immutable against a conflicting replay write', () => {
+    const store = new MemoryCardActionProvenanceStore();
+    store.record({ messageId: 'om_replay', larkAppId: 'cli_a', pluginId: 'plugin-a', source: 'cli-send' });
+
+    // A second plugin reusing the ledger-replayed message id must not rebind it.
+    const takeover = store.record({ messageId: 'om_replay', larkAppId: 'cli_a', pluginId: 'plugin-b', source: 'cli-send' });
+    expect(takeover?.conflict).toBe(true);
+    expect(takeover?.refreshed).toBe(false);
+    expect(takeover?.record.pluginId).toBe('plugin-a');
+    expect(store.get('om_replay')?.pluginId).toBe('plugin-a');
+
+    // A different app claiming the same id is likewise rejected.
+    const appTakeover = store.record({ messageId: 'om_replay', larkAppId: 'cli_other', pluginId: 'plugin-a', source: 'cli-send' });
+    expect(appTakeover?.conflict).toBe(true);
+    expect(store.get('om_replay')).toMatchObject({ larkAppId: 'cli_a', pluginId: 'plugin-a' });
+  });
+
+  it('prunes by TTL and hides expired records on read even before pruning', () => {
+    const store = new MemoryCardActionProvenanceStore();
+    const now = Date.now();
     store.record({ messageId: 'om_old', larkAppId: 'cli_a', pluginId: 'demo', source: 'plugin-command', createdAt: now - CARD_ACTION_PROVENANCE_TTL_MS - 1000 });
+    store.record({ messageId: 'om_fresh', larkAppId: 'cli_a', pluginId: 'demo', source: 'cli-send', createdAt: now });
+
+    // Read-side TTL enforcement: the expired row is not served.
+    expect(store.get('om_old')).toBeUndefined();
+    expect(store.get('om_fresh')?.pluginId).toBe('demo');
+
+    // Explicit prune physically removes only older rows.
     expect(store.prune(now, CARD_ACTION_PROVENANCE_TTL_MS)).toBe(1);
     expect(store.get('om_old')).toBeUndefined();
-    expect(store.get('om_1')).toBeDefined();
+    expect(store.get('om_fresh')).toBeDefined();
+  });
+
+  it('runs a throttled write-time prune so the fallback map cannot grow unbounded', () => {
+    vi.useFakeTimers();
+    try {
+      const t0 = Date.parse('2026-12-09T00:00:00.000Z');
+      vi.setSystemTime(t0);
+      const store = new MemoryCardActionProvenanceStore();
+      store.record({
+        messageId: 'om_old1', larkAppId: 'cli_a', pluginId: 'demo', source: 'cli-send',
+        createdAt: t0 - CARD_ACTION_PROVENANCE_TTL_MS - 1000,
+      });
+      // Within the 24h throttle window the write does not sweep; an explicit
+      // prune still removes the expired row.
+      vi.advanceTimersByTime(60 * 60 * 1000);
+      store.record({ messageId: 'om_mid', larkAppId: 'cli_a', pluginId: 'demo', source: 'cli-send' });
+      expect(store.prune(t0 + 3600_000, CARD_ACTION_PROVENANCE_TTL_MS)).toBe(1);
+
+      // A second expired row, then crossing the throttle interval: the next
+      // record's write-time sweep must physically delete it itself.
+      store.record({
+        messageId: 'om_old2', larkAppId: 'cli_a', pluginId: 'demo', source: 'cli-send',
+        createdAt: t0 - CARD_ACTION_PROVENANCE_TTL_MS - 1000,
+      });
+      vi.advanceTimersByTime(25 * 60 * 60 * 1000);
+      store.record({ messageId: 'om_new', larkAppId: 'cli_a', pluginId: 'demo', source: 'cli-send' });
+      // If the throttled sweep had not run, this explicit prune would return 1.
+      expect(store.prune(t0 + 26 * 3600_000, CARD_ACTION_PROVENANCE_TTL_MS)).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -41,11 +101,12 @@ describe('card action provenance store (sqlite)', () => {
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
 
-  it('persists records across reopen and enforces the message-id primary key', () => {
+  it('persists records across reopen, enforces the message-id PK and first-owner immutability', () => {
     dir = mkdtempSync(join(tmpdir(), 'botmux-card-provenance-'));
     const dbPath = join(dir, 'nested', 'provenance.sqlite');
     store = SqliteCardActionProvenanceStore.open(dbPath);
-    store.record({ messageId: 'om_card_1', larkAppId: 'cli_a', pluginId: 'demo', source: 'cli-send' });
+    expect(store.record({ messageId: 'om_card_1', larkAppId: 'cli_a', pluginId: 'demo', source: 'cli-send' }))
+      .toMatchObject({ conflict: false, refreshed: false });
     store.record({ messageId: 'om_card_2', larkAppId: 'cli_a', pluginId: 'plugin-cmd', source: 'plugin-command' });
     expect(store.get('om_card_1')?.pluginId).toBe('demo');
     store.close();
@@ -55,9 +116,16 @@ describe('card action provenance store (sqlite)', () => {
     expect(store.get('om_card_1')).toMatchObject({ pluginId: 'demo', source: 'cli-send' });
     expect(store.get('om_card_2')?.source).toBe('plugin-command');
 
-    // Upsert updates the same row instead of duplicating the primary key.
-    store.record({ messageId: 'om_card_1', larkAppId: 'cli_a', pluginId: 'victim', source: 'plugin-card-response' });
-    expect(store.get('om_card_1')?.pluginId).toBe('victim');
+    // Same-owner write refreshes source (e.g. click-response provenance).
+    const refresh = store.record({ messageId: 'om_card_1', larkAppId: 'cli_a', pluginId: 'demo', source: 'plugin-card-response' });
+    expect(refresh).toMatchObject({ conflict: false, refreshed: true });
+    expect(store.get('om_card_1')?.source).toBe('plugin-card-response');
+
+    // A conflicting plugin write on the same message id is rejected atomically.
+    const takeover = store.record({ messageId: 'om_card_1', larkAppId: 'cli_a', pluginId: 'victim', source: 'plugin-card-response' });
+    expect(takeover?.conflict).toBe(true);
+    expect(takeover?.record.pluginId).toBe('demo');
+    expect(store.get('om_card_1')).toMatchObject({ pluginId: 'demo', source: 'plugin-card-response' });
 
     // A TTL prune with a far-future reference removes all (recent) rows.
     expect(store.prune(Number.MAX_SAFE_INTEGER, 1)).toBeGreaterThanOrEqual(2);

@@ -296,6 +296,41 @@ describe('plugin card action gateway', () => {
     expect(fallback).toHaveBeenCalledTimes(3);
   });
 
+  it('routes a flat message_id-only legacy name event using the third-tier message id', async () => {
+    // R9 P2-2: the flat card.action.trigger envelope can carry only
+    // `message_id` (no open_message_id/context). The dispatcher's
+    // cardActionMessageId already falls back to it; the provenance lookup must
+    // use the same field priority or the card's binding is stranded.
+    const demo = makeRecord('demo', { actions: ['demo.pick'] });
+    const request = vi.fn(async () => successResponse());
+    const fallback = vi.fn(async () => ({ toast: { type: 'info', content: 'builtin' } }));
+    const provenance = new Map([['om_message_id_only', {
+      messageId: 'om_message_id_only', larkAppId: 'cli_a', pluginId: 'demo',
+      source: 'cli-send' as const, createdAt: Date.now(),
+    }]]);
+    const gateway = createPluginCardActionGateway({
+      resolvePluginIds: () => ['demo'],
+      readRegistry: () => registryOf(demo),
+      readServiceState: pluginId => onlineState(pluginId, 43210),
+      readToken: () => 'secret',
+      request,
+      fallback,
+      readProvenance: messageId => provenance.get(messageId),
+    });
+
+    await gateway.dispatch(
+      { action: { tag: 'select_static', name: 'demo.pick' }, message_id: 'om_message_id_only' } as any,
+      'cli_a',
+    );
+    expect(fallback).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledOnce();
+    expect(String(request.mock.calls[0][0])).toBe('http://127.0.0.1:43210/botmux/card-actions/v1');
+    const forwarded = JSON.parse(String(request.mock.calls[0][1].body));
+    expect(forwarded.actionName).toBe('demo.pick');
+    // The forwarded plugin request context also carries the third-tier id.
+    expect(forwarded.context.open_message_id).toBe('om_message_id_only');
+  });
+
   it('does not route form-control name events through the action.name fallback', async () => {
     // Runtime half of the form-control name boundary: input/select/date-picker events carry the control
     // tag and a field `name`; that name is a form field key, not a selector.

@@ -277,6 +277,7 @@ import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './service
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
+import { buildTurnRequestIdentity } from './core/turn-request-identity.js';
 import { buildTurnReplyCard, replyCardPresentation } from './im/lark/turn-reply-card.js';
 import { readRenderableSessionTaskProgress } from './core/task-progress-display.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
@@ -15186,8 +15187,7 @@ async function cmdSend(
     sourceChatId: (originSession ?? s).chatId,
     noFollowThread,
   });
-  const turnRequestIdentity = canonicalJson({
-    version: 1,
+  const turnRequestIdentity = buildTurnRequestIdentity({
     content: expectedLinkRenderedContent,
     destination: isOriginDocCommentTurn
       ? {
@@ -15247,6 +15247,10 @@ async function cmdSend(
       files: durableFileIdentities,
       videos: durableVideoIdentities,
     },
+    // Plugin attribution is part of the request identity: A and B sending the
+    // same card bytes are distinct ledger requests, so a replay can never hand
+    // A's delivered message id to B's provenance binding (R9 P2 replay takeover).
+    pluginCardActionId,
   });
   if (turnSendKey && effectiveResponseKind === 'final'
     && (sendTopLevel || overrideChatId || sendInto || explicitQuote !== undefined
@@ -15608,6 +15612,30 @@ async function cmdSend(
     });
   };
 
+  // Best-effort card-sender provenance write shared by the early ledger-replay
+  // return and the normal post-delivery path. The store binds a message id to
+  // its FIRST plugin/app owner immutably; a conflicting attribution (a
+  // different plugin reusing a ledger-replayed message id) is rejected and
+  // logged instead of upserting the original sender (R9 P2 replay takeover).
+  const recordCliCardProvenance = async (messageId: string): Promise<void> => {
+    if (!pluginCardActionId || !messageId.startsWith('om_')) return;
+    try {
+      const { getCardActionProvenanceStore } = await import('./core/plugins/card-action-provenance.js');
+      const result = getCardActionProvenanceStore().record({
+        messageId,
+        larkAppId: appId ?? s.larkAppId ?? '',
+        pluginId: pluginCardActionId,
+        source: 'cli-send',
+      });
+      if (result?.conflict) {
+        console.error(
+          `⚠️ 卡片消息 ${messageId} 的发卡归属已绑定插件 ${result.record.pluginId}`
+          + `（app ${result.record.larkAppId || '?'}）；拒绝改写为 ${pluginCardActionId}`,
+        );
+      }
+    } catch { /* best-effort; absence fails closed at click */ }
+  };
+
   let existingTurnPrimary: { messageId: string; replayed: boolean; sentAtMs?: number } | undefined;
   try {
     // Catch-up may have moved the active turn before request identity was
@@ -15720,20 +15748,11 @@ async function cmdSend(
       allowAdvance: !scheduleRemoveSelfTaskId || scheduleSelfCleanup?.removed === true,
       writeMarker: recordReplayPrimaryBridgeMarker,
     });
-    // The reused primary was the card delivery of this same plugin-card send;
+    // The reused primary was the card delivery of this plugin-card send;
     // record provenance here too, since this early return bypasses the normal
-    // post-delivery write inside dispatchPrimary.
-    if (pluginCardActionId && existingTurnPrimary.messageId.startsWith('om_')) {
-      try {
-        const { getCardActionProvenanceStore } = await import('./core/plugins/card-action-provenance.js');
-        getCardActionProvenanceStore().record({
-          messageId: existingTurnPrimary.messageId,
-          larkAppId: appId ?? s.larkAppId ?? '',
-          pluginId: pluginCardActionId,
-          source: 'cli-send',
-        });
-      } catch { /* best-effort; absence fails closed at click */ }
-    }
+    // post-delivery write inside dispatchPrimary. The store refuses to rebind
+    // a message already owned by another plugin.
+    await recordCliCardProvenance(existingTurnPrimary.messageId);
     console.error(`✓ 已复用本轮最终回答 ${existingTurnPrimary.messageId}`);
     console.log(JSON.stringify({
       success: true,
@@ -17114,17 +17133,9 @@ async function cmdSend(
     await bindMentionHandoff(handoffDeliveryId, result.replayed ? undefined : result.messageId);
     // Record card-sender provenance for `botmux send --card-json --plugin-card-action`
     // so the legacy action.name channel can be bound back to this plugin at click.
-    if (pluginCardActionId && typeof result.messageId === 'string' && result.messageId.startsWith('om_')) {
-      try {
-        const { getCardActionProvenanceStore } = await import('./core/plugins/card-action-provenance.js');
-        getCardActionProvenanceStore().record({
-          messageId: result.messageId,
-          larkAppId: appId ?? s.larkAppId ?? '',
-          pluginId: pluginCardActionId,
-          source: 'cli-send',
-        });
-      } catch { /* provenance is best-effort; absence fails closed at click */ }
-    }
+    // Also covers ledger replays returned by executeTurnPrimary; the store keeps
+    // the first owner and reports a conflict if a different plugin reuses the id.
+    await recordCliCardProvenance(result.messageId);
     return result.messageId;
   };
 

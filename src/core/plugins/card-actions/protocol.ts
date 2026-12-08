@@ -83,12 +83,16 @@ export const pluginCardActionLegacyName = (data: CardActionData): string | undef
   return typeof name === 'string' && name.trim() ? name.trim() : undefined;
 };
 
-/** The Feishu message id of the card the click came from (provenance key). */
+/** The Feishu message id of the card the click came from (provenance key).
+ *  Field priority matches `cardActionMessageId` in event-dispatcher:
+ *  `context.open_message_id ?? open_message_id ?? message_id`. The flat
+ *  `card.action.trigger` payload can carry only the third tier (`message_id`);
+ *  omitting it would strand provenanced legacy name events on the fallback. */
 export const pluginCardActionMessageId = (data: CardActionData): string | undefined => {
-  const direct = data.open_message_id;
-  if (typeof direct === 'string' && direct.trim()) return direct.trim();
-  const contextual = data.context?.open_message_id;
-  return typeof contextual === 'string' && contextual.trim() ? contextual.trim() : undefined;
+  for (const candidate of [data.context?.open_message_id, data.open_message_id, data.message_id]) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+  }
+  return undefined;
 };
 
 export const buildPluginCardActionRequest = (
@@ -100,7 +104,8 @@ export const buildPluginCardActionRequest = (
   const operator = { ...(data.operator ?? {}) };
   const context = { ...(data.context ?? {}) };
   const messageId = optionalNonEmptyString(context.open_message_id)
-    ?? optionalNonEmptyString(data.open_message_id);
+    ?? optionalNonEmptyString(data.open_message_id)
+    ?? optionalNonEmptyString(data.message_id);
   if (messageId && !optionalNonEmptyString(context.open_message_id)) {
     context.open_message_id = messageId;
   }

@@ -18,9 +18,17 @@
  * explicit `action.value.action` / Card 2.0 `behaviors` channel does not use
  * this store.
  *
+ * Ownership is bound to the FIRST writer for a message id and is immutable:
+ * a later record claiming a different `(larkAppId, pluginId)` for the same
+ * `open_message_id` is rejected (the authoritative first owner is preserved).
+ * This closes the replay-takeover shape where a second plugin's send reuses a
+ * ledger-replayed message id and would otherwise upsert the binding.
+ *
  * Persistence is a small SQLite table under `~/.botmux` (WAL, busy timeout) so
  * the CLI process and the long-lived daemon share records across restarts;
  * writes are keyed by Feishu `open_message_id` and bounded by a TTL prune.
+ * Reads also enforce the TTL directly so an expired row is never served even
+ * before the next prune runs.
  */
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -41,6 +49,17 @@ export interface CardActionProvenance {
   createdAt: number;
 }
 
+/** Result of a provenance write. `conflict` means the message is already bound
+ *  to a different owner and this write did not change the binding. */
+export interface CardActionProvenanceRecordResult {
+  /** The authoritative binding after the write (first owner wins). */
+  record: CardActionProvenance;
+  /** True when an existing row with the same owner was refreshed. */
+  refreshed: boolean;
+  /** True when this call's owner differs from the authoritative binding. */
+  conflict: boolean;
+}
+
 export interface CardActionProvenanceStore {
   record(input: {
     messageId: string;
@@ -48,7 +67,7 @@ export interface CardActionProvenanceStore {
     pluginId: string;
     source: CardActionProvenanceSource;
     createdAt?: number;
-  }): void;
+  }): CardActionProvenanceRecordResult | undefined;
   get(messageId: string): CardActionProvenance | undefined;
   /** Delete records older than maxAgeMs; returns the number deleted. */
   prune(now?: number, maxAgeMs?: number): number;
@@ -57,6 +76,18 @@ export interface CardActionProvenanceStore {
 
 /** Card clicks can happen weeks after send; keep provenance for 90 days. */
 export const CARD_ACTION_PROVENANCE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+
+/** Write-time retention sweep throttle (per process). */
+const PROVENANCE_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+/** Read-side expiry: a record older than the TTL is treated as absent even if
+ *  the physical row has not been pruned yet. */
+export function isCardActionProvenanceExpired(
+  record: CardActionProvenance,
+  now: number = Date.now(),
+): boolean {
+  return record.createdAt > 0 && now - record.createdAt > CARD_ACTION_PROVENANCE_TTL_MS;
+}
 
 function normalizeRecord(row: unknown): CardActionProvenance | undefined {
   if (!row || typeof row !== 'object') return undefined;
@@ -70,6 +101,24 @@ function normalizeRecord(row: unknown): CardActionProvenance | undefined {
     createdAt: typeof r.created_at === 'number' ? r.created_at : 0,
   };
 }
+
+const UPSERT_SQL = `
+  INSERT INTO card_action_provenance (message_id, lark_app_id, plugin_id, source, created_at)
+  VALUES (?, ?, ?, ?, ?)
+  ON CONFLICT(message_id) DO UPDATE SET
+    lark_app_id = CASE WHEN lark_app_id = excluded.lark_app_id
+                        AND plugin_id = excluded.plugin_id
+                       THEN excluded.lark_app_id ELSE lark_app_id END,
+    plugin_id = CASE WHEN lark_app_id = excluded.lark_app_id
+                      AND plugin_id = excluded.plugin_id
+                     THEN excluded.plugin_id ELSE plugin_id END,
+    source = CASE WHEN lark_app_id = excluded.lark_app_id
+                   AND plugin_id = excluded.plugin_id
+                  THEN excluded.source ELSE source END,
+    created_at = CASE WHEN lark_app_id = excluded.lark_app_id
+                       AND plugin_id = excluded.plugin_id
+                      THEN excluded.created_at ELSE created_at END
+`;
 
 export class SqliteCardActionProvenanceStore implements CardActionProvenanceStore {
   private readonly stmts = new Map<string, StatementLike>();
@@ -112,31 +161,7 @@ export class SqliteCardActionProvenanceStore implements CardActionProvenanceStor
     return s;
   }
 
-  record(input: {
-    messageId: string; larkAppId: string; pluginId: string;
-    source: CardActionProvenanceSource; createdAt?: number;
-  }): void {
-    const messageId = input.messageId?.trim();
-    const pluginId = input.pluginId?.trim();
-    if (!messageId || !pluginId) return;
-    const createdAt = input.createdAt ?? Date.now();
-    this.stmt('upsert', `
-      INSERT INTO card_action_provenance (message_id, lark_app_id, plugin_id, source, created_at)
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(message_id) DO UPDATE SET
-        lark_app_id = excluded.lark_app_id,
-        plugin_id = excluded.plugin_id,
-        source = excluded.source,
-        created_at = excluded.created_at
-    `).run(messageId, input.larkAppId ?? '', pluginId, input.source, createdAt);
-    // At most one prune per day per process; the table is small and writes are rare.
-    if (Date.now() - this.lastPruneAt > 24 * 60 * 60 * 1000) {
-      this.lastPruneAt = Date.now();
-      try { this.prune(); } catch { /* retention is best-effort */ }
-    }
-  }
-
-  get(messageId: string): CardActionProvenance | undefined {
+  private readRow(messageId: string): CardActionProvenance | undefined {
     const id = messageId?.trim();
     if (!id) return undefined;
     const row = this.stmt('get', `
@@ -144,6 +169,40 @@ export class SqliteCardActionProvenanceStore implements CardActionProvenanceStor
       FROM card_action_provenance WHERE message_id = ?
     `).get(id);
     return normalizeRecord(row);
+  }
+
+  record(input: {
+    messageId: string; larkAppId: string; pluginId: string;
+    source: CardActionProvenanceSource; createdAt?: number;
+  }): CardActionProvenanceRecordResult | undefined {
+    const messageId = input.messageId?.trim();
+    const pluginId = input.pluginId?.trim();
+    if (!messageId || !pluginId) return undefined;
+    const larkAppId = input.larkAppId ?? '';
+    const createdAt = input.createdAt ?? Date.now();
+    const before = this.readRow(messageId);
+    // The conditional conflict update keeps the first owner immutable; the
+    // write lock serializes concurrent processes so the read-back below is the
+    // authoritative binding even under a racing first-writer.
+    this.stmt('upsert', UPSERT_SQL).run(messageId, larkAppId, pluginId, input.source, createdAt);
+    const current = this.readRow(messageId);
+    if (!current) throw new Error('card_action_provenance_write_missing_row');
+    const owns = current.pluginId === pluginId && current.larkAppId === larkAppId;
+    if (Date.now() - this.lastPruneAt > PROVENANCE_PRUNE_INTERVAL_MS) {
+      this.lastPruneAt = Date.now();
+      try { this.prune(); } catch { /* retention is best-effort */ }
+    }
+    return {
+      record: current,
+      refreshed: owns && before !== undefined,
+      conflict: !owns,
+    };
+  }
+
+  get(messageId: string): CardActionProvenance | undefined {
+    const record = this.readRow(messageId);
+    if (record && isCardActionProvenanceExpired(record)) return undefined;
+    return record;
   }
 
   prune(now: number = Date.now(), maxAgeMs: number = CARD_ACTION_PROVENANCE_TTL_MS): number {
@@ -159,28 +218,46 @@ export class SqliteCardActionProvenanceStore implements CardActionProvenanceStor
 
 /** In-memory implementation for tests and as a last-resort fallback if the
  *  SQLite store cannot be opened (the security posture stays fail-closed:
- *  without a durable record, name-only events use the built-in fallback). */
+ *  without a durable record, name-only events use the built-in fallback).
+ *  Ownership is first-writer-wins just like the SQLite store, and reads
+ *  enforce the TTL; write-time throttled prune bounds the Map. */
 export class MemoryCardActionProvenanceStore implements CardActionProvenanceStore {
   private readonly records = new Map<string, CardActionProvenance>();
+  private lastPruneAt = Date.now();
 
   record(input: {
     messageId: string; larkAppId: string; pluginId: string;
     source: CardActionProvenanceSource; createdAt?: number;
-  }): void {
+  }): CardActionProvenanceRecordResult | undefined {
     const messageId = input.messageId?.trim();
     const pluginId = input.pluginId?.trim();
-    if (!messageId || !pluginId) return;
-    this.records.set(messageId, {
+    if (!messageId || !pluginId) return undefined;
+    const larkAppId = input.larkAppId ?? '';
+    const createdAt = input.createdAt ?? Date.now();
+    const before = this.records.get(messageId);
+    if (before && (before.pluginId !== pluginId || before.larkAppId !== larkAppId)) {
+      // First owner is immutable; refuse the takeover write.
+      return { record: before, refreshed: false, conflict: true };
+    }
+    const record: CardActionProvenance = {
       messageId,
-      larkAppId: input.larkAppId ?? '',
+      larkAppId,
       pluginId,
       source: input.source,
-      createdAt: input.createdAt ?? Date.now(),
-    });
+      createdAt,
+    };
+    this.records.set(messageId, record);
+    if (Date.now() - this.lastPruneAt > PROVENANCE_PRUNE_INTERVAL_MS) {
+      this.lastPruneAt = Date.now();
+      try { this.prune(); } catch { /* retention is best-effort */ }
+    }
+    return { record, refreshed: before !== undefined, conflict: false };
   }
 
   get(messageId: string): CardActionProvenance | undefined {
-    return this.records.get(messageId?.trim() ?? '');
+    const record = this.records.get(messageId?.trim() ?? '');
+    if (!record || isCardActionProvenanceExpired(record)) return undefined;
+    return record;
   }
 
   prune(now: number = Date.now(), maxAgeMs: number = CARD_ACTION_PROVENANCE_TTL_MS): number {
