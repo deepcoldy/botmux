@@ -433,7 +433,10 @@ export function reasoningEffortsForCliModel(
     // Match only launchable names of the verified model/variant. An omitted
     // model follows the user's MCode default, which may be M3 or a custom
     // provider; neither an alias nor a substring proves effort support.
-    return /^(?:minimax\/)?MiniMax-M3\.1-Flash(?:#thinking)?$/.test(model?.trim() ?? '')
+    // The `#variant` suffix is part of the launchable name: new ACP ad values
+    // are `provider/model[#variant]`, and `thinking` / `none-thinking` are
+    // the verified variants for M3.1-Flash (see minimax-acp model selection).
+    return /^(?:minimax\/)?MiniMax-M3\.1-Flash(?:#(?:thinking|none-thinking))?$/.test(model?.trim() ?? '')
       ? MINIMAX_REASONING_EFFORTS : [];
   }
   return [];
