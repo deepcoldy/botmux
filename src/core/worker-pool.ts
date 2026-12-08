@@ -3329,12 +3329,10 @@ function flushPendingLocalCliOpenReadinessPatch(ds: DaemonSession): void {
 export function scheduleActiveRuntimePatch(ds: DaemonSession): boolean {
   if (streamingCardDisabled(ds) || ds.suppressRecoveryCard) {
     ds.pendingActiveRuntimeCardRefresh = undefined;
-  ds.atomcodeLiveUsage = undefined;
     return false;
   }
   if (ds.streamCardNonce && ds.parkedStreamCardNonce === ds.streamCardNonce) {
     ds.pendingActiveRuntimeCardRefresh = undefined;
-  ds.atomcodeLiveUsage = undefined;
     return false;
   }
   if (ds.streamCardId === CARD_POSTING_SENTINEL) {
@@ -3343,11 +3341,9 @@ export function scheduleActiveRuntimePatch(ds: DaemonSession): boolean {
   }
   if (!ds.streamCardId || !workerHasInitialized(ds)) {
     ds.pendingActiveRuntimeCardRefresh = undefined;
-  ds.atomcodeLiveUsage = undefined;
     return false;
   }
   ds.pendingActiveRuntimeCardRefresh = undefined;
-  ds.atomcodeLiveUsage = undefined;
   const botCfg = getBot(ds.larkAppId).config;
   const effectiveCliId = sessionCliId(ds, botCfg);
   const status = effectiveCardRenderStatus(ds);
@@ -3389,7 +3385,6 @@ export function scheduleActiveRuntimePatch(ds: DaemonSession): boolean {
 function flushPendingActiveRuntimePatch(ds: DaemonSession): void {
   if (!ds.pendingActiveRuntimeCardRefresh) return;
   ds.pendingActiveRuntimeCardRefresh = undefined;
-  ds.atomcodeLiveUsage = undefined;
   scheduleActiveRuntimePatch(ds);
 }
 
@@ -34795,7 +34790,6 @@ function setupWorkerHandlers(
                 ds.streamCardReplyTargetKey = previousScreenReplyTargetKey;
                 clearPendingLocalCliOpenReadinessPatch(ds);
                 ds.pendingActiveRuntimeCardRefresh = undefined;
-  ds.atomcodeLiveUsage = undefined;
                 ds.pendingCodexTierCardRefresh = undefined;
                 persistStreamCardState(ds);
                 await closeWithdrawnSessionIfLedgerEmpty(ds, 'Root message withdrawn while creating streaming card');
@@ -34808,7 +34802,6 @@ function setupWorkerHandlers(
                 ds.streamCardReplyTargetKey = previousScreenReplyTargetKey;
                 clearPendingLocalCliOpenReadinessPatch(ds);
                 ds.pendingActiveRuntimeCardRefresh = undefined;
-  ds.atomcodeLiveUsage = undefined;
                 ds.pendingCodexTierCardRefresh = undefined;
                 persistStreamCardState(ds);
                 logger.warn(`[${t}] Topic blocked while creating streaming card: ${err}`);
@@ -34825,7 +34818,6 @@ function setupWorkerHandlers(
               ds.streamCardReplyTargetKey = previousScreenReplyTargetKey;
               clearPendingLocalCliOpenReadinessPatch(ds);
               ds.pendingActiveRuntimeCardRefresh = undefined;
-  ds.atomcodeLiveUsage = undefined;
               ds.pendingCodexTierCardRefresh = undefined;
               persistStreamCardState(ds);
               if ((ds.streamCardTurnGeneration ?? 0) !== postingGeneration && ds.streamCardPendingTurnId) {
