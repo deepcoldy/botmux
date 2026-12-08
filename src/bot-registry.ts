@@ -3210,6 +3210,13 @@ function createRegisteredLarkClients(cfg: BotConfig, domain: string): { client: 
   // client would reject on an empty secret and violate the zero-network contract.
   if (cfg.apiOnly === true) return { client: null, uploadClient: null };
   if (cfg.larkTransport?.mode === 'hosted') {
+    // Registered bots have no runtime-provider injection seam in M1. Accepting
+    // a persisted row without its credential source would defer a certain
+    // startup error until the first API request. Detached clients remain able
+    // to inject an in-memory provider through createDetachedLarkClient.
+    if (!cfg.larkTransport.credentialRef) {
+      throw new Error(`Hosted bot ${cfg.larkAppId} requires larkTransport.credentialRef for registered clients`);
+    }
     return {
       client: createHostedLarkClientForConfig(cfg, domain, 'normal', larkLogger),
       uploadClient: createHostedLarkClientForConfig(cfg, domain, 'upload', larkLogger),

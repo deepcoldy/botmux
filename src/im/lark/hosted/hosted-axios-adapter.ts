@@ -21,11 +21,24 @@ import {
 } from './hosted-credential.js';
 
 export const HOSTED_SYNTHETIC_OAUTH_BASE = 'https://hosted.local-only.invalid';
+export const HOSTED_SYNTHETIC_ASSERTION = 'hosted-local-only-assertion';
 export const HOSTED_PROXY_ERROR_HEADER = 'x-botmux-proxy-error';
 
-const LEGACY_TOKEN_PATHS = new Set([
+const TENANT_JWT_BEARER_GRANT = 'urn:ietf:params:oauth:grant-type:jwt-bearer';
+const CLIENT_ASSERTION_TYPE_JWT_BEARER = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer';
+
+/** Every credential/token exchange route exposed by the pinned SDK or the
+ * existing user-token client. Hosted business proxying must never forward them. */
+const CREDENTIAL_EXCHANGE_PATHS = new Set([
   '/open-apis/auth/v3/tenant_access_token/internal',
+  '/open-apis/auth/v3/tenant_access_token',
   '/open-apis/auth/v3/app_access_token/internal',
+  '/open-apis/auth/v3/app_access_token',
+  '/open-apis/authen/v1/access_token',
+  '/open-apis/authen/v1/refresh_access_token',
+  '/open-apis/authen/v1/oidc/access_token',
+  '/open-apis/authen/v1/oidc/refresh_access_token',
+  '/open-apis/authen/v2/oauth/token',
 ]);
 
 export interface TokenTermination {
@@ -80,29 +93,6 @@ function normalizeHeaders(headers: unknown): Record<string, string> {
   return output;
 }
 
-/** A custom adapter runs before Axios's default buildURL, so query is ours. */
-function serializeQuery(config: InternalAxiosRequestConfig): string {
-  const params = (config as any).params;
-  if (params === undefined || params === null) return '';
-  const serializer = (config as any).paramsSerializer;
-  if (typeof serializer === 'function') return String(serializer(params) ?? '');
-  if (serializer && typeof serializer.serialize === 'function') {
-    return String(serializer.serialize(params, serializer.options) ?? '');
-  }
-  if (typeof params === 'string') return params.replace(/^\?/, '');
-  const search = new URLSearchParams();
-  for (const [key, value] of Object.entries(params as Record<string, unknown>)) {
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        if (item !== undefined && item !== null) search.append(key, String(item));
-      }
-    } else if (value !== undefined && value !== null) {
-      search.append(key, String(value));
-    }
-  }
-  return search.toString();
-}
-
 function isFormDataLike(data: unknown): data is {
   getHeaders(): Record<string, string>;
   pipe(destination: unknown): unknown;
@@ -146,17 +136,23 @@ function localProtocolError(message: string): Error {
   return error;
 }
 
-function originalRequestUrl(config: InternalAxiosRequestConfig, query: string): URL {
-  const raw = config.url ?? '';
-  const base = /^https?:\/\//i.test(raw) ? undefined : config.baseURL;
-  if (!base && !/^https?:\/\//i.test(raw)) {
+/** Use Axios's public getUri() so buildFullPath/buildURL and serializer options
+ * remain byte-for-byte identical to the direct adapter. */
+function originalRequestUrl(config: InternalAxiosRequestConfig): URL {
+  const fullUrl = axios.getUri({
+    url: config.url ?? '',
+    baseURL: config.baseURL,
+    params: config.params,
+    paramsSerializer: config.paramsSerializer,
+    allowAbsoluteUrls: config.allowAbsoluteUrls,
+  });
+  if (!/^https?:\/\//i.test(fullUrl)) {
     throw localProtocolError('Hosted adapter requires an absolute SDK request URL');
   }
-  const parsed = new URL(raw, base);
+  const parsed = new URL(fullUrl);
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw localProtocolError('Hosted adapter accepts only HTTP(S) SDK request URLs');
   }
-  if (query) parsed.search = `${parsed.search ? `${parsed.search}&` : '?'}${query}`;
   return parsed;
 }
 
@@ -166,8 +162,42 @@ function isSyntheticTokenRequest(parsed: URL, method: string): boolean {
     && method === 'POST';
 }
 
+function tokenRequestPayload(data: unknown): Record<string, unknown> | undefined {
+  if (data instanceof URLSearchParams) return Object.fromEntries(data.entries());
+  let value = data;
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array) value = Buffer.from(value).toString('utf8');
+  if (typeof value === 'string') {
+    const text = value;
+    try {
+      value = JSON.parse(text);
+    } catch {
+      // The pinned tenant assertion flow uses JSON; accepting form encoding here
+      // keeps the guard equivalent if Axios is configured with that transform.
+      try { return Object.fromEntries(new URLSearchParams(text).entries()); }
+      catch { return undefined; }
+    }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
+function isExactSyntheticTenantAssertion(
+  parsed: URL,
+  method: string,
+  data: unknown,
+  appId: string,
+): boolean {
+  if (!isSyntheticTokenRequest(parsed, method)) return false;
+  const payload = tokenRequestPayload(data);
+  if (!payload || Object.keys(payload).length !== 4) return false;
+  return payload.grant_type === TENANT_JWT_BEARER_GRANT
+    && payload.client_id === appId
+    && payload.client_assertion_type === CLIENT_ASSERTION_TYPE_JWT_BEARER
+    && payload.client_assertion === HOSTED_SYNTHETIC_ASSERTION;
+}
+
 function assertNotTokenExchange(parsed: URL): void {
-  if (parsed.pathname === '/oauth/v3/token' || LEGACY_TOKEN_PATHS.has(parsed.pathname)) {
+  if (parsed.pathname === '/oauth/v3/token' || CREDENTIAL_EXCHANGE_PATHS.has(parsed.pathname)) {
     throw localProtocolError('Hosted transport refuses to forward token exchange requests');
   }
 }
@@ -221,13 +251,15 @@ export function createHostedAxiosAdapter(deps: HostedAdapterDeps): AxiosAdapter 
 
   return async function hostedAxiosAdapter(config: InternalAxiosRequestConfig): Promise<AxiosResponse> {
     const id = ++adapterSequence;
-    const query = serializeQuery(config);
-    const parsed = originalRequestUrl(config, query);
+    const parsed = originalRequestUrl(config);
     const originalUrl = parsed.toString();
     const method = (config.method ?? 'get').toUpperCase();
     const headers = normalizeHeaders(config.headers);
 
     if (isSyntheticTokenRequest(parsed, method)) {
+      if (!isExactSyntheticTenantAssertion(parsed, method, config.data, deps.appId)) {
+        throw localProtocolError('Hosted synthetic token endpoint accepts only the exact tenant JWT-bearer assertion');
+      }
       // Bind the SDK-visible opaque token to this adapter's current hbt without
       // exposing any hbt bytes. Rotation changes the opaque token as well.
       const { credential } = await credentialSnapshot();
@@ -310,6 +342,10 @@ export function createHostedAxiosAdapter(deps: HostedAdapterDeps): AxiosAdapter 
     config.params = undefined;
     config.paramsSerializer = undefined;
     config.headers = headers as any;
+    // Axios's Node adapter derives Basic Authorization from config.auth after
+    // this adapter runs. Remove it so caller credentials cannot replace/leak
+    // around the hosted Bearer token.
+    delete config.auth;
     config.maxRedirects = 0;
     try {
       return await defaultHttpAdapter(config);

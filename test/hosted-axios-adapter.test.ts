@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
 import net from 'node:net';
 import { readFileSync } from 'node:fs';
+import axios from 'axios';
 import qs from 'qs';
 import * as lark from '@larksuiteoapi/node-sdk';
 import {
@@ -366,5 +367,111 @@ describe('Hosted Axios adapter with the real Lark SDK', () => {
     } catch (error) { timeoutError = error; }
     expect(timeoutError).toMatchObject({ isAxiosError: true, code: 'ECONNABORTED' });
     expect(isLarkTransportError(timeoutError)).toBe(true);
+  });
+
+  it('S1-8 rejects non-tenant grants and every credential exchange path before any socket request', async () => {
+    harness = await makeHarness();
+    const { client, stack, records, tokenTerminations } = harness;
+    const socketsBefore = stack.requests.length;
+
+    // Real SDK user OAuth methods also carry the synthetic assertion fields;
+    // grant_type and the exact four-field tenant shape must still reject them.
+    for (const [run, canary] of [
+      [() => client.accessToken.refresh({ refreshToken: 'refresh_canary' }), 'refresh_canary'],
+      [() => client.accessToken.retrieveByAuthorizationCode({ code: 'authorization_code_canary' }), 'authorization_code_canary'],
+    ] as const) {
+      let error: any;
+      try { await run(); } catch (reason) { error = reason; }
+      expect(error?.name).toBe('AccessTokenError');
+      expect(error?.message).toContain('exact tenant JWT-bearer assertion');
+      expect(String(error?.message)).not.toContain(canary);
+    }
+    expect(tokenTerminations).toHaveLength(0);
+
+    const exact = {
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      client_id: HOSTED_APP_ID,
+      client_assertion_type: 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer',
+      client_assertion: HOSTED_SYNTHETIC_ASSERTION,
+    };
+    const invalidAssertions = [
+      { ...exact, grant_type: 'refresh_token' },
+      { ...exact, client_id: 'cli_other' },
+      { ...exact, client_assertion_type: 'wrong-assertion-type' },
+      { ...exact, client_assertion: 'wrong-assertion' },
+      { ...exact, refresh_token: 'must-not-be-extra' },
+    ];
+    for (const data of invalidAssertions) {
+      await expect(client.httpInstance.request({
+        method: 'POST', url: `${HOSTED_SYNTHETIC_OAUTH_BASE}/oauth/v3/token`, data,
+      })).rejects.toMatchObject({ code: 'ERR_HOSTED_TRANSPORT' });
+    }
+
+    const forbiddenPaths = [
+      '/open-apis/auth/v3/app_access_token/internal',
+      '/open-apis/auth/v3/app_access_token',
+      '/open-apis/auth/v3/tenant_access_token/internal',
+      '/open-apis/auth/v3/tenant_access_token',
+      '/open-apis/authen/v1/access_token',
+      '/open-apis/authen/v1/refresh_access_token',
+      '/open-apis/authen/v1/oidc/access_token',
+      '/open-apis/authen/v1/oidc/refresh_access_token',
+      '/open-apis/authen/v2/oauth/token',
+    ];
+    for (const url of forbiddenPaths) {
+      await expect(client.request({
+        method: 'POST', url, data: { app_id: HOSTED_APP_ID, app_secret: MACHINE_SECRET_CANARY },
+      })).rejects.toMatchObject({ code: 'ERR_HOSTED_TRANSPORT' });
+    }
+    expect(records.filter((record) => record.kind === 'edge')).toHaveLength(0);
+    expect(stack.requests).toHaveLength(socketsBefore);
+    expect(machineTrafficText(stack)).not.toContain(MACHINE_SECRET_CANARY);
+  });
+
+  it('S1-9 uses Axios-native query serialization for defaults, URLSearchParams and object serializers', async () => {
+    harness = await makeHarness();
+    const { client } = harness;
+    let receivedSerializerOptions: any;
+    const serializer = {
+      encode: (value: unknown) => encodeURIComponent(String(value)).replace(/%20/g, '+'),
+      serialize: (params: any, options: any) => {
+        receivedSerializerOptions = options;
+        return `q=${options.encode(params.q)}`;
+      },
+    };
+    const cases = [
+      { params: { ids: ['a', 'b'], nested: { x: 'y' }, when: new Date('2026-01-02T03:04:05.000Z') } },
+      { params: new URLSearchParams([['ids', 'a'], ['ids', 'b'], ['q', 'x y']]) },
+      { params: { q: 'a b' }, paramsSerializer: serializer },
+    ];
+    for (const request of cases) {
+      const expected = new URL(axios.getUri({
+        url: 'https://open.feishu.cn/open-apis/spike/query-echo', ...request,
+      })).search;
+      receivedSerializerOptions = undefined;
+      const echo: any = await client.httpInstance.request({
+        method: 'GET', url: 'https://open.feishu.cn/open-apis/spike/query-echo', ...request,
+      });
+      expect(echo.rawSearch).toBe(expected);
+    }
+    expect(receivedSerializerOptions?.encode).toBe(serializer.encode);
+    expect(receivedSerializerOptions?.serialize).toBe(serializer.serialize);
+  });
+
+  it('S1-10 prevents config.auth from replacing or leaking the hosted Bearer credential', async () => {
+    harness = await makeHarness();
+    const { client, stack } = harness;
+    const basic = Buffer.from('basic_user:basic_pass').toString('base64');
+    await client.request({
+      method: 'GET',
+      url: '/open-apis/spike/query-echo',
+      auth: { username: 'basic_user', password: 'basic_pass' },
+    });
+    const machineRequest = stack.requests.filter(
+      (request) => request.role === 'machine->edge' && request.path.includes('/lark-proxy/open-apis/spike/query-echo'),
+    ).at(-1)!;
+    expect(machineRequest.headers.authorization).toBe(`Bearer ${HOSTED_HBT}`);
+    expect(machineRequest.headers.authorization).not.toBe(`Basic ${basic}`);
+    expect(machineTrafficText(stack)).not.toContain(basic);
   });
 });

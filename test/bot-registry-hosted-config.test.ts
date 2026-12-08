@@ -147,6 +147,17 @@ describe('hosted larkTransport config schema', () => {
 });
 
 describe('hosted registry and detached client selection', () => {
+  it('rejects non-apiOnly registered hosted configs that have no credential source', () => {
+    const config = parseOne(entry({
+      larkAppSecret: undefined,
+      larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.com' },
+    }));
+    // Parser-level omission remains useful for detached memory injection, but
+    // persisted/registered construction has no provider injection in M1.
+    expect(() => registerBot(config)).toThrow('larkTransport.credentialRef');
+    expect(() => getBotClient(HOSTED_APP_ID)).toThrow('Bot not registered');
+  });
+
   it('builds registered normal/upload clients from an exactly-0600 credential file without leaking a residual secret', async () => {
     stack = await startMockStack();
     const path = credentialFile();
@@ -212,7 +223,9 @@ describe('hosted registry and detached client selection', () => {
     __testOnly_resetBotRegistry();
     const hosted = parseOne(entry({
       larkAppSecret: undefined,
-      larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.com' },
+      larkTransport: {
+        mode: 'hosted', platformUrl: 'https://platform.example.com', credentialRef: credentialFile(),
+      },
     }));
     registerBot(hosted);
     expect(() => hotReloadBotConfigSnapshot(HOSTED_APP_ID, {

@@ -6,6 +6,7 @@ import { normalizeOpenApiBaseUrl } from '../open-api-base-url.js';
 import {
   createHostedAxiosAdapter,
   createHostedHttpInstance,
+  HOSTED_SYNTHETIC_ASSERTION,
   HOSTED_SYNTHETIC_OAUTH_BASE,
   type AdapterRequestRecord,
   type TokenTermination,
@@ -16,9 +17,7 @@ import {
   type HostedGenerationProvider,
 } from './hosted-credential.js';
 
-export { HOSTED_SYNTHETIC_OAUTH_BASE } from './hosted-axios-adapter.js';
-
-export const HOSTED_SYNTHETIC_ASSERTION = 'hosted-local-only-assertion';
+export { HOSTED_SYNTHETIC_ASSERTION, HOSTED_SYNTHETIC_OAUTH_BASE } from './hosted-axios-adapter.js';
 
 export type HostedClientPurpose = 'normal' | 'upload' | 'probe';
 
