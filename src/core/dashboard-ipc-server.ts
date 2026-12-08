@@ -758,6 +758,7 @@ import {
   type SessionRow,
 } from './dashboard-rows.js';
 import { projectRememberedSessionUsage } from './dashboard-usage-patch.js';
+import { attachSessionTaskStatus, includesSessionTaskStatus } from '../dashboard/session-task-status-include.js';
 import { getBotBrand, getBot, getBotClient, getBotOpenId, getOwnerOpenId, getLoadedConfigProvenance, loadBotConfigs, findOncallChat, listOncallChats, effectiveDefaultWorkingDir, readBotSkillPolicy, getBotTuiSlashAllow, reloadBotOpenApiBaseUrl, updateBotNativeSubagentRuntime, MAX_TURN_TIMEOUT_MS, normalizeDshProfile, LarkTransportDisabledError, type BotConfig, type NativeSubagentRuntimeConfigState, type UsageDisplayMode, type MessageListenerConfig } from '../bot-registry.js';
 import { generateAuthUrl, tryHandleCallbackUrl, getFeedGroupAuthStatus, isUsableOpenId, listAuthorizedUsers, FEED_GROUP_OAUTH_SCOPES, requestUserAuthorization, type UserAuthorizationPollResult } from '../utils/user-token.js';
 import { describeMissingUserScopes, type AppVersionReviewLookup } from '../utils/lark-app-version.js';
@@ -2748,7 +2749,8 @@ ipcRoute('GET', '/api/execution-capacity', async (req, res) => {
   catch { return jsonRes(res, 503, { ok: false, error: 'capacity_store_unavailable' }); }
 });
 
-ipcRoute('GET', '/api/sessions', async (_req, res) => {
+ipcRoute('GET', '/api/sessions', async (req, res) => {
+  const includeTaskStatus = includesSessionTaskStatus(new URL(req.url ?? '/', 'http://localhost').searchParams);
   // Runtime active first, then persisted active rows that restore deliberately
   // left detached, then closed history. Persisted-active must never be projected
   // through composeRowFromClosed: teardown uncertainty is not a close.
@@ -2759,7 +2761,7 @@ ipcRoute('GET', '/api/sessions', async (_req, res) => {
     try {
       const sessions = await durableSessionListHandler();
       return jsonRes(res, 200, {
-        sessions: composeDashboardSessionRows(bulkDashboardRowOptions, sessions),
+        sessions: attachSessionTaskStatus(composeDashboardSessionRows(bulkDashboardRowOptions, sessions), includeTaskStatus),
       });
     } catch (error) {
       return jsonRes(res, 503, {
@@ -2768,7 +2770,7 @@ ipcRoute('GET', '/api/sessions', async (_req, res) => {
       });
     }
   }
-  return jsonRes(res, 200, { sessions: composeDashboardSessionRows(bulkDashboardRowOptions) });
+  return jsonRes(res, 200, { sessions: attachSessionTaskStatus(composeDashboardSessionRows(bulkDashboardRowOptions), includeTaskStatus) });
 });
 
 // This route deliberately has NO session-capability/public allowlist entry.

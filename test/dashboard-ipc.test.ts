@@ -6038,6 +6038,34 @@ describe('GET /api/sessions', () => {
     expect(Array.isArray(body.sessions)).toBe(true);
   });
 
+  it('adds taskStatus only when include=taskStatus is requested', async () => {
+    process.env.BOTMUX_COORDINATION_MODE = 'primary';
+    const deliveredAt = 1_800_000_000_000;
+    setDurableSessionListHandler(async () => [{
+      sessionId: 'session-task-status',
+      chatId: 'oc_chat',
+      rootMessageId: 'om_root',
+      scope: 'thread',
+      title: 'Task status include',
+      status: 'active',
+      createdAt: new Date(deliveredAt - 60_000).toISOString(),
+      lastMessageAt: new Date(deliveredAt - 30_000).toISOString(),
+      larkAppId: 'cli_test',
+      lastTurn: { turnId: 't1', outcome: 'delivered', at: deliveredAt, summary: 'done' },
+    } as any]);
+    workerPool.setActiveSessionsRegistry(new Map());
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+
+    const plain = await (await fetch(`http://127.0.0.1:${handle.port}/api/sessions`)).json();
+    expect(plain.sessions[0]).not.toHaveProperty('taskStatus');
+
+    const included = await (await fetch(`http://127.0.0.1:${handle.port}/api/sessions?include=taskStatus`)).json();
+    expect(included.sessions[0]).toMatchObject({
+      sessionId: 'session-task-status',
+      taskStatus: { kind: 'delivered', at: deliveredAt, summary: 'done' },
+    });
+  });
+
   it('does not scan transcripts while composing the bulk sessions list', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-token-list-'));
     const prevConfigDataDir = config.session.dataDir;

@@ -159,6 +159,7 @@ import {
   redactSettingsForPublic,
   sessionBoardAudienceFor,
 } from './dashboard/public-redact.js';
+import { attachSessionTaskStatus, includesSessionTaskStatus } from './dashboard/session-task-status-include.js';
 import { handleWebhookRoute } from './dashboard/webhook-routes.js';
 import { handleUsageAnalyticsApi } from './dashboard/usage-analytics-api.js';
 import { handleSubstituteRoutesApi } from './dashboard/substitute-routes-api.js';
@@ -5749,6 +5750,7 @@ const server = createServer(async (req, res) => {
     })) return;
 
     if (req.method === 'GET' && url.pathname === '/api/sessions') {
+      const includeTaskStatus = includesSessionTaskStatus(url.searchParams);
       let refreshedAppIds: Set<string> | undefined;
       // Per-app sessionIds covered by this round's successful snapshots.
       // hydrateSessions only upserts, so a successful but empty/partial
@@ -5821,7 +5823,8 @@ const server = createServer(async (req, res) => {
       const browserLark = projectSessionPreviewsForBrowser(enriched);
       lazyTopicLinkBackfill.trigger(browserLark);
       const projected = new Map((projectSessionsForAudience(browserLark,sessionBoardAudience) as Array<Record<string,unknown>&{sessionId:string}>).map(row=>[row.sessionId,row]));
-      return jsonRes(res,200,{...page,...providerFields,sessions:page.sessions.flatMap(row=>row.provider==='wecom'?[row]:projected.has(row.sessionId)?[projected.get(row.sessionId)!]:[])});
+      const sessions = page.sessions.flatMap(row=>row.provider==='wecom'?[row]:projected.has(row.sessionId)?[projected.get(row.sessionId)!]:[]);
+      return jsonRes(res,200,{...page,...providerFields,sessions:attachSessionTaskStatus(sessions, includeTaskStatus)});
     }
 
     // Desktop / operator UI: aggregate pending ask-hooks across daemons.
