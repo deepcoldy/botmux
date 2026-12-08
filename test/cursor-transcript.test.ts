@@ -711,6 +711,66 @@ describe('drainCursorTranscript', () => {
     }
   });
 
+  it('R3 review 6243185074: strict conjunction closes same-root report/alert variants', () => {
+    // Nine adversarial probes from the third independent review, reproduced
+    // through the real drain + shouldSuppressBridgeEmit. Every negative must
+    // stay verbatim and the gate must not suppress the turn.
+    const realReplies = [
+      // P2-1: generic ING/PAST verbs under expanded headings need an internal signal.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Completing Deployment**\n\nI\'m checking the deployment; all health checks passed.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Root Cause**\n\nI\'ve found the configuration issue and fixed it.',
+      // Isolation for the expanded-tier signal conjunction: a clean generic
+      // first-person status with no internal/protocol signal must stay open.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Completing Deployment**\n\nI\'m checking the rollout progress.',
+      // P2-2: domain matching must be word-bounded and exclude generic task nouns.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nI\'m currently processing the return request for the customer.\n\nThe refund completed successfully.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nI\'m currently parsing the application logs for the requested audit summary.',
+      // P2-3: protocol tokens inside engineering/analysis reports are not monologue.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nI\'ve checked the `<user_query>` parsing logic and fixed the bug.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nMy analysis of `BOTMUX_TURN_ID` is complete; the requested documentation follows.',
+      // P2-4: alert evidence must not be deleted by topic-compound neutralisation.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'m checking the final delivery.\n\nThe API returned an error response.',
+      // P2-5: common negation / rejection alert forms.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'m checking the final delivery.\n\nNo final response was delivered.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'m checking the final delivery.\n\nThe final response was rejected.',
+      // Guard cross-line coverage: a valid strict narration body followed by a
+      // real failure alert on a later line must still fail open.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Resolving Botmux Queue Logic**\n\nI\'ve identified the active message queue.\n\nThe delivery failed with an error. Please retry.',
+    ];
+    for (const raw of realReplies) {
+      writeFileSync(path, line(assistantFinal(raw)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe(raw);
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(false);
+      expect(shouldSuppressBridgeEmit(
+        { markTimeMs: Date.now(), isLocal: false, finalText: r.events[0].text },
+        undefined,
+        [],
+        false,
+        'send',
+      )).toBe(false);
+    }
+
+    // Recall guard: the observed expanded-tier leak samples that motivated the
+    // PR must still strip under the strict conjunction.
+    const stillLeaks = [
+      'BOTMUX_NOTHING_TO_SEND\n\n**Resolving Botmux Queue Logic**\n\nI\'ve identified the active message queue and confirmed no follow-up action is required.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Task Completion**\n\nI\'ve confirmed the synthetic background task for `980538` has finished.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Acknowledging Receipt and Success**\n\nMy internal monologue confirms the successful transmission of the final response.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming User Query Handling**\n\nI\'ve identified the `<user_query>` wrapper and confirmed the appropriate `BOTMUX_NOTHING_TO_SEND` output.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'ve confirmed the `--response-kind final` transmission completed.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Uncovering Session ID**\n\nI\'ve pinpointed the connection to the `BOTMUX_TURN_ID` environment variable.',
+    ];
+    for (const raw of stillLeaks) {
+      writeFileSync(path, line(assistantFinal(raw)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(true);
+    }
+  });
+
   it('keeps sentinel-prefixed real delivery/status answers visible in non-adopt and adopt post text', () => {
     // R2/R3 review findings: a genuine delivery or status report that happens
     // to use a Title Case bold heading plus first-person outcome / ongoing
