@@ -15037,11 +15037,11 @@ interface AntigravityFooterTurnBaseline {
   /** Tracked ordinary command completions still awaiting their matching TUI
    *  footer decrement so teardown-lag does not falsely latch an excess floor. */
   pendingTrackedFooterDrains?: number;
-  /** Stable daemon IDs already credited in prior observe accounting calls.
-   *  The latched excess floor may be relaxed only by daemon IDs that become
-   *  credited on a LATER call (late RUNNING records), never by the IDs credited
-   *  in the same call that latched the floor or by UUID/raw-count changes. */
-  floorCreditedDaemonIds?: string[];
+  /** Count of structurally-expected daemon launches from the latest unambiguous
+   *  all-daemon planner batch whose RUNNING record has not been proven yet
+   *  (send-mode disk replay observation). These lagging slots are reserved
+   *  before latching the ordinary-task excess floor. */
+  pendingExpectedDaemonSlots?: number;
 }
 let antigravityFooterTurnBaseline: AntigravityFooterTurnBaseline | undefined;
 let antigravityFooterBackgroundTasks = 0;
@@ -15323,9 +15323,12 @@ function accountedAntigravityFooterDaemons(
     const preCap = baseline.preExistingDaemonCap ?? baseline.count;
     let baseAccounted: number;
     let trackedCommands = 0;
-    // Stable daemon IDs actually credited in this accounting call (used to relax
-    // the latched floor only when a late RUNNING record proves a new identity).
-    let creditedDaemonIds: string[] = [];
+    // Slots of structurally-expected daemon launches (unambiguous all-daemon
+    // planner batch) whose RUNNING record is still in flight. Reserved from the
+    // ordinary excess floor so same-batch launch lag never latches a fake
+    // footer-only ordinary task; send mode gets this from the disk replay
+    // baseline field, bridge mode from the drained driver state hints.
+    let expectedDaemonLagSlots = 0;
     if (bridgeActive) {
       if (typeof syncAntigravityBaselineTurnDaemons === 'function') syncAntigravityBaselineTurnDaemons();
       const activeSet = new Set(currentBridgeDaemons);
@@ -15334,13 +15337,18 @@ function accountedAntigravityFooterDaemons(
       const survivingNew = baseline.newDaemonCap !== undefined
         ? Math.min(baseline.newDaemonCap, survivingNewRaw)
         : survivingNewRaw;
-      const preExistingLiveIds = currentBridgeDaemons.filter(id => !newIds.has(id));
-      const survivingPreExisting = Math.min(preCap, preExistingLiveIds.length);
+      const preExistingLive = currentBridgeDaemons.filter(id => !newIds.has(id)).length;
+      const survivingPreExisting = Math.min(preCap, preExistingLive);
       baseAccounted = Math.min(rawFooterTasks, survivingPreExisting + survivingNew);
       trackedCommands = bridgeState && typeof antigravityPendingCommandCount === 'function'
         ? antigravityPendingCommandCount(bridgeState)
         : 0;
-      creditedDaemonIds = [...newIds, ...preExistingLiveIds];
+      const hints = bridgeState?.pendingDaemonHints;
+      if (hints?.allDaemon && Array.isArray(hints.stepHints)) {
+        const hintDaemonCalls = hints.stepHints.filter(hint => hint.isDaemon).length;
+        const provenTurnDaemons = baseline.observedTurnDaemonIds?.length ?? 0;
+        expectedDaemonLagSlots = Math.max(0, hintDaemonCalls - provenTurnDaemons);
+      }
     } else {
       const startIds = baseline.daemonIdsAtStart ?? [];
       const survivingPreExistingRaw = baseline.observedSurvivingStartDaemonIds !== undefined
@@ -15353,15 +15361,9 @@ function accountedAntigravityFooterDaemons(
         : survivingNewRaw;
       baseAccounted = Math.min(rawFooterTasks, survivingPreExisting + survivingNew);
       trackedCommands = baseline.observedTrackedPendingCommands ?? 0;
-      creditedDaemonIds = [
-        ...(baseline.observedSurvivingStartDaemonIds ?? startIds),
-        ...(baseline.observedTurnDaemonIds ?? []),
-      ];
+      expectedDaemonLagSlots = baseline.pendingExpectedDaemonSlots ?? 0;
     }
     if (observe) {
-      // Floor value carried into this call before the current call's own latch
-      // increment; relaxation may only touch this pre-existing portion.
-      const floorBeforeObserve = baseline.untrackedOrdinaryExcessFloor ?? 0;
       const hasOpenBridgeOwner = bridgeActive
         && typeof codexBridgeQueue?.peek === 'function'
         && codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined);
@@ -15381,13 +15383,20 @@ function accountedAntigravityFooterDaemons(
       baseline.lastObservedTrackedCommands = trackedCommands;
       baseline.lastObservedRawForExcess = rawFooterTasks;
       // Only slots exceeding accounted daemons + tracked pending commands +
-      // pending tracked drains prove genuinely footer-only ordinary work. Only
-      // latch while not mid-tool-call (`!screenBusy`) and when at least one
+      // pending tracked drains + unambiguously expected late daemon launches
+      // prove genuinely footer-only ordinary work. The hint reservation is
+      // conservative: it applies only to an all-daemon planner batch with
+      // precise step hints (mixed batches / description conflicts yield 0).
+      const untrackedExcess = Math.max(
+        0,
+        maxUnexplained - nextPendingDrains - expectedDaemonLagSlots,
+      );
+      // Latch only while not mid-tool-call (`!screenBusy`) and when at least one
       // daemon is credited (`baseAccounted > 0`, so single-daemon launch-lag
       // never deadlocks). Once latched, the floor stays fail-closed across
       // non-zero drops, inode replays, and unrelated tracked completions until
-      // raw-zero.
-      const untrackedExcess = Math.max(0, maxUnexplained - nextPendingDrains);
+      // raw-zero; floor reduction happens only via raw-zero (or a future fresh
+      // repaint evidence gate), never via daemon IDs alone.
       if (
         !opts.screenBusy
         && (active?.started === true || hasOpenBridgeOwner)
@@ -15398,32 +15407,6 @@ function accountedAntigravityFooterDaemons(
           baseline.untrackedOrdinaryExcessFloor ?? 0,
           untrackedExcess,
         );
-      }
-      // Relax the PRE-EXISTING latched floor only in the send-mode path, where
-      // `creditedDaemonIds` are the stable daemon IDs proven by the direct
-      // transcript replay (the same evidence the LAG P2 probe uses). In bridge
-      // mode the bridge state is a live drain snapshot and the R5 conservation
-      // contract (a new current-turn daemon credit amid an ambiguous count
-      // change must not relax a floor latched for a footer-only ordinary task)
-      // stays unchanged. For send mode: only stable daemon IDs that become
-      // credited on a LATER call (a RUNNING record landing after the footer
-      // first painted the task) relax the floor; the IDs credited in the call
-      // that latched the floor are already in `floorCreditedDaemonIds`, and the
-      // relaxation is capped at the floor carried into this call so the current
-      // call's own latch increment can never be explained away here. UUID
-      // churn, inode replays and unrelated task settlements do not add daemon
-      // IDs and therefore never relax the floor.
-      if (!bridgeActive) {
-        const creditedBefore = new Set(baseline.floorCreditedDaemonIds ?? []);
-        const newlyCreditedDaemons = creditedDaemonIds.filter(id => !creditedBefore.has(id));
-        if (newlyCreditedDaemons.length > 0 && floorBeforeObserve > 0) {
-          const relax = Math.min(newlyCreditedDaemons.length, floorBeforeObserve);
-          const currentFloor = baseline.untrackedOrdinaryExcessFloor ?? 0;
-          baseline.untrackedOrdinaryExcessFloor = Math.max(0, currentFloor - relax);
-        }
-        baseline.floorCreditedDaemonIds = [
-          ...new Set([...(baseline.floorCreditedDaemonIds ?? []), ...creditedDaemonIds]),
-        ];
       }
     }
     const floor = baseline.untrackedOrdinaryExcessFloor ?? 0;
@@ -22957,6 +22940,18 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
                 probeBaseline.observedTrackedPendingCommands = typeof antigravityPendingCommandCount === 'function'
                   ? antigravityPendingCommandCount(replay.state)
                   : (hasAntigravityPendingTasks(replay.state) ? 1 : 0);
+                // Reserve slots for daemon launches declared by the latest
+                // unambiguous all-daemon planner batch whose RUNNING records
+                // have not all landed yet (same-batch launch lag). The count
+                // is the batch's daemon hint calls minus this turn's proven new
+                // daemon IDs; mixed/ambiguous batches yield no reservation.
+                const replayHints = replay.state.pendingDaemonHints;
+                if (replayHints?.allDaemon && Array.isArray(replayHints.stepHints)) {
+                  const hintDaemonCalls = replayHints.stepHints.filter(hint => hint.isDaemon).length;
+                  probeBaseline.pendingExpectedDaemonSlots = Math.max(0, hintDaemonCalls - newTurnDaemons.length);
+                } else {
+                  probeBaseline.pendingExpectedDaemonSlots = 0;
+                }
               }
             }
           }

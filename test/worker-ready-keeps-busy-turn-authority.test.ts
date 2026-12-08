@@ -1669,12 +1669,11 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
     }
   });
 
-  // R6 regression (Kimi R5 review 6245724938, P2 LAG): a sticky excess floor
-  // latched while the second batch daemon's RUNNING is still on its way must be
-  // relaxed by that NEW stable daemon identity once its record lands, so two
-  // standing daemons never permanently block ready. Relaxation must never use
-  // UUID/raw-count changes and must not explain away a footer-only ordinary task.
-  it('R6: late second schedule daemon relaxes the latched floor by its new stable id and releases', () => {
+  // R7 regression (Kimi R6 review 6247329693 + strategy clarification): the
+  // same-batch late second daemon is attributed via the unambiguous all-daemon
+  // planner hint reservation BEFORE the ordinary floor latches; once both
+  // RUNNING records are proven the turn releases without any ID-only relaxation.
+  it('R7: same-batch late second daemon is reserved by batch hints and releases once both records land', () => {
     const readyClean = '>\n────────\n? for shortcuts\n';
     const readyTwo = '>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
     let screen = readyClean;
@@ -1696,7 +1695,10 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
     ].map(r => JSON.stringify(r) + '\n').join(''));
     screen = readyTwo;
     expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
-    expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+    // The missing d2 slot is covered by the all-daemon batch hint reservation,
+    // so no ordinary-excess floor is latched for it.
+    expect(h.antigravityFooterTurnBaseline?.pendingExpectedDaemonSlots).toBe(1);
+    expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor ?? 0).toBe(0);
 
     // d2's RUNNING and the turn final land; replay now proves both daemon ids.
     appendFileSync(transcriptPath, [
@@ -1705,8 +1707,51 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
     ].map(r => JSON.stringify(r) + '\n').join(''));
     expect(h.hasLiveAntigravityPendingTasks()).toBe(false);
     expect(h.hasLiveAntigravityPendingTasks()).toBe(false);
+    expect(h.antigravityFooterTurnBaseline?.pendingExpectedDaemonSlots ?? 0).toBe(0);
     expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor ?? 0).toBe(0);
     expect(h.antigravityFooterBackgroundTasks).toBe(0);
+  });
+
+  // R7 guard (Kimi boundary): hint reservation is forbidden for a MIXED batch
+  // (daemon launches + an ordinary sibling tool call). The unexplained footer
+  // slot must latch the ordinary floor and keep the turn held even when the
+  // second daemon's RUNNING later lands.
+  it('R7: mixed planner batch does not reserve hint slots; footer-only ordinary task keeps the floor', () => {
+    const readyClean = '>\n────────\n? for shortcuts\n';
+    const readyThree = '>\n────────\n? for shortcuts · 3 task(s) · /tasks\n';
+    let screen = readyClean;
+    const { h, cid, transcriptPath } = sendModeHarness({ screen: readyClean, records: [] });
+    h.captureBackendScreen = () => screen;
+    h.captureAntigravityFooterScreen = () => screen;
+    h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+    loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+    const d1 = `${cid}/task-d1`;
+    const d2 = `${cid}/task-d2`;
+    appendFileSync(transcriptPath, [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n两个定时任务加一个构建\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+        { name: 'schedule', args: { CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: 'cron1' } },
+        { name: 'schedule', args: { CronExpression: '*/10 * * * *', IsDaemon: true, Prompt: 'cron2' } },
+        { name: 'run_command', args: { CommandLine: 'bun run build' } },
+      ] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${d1}\nTask Description: Cron: */30 * * * *, Prompt: cron1\n` },
+    ].map(r => JSON.stringify(r) + '\n').join(''));
+    // Footer paints 3 (d1 + d2-pending + ordinary build); only d1's record is on disk.
+    screen = readyThree;
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+    // Mixed batch -> no hint reservation; the two unexplained slots latch floor=2.
+    expect(h.antigravityFooterTurnBaseline?.pendingExpectedDaemonSlots ?? 0).toBe(0);
+    expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(2);
+
+    // d2's RUNNING lands; the ordinary build still has no transcript record.
+    appendFileSync(transcriptPath, [
+      { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${d2}\nTask Description: Cron: */10 * * * *, Prompt: cron2\n` },
+    ].map(r => JSON.stringify(r) + '\n').join(''));
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+    // Floor is monotonic and ID-only relaxation is gone; the ordinary slot stays held.
+    expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(2);
+    // The monotonic floor keeps both latched slots effective until raw-zero.
+    expect(h.antigravityFooterBackgroundTasks).toBe(2);
   });
 
   it('R6: floor is not relaxed by an already-credited daemon while a footer-only ordinary task remains (A1 prime reverse)', () => {
