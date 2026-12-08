@@ -1,4 +1,5 @@
 import MarkdownIt from 'markdown-it';
+import type { RuleBlock } from 'markdown-it/lib/parser_block.mjs';
 import type Token from 'markdown-it/lib/token.mjs';
 
 /**
@@ -98,25 +99,6 @@ const OPENING_TO_CLOSING = new Map([
   ['{', '}'],
 ]);
 const TAG_OR_AUTOLINK_RE = /<https?:\/\/[^<>\s]+>|<\/?[a-zA-Z][a-zA-Z0-9_-]*(?:\s+[^<>]*)?>/gi;
-/** Reference-definition label header after block-container/indent prefixes. */
-const REF_DEF_HEADER_RE = /^\[((?:\\.|[^\]\n])+)\]:/;
-
-/** Whether a following source line is a continuation of the current reference
- *  definition (wrapped destination/title). A continuation is INDENTED content
- *  relative to the block content column; a new container block (the next
- *  blockquote line `> https://…` or list item `- https://…`) starts at the
- *  marker's content column with no extra indent and must NOT be swallowed. */
-function refDefContinuesLine(line: string): boolean {
-  const leadingIndent = /^[ \t]*/.exec(line)![0]!;
-  let rest = line.slice(leadingIndent.length);
-  for (;;) {
-    const marker = /^(?:> ?|[-*+][ \t]+|\d{1,9}[.)][ \t]+)/.exec(rest);
-    if (!marker) break;
-    rest = rest.slice(marker[0].length);
-    return /^[ \t]/.test(rest);
-  }
-  return leadingIndent.length > 0;
-}
 
 interface Range {
   start: number;
@@ -131,7 +113,27 @@ interface TextEdit {
 
 interface MarkdownEnv {
   references?: Record<string, { href: string; title: string }>;
+  referenceLineRanges?: Array<{ startLine: number; endLine: number }>;
 }
+
+// Capture the exact source lines consumed by markdown-it's own reference rule.
+// This preserves CommonMark destination/title continuations and container
+// boundaries without maintaining a second, divergent line-based parser.
+const referenceRule = (
+  md.block.ruler as unknown as {
+    __rules__: Array<{ name: string; alt: string[]; fn: RuleBlock }>;
+  }
+).__rules__.find(rule => rule.name === 'reference');
+if (!referenceRule) throw new Error('markdown-it reference rule is unavailable');
+const parseReferenceDefinition = referenceRule.fn;
+md.block.ruler.at('reference', (state, startLine, endLine, silent) => {
+  const consumed = parseReferenceDefinition(state, startLine, endLine, silent);
+  if (!silent && consumed) {
+    const env = state.env as MarkdownEnv;
+    env.referenceLineRanges?.push({ startLine, endLine: state.line });
+  }
+  return consumed;
+}, { alt: referenceRule.alt });
 
 function mergeRanges(ranges: Range[]): Range[] {
   if (ranges.length <= 1) return ranges;
@@ -325,66 +327,6 @@ function collectInlineCodeRanges(
   return ranges;
 }
 
-/** Strip CommonMark block-container prefixes (indent, blockquote `>`, list
- *  markers) from one source line, returning the remaining content and the
- *  offset where that content starts. */
-function stripContainerPrefix(line: string, lineStart: number): { content: string; contentStart: number } {
-  let rest = line;
-  let stripped = 0;
-  const stripIndent = (): void => {
-    const m = /^ {0,3}/.exec(rest);
-    if (m) { rest = rest.slice(m[0].length); stripped += m[0].length; }
-  };
-  stripIndent();
-  for (;;) {
-    const marker = /^(?:> ?|[-*+][ \t]+|\d{1,9}[.)][ \t]+)/.exec(rest);
-    if (!marker) break;
-    rest = rest.slice(marker[0].length);
-    stripped += marker[0].length;
-    stripIndent();
-  }
-  return { content: rest, contentStart: lineStart + stripped };
-}
-
-/** Reference-definition ranges, container-aware (blockquotes/lists) and
- *  including wrapped destination/title continuation lines. Only headers whose
- *  normalized label markdown-it actually registered in `references` are
- *  masked, so real reference uses are never touched. */
-function collectLinkRefDefRanges(
-  text: string,
-  codeBlocks: readonly Range[],
-  references: Record<string, { href: string; title: string }> | undefined,
-  starts: readonly number[],
-): Range[] {
-  if (!references) return [];
-  const ranges: Range[] = [];
-  const lineCount = starts.length;
-  for (let lineIdx = 0; lineIdx < lineCount; lineIdx += 1) {
-    const lineStart = starts[lineIdx]!;
-    const lineEnd = lineIdx + 1 < lineCount ? starts[lineIdx + 1]! : text.length;
-    const line = text.slice(lineStart, lineEnd).replace(/\n$/, '').replace(/\r$/, '');
-    if (findContainingRange(codeBlocks, lineStart)) continue;
-    const { content } = stripContainerPrefix(line, lineStart);
-    const header = REF_DEF_HEADER_RE.exec(content);
-    if (!header) continue;
-    const normalized = md.utils.normalizeReference(header[1]!);
-    if (!Object.hasOwn(references, normalized)) continue;
-
-    let endLineIdx = lineIdx;
-    for (let k = lineIdx + 1; k < lineCount; k += 1) {
-      const nextStart = starts[k]!;
-      const nextEnd = k + 1 < lineCount ? starts[k + 1]! : text.length;
-      const next = text.slice(nextStart, nextEnd).replace(/[\r\n]+$/, '');
-      if (next.trim() === '') break;
-      if (!refDefContinuesLine(next)) break;
-      endLineIdx = k;
-    }
-    const end = endLineIdx + 1 < lineCount ? starts[endLineIdx + 1]! : text.length;
-    ranges.push({ start: lineStart, end });
-  }
-  return ranges;
-}
-
 function collectTagAndAutolinkRanges(text: string, codeRanges: readonly Range[]): Range[] {
   const ranges: Range[] = [];
   TAG_OR_AUTOLINK_RE.lastIndex = 0;
@@ -396,18 +338,31 @@ function collectTagAndAutolinkRanges(text: string, codeRanges: readonly Range[])
   return ranges;
 }
 
-/** Whether a parsed `[label](dest)` at `index` is bracket/paren junk inside the
- *  query/fragment portion of an active bare HTTP(S) URL token (e.g. the
- *  `[y](z)` expression inside `https://host/metrics#...[y](z)` that the bare
- *  rewriter must protect as one whole URL).
+/** End of the last sorted range starting before `index`, represented as a
+ *  barrier offset suitable for a strict `schemeStart > barrier` comparison. */
+function latestRangeBarrier(ranges: readonly Range[], index: number): number {
+  let lo = 0;
+  let hi = ranges.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (ranges[mid]!.start < index) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo === 0 ? -1 : ranges[lo - 1]!.end - 1;
+}
+
+/** Whether a parsed `[label](dest)` belongs to an active bare HTTP(S) URL
+ *  token rather than being an independent Markdown link.
  *
- *  The decision is based on POSITION, not on the inner link's destination
- *  scheme: a `[y](https://other/x)` inside a URL fragment stays bundled, while
- *  a relative/absolute link after a complete URL on the same line (no `?`/`#`
- *  before the bracket) is a real independent link and must be claimed. A scheme
- *  that already belongs to a claimed/excluded range (e.g. the destination of a
- *  preceding adjacent link) does not start an active bare token. O(log n). */
-function isBareFragmentJunk(
+ *  A hard terminator or an already claimed/excluded range ends the active
+ *  token. We then select the FIRST scheme after that barrier, so an inner HTTP
+ *  destination cannot steal the outer URL's context. All decisions use sorted
+ *  arrays and binary search; no growing prefix is sliced or rescanned.
+ *
+ *  A comma immediately before `[` is the explicit prose separator used for an
+ *  independent link. Without it, bracket/paren expressions in path, query or
+ *  fragment stay bundled with the bare URL, including consecutive expressions. */
+function isBareUrlExpression(
   text: string,
   index: number,
   prevHardTerminator: readonly number[],
@@ -415,22 +370,21 @@ function isBareFragmentJunk(
   claimedRanges: readonly Range[],
   baseExcluded: readonly Range[],
 ): boolean {
-  const termPos = prevHardTerminator[index] ?? -1;
+  if (text[index - 1] === ',') return false;
+  const barrier = Math.max(
+    prevHardTerminator[index] ?? -1,
+    latestRangeBarrier(claimedRanges, index),
+    latestRangeBarrier(baseExcluded, index),
+  );
   let lo = 0;
   let hi = schemeStarts.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
-    if (schemeStarts[mid]! < index) lo = mid + 1;
+    if (schemeStarts[mid]! <= barrier) lo = mid + 1;
     else hi = mid;
   }
-  const schemeStart = schemeStarts[lo - 1];
-  if (schemeStart === undefined || schemeStart <= termPos) return false;
-  if (findContainingRange(claimedRanges, schemeStart)
-    || findContainingRange(baseExcluded, schemeStart)) {
-    return false;
-  }
-  // Only the query/fragment component carries the URL-expression brackets.
-  return /[?#]/.test(text.slice(schemeStart, index));
+  const schemeStart = schemeStarts[lo];
+  return schemeStart !== undefined && schemeStart < index;
 }
 
 function isValidHttpUrl(value: string): boolean {
@@ -607,13 +561,11 @@ function collectMarkdownLinks(
     const hostEnd = blockIndex.endOffsetByLine[line] ?? text.length;
     if (end > hostEnd) continue;
 
-    // Suppress bracket/paren junk that sits in the query/fragment of an active
-    // bare URL token (the bare rewriter protects the whole URL as one link).
-    // Every other parsed link is claimed — including relative links after a
-    // comma (`https://a.com/a,[y](/x)`) and adjacent links whose label is a
-    // URL (`[x](https://a.com)[https://b.com](rel)`).
+    // Keep bracket/paren expressions inside an active bare URL token bundled
+    // for the bare rewriter. Independent links after a prose comma and links
+    // separated by a claimed/excluded range are still claimed normally.
     if (!isImage && !isRefLink && inlineDest
-      && isBareFragmentJunk(text, i, prevHardTerminator, schemeStarts, ranges, baseExcluded)) {
+      && isBareUrlExpression(text, i, prevHardTerminator, schemeStarts, ranges, baseExcluded)) {
       continue;
     }
 
@@ -701,7 +653,7 @@ function trimTrailingWrapperAndPunctuation(text: string, start: number, rawUrl: 
 export function protectCardMarkdownUrls(input: string): string {
   if (!input || !/https?:\/\//i.test(input)) return input;
 
-  const env: MarkdownEnv = {};
+  const env: MarkdownEnv = { referenceLineRanges: [] };
   const tokens: Token[] = md.parse(input, env);
   const starts = lineStarts(input);
 
@@ -720,7 +672,8 @@ export function protectCardMarkdownUrls(input: string): string {
   const mergedCodeBlocks = mergeRanges(codeBlocks);
   const inlineCode = collectInlineCodeRanges(input, mergedCodeBlocks, blockIndex, starts);
   const codeRanges = mergeRanges([...mergedCodeBlocks, ...inlineCode]);
-  const refDefs = collectLinkRefDefRanges(input, mergedCodeBlocks, env.references, starts);
+  const refDefs = (env.referenceLineRanges ?? []).map(range =>
+    lineRangeToOffsets(starts, [range.startLine, range.endLine], input.length));
   const tagsAndAutolinks = collectTagAndAutolinkRanges(input, codeRanges);
   const baseExcluded = mergeRanges([...codeRanges, ...refDefs, ...tagsAndAutolinks]);
   const prevHardTerminator = buildPrevHardTerminator(input);

@@ -622,3 +622,88 @@ describe('protectCardMarkdownUrls: R4 review regressions (CHANGES_REQUESTED 6234
     expect(defsOut).toContain('> [r1999]: https://example.com/a_b1999');
   }, 30_000);
 });
+
+describe('protectCardMarkdownUrls: active-token boundaries and parser-owned reference ranges', () => {
+  function referencesOf(text: string) {
+    const env: { references?: Record<string, { href: string; title: string }> } = {};
+    md.parse(text, env);
+    return env.references;
+  }
+
+  it('keeps independent absolute and relative links after a query-bearing bare URL', () => {
+    const absolute = 'https://a.com/a?x=1,[y](https://b.com/c_d)';
+    const absoluteOut = protectCardMarkdownUrls(absolute);
+    expect(absoluteOut).toBe('https://a.com/a?x=1,[y](https://b.com/c%5Fd)');
+    expect(protectCardMarkdownUrls(absoluteOut)).toBe(absoluteOut);
+    expect(parsedLinks(absoluteOut).map(link => [link.label, link.href])).toEqual([
+      ['y', 'https://b.com/c%5Fd'],
+    ]);
+
+    const relative = 'https://a.com/a?x=1,[y](/a_b)';
+    expect(protectCardMarkdownUrls(relative)).toBe(relative);
+    expect(parsedLinks(relative).map(link => [link.label, link.href])).toEqual([['y', '/a_b']]);
+  });
+
+  it('bundles path and consecutive fragment expressions into the active bare URL', () => {
+    for (const input of [
+      'https://example.com/a_b/[y](z)',
+      'https://example.com/a_b#[y](https://other.test/c_d)[z](rel)',
+    ]) {
+      const output = protectCardMarkdownUrls(input);
+      const links = parsedLinks(output);
+      expect(links).toHaveLength(1);
+      expect(decodeURIComponent(links[0]!.href)).toBe(input);
+      expect(protectCardMarkdownUrls(output)).toBe(output);
+    }
+  });
+
+  it('preserves parser-valid unindented and nested reference continuations', () => {
+    for (const input of [
+      '[ref]: https://example.com/plain\n"title https://example.com/a_b"',
+      '[ref]:\nhttps://example.com/a_b',
+      '> [ref]: https://example.com/plain\n> "title https://example.com/a_b"',
+      '> [ref]:\n> https://example.com/a_b\n\n> [label][ref]',
+      '> > [ref]: https://example.com/plain\n> > "title https://example.com/a_b"',
+      '- [ref]: https://example.com/plain\n  "title https://example.com/a_b"',
+    ]) {
+      const before = referencesOf(input);
+      expect(before).toBeDefined();
+      const output = protectCardMarkdownUrls(input);
+      expect(output).toBe(input);
+      expect(referencesOf(output)).toEqual(before);
+      expect(protectCardMarkdownUrls(output)).toBe(output);
+    }
+  });
+
+  it('ends a reference definition before an independent indented paragraph', () => {
+    for (const input of [
+      '[ref]: https://example.com/plain\n  "title"\n  https://example.com/a_b',
+      '[ref]:\n  https://example.com/plain\n  https://example.com/a_b',
+    ]) {
+      const before = referencesOf(input);
+      const output = protectCardMarkdownUrls(input);
+      expect(output.endsWith('[example.com/…](https://example.com/a%5Fb)')).toBe(true);
+      expect(referencesOf(output)).toEqual(before);
+      expect(protectCardMarkdownUrls(output)).toBe(output);
+    }
+  });
+
+  it('preserves a visible reference use immediately after its definition', () => {
+    const input = '[ref]: https://example.com/a_b\n[label][ref]';
+    const output = protectCardMarkdownUrls(input);
+    expect(output).toBe(input);
+    expect(referencesOf(output)).toEqual(referencesOf(input));
+    expect(parsedLinks(output).map(link => [link.label, link.href])).toEqual([
+      ['label', 'https://example.com/a_b'],
+    ]);
+  });
+
+  it('keeps a long active token as one link without rescanning growing prefixes', () => {
+    const input = 'https://example.com/a_b' + '[x](y)'.repeat(20_000);
+    const output = protectCardMarkdownUrls(input);
+    const links = parsedLinks(output);
+    expect(links).toHaveLength(1);
+    expect(decodeURIComponent(links[0]!.href)).toBe(input);
+    expect(protectCardMarkdownUrls(output)).toBe(output);
+  }, 10_000);
+});
