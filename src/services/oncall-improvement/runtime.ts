@@ -371,6 +371,11 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
         respond(key && currentResume ? { status: 'busy', id: claimed.id } : claimed);
         if (claimed.status !== 'claimed' || !claimed.id) return;
         const runId = claimed.id;
+        const isCurrentRun = (expected: ImprovementRun['state']) => {
+          if (!valid(epoch, owner)) return false;
+          const latest = store.read().run;
+          return latest?.id === runId && latest.state === expected;
+        };
         const progress = (next: NonNullable<ImprovementRun['progress']>) => {
           try {
             store.transaction(state => {
@@ -381,7 +386,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
           } catch { /* Progress is display only; never fail the run over it. */ }
         };
         // Tell the owner right away that a manual run began: it takes minutes.
-        if (key !== undefined && !currentResume) void deps.notifyStarted?.(owner, runId, () => valid(epoch, owner))?.catch(() => {});
+        if (key !== undefined && !currentResume) void deps.notifyStarted?.(owner, runId, () => isCurrentRun('running'))?.catch(() => {});
         progress({ stage: 'reading' });
         try {
           const analyzer = deps.analyzer(settings.analyzer, current.bot, dataDir);
@@ -409,6 +414,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
             state.run.state = 'done';
             state.run.coverage = coverage;
             delete state.run.progress;
+            delete state.failureNotice;
             if (edits.length) {
               const ids = new Set(edits.flatMap(edit => edit.evidenceIds));
               store.addProposal(state, { id: runId, version: sha256(JSON.stringify(edits)), nonce: randomUUID(),
@@ -432,7 +438,9 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
             if (closed || state.run?.id !== runId || state.run.state !== 'running') return { value: undefined, changed: false };
             state.run.state = valid(epoch, owner) ? 'failed' : 'superseded';
             state.run.error = failure;
-            if (state.run.state !== 'failed' || settings.analyzer.kind !== 'isolated-cli' || !failure.startsWith('isolated_cli_')) {
+            if (state.run.state !== 'failed') return { value: undefined };
+            if (settings.analyzer.kind !== 'isolated-cli' || !failure.startsWith('isolated_cli_')) {
+              delete state.failureNotice;
               return { value: undefined };
             }
             if (state.failureNotice?.epoch !== epoch || state.failureNotice.error !== failure) {
@@ -442,7 +450,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
           });
           // Reuse the delivery ID on retry. A failed send must not silence later runs.
           if (noticeId) {
-            void deps.notifyFailure?.(owner, failure, noticeId, () => valid(epoch, owner)).then(() => {
+            void deps.notifyFailure?.(owner, failure, noticeId, () => isCurrentRun('failed')).then(() => {
               store.transaction(state => {
                 const notice = state.failureNotice;
                 if (notice?.runId !== noticeId || notice.sent) return { value: undefined, changed: false };
@@ -501,6 +509,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       nextAt: ctx.config?.enabled && ctx.available ? improvementWindow(ctx.config, deps.now()).nextAt : null,
       pendingCount: owned.filter(entry => entry.state === 'pending').length,
       candidates: candidates(), run: ctx.state.run ?? null,
+      runHasProposal: owned.some(entry => entry.id === ctx.state.run?.id),
       cursorExpired: !!before && offset === 0,
       nextCursor: owned.length > offset + page.length ? page.at(-1)?.id : undefined,
       proposals: visible.map(p => ({

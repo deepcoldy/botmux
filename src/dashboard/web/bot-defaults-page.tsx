@@ -6546,6 +6546,7 @@ interface ImprovementView {
   candidates: Array<{ name: string; path: string; scope?: 'project' | 'user'; sourceLabel?: string }>;
   run: { id?: string; date?: string; startedAt?: number; state: string; error?: string; coverage?: ImprovementCoverage;
     progress?: { stage: 'reading' | 'analyzing'; done?: number; total?: number } } | null;
+  runHasProposal?: boolean;
   nextCursor?: string;
   cursorExpired?: boolean;
   proposals: Array<{
@@ -7031,12 +7032,14 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const analyzerLabel = tr(draft.analyzer.kind === 'isolated-cli' ? 'botDefaults.oncallV2LocalAnalyzer'
     : draft.analyzer.kind === 'unsupported' ? 'botDefaults.oncallImproveUnsupportedAnalyzer' : 'botDefaults.oncallImproveHttp');
   const latestRun = working ? view?.run ?? null : null;
+  const runHasProposal = view?.runHasProposal ?? (!before && view
+    ? view.proposals.some(proposal => !latestRun?.id || proposal.id === latestRun.id) : undefined);
   const showRunStatusCard = Boolean(
     latestRun && (
       latestRun.state === 'failed'
       || latestRun.state === 'running'
       || latestRun.state === 'superseded'
-      || (latestRun.state === 'done' && (!activeProposal || (latestRun.id && activeProposal.id !== latestRun.id)))
+      || (latestRun.state === 'done' && runHasProposal === false)
     ),
   );
   const runTimeLabel = latestRun?.startedAt

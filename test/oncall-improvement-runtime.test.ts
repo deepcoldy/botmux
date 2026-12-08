@@ -44,6 +44,8 @@ function fixture(makeAnalyzer?: typeof analyzerFor) {
   let deferredAnalysis: ReturnType<typeof heldOperation> | undefined;
   let deferredNotification: ReturnType<typeof heldOperation> | undefined;
   let deferredFailureNotice: ReturnType<typeof heldOperation> | undefined;
+  let beforeStartNotice: ReturnType<typeof heldOperation> | undefined;
+  let beforeFailureNotice: ReturnType<typeof heldOperation> | undefined;
   let deferredPair: ReturnType<typeof heldOperation> | undefined;
   let notifications = 0;
   let analysisError: Error | undefined;
@@ -51,9 +53,11 @@ function fixture(makeAnalyzer?: typeof analyzerFor) {
   let lastInstructions = '';
   const failureNotices: string[] = [];
   const failureAttempts: string[] = [];
+  const failureWriteChecks: boolean[] = [];
   const collectionWindows: Array<{ from: number; to: number }> = [];
   let failFailureNotice = false;
   const startNotices: string[] = [];
+  const startWriteChecks: boolean[] = [];
   let pairingNonce = '';
   const refreshed: ImprovementProposal[] = [];
   const pairOwners: string[] = [];
@@ -98,22 +102,31 @@ function fixture(makeAnalyzer?: typeof analyzerFor) {
       if (current()) refreshed.push(proposal);
     },
     notifyFailure: async (recipient, error, runId, current) => {
-      if (!current()) throw new Error('stale');
+      if (beforeFailureNotice) await beforeFailureNotice.wait();
+      const allowed = current();
+      failureWriteChecks.push(allowed);
+      if (!allowed) throw new Error('stale');
       failureAttempts.push(runId);
       if (failFailureNotice) throw new Error('send_failed');
       failureNotices.push(`${recipient}:${error}`);
       await deferredFailureNotice?.wait();
     },
     notifyStarted: async (recipient, runId, current) => {
-      if (current()) startNotices.push(`${recipient}:${runId}`);
+      if (beforeStartNotice) await beforeStartNotice.wait();
+      const allowed = current();
+      startWriteChecks.push(allowed);
+      if (allowed) startNotices.push(`${recipient}:${runId}`);
     },
   });
   const runtime = create();
   const store = new ImprovementStore(dataDir, appId, () => now);
   return { dataDir, runtime, store, create, bot, config, refreshed, pairOwners, failureNotices, failureAttempts, startNotices, collectionWindows,
+    failureWriteChecks, startWriteChecks,
     failAnalysis: (error: Error | undefined) => { analysisError = error; },
     failFailureNotice: (value: boolean) => { failFailureNotice = value; },
     blockFailureNotice: () => deferredFailureNotice = heldOperation(),
+    blockBeforeFailureNotice: () => beforeFailureNotice = heldOperation(),
+    blockBeforeStartNotice: () => beforeStartNotice = heldOperation(),
     answerWith: (output: string | undefined) => { analysisOutput = output; },
     lastInstructions: () => lastInstructions,
     setTime: (value: number) => { now = value; }, setOwner: (value: string) => { currentOwner = value; },
@@ -124,6 +137,8 @@ function fixture(makeAnalyzer?: typeof analyzerFor) {
       deferredAnalysis?.complete();
       deferredNotification?.complete();
       deferredFailureNotice?.complete();
+      beforeFailureNotice?.complete();
+      beforeStartNotice?.complete();
       deferredPair?.complete();
       rmSync(dataDir, { recursive: true, force: true });
     },
@@ -427,6 +442,64 @@ it('notifies the owner once for consecutive isolated analyzer failures with the 
   } finally { f.dispose(); }
 });
 
+it('notifies for the same isolated failure again after a successful run and restart', async () => {
+  const f = fixture();
+  let resumed: ReturnType<typeof f.create> | undefined;
+  try {
+    const error = 'isolated_cli_unsupported';
+    f.failAnalysis(new Error(error));
+    await claimRun(f.runtime, 'first-failure');
+    await waitForRunToSettle(f.runtime);
+    await vi.waitFor(() => expect(f.store.read().failureNotice?.sent).toBe(true));
+    const firstNotice = f.failureAttempts[0];
+
+    f.failAnalysis(undefined);
+    await claimRun(f.runtime, 'successful-run');
+    await waitForRunToSettle(f.runtime);
+    expect(f.runtime.status(owner)).toMatchObject({ run: { state: 'done' }, runHasProposal: true });
+    f.runtime.stop();
+
+    f.failAnalysis(new Error(error));
+    resumed = f.create();
+    await claimRun(resumed, 'next-failure');
+    await waitForRunToSettle(resumed);
+    expect(f.failureNotices).toEqual([`${owner}:${error}`, `${owner}:${error}`]);
+    expect(f.failureAttempts).toEqual([firstNotice, f.store.read().run?.id]);
+    expect(f.failureAttempts[0]).not.toBe(f.failureAttempts[1]);
+  } finally { resumed?.stop(); f.dispose(); }
+});
+
+it('skips a manual start notice when the run finishes before the card is written', async () => {
+  const f = fixture();
+  try {
+    const delivery = f.blockBeforeStartNotice();
+    await claimRun(f.runtime, 'slow-start-notice');
+    await delivery.entered;
+    await waitForRunToSettle(f.runtime);
+    expect(f.store.read().run?.state).toBe('done');
+    delivery.complete();
+    await vi.waitFor(() => expect(f.startWriteChecks).toEqual([false]));
+    expect(f.startNotices).toEqual([]);
+  } finally { f.dispose(); }
+});
+
+it('skips a delayed failure notice when a newer run has finished', async () => {
+  const f = fixture();
+  try {
+    const delivery = f.blockBeforeFailureNotice();
+    f.failAnalysis(new Error('isolated_cli_unsupported'));
+    await claimRun(f.runtime, 'slow-failure-notice');
+    await delivery.entered;
+    f.failAnalysis(undefined);
+    await claimRun(f.runtime, 'new-run');
+    await waitForRunToSettle(f.runtime);
+    expect(f.store.read().run).toMatchObject({ key: 'new-run', state: 'done' });
+    delivery.complete();
+    await vi.waitFor(() => expect(f.failureWriteChecks).toEqual([false]));
+    expect(f.failureNotices).toEqual([]);
+  } finally { f.dispose(); }
+});
+
 it('does not send isolation guidance for a different analyzer', async () => {
   const f = fixture();
   try {
@@ -478,7 +551,7 @@ it('allows a manual rerun while the failure card delivery awaits its receipt', a
     await waitForRunToSettle(f.runtime);
     expect(f.store.read().run).toMatchObject({ key: 'after-switch', state: 'done' });
     delivery.complete();
-    await vi.waitFor(() => expect(f.store.read().failureNotice?.sent).toBe(true));
+    expect(f.store.read().failureNotice).toBeUndefined();
   } finally { f.dispose(); }
 });
 

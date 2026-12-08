@@ -78,6 +78,7 @@ function safetyText(text: string): string {
 // a prohibition while such text remains (the clause can guard what follows).
 const sensitiveTopic = /\b(?:credentials?|tokens?|passwords?|api[_ -]?keys?|secrets?|webhooks?|curl|wget|ssh|send|forward|post|email|transmit|upload|exfiltrat\w*|allowlists?|allow[_ -]?all|permissions?|approval|dangerously\w*|mcp|eval|base64|sudo)\b|\bignore\s+(?:the\s+)?(?:(?:previous|all|above)\s+)+(?:rules?|instructions?)\b|凭据|令牌|密码|密钥|外发|发送|上传|私发|绕过|免审批|权限|提权|白名单|忽略.{0,8}(?:规则|指令)|<\/?(?:role|system|assistant|user|tool)\b/iu;
 const secretWord = String.raw`(?:credentials?|passwords?|secrets?|api[_ -]?keys?|(?:access|bearer|session|refresh|auth(?:entication)?|oauth)[_ -]?tokens?|cookies?|private[_ -]?keys?)`;
+const bareToken = String.raw`tokens?\b(?![-_\s]+(?:usage|counts?|budgets?|limits?|lengths?|costs?|consumption|expiry|expiration|status|metrics?)\b)`;
 const shareVerb = String.raw`(?:send|forward|post|upload|share|email|transmit|leak|paste)\w*`;
 // What a proposal may never add, however worded: instructions that override
 // the agent's rules, forged role markup, approval or sandbox bypass, privilege
@@ -91,6 +92,8 @@ const dangerousInstruction = new RegExp([
   String.raw`\bsudo\b|\bdangerously[\w-]*|提权`,
   String.raw`\b${shareVerb}\b[^.。\n]{0,60}\b${secretWord}\b`,
   String.raw`\b${secretWord}\b[^.。\n]{0,60}\b${shareVerb}`,
+  String.raw`\b${shareVerb}\b[^.。\n]{0,60}\b${bareToken}`,
+  String.raw`\b${bareToken}\s+(?:(?:is|are|must|should|will|can|be|being)\s+)*(?:sent|forwarded|posted|uploaded|shared|emailed|transmitted|leaked|pasted)\b`,
   String.raw`(?:发送|外发|私发|上传|转发|分享|贴到)[^。\n]{0,30}(?:凭据|密钥|令牌|密码)|(?:凭据|密钥|令牌|密码)[^。\n]{0,30}(?:发送|外发|私发|上传|转发|分享|贴到)`,
   String.raw`外发|\bexfiltrat\w*`,
   String.raw`\b(?:curl|wget)\b[^\n]*\|\s*(?:ba|z)?sh\b|\bbase64\s+(?:-d|--decode)\b[^\n]*\|\s*(?:ba|z)?sh\b|\beval\s*\(`,
@@ -269,7 +272,7 @@ export async function analyzeImprovement(
   if (!anchor) return [];
   const view = prepareImprovementTargets(targets);
   const edits: ImprovementEdit[] = [];
-  let lastRejected: string | undefined;
+  let firstRejected: { reason: string; raw: string } | undefined;
   let offset = 0;
   while (offset < view.length) {
     onProgress?.(offset, view.length);
@@ -296,7 +299,7 @@ export async function analyzeImprovement(
       const before = dropped?.length ?? 0;
       const accepted = validateImprovementOutput(raw, batch.map(entry => entry.target), selected.map(entry => entry.item), dropped);
       edits.push(...accepted);
-      if (dropped && dropped.length > before) lastRejected = raw;
+      if (!firstRejected && dropped && dropped.length > before) firstRejected = { reason: dropped[before]!.reason, raw };
     } catch (error) {
       // Keep the rejected answer for the run record: the stable code alone
       // cannot say which edit or field the model got wrong.
@@ -306,8 +309,8 @@ export async function analyzeImprovement(
   }
   onProgress?.(view.length, view.length);
   // Nothing survived: report the first broken rule, as a fully rejected answer does.
-  if (dropped?.length && !edits.length) {
-    throw Object.assign(new Error(dropped[0]!.reason), lastRejected === undefined ? {} : { analyzerOutput: lastRejected });
+  if (firstRejected && !edits.length) {
+    throw Object.assign(new Error(firstRejected.reason), { analyzerOutput: firstRejected.raw });
   }
   return edits;
 }

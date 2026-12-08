@@ -475,15 +475,20 @@ async function recordStartVersions(
 ): Promise<void> {
   try {
     if (isProtected(bot, session, protection)) return;
+    const snapshot = snapshotSkills(bot, workingDir, cliId, true);
     const repos = await traceRepoVersions(traceRepoDirs(bot, workingDir)).catch(() => []);
     await withQueuedTraceLock(traceLockTarget(bot, session), () => {
-      if (session.status === 'closed' || !isOncallTraceEligible(bot, session) || isProtected(bot, session, protection)) return;
-      withTraceFiles(sessionTraceRoot(bot, session), path, files => {
-        const { startVersionsCaptureId, ...meta } = readMeta(files, bot, session);
-        if (meta.status === 'closed' || startVersionsCaptureId !== captureId) return;
-        const versions = publishVersions(files, repos, snapshotSkills(bot, workingDir, cliId, true));
-        writeMeta(files, { ...meta, startVersions: { at: now.toISOString(), ...versions } });
-      });
+      const publish = () => {
+        if (session.status === 'closed' || !isOncallTraceEligible(bot, session) || isProtected(bot, session, protection)) return;
+        withTraceFiles(sessionTraceRoot(bot, session), path, files => {
+          const { startVersionsCaptureId, ...meta } = readMeta(files, bot, session);
+          if (meta.status === 'closed' || startVersionsCaptureId !== captureId) return;
+          const versions = publishVersions(files, repos, snapshot);
+          writeMeta(files, { ...meta, startVersions: { at: now.toISOString(), ...versions } });
+        });
+      };
+      if (protection.withTraceProtectionFence) protection.withTraceProtectionFence(session.chatId, publish);
+      else publish();
     });
   } catch (error) { warn('record start versions', error); }
 }
@@ -809,9 +814,9 @@ function skillSnapshotFile(files: Map<string, Buffer>): string | undefined {
     bytes += content.length;
     if (bytes > maxSkillSnapshotBytes) return undefined;
     const text = content.toString('utf8');
-    if (!Buffer.from(text, 'utf8').equals(content)) entries.push({ path, encoding: 'base64', content: content.toString('base64') });
     // The hash still covers it; only the copy is left out.
-    else if (scrubSecrets(text) !== text) entries.push({ path, omitted: 'possible_secret' });
+    if (scrubTraceText(text) !== text) entries.push({ path, omitted: 'possible_secret' });
+    else if (!Buffer.from(text, 'utf8').equals(content)) entries.push({ path, encoding: 'base64', content: content.toString('base64') });
     else entries.push({ path, encoding: 'utf8', content: text });
   }
   const encoded = JSON.stringify({ schemaVersion: 1, files: entries }) + '\n';
@@ -832,13 +837,16 @@ function publishVersions(
     const sha = 'dirSha256' in hash ? hash.dirSha256 : 'fileSha256' in hash ? hash.fileSha256 : undefined;
     const contents = snapshot?.files.get(hash);
     if (!sha || !contents) return hash;
-    const leaf = `${sha}.json`;
-    const saved = traceAttempt('write skill snapshot', () => withArtifactDir(files, 'skills', dir => {
+    const saved = traceAttempt('write skill snapshot', () => {
       const encoded = skillSnapshotFile(contents);
       if (!encoded) return undefined;
-      persistTraceArtifact(dir.dir, dir.fd, leaf, () => encoded);
-      return 'skills/' + leaf;
-    }));
+      // Use the bytes we write so a tighter filter never reuses an earlier snapshot.
+      const leaf = `${sha256(Buffer.from(encoded))}.json`;
+      return withArtifactDir(files, 'skills', dir => {
+        persistTraceArtifact(dir.dir, dir.fd, leaf, () => encoded);
+        return 'skills/' + leaf;
+      });
+    });
     return saved ? { ...hash, snapshot: saved } : { ...hash, snapshotSkipped: true };
   });
   const manifest = JSON.stringify({ schemaVersion: 1, repos, skills, userSkills: snapshot?.userHashes ?? [] }) + '\n';

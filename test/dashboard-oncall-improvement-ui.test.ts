@@ -678,3 +678,36 @@ it('shows latest superseded run status even when historical proposals exist', as
   expect(supersededCard.findAllByType('span').some(node => node.children.join('') === t('botDefaults.oncallImproveRunSupersededHint'))).toBe(true);
   expect(mounted!.root.findAllByProps({ className: 'oncall-v2-proposals' })).toHaveLength(1);
 });
+
+it.each([true, false])('keeps the latest run result accurate on older proposal pages (has proposal: %s)', async runHasProposal => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const config = {
+    enabled: true, time: '22:00', timezone: 'Asia/Shanghai', teamRole: true,
+    analyzer: { kind: 'isolated-cli' as const }, skillPaths: [],
+  };
+  const enabledBot = { ...bot, oncallSelfImprovement: config };
+  const proposal = {
+    version: 'v1', createdAt: 1796700000000, state: 'applied', hasSnapshot: false, notification: 'sent', evidence: [], edits: [],
+    coverage: { chatsRead: 1, chatsSkipped: [], sessionsRead: 1, sessionsSkipped: 0 },
+  };
+  const request = vi.fn(async (_method: string, url: string) => {
+    const older = url.includes('?before=page-2');
+    return { ok: true, body: {
+      config, available: true, candidates: [], readiness: { state: 'ready', checkedAt: 1796731800000 },
+      run: { id: 'latest-run', state: 'done' }, runHasProposal,
+      proposals: [{ ...proposal, id: older || !runHasProposal ? 'old-run' : 'latest-run' }],
+      nextCursor: older ? undefined : 'page-2',
+    } };
+  });
+  await act(async () => {
+    mounted = TestRenderer.create(createElement(BotProfileRequestContext.Provider, { value: request as any },
+      createElement(OncallImprovementSection, { bot: enabledBot, active: true, patchBot: vi.fn() })));
+  });
+  const root = mounted!.root;
+  const doneCards = () => root.findAllByProps({ 'data-oncall-run-status': 'done' });
+  expect(doneCards()).toHaveLength(runHasProposal ? 0 : 1);
+  const older = root.findAllByType('button').find(button => button.children.includes(t('botDefaults.oncallImproveOlder')))!;
+  await act(async () => { older.props.onClick(); });
+  expect(request).toHaveBeenCalledWith('GET', expect.stringContaining('?before=page-2'), undefined, expect.anything());
+  expect(doneCards()).toHaveLength(runHasProposal ? 0 : 1);
+});

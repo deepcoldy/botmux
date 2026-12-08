@@ -768,6 +768,44 @@ describe('Oncall session trace files', () => {
     expect(existsSync(join(path, 'events.jsonl'))).toBe(false);
   });
 
+  it('captures startup Skill contents before a slow Git scan finishes', async () => {
+    const skill = join(session.workingDir!, '.agents', 'skills', 'playbook');
+    mkdirSync(skill, { recursive: true });
+    const entrypoint = join(skill, 'SKILL.md');
+    writeFileSync(entrypoint, 'Original instructions.');
+    let complete!: (versions: traceRepos.TraceRepoVersion[]) => void;
+    vi.spyOn(traceRepos, 'traceRepoVersions').mockReturnValue(new Promise(resolve => { complete = resolve; }));
+    const path = prepare();
+    writeFileSync(entrypoint, 'Revised instructions.');
+    complete([]);
+    await vi.waitFor(() => expect(readMeta(path).startVersions).toBeDefined());
+    const manifest = artifact(path, readMeta(path).startVersions!.versionsFile);
+    const skills = manifest.skills as Array<{ name: string; snapshot: string }>;
+    expect(artifact(path, skills.find(entry => entry.name === 'playbook')!.snapshot)).toMatchObject({
+      files: [{ path: 'SKILL.md', content: 'Original instructions.' }],
+    });
+  });
+
+  it('honors a durable protection record committed at the startup publication fence', async () => {
+    const skill = join(session.workingDir!, '.agents', 'skills', 'playbook');
+    mkdirSync(skill, { recursive: true });
+    writeFileSync(join(skill, 'SKILL.md'), 'Private instructions.');
+    const fence = protection.withTraceProtectionFence.bind(protection);
+    const publish = vi.spyOn(protection, 'withTraceProtectionFence').mockImplementation((chatId, operation) => {
+      protection.begin({
+        appId: bot.larkAppId, chatId, sessionId: session.sessionId, turnId: 'om_protected_launch',
+        ownerUnionId: 'on_fixture', pluginId: 'test-plugin',
+      }, 'during_launch', 'b'.repeat(64));
+      return fence(chatId, operation);
+    });
+    const path = prepare();
+    await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(1));
+    expect(protection.sessionHasProtection(bot.larkAppId, session.sessionId)).toBe(true);
+    expect(readMeta(path).startVersions).toBeUndefined();
+    expect(existsSync(join(path, 'skills'))).toBe(false);
+    expect(existsSync(join(path, 'versions'))).toBe(false);
+  });
+
   it('keeps the latest launch version when an older Git scan finishes late', async () => {
     const prior = session.workingDir!;
     const next = join(dir, 'next-project');
@@ -833,6 +871,7 @@ describe('Oncall session trace files', () => {
     mkdirSync(skill, { recursive: true });
     writeFileSync(join(skill, 'SKILL.md'), '---\nname: playbook\n---\nStep one.');
     writeFileSync(join(skill, 'notes.md'), 'api_key = sk-abcdefghijklmnopqrstuvwxyz0123456789');
+    writeFileSync(join(skill, 'auth.txt'), 'Authorization: Bearer fake-authorization-value');
     git(work, 'add', '.'); git(work, 'commit', '-qm', 'init');
     const head = git(work, 'rev-parse', 'HEAD');
     const libHead = git(lib, 'rev-parse', 'HEAD');
@@ -858,12 +897,14 @@ describe('Oncall session trace files', () => {
     expect(manifest.userSkills).toContainEqual({ name: 'global-helper', path: realpathSync(join(global, 'SKILL.md')),
       scope: 'entrypoint', fileSha256: createHash('sha256').update('global v1').digest('hex') });
     const playbook = manifest.skills.find((entry: { name: string }) => entry.name === 'playbook');
-    const snapshot = JSON.parse(readFileSync(join(path, playbook.snapshot), 'utf8'));
+    const saved = readFileSync(join(path, playbook.snapshot), 'utf8');
+    const snapshot = JSON.parse(saved);
     expect(snapshot.files).toEqual([
       { path: 'SKILL.md', encoding: 'utf8', content: '---\nname: playbook\n---\nStep one.' },
+      { path: 'auth.txt', omitted: 'possible_secret' },
       { path: 'notes.md', omitted: 'possible_secret' },
     ]);
-    expect(playbook.snapshot).toBe(`skills/${playbook.dirSha256}.json`);
+    expect(playbook.snapshot).toBe(`skills/${createHash('sha256').update(saved).digest('hex')}.json`);
     expect(artifact(path, changed!.repoVersionsFile as string).repos).toMatchObject([{ dirty: true, changedFiles: 1 }]);
     expect(readdirSync(join(path, 'skills'))).toHaveLength(2);
   });
