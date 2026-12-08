@@ -1,6 +1,7 @@
 import type { BotConfig } from '../bot-registry.js';
 import type { CliAdapter } from '../adapters/cli/types.js';
 import { modelCatalogProbeContext } from '../dashboard/model-catalog-request.js';
+import { detectModelCatalog, type ModelCatalog } from '../services/model-catalog.js';
 import { selectionKeyForBot } from '../setup/cli-selection.js';
 
 /** These values belong to the CALLER's CLI session, not the dispatch target. */
@@ -28,6 +29,7 @@ export function createDispatchModelDetector(input: {
   target: BotConfig;
   callerEnv: NodeJS.ProcessEnv;
   adapter: CliAdapter;
+  catalog?: ModelCatalog;
 }): () => Promise<readonly string[] | null> {
   const { target, callerEnv, adapter } = input;
   const isClaude = target.cliId === 'claude-code';
@@ -56,12 +58,24 @@ export function createDispatchModelDetector(input: {
     }) ?? Promise.resolve(null);
   }
 
-  // Preserve the other CLI adapters' existing dispatch behaviour. The source
-  // identity exclusion above is specific to Claude's raw HTTP/file catalogue.
-  return () => adapter.detectModels?.({
-    env: probe.probeEnv,
-    ...(probe.probeSettingsEnv && Object.keys(probe.probeSettingsEnv).length > 0
-      ? { settingsEnv: probe.probeSettingsEnv }
-      : {}),
-  }) ?? Promise.resolve(null);
+  // Route non-Claude adapters through the shared cached model catalog so
+  // dispatch benefits from TTL caching, in-flight deduplication, config-file
+  // identity rotation checks, and static-fallback non-poisoning. Degraded
+  // offline static fallbacks fail closed (null) because dispatch launch
+  // validation requires a confirmed live catalog.
+  const detect = input.catalog
+    ? input.catalog.detectModelCatalog
+    : detectModelCatalog;
+  return async () => {
+    const detected = await detect(key, {
+      runtimeContext: probe.runtimeContext,
+      probeEnv: probe.probeEnv,
+      probeSettingsEnv: probe.probeSettingsEnv,
+      probeConfigDir: probe.configDir,
+      runtimeExecutable: probe.runtimeExecutable,
+      adapterFactory: () => adapter,
+    });
+    if (!detected || detected.staticFallback) return null;
+    return detected.models;
+  };
 }

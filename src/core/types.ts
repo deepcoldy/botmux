@@ -919,6 +919,10 @@ export interface DaemonSession {
    *  the live card. Left undefined for sessions driven only by HTTP/async
    *  triggers, where an unknown-lineage turn stays trusted. In-memory only. */
   currentTurnId?: string;
+  /** Exact user-typed terminal turn reported by this worker generation. Unlike
+   *  currentTurnId, local-* turns advance this identity; permission cards use
+   *  it to prevent a previous terminal turn's approval reaching the next one. */
+  activeTerminalLocalTurn?: { turnId: string; workerGeneration: number };
   /** Successful listener terminal evidence; idle alone never authorizes closing. */
   messageListenerCompletedTurnId?: string;
   /** A raw command has no replay payload. Its listener receipt supersedes only
@@ -1046,6 +1050,8 @@ export interface DaemonSession {
   };
   /** Latest reasoning effort reported by the live executor. */
   activeReasoningEffort?: string;
+  /** Latest live usage observation pushed by Qoder ACP `usage_update` notifications. */
+  qoderLiveUsage?: import('../services/qoder-live-notifications.js').QoderLiveUsageState;
   /** Native current selection, separate from the last executed turn_context. */
   nativeReasoningObservation?: import('../services/native-reasoning-observation.js').NativeReasoningObservation & { workerGeneration: number };
   /** A confirmed native-menu preference awaiting its first new turn. */

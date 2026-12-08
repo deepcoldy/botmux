@@ -6,6 +6,7 @@ import { classifyPreviousTurnDispatch } from '../src/core/wait-dispatch.js';
 import { normalizeSessionRow } from '../src/services/session-observe.js';
 import { buildStreamingCard, getCliDisplayName } from '../src/im/lark/card-builder.js';
 import { t } from '../src/i18n/index.js';
+import { noteStartingCardNativeAcceptance } from '../src/core/starting-card-health.js';
 
 function session(overrides: Partial<DaemonSession> = {}): DaemonSession {
   return { session: { status: 'active', rootMessageId: 'turn', cliId: 'traex' },
@@ -146,6 +147,27 @@ describe('observed session waiting', () => {
 });
 
 describe('previous_turn precise dispatch projection', () => {
+  it('stops calling an agy follow-up queued only after native acceptance of this attempt', () => {
+    const ds = session({
+      session: { status: 'active', cliId: 'antigravity' } as DaemonSession['session'],
+      currentTurnId: 'om_next',
+      turnDispatchAttemptHighWater: { turnId: 'om_next', dispatchAttempt: 2 },
+      captureIdentity: { workerGeneration: 2, revision: 1, turnId: 'om_old', dispatchAttempt: 1 },
+      streamCardDisplayTarget: { messageId: 'card', publication: 1, mode: 'waiting-exact-turn', turnId: 'om_next' },
+      typeAheadPromptTurnIds: ['om_next'],
+      typeAheadDeliveryByTurnId: new Map([['om_next', { channel: 'adapter-write' }]]),
+    });
+    expect(sessionWaiting(ds, 1000)?.dispatch?.state).toBe('queued');
+    noteStartingCardNativeAcceptance(ds, 'om_next', 1);
+    expect(sessionWaiting(ds, 1100)?.dispatch?.state).toBe('queued');
+    noteStartingCardNativeAcceptance(ds, 'om_next', 2);
+    expect(sessionWaiting(ds, 1200)).toBeUndefined();
+    expect(ds.captureIdentity?.turnId).toBe('om_old');
+    ds.workerGeneration = 3;
+    ds.captureIdentity = { workerGeneration: 3, revision: 1, turnId: 'om_old', dispatchAttempt: 1 };
+    expect(sessionWaiting(ds, 1300)?.dispatch?.state).toBe('queued');
+  });
+
   /** A card-bound follow-up turn waiting behind the captured active turn. */
   function previousTurnSession(overrides: Partial<DaemonSession> = {}): DaemonSession {
     return session({

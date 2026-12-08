@@ -185,7 +185,7 @@ import { sandboxBoolValue, normalizeScratchStorage, frozenSessionSandboxMode, se
  * Extracted from daemon.ts for modularity.
  */
 import { execSync, type ChildProcess } from 'node:child_process';
-import { join, dirname, basename, resolve } from 'node:path';
+import { join, dirname, basename, resolve, isAbsolute } from 'node:path';
 import { homedir } from 'node:os';
 import { installCursorUsageHook } from '../services/cursor-usage-hook.js';
 import { statSync, lstatSync, readFileSync, readdirSync, mkdirSync, existsSync, realpathSync, unlinkSync } from 'node:fs';
@@ -308,6 +308,7 @@ import {
   PROTECTED_MCP_SECRET_FD_ENV,
   prepareProtectedMcpWorkerProvisioning,
   protectedMcpCurrentRedactedEnvKeys,
+  protectedMcpRedactedEnvKeys,
   protectedMcpContainmentConfigured,
   serveProtectedMcpSecrets,
 } from './protected-mcp-capabilities.js';
@@ -320,6 +321,7 @@ import {
   PROTECTED_HTTP_EGRESS_SOCKET_ENV,
 } from './protected-http-egress-host.js';
 import { resolveSessionEnv, sessionSkipsBotEnvSet, type ResolvedSessionEnv } from './session-env-resolve.js';
+import { applyRespawnConfigPatch } from './respawn-config-patch.js';
 import { sessionEnvFingerprint } from '../services/session-env-stamp.js';
 import { normalizeExistingAppServerEndpoint } from './existing-app-server.js';
 import { PROCESS_TABLE_MAX_BUFFER } from '../utils/exec-limits.js';
@@ -371,12 +373,16 @@ import { buildTrustedResultDeliveryCard } from '../im/lark/trusted-result-delive
 import { resolvePluginResultAccessUrl } from './plugin-result-access-url.js';
 import { PluginResultArtifactStore } from './plugins/mcp/result-artifact-store.js';
 import { ProtectedResultStore } from '../services/protected-result-store.js';
+import {
+  captureOncallTraceInput, ensureSessionOncallTraceDir,
+  recordOncallTraceClosed, recordOncallTraceTurn,
+} from '../services/oncall-trace.js';
 import { deliverProtectedResult, ProtectedResultDeliveryError } from '../services/protected-result-delivery.js';
 import { replyWithImageFallback } from '../im/lark/card-image-fallback.js';
 import { resolveReplyImages, type ReplyImageState } from '../im/lark/reply-images.js';
 import { normalizeDoubaoReplyImages } from '../services/doubao-rich-media.js';
 import { doubaoWorkspaceForSession } from '../services/doubao-transcript.js';
-import { getSessionUsageSnapshot } from './cost-calculator.js';
+import { getSessionUsageSnapshot, getSessionUsageWithContext } from './cost-calculator.js';
 import { repairReplyMarkdown } from '../services/reply-markdown.js';
 import { renderBrandTemplate } from '../im/lark/brand-template.js';
 import { handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn, cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled } from '../im/lark/cot-message.js';
@@ -431,9 +437,19 @@ import { normalizeReplyFooter, resolveReplyFooterPolicy } from '../services/repl
 import { measureReplyTiming, type ReplyCardRenderSnapshot } from '../services/reply-card-render.js';
 import { buildDashboardUrl, buildReplyConsoleUrl } from './dashboard-url.js';
 import { pruneSavedTraexModelPool, traexCatalogConfigKey } from '../services/traex-model-pool-prune.js';
+import {
+  TraexModelLoadCache,
+  serializeTraexModelLoadSnapshot,
+  traexExecutableFingerprint,
+} from '../services/traex-model-load-cache.js';
 import { fixedTraexUnavailableModelNotice } from '../services/traex-model-unavailable-notice.js';
-import type { TraexAutoModelConfig } from '../services/traex-auto-model.js';
-import { withCardRuntimeIdentity } from './card-runtime-identity.js';
+import {
+  TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS,
+  TRAEX_AUTO_MODEL_MAX_PREFLIGHT_TIMEOUT_MS,
+  TRAEX_AUTO_MODEL_MIN_PREFLIGHT_TIMEOUT_MS,
+  type TraexAutoModelConfig,
+} from '../services/traex-auto-model.js';
+import { withCardRuntimeIdentity, resolveStaleWindowLaunchModel } from './card-runtime-identity.js';
 import { withModelDisplayName } from '../services/model-display-name.js';
 import { applyClaudeEffortObservation } from './claude-effort-observation.js';
 import { applyNativeReasoningObservation } from './native-reasoning-observation.js';
@@ -463,7 +479,7 @@ import { resolvePricingConfig, type ResolvedModelPricing } from '../services/mod
 import type { BotConfig } from '../bot-registry.js';
 import { RestartCoordinator, type RestartObserver, type RestartSource } from './restart-coordinator.js';
 import { runtimeBuildIdentity } from '../utils/runtime-build-id.js';
-import { scrubWorkflowWorkerEnv } from '../utils/child-env.js';
+import { applySessionOwnerEnv, scrubWorkflowWorkerEnv } from '../utils/child-env.js';
 import { getLinkRefRuntime } from '../services/link-ref-runtime.js';
 import { prepareLinkRefTurnPayload } from './link-ref-turn.js';
 import { resolveEffectiveLinkRefMode } from '../services/link-ref-config.js';
@@ -534,6 +550,7 @@ const topicEffortRestartReadiness = new Map<string, { attemptId: string; worker:
  * the synchronous start-failure catch.
  */
 const untouchedRestartReadiness = new Map<string, { workerReady: boolean; cliReady: boolean }>();
+const traexModelLoadCache = new TraexModelLoadCache();
 
 /** The worker emits a successful pin receipt once. A transient checkpoint write
  * failure therefore needs a daemon-owned, bounded retry rather than relying on
@@ -925,11 +942,10 @@ function resolveExpectedStatuslineModel(ds: DaemonSession): string | undefined {
     ? ds.activeModel?.trim()
     : undefined;
   if (liveActive) return liveActive;
-  const override = ds.spawnModelOverride?.trim();
-  if (override) return override;
-  return ds.session.model?.trim()
-    || (ds.statuslineActiveModelStale ? undefined : ds.initConfig?.model?.trim())
-    || undefined;
+  // Same effective launch resolution as the card identity path, so the
+  // statusline quota compatibility check and the card never disagree about
+  // which model the fresh spawn actually launched with.
+  return resolveStaleWindowLaunchModel(ds);
 }
 
 function readDaemonSessionUsageSnapshot(
@@ -968,7 +984,7 @@ function readDaemonSessionUsageSnapshot(
       ?? ds.session.workingDir
       ?? ds.session.adoptedFrom?.cwd
       ?? ds.adoptedFrom?.cwd;
-    const snapshot = getSessionUsageSnapshot({
+    const usageQuery = {
       cliId: resolvedCliId,
       sessionId: ds.session.sessionId,
       cliSessionId,
@@ -984,7 +1000,18 @@ function readDaemonSessionUsageSnapshot(
       fresh: opts?.fresh ?? true,
       // 定价覆盖：从 bot 配置解析，未配置时 undefined（costCny 缺省）。
       pricing: resolvePricingForBot(larkAppId),
-    });
+    };
+    const snapshot = resolvedCliId === 'qodercli' && ds.qoderLiveUsage
+      ? (() => {
+          const { snapshot: baseSnapshot, contextObservation } = getSessionUsageWithContext(usageQuery);
+          return mergeQoderLiveUsageWithSnapshot(
+            baseSnapshot,
+            ds.qoderLiveUsage,
+            cliSessionId,
+            contextObservation?.measuredAtMs,
+          );
+        })()
+      : getSessionUsageSnapshot(usageQuery);
     // Claude Code / Antigravity statusline 快照（`botmux statusline` 落盘的 ctx / 5h / 7d 百分比）：
     // 回复卡页脚、流式卡用量行、IPC /usage 三个读取点都经本函数，只在这里合并一次。
     // 校验启动代际时间下界（statuslineNotBeforeMs）与当前期望模型兼容性，避免切换模型后
@@ -1372,7 +1399,7 @@ export function mergeModelFallbackObservation(
 
 import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { dashboardEventBus } from './dashboard-events.js';
-import { publishTurnFinished } from './turn-finished-event.js';
+import { publishTurnFinished, turnFinishedSenderOpenId } from './turn-finished-event.js';
 import {
   publishSessionPreviewCleared,
   takeSessionPreviewTarget,
@@ -1384,12 +1411,16 @@ import {
   clearRememberedSessionUsage,
   rememberSessionUsage,
 } from './dashboard-usage-patch.js';
+import {
+  mergeQoderLiveUsage,
+  mergeQoderLiveUsageWithSnapshot,
+} from '../services/qoder-live-notifications.js';
 import { formatClockTime } from '../utils/clock-time.js';
 import { botProviderRecoveryPolicy, providerRecoveryPacing } from './provider-recovery-config.js';
 import { PROVIDER_RETRY_HINT_MAX_AHEAD_MS } from '../services/provider-retry-hint.js';
 import { publishAttentionPatch, publishClosedSessionPatch, raiseDaemonAttention } from './session-activity.js';
 import { isOrdinaryImTurnId } from './ordinary-im-turn.js';
-import { isSerialGroupInput, shouldQueueAfterActiveTurn, trustedSessionController } from './trusted-session-controller.js';
+import { foreignBotInputWaitsForActiveTurn, isSerialGroupInput, shouldQueueAfterActiveTurn, trustedSessionController } from './trusted-session-controller.js';
 import {
   attachOrdinaryTurnRecovery,
   beginOrdinaryTurnRecovery,
@@ -1712,6 +1743,87 @@ const TRANSFER_FORCE_EXIT_MS = 500;
 // core's credential (core/native-gateway-credential.ts) never reaches a worker
 // either; its entry already removed it from the daemon's own environment.
 const WORKER_REDACTED_ENV_KEYS = ['GITHUB_TOKEN', 'GH_TOKEN', 'BOTMUX_PM2_GRACEFUL_EXIT_CODE', 'BOTMUX_LINK_REFS_MODE', 'BOTMUX_LINK_REF_TURN_MODE', 'BOTMUX_HOST_RELAY_AUTHORIZED', PROTECTED_HTTP_EGRESS_SOCKET_ENV, PROTECTED_MCP_SECRET_FD_ENV, NATIVE_GATEWAY_CORE_CREDENTIAL_ENV] as const;
+
+function workerOncallTraceDir(
+  ds: DaemonSession,
+  bot: ReturnType<typeof getBot>['config'],
+  launch: Pick<Parameters<typeof ensureSessionOncallTraceDir>[0], 'cliId' | 'model' | 'workingDir'>,
+): string | undefined {
+  const prior = ds.session.oncallTraceDir;
+  const priorRoot = ds.session.oncallTraceRoot;
+  const trace = {
+    bot, session: ds.session, protection: new ProtectedResultStore(config.session.dataDir),
+    stillActive: () => sessionStore.getSessionFresh(ds.session.sessionId)?.status === 'active',
+    ...launch,
+  };
+  const path = ensureSessionOncallTraceDir(trace);
+  if (!path || path === prior && ds.session.oncallTraceRoot) return path;
+  try {
+    ds.session.oncallTraceDir = path;
+    ds.session.oncallTraceRoot = dirname(dirname(path));
+    sessionStore.updateSession(ds.session);
+    return ds.session.oncallTraceDir === path ? path : ensureSessionOncallTraceDir(trace);
+  } catch {
+    ds.session.oncallTraceDir = prior;
+    ds.session.oncallTraceRoot = priorRoot;
+    logger.warn('[oncall-trace] WARN persist session directory');
+    return undefined;
+  }
+}
+
+function rememberOncallTraceDispatch(
+  ds: DaemonSession, turnId: string | undefined, text: string, attempt?: number,
+): void {
+  if (!turnId || !text || ds.session.protectedResults) return;
+  try {
+    captureOncallTraceInput(ds.session, turnId, text, attempt);
+  } catch {
+    logger.warn('[oncall-trace] WARN capture dispatched input');
+  }
+}
+
+function queueOncallTraceTurn(
+  larkAppId: string,
+  session: Session | undefined,
+  turn: Parameters<typeof publishTurnFinished>[1],
+  workerlessSessionId?: string,
+): void {
+  if (!session?.oncallTraceDir && !workerlessSessionId) return;
+  const captured = session ? { ...session } : undefined;
+  const senderOpenId = turn.senderOpenId ?? (session && turnFinishedSenderOpenId(session, turn.turnId));
+  const now = new Date();
+  setImmediate(() => {
+    try {
+      const bot = getBot(larkAppId).config;
+      const settled = captured ?? (workerlessSessionId ? sessionStore.getOwnedSession(workerlessSessionId) : undefined);
+      if (!settled?.oncallTraceDir) return;
+      void recordOncallTraceTurn({
+        bot, session: settled, now,
+        isSessionProtected: () => session?.protectedResults === true
+          || sessionStore.getSessionFresh(settled.sessionId)?.protectedResults === true,
+        protection: new ProtectedResultStore(config.session.dataDir),
+        turn: { ...turn, senderOpenId },
+      });
+    } catch {
+      logger.warn('[oncall-trace] WARN resolve settled turn context');
+    }
+  });
+}
+
+function queueOncallTraceClose(larkAppId: string | undefined, session?: Session): void {
+  if (!larkAppId || !session?.oncallTraceDir) return;
+  const now = new Date();
+  setImmediate(() => {
+    try {
+      void recordOncallTraceClosed({
+        bot: getBot(larkAppId).config, session, reason: 'closed', now,
+        stillClosed: () => sessionStore.getSessionFresh(session.sessionId)?.status !== 'active',
+      });
+    } catch {
+      logger.warn('[oncall-trace] WARN resolve closed session context');
+    }
+  });
+}
 
 function workerForkEnv(base: NodeJS.ProcessEnv, protectedEnvKeys: readonly string[] = []): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
@@ -2611,8 +2723,10 @@ async function reconcileImDeliveryTerminals(journal: ReturnType<typeof outputDel
               finalizeCotMessage(ds, item.turnId, status, item.dispatchAttempt);
             }
           }
-          publishTurnFinished({ larkAppId: journal.appId, chatId: item.chatId, session: { sessionId: item.sessionId } },
-            { turnId: item.turnId, dispatchAttempt: item.dispatchAttempt, senderOpenId: item.senderOpenId, status });
+          const terminal = { turnId: item.turnId, dispatchAttempt: item.dispatchAttempt, senderOpenId: item.senderOpenId, status };
+          publishTurnFinished({ larkAppId: journal.appId, chatId: item.chatId, session: { sessionId: item.sessionId } }, terminal);
+          const traceSession = ds?.larkAppId === journal.appId ? ds.session : undefined;
+          queueOncallTraceTurn(journal.appId, traceSession, terminal, traceSession ? undefined : item.sessionId);
         }
       } catch (error) { logger.warn('[im-delivery] Feedback terminal waiting: ' + String(error)); }
       finally { settlingImDeliveryTerminals.delete(projection); }
@@ -5576,6 +5690,9 @@ export function ensureReadonlyTaskContinuationAttached(
             authorizationMode: 'inherited',
           },
         } satisfies Extract<DaemonToWorker, { type: 'message' }>);
+        if (ds.session.oncallTraceDir) {
+          rememberOncallTraceDispatch(ds, dispatch.turnId, dispatch.prompt, dispatch.dispatchAttempt);
+        }
         ds.activeInteractiveTurn = {
           turnId: dispatch.turnId,
           caller: { ...current.trustedCaller },
@@ -12555,9 +12672,10 @@ export function requestSessionRestart(
         // In-worker respawn: the next prompt belongs to a NEW CLI generation.
         ds.cliReady = false;
         try {
+          const restartEnv = opts.topicEffort ? undefined : restartSessionEnvFields(ds);
           ds.worker.send({ type: 'restart', attemptId, ...restartIpcReason(observer.source), ...cwdMove,
             ...(opts.allowUnconfirmedActivationReplay === true ? { allowUnconfirmedActivationReplay: true as const } : {}),
-            ...(opts.topicEffort ? {} : { ...restartSessionEnvFields(ds), ...pinEffort }), model, codexModelPinApply,
+            ...(opts.topicEffort ? {} : { ...restartEnv, ...pinEffort }), model, codexModelPinApply,
             ...(opts.topicEffort ? { topicEffort: opts.topicEffort } : {}),
             traexAutoModel: opts.topicEffort ? null : latestTraexAutoModelForRespawn(ds),
             ...(opts.topicEffort ? {} : { codexRpcInput: latestCodexRpcInputForRespawn(ds),
@@ -12566,6 +12684,17 @@ export function requestSessionRestart(
               replyDelivery: latestReplyDeliveryForRespawn(ds),
               ...latestLaunchCommandsForRespawn(ds),
               ...(nextStatuslineLaunchGen ? { statuslineLaunchGen: nextStatuslineLaunchGen } : {}) }) } as DaemonToWorker);
+          // The Worker folds this tri-state patch into lastInitConfig before
+          // respawning. Mirror exactly the fields that were actually sent into
+          // the Daemon snapshot too: host-side TraeX catalog readers derive
+          // their environment, cache-key fingerprint and cwd from ds.initConfig.
+          // Do this only after send succeeds; undefined keeps the old snapshot,
+          // while null explicitly clears it just as it does in the Worker.
+          if (ds.initConfig && (restartEnv?.env !== undefined || cwdMove.updateWorkingDir)) {
+            applyRespawnConfigPatch(ds.initConfig, {
+              ...restartEnv, workingDir: cwdMove.updateWorkingDir,
+            });
+          }
           ds.cliStartupFailureReason = undefined;
         } catch (sendError) {
           // IPC send failed before the worker was told to respawn: roll back
@@ -18262,6 +18391,7 @@ async function closeSessionBody(
   if (wasOpen) {
     notifySessionClose(sessionId, 'closed');
     const after = sessionStore.getOwnedSession(sessionId);
+    queueOncallTraceClose(closeAppId, after ?? ds?.session ?? stored);
     publishClosedSessionPatch(
       sessionId,
       after?.closedAt ? Date.parse(after.closedAt) : undefined,
@@ -19494,6 +19624,10 @@ function sendOrdinaryImDeliveryAttempt(record: OrdinaryImDelivery): boolean {
         + `turn=${record.turnId.substring(0, 16)} generation=${record.workerGeneration} attempt=${attempt}`,
       );
     });
+    if (record.ds.session.oncallTraceDir) {
+      rememberOncallTraceDispatch(record.ds, record.turnId,
+        record.message.type === 'init' ? record.message.prompt : record.message.content, record.message.dispatchAttempt);
+    }
     // send() false is backpressure, not rejection; its callback can still succeed.
     acceptQueuedRecoveryReplyCardHandoff(record.ds, record.turnId);
   } catch (err) {
@@ -20101,6 +20235,9 @@ export function sendWorkerSessionInput(
       }
       if (!current(queued)) { abort(queued); return; }
       const sent = worker.send(annotated);
+      if (annotated.type === 'message' && ds.session.oncallTraceDir) {
+        rememberOncallTraceDispatch(ds, annotated.turnId, annotated.content, annotated.dispatchAttempt);
+      }
       if (onIpcDispatched && sent !== false && ds.worker === worker && canForkRegisteredSession(ds)) onIpcDispatched();
     } catch (error) {
       if (!queued) throw error;
@@ -21300,6 +21437,9 @@ function releaseTransferInputGate(
           if (!afterWorkerIpcBootstrap(worker, () => {
             if (!assistantTransferInputDeliveryAllowed(ds, message, 'transfer replay after bootstrap')) return;
             const sent = worker.send(message);
+            if (message.type === 'message' && ds.session.oncallTraceDir) {
+              rememberOncallTraceDispatch(ds, message.turnId, message.content, message.dispatchAttempt);
+            }
             const listenerRaw = ds.messageListenerPassthrough;
             // A buffered raw command gains the replacement's generation only at
             // actual replay. A newer business input keeps the old marker superseded.
@@ -23874,6 +24014,13 @@ function sendWorkerInputUnmetered(
     ...(opts.botSteerRequested ? { botSteerRequested: true as const } : {}),
   });
   const foreignBotInput = activeTurnQueue && !explicitSerialInput && !isSerialGroupInput(ds, opts.trustedCaller);
+  // The `@steer` that let a foreign bot past the Queue rule also lets it pass
+  // bot inputs that rule already holds in the worker (promoteInteractiveInputPastSchedules).
+  // Only where that rule applies: not durable delivery, a serial input, or a
+  // session the rule skips (Codex App, Remote Runner, adopted).
+  const steeredBotInput = !!opts.foreignBotSender && !!opts.botSteerRequested
+    && opts.dispatchAttempt === undefined && !explicitSerialInput && !isSerialGroupInput(ds, opts.trustedCaller)
+    && foreignBotInputWaitsForActiveTurn(ds, { foreignBotSender: true });
   // Route through sendWorkerSessionInput so an in-flight routing transfer
   // buffers this turn instead of dropping it (master's transfer input gate),
   // while preserving PR #597's accepted-dispatch ledger + reply-context wiring.
@@ -23915,6 +24062,7 @@ function sendWorkerInputUnmetered(
     // even while the experimental cross-principal gate is disabled.
     ...(explicitSerialInput || activeTurnQueue ? { queueAfterActiveTurn: true as const } : {}),
     ...(foreignBotInput ? { foreignBotInput: true as const } : {}),
+    ...(steeredBotInput ? { steeredBotInput: true as const } : {}),
     ...(vcMeetingImTurnOrigin
       ? { vcMeetingImTurnOrigin }
       : {}),
@@ -24594,6 +24742,9 @@ export function promoteQueuedActivationTail(
       ...(vcMeetingImTurnOrigin ? { vcMeetingImTurnOrigin } : {}),
       ...(admittedExecution ? { sessionCommand: { version: 2 as const, execution: admittedExecution } } : {}),
     } as DaemonToWorker);
+    if (ds.session.oncallTraceDir) {
+      rememberOncallTraceDispatch(ds, head.turnId, exactInput.content, head.dispatchAttempt);
+    }
     if (head.turnId) acceptQueuedRecoveryReplyCardHandoff(ds, head.turnId);
     rememberScheduledTurnCaller(ds, head.turnId, exactInput.trustedCaller);
     recordAdmittedOrdinaryUserTurn(ds, head.turnId, {
@@ -27809,6 +27960,7 @@ function forkWorkerPrepared(
     launchShell: agentCfg.launchShell,
     model: agentCfg.model,
     traexAutoModel: agentCfg.traexAutoModel,
+    ...(agentCfg.traexAutoModel?.enabled ? { traexModelLoadCache: true as const } : {}),
     traexAutoModelRuntime: ds.session.traexAutoModelRuntime,
     modelBackendVariant: agentCfg.modelBackendVariant,
     reasoningEffort: agentCfg.reasoningEffort,
@@ -28142,6 +28294,8 @@ function forkWorkerPrepared(
     }
     if (initMsg.turnId) initMsg.sessionCommand = { version: 2, execution: runtimeController.admitInput(initMsg.turnId, initMsg.dispatchAttempt) };
   }
+  const oncallTraceDir = workerOncallTraceDir(ds, botCfg, { cliId: agentCfg.cliId, model: initMsg.model, workingDir: cwd });
+  if (oncallTraceDir) initMsg.oncallTraceDir = oncallTraceDir;
   ds.initConfig = initMsg;
   rememberCredentialRevision(ds);
   void preflightRequesterAuth(ds).catch(error => logger.debug(`Requester auth preflight unavailable: ${String(error)}`));
@@ -28218,6 +28372,9 @@ function forkWorkerPrepared(
       if (!continuationStillAllowed()) delete initMsg.deploymentContinuation;
       onIpcDispatchAttempted?.();
       const sent = worker.send(initMsg);
+      if (ds.session.oncallTraceDir) {
+        rememberOncallTraceDispatch(ds, initMsg.turnId, initMsg.prompt, initMsg.dispatchAttempt);
+      }
       // Backpressure is not a refusal: the transport still owns the message.
       if (initAttributionTurnId && ds.worker === worker) acceptQueuedRecoveryReplyCardHandoff(ds, initAttributionTurnId);
       if (sent !== false && ds.worker === worker) {
@@ -28568,6 +28725,7 @@ function setupWorkerHandlers(
   ds.activeModel = undefined;
   ds.activeModelFromSeed = false;
   ds.activeReasoningEffort = undefined;
+  ds.qoderLiveUsage = undefined;
   ds.nativeReasoningObservation = undefined;
   ds.activeModelBackendVariant = undefined;
   // The model-fallback notice is the ONE runtime fact a worker generation does
@@ -30037,6 +30195,7 @@ function setupWorkerHandlers(
     if (!chainOwnsLimit) notifyOwnerAndHandOff();
   };
   const traexCatalogContextKey = traexCatalogConfigKey(botCfg);
+  const pendingTraexLoadReadAborts = new Map<string, AbortController>();
   ensureOrdinaryTurnRecoveryAttached(ds, botCfg);
   ensureReadonlyTaskContinuationAttached(ds, botCfg);
   resumeTurnNotices(ds);
@@ -30496,12 +30655,14 @@ function setupWorkerHandlers(
                   // the attribution captured at acceptance; the live reply
                   // target may already belong to a later steer.
                   const frozenSender = preview.settledEntry.replyTargetSenderOpenId;
-                  publishTurnFinished(ds, {
+                  const terminal = {
                     turnId: msg.turnId,
                     dispatchAttempt: msg.dispatchAttempt,
                     ...codexAppSettlementOutcome(msg),
                     ...(frozenSender ? { senderOpenId: frozenSender } : {}),
-                  });
+                  };
+                  publishTurnFinished(ds, terminal);
+                  if (ds.session.oncallTraceDir) queueOncallTraceTurn(ds.larkAppId, ds.session, terminal);
                 }
                 return true;
               } catch (err) {
@@ -30822,6 +30983,73 @@ function setupWorkerHandlers(
   };
   if (journal) universalOutputProcessors.set(outputProcessorKey(ds), { worker, run: runOutput });
 
+  const traexModelReadContext = (requestedCliBin?: string): {
+    cliBin: string;
+    cwd?: string;
+    cacheKey: string;
+    env: NodeJS.ProcessEnv;
+  } => {
+    const initCfg = ds.initConfig;
+    const liveBotCfg = (() => {
+      try { return getBot(ds.larkAppId).config; } catch { return botCfg; }
+    })();
+    let cliBin: string;
+    if (requestedCliBin !== undefined) {
+      // The adapter path arrives on the private parent<->Worker IPC channel,
+      // which the CLI itself cannot write. It may name the gate's verified
+      // snapshot rather than the mutable configured entry. Keep the absolute
+      // path boundary; session/worker eligibility is enforced by the caller.
+      if (!isAbsolute(requestedCliBin) || requestedCliBin.includes('\0')) {
+        throw new Error('TraeX model reader requires an absolute executable path');
+      }
+      cliBin = requestedCliBin;
+    } else {
+      // Compatibility with an older Worker that predates the path carrier.
+      cliBin = createCliAdapterSync(
+        'traex',
+        initCfg?.cliRuntime?.executable
+          ?? initCfg?.cliPathOverride
+          ?? liveBotCfg.cliRuntime?.executable
+          ?? liveBotCfg.cliPathOverride,
+      ).resolvedBin;
+    }
+    const rawCwd = initCfg?.workingDir ?? ds.workingDir;
+    const cwd = rawCwd ? resolve(rawCwd) : undefined;
+    let physicalCwd = cwd;
+    if (cwd) {
+      // A lexical path alone cannot invalidate a symlink retargeted in place.
+      // Missing paths retain the lexical identity until launch/recovery recreates them.
+      try { physicalCwd = realpathSync(cwd); } catch { /* keep lexical fallback */ }
+    }
+    const redactedEnvKeys = protectedMcpRedactedEnvKeys(initCfg?.protectedMcpPolicy).sort();
+    const cacheKey = [
+      traexCatalogConfigKey(liveBotCfg),
+      traexExecutableFingerprint(cliBin),
+      initCfg?.envFingerprint ?? '',
+      initCfg?.ownerOpenId ?? '',
+      JSON.stringify(redactedEnvKeys),
+      physicalCwd ?? '',
+    ].join('\0');
+    const env: NodeJS.ProcessEnv = {
+      ...buildSessionChildEnv(
+        process.env,
+        initCfg?.envPolicy ?? liveBotCfg.envPolicy,
+        initCfg?.envUnset,
+        initCfg?.protectedMcpPolicy,
+      ),
+      ...botInjectedEnv(
+        initCfg?.env,
+        initCfg?.envPolicy ?? liveBotCfg.envPolicy,
+        initCfg?.protectedMcpPolicy,
+      ),
+    };
+    // Match the previous worker-local helper boundary: the authenticated
+    // session owner is host authority, applied only after configurable env
+    // merges, and ownerless sessions must clear both inherited spellings.
+    applySessionOwnerEnv(env, initCfg?.ownerOpenId);
+    return { cliBin, cwd, cacheKey, env };
+  };
+
   const handleLegacyWorkerMessage = async (msg: WorkerToDaemon): Promise<void> => {
     // Every IPC message is scoped to the child generation that emitted it.
     // A replaced worker can drain queued messages after the new child has been
@@ -30869,10 +31097,20 @@ function setupWorkerHandlers(
             && matching.every(execution => !execution.cancelRequested && !execution.terminal
               && !['succeeded', 'failed', 'cancelled'].includes(execution.phase));
         };
+        const readContextCurrent = () => {
+          if (!msg.expectedReadContextKey) return true;
+          if (!msg.readCliBin) return false;
+          try {
+            return traexModelReadContext(msg.readCliBin).cacheKey === msg.expectedReadContextKey;
+          } catch {
+            return false;
+          }
+        };
         const current = () => ownsWorkerSession()
           && ds.workerGeneration === workerGeneration && effectiveCliId === 'traex'
           && !ds.initConfig?.adoptMode && !ds.initConfig?.wrapperCli
           && !ds.initConfig?.existingAppServerEndpoint && !isRemoteBackendSession(ds)
+          && readContextCurrent()
           && (!msg.turnId || executionCurrent());
         let result: import('../services/traex-model-pool-prune.js').TraexModelPoolPruneResult;
         try {
@@ -30904,6 +31142,87 @@ function setupWorkerHandlers(
         if (current() && worker.connected) worker.send({
           type: 'traex_model_pool_prune_result', requestId: msg.requestId, result,
         } satisfies DaemonToWorker);
+        break;
+      }
+      case 'traex_model_load_abort': {
+        const ac = pendingTraexLoadReadAborts.get(msg.requestId);
+        if (ac) {
+          pendingTraexLoadReadAborts.delete(msg.requestId);
+          ac.abort();
+        }
+        break;
+      }
+      case 'traex_model_load_read': {
+        const reply = (
+          result: Omit<Extract<DaemonToWorker, { type: 'traex_model_load_result' }>, 'type' | 'requestId'>,
+        ): void => {
+          if (!worker.connected) return;
+          try {
+            worker.send({ type: 'traex_model_load_result', requestId: msg.requestId, ...result });
+          } catch (error) {
+            // The channel may close after the connected check. A failed success
+            // reply must not cascade into another unprotected send/rejection.
+            logger.info(`[${t}] TraeX model load result send failed: ${String(error)}`);
+          }
+        };
+        const eligible = ownsWorkerSession()
+          && ds.workerGeneration === workerGeneration
+          && effectiveCliId === 'traex'
+          && !ds.initConfig?.adoptMode
+          && !ds.initConfig?.wrapperCli
+          && !ds.initConfig?.existingAppServerEndpoint
+          && !isRemoteBackendSession(ds);
+        if (!eligible) {
+          reply({ snapshot: null, source: 'unavailable', unavailableReason: 'not_eligible' });
+          break;
+        }
+        const purpose = msg.purpose === 'catalog' ? 'catalog' : 'load';
+        const rawTimeout = Number.isFinite(msg.timeoutMs)
+          ? Math.floor(msg.timeoutMs)
+          : TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS;
+        const timeoutMs = Math.min(
+          TRAEX_AUTO_MODEL_MAX_PREFLIGHT_TIMEOUT_MS,
+          Math.max(TRAEX_AUTO_MODEL_MIN_PREFLIGHT_TIMEOUT_MS, rawTimeout),
+        );
+        let context: ReturnType<typeof traexModelReadContext>;
+        try {
+          context = traexModelReadContext(msg.cliBin);
+        } catch {
+          reply({ snapshot: null, source: 'unavailable', unavailableReason: 'adapter_unavailable' });
+          break;
+        }
+        const { cacheKey, cliBin, cwd, env } = context;
+        const ac = new AbortController();
+        pendingTraexLoadReadAborts.set(msg.requestId, ac);
+        void traexModelLoadCache.read({
+          cacheKey,
+          purpose,
+          timeoutMs,
+          cliBin,
+          env,
+          cwd,
+          signal: ac.signal,
+          onUnavailable: reason => logger.info(`[${t}] TraeX model load cache unavailable (${purpose}): ${reason}`),
+        }).then(result => {
+          pendingTraexLoadReadAborts.delete(msg.requestId);
+          if (ac.signal.aborted) return;
+          if (!ownsWorkerSession() || ds.workerGeneration !== workerGeneration) return;
+          reply({
+            snapshot: result.snapshot ? serializeTraexModelLoadSnapshot(result.snapshot) : null,
+            source: result.source,
+            ...(result.unavailableReason ? { unavailableReason: result.unavailableReason } : {}),
+            readContextKey: cacheKey,
+          });
+        }).catch(error => {
+          pendingTraexLoadReadAborts.delete(msg.requestId);
+          if (ac.signal.aborted) return;
+          logger.warn(`[${t}] TraeX model load cache read failed: ${String(error)}`);
+          if (!ownsWorkerSession() || ds.workerGeneration !== workerGeneration) return;
+          reply({
+            snapshot: null, source: 'unavailable', unavailableReason: 'cache_read_error',
+            readContextKey: cacheKey,
+          });
+        });
         break;
       }
       case 'codex_app_interrupt_target': {
@@ -31020,6 +31339,12 @@ function setupWorkerHandlers(
         break;
       }
       case 'terminal_turn_started': {
+        // Track execution identity in every prompt mode, even where reply-context
+        // capture below is disabled. A newer local turn supersedes the old one;
+        // an out-of-order terminal may only clear its own id.
+        if (ownsLifecycleMutation() && isTerminalTypedTurnId(msg.turnId)) {
+          ds.activeTerminalLocalTurn = { turnId: msg.turnId, workerGeneration };
+        }
         if (sessionPromptInjection(ds) !== 'none' || ds.adoptedFrom || ds.session.adoptedFrom
           || ds.session.vcMeetingReceiver || !ds.chatId.startsWith('oc_')
           || !Number.isFinite(msg.startedAtMs)) break;
@@ -31335,6 +31660,23 @@ function setupWorkerHandlers(
           }
         }
         reconcileFoldedOrSteeredStartingCard(msg.turnId, msg.dispatchAttempt, { requireNotCapturing: true });
+        // The consumption fact refreshes the waiting projection (Dashboard /
+        // waiting-aware renders). Do NOT run the full streaming-card repaint
+        // here: it rebuilds the card with the host's lastScreenStatus (often
+        // still 'idle' before the host's first working frame) and schedules a
+        // status patch that overrides the 'working' reconcile above, regressing
+        // the folded/steered follow-up card to idle (post-terminal-status-settle
+        // guards). The reconcile patch and subsequent screen edges own card
+        // status; the waiting patch carries the queue-state change.
+        // The consumption fact refreshes the waiting projection (Dashboard /
+        // waiting-aware renders). Do NOT run the full streaming-card repaint
+        // here: it rebuilds the card with the host's lastScreenStatus (often
+        // still 'idle' before the host's first working frame) and schedules a
+        // status patch that overrides the 'working' reconcile above, regressing
+        // the folded/steered follow-up card to idle (post-terminal-status-settle
+        // guards). The reconcile patch and subsequent screen edges own card
+        // status; the waiting patch carries the queue-state change.
+        publishWaitingPatch(ds);
         try {
           cb.onNativeInputConsumed?.(ds, msg, { workerGeneration });
         } catch (err) {
@@ -31787,6 +32129,12 @@ function setupWorkerHandlers(
           if (msg.statuslineLaunchGen) ds.statuslineLaunchGen = msg.statuslineLaunchGen;
         }
         let retiredReasoning = false;
+        // Compare against the same effective launch model the card resolves:
+        // a one-shot spawnModelOverride is the real restart model even though
+        // recordLaunchModel never stamps it into session.model.
+        const freshLaunchModel = isFreshSpawn && !msg.statuslineReattach
+          ? resolveStaleWindowLaunchModel(ds)
+          : undefined;
         if (isFreshSpawn && ds.nativeReasoningObservation) {
           if (ds.nativeReasoningObservation.cliSpawnGeneration !== msg.cliSpawnGeneration) {
             ds.nativeReasoningObservation = undefined;
@@ -31806,6 +32154,9 @@ function setupWorkerHandlers(
         // launch model (withCardRuntimeIdentity's ds.session.model fallback).
         if (isFreshSpawn && (effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') && ds.activeModel !== undefined) {
           ds.activeModel = undefined;
+          retiredReasoning = true;
+        } else if (!msg.statuslineReattach && isFreshSpawn && ds.activeModel && freshLaunchModel
+          && ds.activeModel.trim() !== freshLaunchModel.trim()) {
           retiredReasoning = true;
         }
         if (retiredReasoning) scheduleActiveRuntimePatch(ds);
@@ -33088,6 +33439,9 @@ function setupWorkerHandlers(
           // import into this project. It invalidates stale attachment proofs.
           ds.session.projectImportPending = false;
         }
+        if (nativeEpisodeChanged) {
+          ds.qoderLiveUsage = undefined;
+        }
         ds.session.cliSessionId = msg.cliSessionId;
         try {
           ds.session.codexCleanupTarget = ['codex', 'codex-app'].includes(effectiveCliId)
@@ -33263,6 +33617,73 @@ function setupWorkerHandlers(
           sessionStore.updateSession(ds.session);
         }
         scheduleActiveRuntimePatch(ds);
+        break;
+      }
+
+      case 'qoder_usage_update': {
+        if (
+          ds.worker !== worker
+          || ds.workerGeneration !== workerGeneration
+          || ds.session.workerGeneration !== workerGeneration
+        ) {
+          logger.warn(`[${t}] Ignored qoder_usage_update from stale worker generation`);
+          break;
+        }
+        if (effectiveCliId !== 'qodercli') break;
+        if (!ds.session.cliSessionId || ds.session.cliSessionId !== msg.nativeSessionId) break;
+        const merged = mergeQoderLiveUsage(ds.qoderLiveUsage, msg.nativeSessionId, msg.usage);
+        if (!merged) break;
+        ds.qoderLiveUsage = merged;
+        try {
+          publishLiveSessionUsagePatch(ds, { fresh: false });
+        } catch { /* best-effort live SSE usage patch */ }
+        break;
+      }
+
+      case 'qoder_session_info': {
+        if (
+          ds.worker !== worker
+          || ds.workerGeneration !== workerGeneration
+          || ds.session.workerGeneration !== workerGeneration
+        ) {
+          logger.warn(`[${t}] Ignored qoder_session_info from stale worker generation`);
+          break;
+        }
+        if (effectiveCliId !== 'qodercli') break;
+        if (!ds.session.cliSessionId || ds.session.cliSessionId !== msg.nativeSessionId) break;
+        if (Object.hasOwn(msg.info, 'title')) {
+          if (msg.info.title === null) {
+            if (!hasManualSessionTitle(ds.session)) {
+              let changed = false;
+              const prevAutoTitle = ds.session.cliAutoTitle;
+              const prevNativeTitle = ds.session.nativeSessionTitle;
+              if (
+                ds.session.cliAutoTitle !== undefined
+                && (ds.session.cliTitleNativeSessionId === msg.nativeSessionId || ds.session.cliTitleNativeSessionId === undefined)
+              ) {
+                ds.session.cliAutoTitle = undefined;
+                changed = true;
+              }
+              if (ds.session.nativeSessionTitle !== undefined) {
+                ds.session.nativeSessionTitle = undefined;
+                changed = true;
+              }
+              if (changed) {
+                try {
+                  sessionStore.updateSession(ds.session);
+                  scheduleStreamingCardTitlePatch(ds);
+                } catch (error) {
+                  ds.session.cliAutoTitle = prevAutoTitle;
+                  ds.session.nativeSessionTitle = prevNativeTitle;
+                  logger.warn(`[${t}] Qoder session_info title clear persistence failed: ${error instanceof Error ? error.message : String(error)}`);
+                }
+              }
+            }
+          } else if (typeof msg.info.title === 'string') {
+            const title = msg.info.title.trim();
+            if (title) applyNativeTitle(title);
+          }
+        }
         break;
       }
 
@@ -36640,7 +37061,7 @@ function setupWorkerHandlers(
         const refusalReplayBehindNewerTurn = refusalReplay === 'failed'
           && ds.lastCliInputTurnId !== undefined && ds.lastCliInputTurnId !== msg.turnId;
         releaseRawInputFenceOnTerminal(ds, msg.turnId);
-        if (effectiveCliId === 'codex') terminateProgressDelivery(ds, msg.turnId, msg.dispatchAttempt);
+        if (effectiveCliId === 'codex' || effectiveCliId === 'antigravity') terminateProgressDelivery(ds, msg.turnId, msg.dispatchAttempt);
         cliAutoTitlePoller.trigger();
         const isPrivateReplySession = privateReplyEnabled(ds.session);
         const turnHasCrossChatOrigin = (turnId: string): boolean =>
@@ -36883,6 +37304,10 @@ function setupWorkerHandlers(
         // to a notice: clear the epoch so a later stuck-working self-heal is not
         // permanently suppressed by stale liveness.
         if (isTerminalTypedTurnId(msg.turnId)) {
+          if (ds.activeTerminalLocalTurn?.turnId === msg.turnId
+            && ds.activeTerminalLocalTurn.workerGeneration === workerGeneration) {
+            ds.activeTerminalLocalTurn = undefined;
+          }
           workersWithLiveWorkingStatus.delete(worker);
           closePostTerminalLiveWorkEpisode(ds);
         }
@@ -37258,7 +37683,11 @@ function setupWorkerHandlers(
         }
         if (terminalPersisted) {
           if (deferredDelivery) await reconcileImDeliveryTerminals(journal!, msg.sessionId, msg.turnId, ds);
-          else publishTurnFinished(ds, recovery && emptyRequiredReply && !answered() ? { ...msg, status: 'failed' } : msg);
+          else {
+            const terminal = recovery && emptyRequiredReply && !answered() ? { ...msg, status: 'failed' as const } : msg;
+            publishTurnFinished(ds, terminal);
+            if (ds.session.oncallTraceDir) queueOncallTraceTurn(ds.larkAppId, ds.session, terminal);
+          }
         }
         // A TRAE failed final is allowed to precede its terminal. Now that the
         // exact failed-turn record is durable, add its recovery controls to the
@@ -38770,13 +39199,13 @@ function setupWorkerHandlers(
       case 'final_output': {
         if (msg.turnId) callbacks?.onCodexCapacitySettle?.(ds, 'final_output', msg.turnId);
         if (!msg.handoff) {
-          if (effectiveCliId === 'codex' && msg.sessionId === ds.session.sessionId) terminateProgressDelivery(ds, msg.turnId, msg.dispatchAttempt);
+          if ((effectiveCliId === 'codex' || effectiveCliId === 'antigravity') && msg.sessionId === ds.session.sessionId) terminateProgressDelivery(ds, msg.turnId, msg.dispatchAttempt);
           await processFinalOutput(msg);
           break;
         }
         try {
           if (!journal || msg.handoff.version !== 2 || msg.handoff.token !== ds.initConfig?.finalOutputHandoff?.token || msg.sessionId !== ds.session.sessionId) throw new Error('output_handoff_not_authorized');
-          if (effectiveCliId === 'codex') terminateProgressDelivery(ds, msg.turnId, msg.dispatchAttempt);
+          if (effectiveCliId === 'codex' || effectiveCliId === 'antigravity') terminateProgressDelivery(ds, msg.turnId, msg.dispatchAttempt);
           cliAutoTitlePoller.trigger();
           const snapshot = outputSnapshot(ds.larkAppId, msg);
           if (snapshot.id !== msg.handoff.id || snapshot.fingerprint !== msg.handoff.fingerprint) throw new Error('output_handoff_conflict');
@@ -38871,15 +39300,16 @@ function setupWorkerHandlers(
         // Replied under that message, which the reply quotes, so the card
         // omits the question. Presentation only: the turn's lifecycle is
         // unchanged.
-        const backgroundProgress = isAntigravityBackgroundReply(effectiveCliId, msg);
-        if (!backgroundProgress && !ds.adoptedFrom && effectiveCliId !== 'codex') {
+        const automaticAntigravityProgress = isAntigravityBackgroundReply(effectiveCliId, msg);
+        const backgroundProgress = automaticAntigravityProgress && msg.backgroundProgress === true;
+        if (!automaticAntigravityProgress && !ds.adoptedFrom && effectiveCliId !== 'codex') {
           logger.warn(`[${t}] Ignored absorbed_reply from a session that cannot fold input`);
           break;
         }
         // Opt-in per bot, read live: turning it off stops posting at once.
         let followUpReply = false;
         try { followUpReply = getBot(ds.larkAppId).config.followUpReply === true; } catch { /* bot gone */ }
-        if (!backgroundProgress && !followUpReply) {
+        if (!automaticAntigravityProgress && !followUpReply) {
           logger.info(`[${t}] Follow-up reply not posted: followUpReply is off`);
           break;
         }
@@ -38924,6 +39354,7 @@ function setupWorkerHandlers(
           const stillWanted = () => {
             if (!progressDeliveryIsCurrent(ds, progressDelivery)) return false;
             if (!ownsLifecycleMutation() || managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) return false;
+            if (automaticAntigravityProgress) return true;
             try { return getBot(ds.larkAppId).config.followUpReply === true; } catch { return false; }
           };
           const result = await deliverWithRetry(
@@ -38932,6 +39363,17 @@ function setupWorkerHandlers(
             (attempt, err) => logger.warn(`[${t}] Progress reply attempt ${attempt} failed: ${err instanceof Error ? err.message : String(err)}`),
           );
           if (!result.delivered) logger.warn(`[${t}] Progress reply for turn ${msg.turnId.substring(0, 8)} not delivered`);
+          if (result.delivered && automaticAntigravityProgress) {
+            try {
+              if (!worker.killed) worker.send({
+                type: 'absorbed_reply_delivered', turnId: msg.turnId,
+                ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+                replyUuid: msg.replyUuid,
+              });
+            } catch (error) {
+              logger.debug(`[${t}] Progress reply delivery receipt not sent: ${String(error)}`);
+            }
+          }
           break;
         }
         // Retry this reply like a bridge final — a
@@ -39040,7 +39482,10 @@ function setupWorkerHandlers(
     // Catalog maintenance precedes native spawn, so it cannot require an
     // executor binding. The private child channel, current worker generation,
     // account/config fingerprint and locked policy CAS authorize it instead.
-    if (msg.type === 'traex_model_pool_prune' || msg.type === 'admit_scheduled_input') return handleLegacyWorkerMessage(msg);
+    if (msg.type === 'traex_model_pool_prune'
+      || msg.type === 'traex_model_load_read'
+      || msg.type === 'traex_model_load_abort'
+      || msg.type === 'admit_scheduled_input') return handleLegacyWorkerMessage(msg);
     // V1 recovery authenticates its frozen offer/token in the existing host
     // store. It cannot acquire executor control from a new worker envelope.
     if (msg.type === 'final_output_offer') return handleLegacyWorkerMessage(msg);
@@ -39710,6 +40155,8 @@ function setupWorkerHandlers(
   });
 
   worker.on('exit', (code, signal) => {
+    for (const ac of pendingTraexLoadReadAborts.values()) ac.abort();
+    pendingTraexLoadReadAborts.clear();
     cliAutoTitlePoller.dispose();
     if (ds.cliAutoTitleControl === cliAutoTitlePoller) ds.cliAutoTitleControl = undefined;
     const currentWorker = ds.worker === worker;
@@ -43067,6 +43514,8 @@ function forkAdoptWorkerUnmetered(
   }
   initMsg.scheduledRun = scheduledRunForWorker(ds, initMsg.turnId);
   initMsg.scheduledRuns = scheduledRunsForWorker(ds);
+  const oncallTraceDir = workerOncallTraceDir(ds, botCfg, { cliId: adoptedCliId, model: initMsg.model, workingDir: adopted.cwd });
+  if (oncallTraceDir) initMsg.oncallTraceDir = oncallTraceDir;
   // IPC handlers capture the contract at registration time, before the child
   // requests its first runtime reservation (including restored adopt sessions).
   ds.initConfig = initMsg;
@@ -43082,6 +43531,9 @@ function forkAdoptWorkerUnmetered(
     if (ds.worker !== worker || ds.workerGeneration !== workerGeneration || !canForkRegisteredSession(ds)) return;
     opts?.onIpcDispatchAttempted?.();
     worker.send(initMsg);
+    if (initMsg.type === 'init' && ds.session.oncallTraceDir) {
+      rememberOncallTraceDispatch(ds, initMsg.turnId, initMsg.prompt, initMsg.dispatchAttempt);
+    }
   });
   } catch (err) {
     if (ds.initConfig === initMsg) ds.initConfig = previousInitConfig;

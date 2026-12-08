@@ -220,6 +220,7 @@ import {
 import { createLarkAskCardDispatcher } from '../src/im/lark/ask-card.js';
 import { t as tr, localeForBot } from '../src/i18n/index.js';
 import type { DaemonSession } from '../src/core/types.js';
+import type { TrustedCaller } from '../src/types.js';
 
 const APP = 'cli_effort_retry';
 const CHAT = 'oc_ingress_notice_chat';
@@ -895,6 +896,109 @@ describe('remote recovered-owner joint IPC', () => {
     } finally {
       setActiveSessionsRegistry(new Map());
     }
+  });
+});
+
+describe('PR #4762 bot-to-bot serial switch × Remote Runner durable steer entry wiring', () => {
+  const ACTIVE_TURN = 'om_effort_b2b_active_turn';
+  const PEER_UNION = 'on_owner_b2b_peer';
+
+  function seedRemoteRunnerActiveTurn(anchor: string, peerCaller: TrustedCaller): DaemonSession {
+    const ds = seedThreadSession(anchor, 'remote-runner b2b');
+    ds.session.backendType = 'remote-runner';
+    ds.session.cliId = 'remote-runner';
+    ds.session.workerGeneration = 1;
+    ds.workerGeneration = 1;
+    ds.initConfig = { backendType: 'remote-runner' } as DaemonSession['initConfig'];
+    const worker: any = { killed: false, connected: true, send: vi.fn() };
+    ds.worker = worker;
+    ds.activeTurnControls = { worker, steer: true } as DaemonSession['activeTurnControls'];
+    ds.activeInteractiveTurn = { turnId: ACTIVE_TURN, caller: peerCaller, controller: peerCaller } as any;
+    ds.session.durablePrimaryInputCommits = [
+      { turnId: ACTIVE_TURN, workerGeneration: 1, committedAt: new Date().toISOString() },
+    ];
+    return ds;
+  }
+
+  function botFollowUpEvent(messageId: string, anchor: string, text: string): any {
+    // Same open_id as the allowed owner fixture but sender_type app/bot, so the
+    // talk gate admits it while the routing classifies it as a foreign bot.
+    return {
+      sender: { sender_id: { open_id: OWNER, union_id: PEER_UNION }, sender_type: 'app' },
+      message: {
+        message_id: messageId,
+        root_id: anchor,
+        chat_id: CHAT,
+        message_type: 'text',
+        content: JSON.stringify({ text }),
+        create_time: String(Date.now()),
+      },
+    };
+  }
+
+  function durableCtx(anchor: string, messageId: string): any {
+    return {
+      ...makeCtx(anchor, messageId),
+      checkpointPreAdmissionSession: async () => {},
+      durablePrimaryDispatch: { attempt: 1, signal: new AbortController().signal },
+    };
+  }
+
+  function samePrincipalPeerCaller(): TrustedCaller {
+    return {
+      requestUserOpenId: OWNER,
+      requestUserUnionId: PEER_UNION,
+      requestLarkAppId: APP,
+      senderType: 'bot',
+      source: 'interactive',
+    };
+  }
+
+  it('switch OFF wires an ordinary same-principal peer bot message into the durable active-turn steer lane', async () => {
+    const anchor = 'om_effort_b2b_wiring_root';
+    const messageId = 'om_effort_b2b_wiring_msg';
+    const ds = seedRemoteRunnerActiveTurn(anchor, samePrincipalPeerCaller());
+    getBot(APP).config.botToBotSerialInput = false;
+
+    mocks.sendWorkerInput.mockImplementationOnce(() => {
+      __testOnly_recordDurablePrimaryInputCommit(ds, {
+        type: 'turn_input_committed', turnId: messageId, durablePrimaryInbox: true, activeTurnSteer: true,
+      } as any, 1);
+      return true;
+    });
+
+    const ctx = durableCtx(anchor, messageId);
+    await handleThreadReply(botFollowUpEvent(messageId, anchor, '普通跨 Bot 后续消息'), ctx);
+
+    expect(mocks.sendWorkerInput).toHaveBeenCalledOnce();
+    const opts = mocks.sendWorkerInput.mock.calls[0]?.[3] as any;
+    expect(opts?.activeTurnSteer).toBe(true);
+    expect(opts?.trustedCaller?.senderType).toBe('bot');
+    expect(opts?.steerSenderOpenId).toBe(OWNER);
+    expect(ctx.ingressAdmission?.admitted).toBe(true);
+  });
+
+  it('group serial ON keeps the durable lane closed for the relaxed bot-to-bot message', async () => {
+    const anchor = 'om_effort_b2b_group_root';
+    const messageId = 'om_effort_b2b_group_msg';
+    const ds = seedRemoteRunnerActiveTurn(anchor, samePrincipalPeerCaller());
+    getBot(APP).config.botToBotSerialInput = false;
+    getBot(APP).config.groupSerialInput = { [CHAT]: true };
+
+    // If the group gate regresses and the steer lane opens, record the commit so
+    // the handler settles immediately; the no-send assertion below bites.
+    mocks.sendWorkerInput.mockImplementationOnce(() => {
+      __testOnly_recordDurablePrimaryInputCommit(ds, {
+        type: 'turn_input_committed', turnId: messageId, durablePrimaryInbox: true, activeTurnSteer: true,
+      } as any, 1);
+      return true;
+    });
+
+    const ctx = durableCtx(anchor, messageId);
+    await handleThreadReply(botFollowUpEvent(messageId, anchor, '群串行开启时的普通跨 Bot 后续消息'), ctx);
+
+    expect(ctx.ingressAdmission?.retryReason).toContain('unfinished turn');
+    expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
   });
 });
 

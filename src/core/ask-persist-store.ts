@@ -58,6 +58,9 @@ export interface PersistedAsk {
   /** Distinguishes a hook AskUserQuestion from an explicit `botmux ask buttons`
    *  so they can never re-claim each other's card. */
   originKind: string;
+  /** Daemon-derived permission identity; false prevents restored ordinary
+   *  allow/deny-shaped CoCo questions from becoming permission cards. */
+  permissionRequest?: boolean;
   /** Random per-process askId assigned at first register; kept stable across
    *  restore/re-attach for logging + card action values. */
   askId: string;
@@ -226,7 +229,8 @@ export function createAskPersistStore(dir: string): AskPersistStore {
       const out: PersistedAsk[] = [];
       for (const raw of decisions.list()) {
         const parsed = raw as unknown as PersistedAsk;
-        if (!parsed || parsed.v !== 2 || !parsed.askKey || !parsed.requestId || !Array.isArray(parsed.questions)) {
+        if (!parsed || parsed.v !== 2 || !parsed.askKey || !parsed.requestId || !Array.isArray(parsed.questions)
+          || (parsed.permissionRequest !== undefined && typeof parsed.permissionRequest !== 'boolean')) {
           if (parsed?.askKey) decisions.remove(parsed.askKey);
           continue;
         }

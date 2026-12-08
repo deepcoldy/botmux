@@ -55,10 +55,12 @@ import {
   formatTaskNotice,
   formatTaskNoticeCard,
   formatTaskPrompt,
-  itemChatIds,
+  chatTaskScopeKey,
+  itemChatScopes,
   itemTaskHint,
   stewardUpdatedAt,
   taskHintForChat,
+  type ChatTaskScope,
   type ChatTaskState,
   type TaskHint,
   type TaskNoticeEntry,
@@ -109,9 +111,15 @@ import {
   type BoardLink,
   type BoardOption,
   type BoardState,
+  type BoardStep,
+  type BoardStepUpdate,
   type BoardUnlink,
   type BoardView,
   type StewardConfig,
+  normalizeBoardSteps,
+  parseBoardStepSpec,
+  parseBoardStepUpdateSpec,
+  summarizeBoardSteps,
 } from './model.js';
 
 export interface DecisionBoardServiceDeps {
@@ -245,12 +253,20 @@ export interface BoardCliRequest {
   parent?: unknown;
   /** `--waiting-on "<在等谁>" | none` */
   waitingOn?: unknown;
+  /** `--step` 原始 spec 数组。 */
+  steps?: unknown;
+  /** `--steps-json` 原始 JSON 文本。 */
+  stepsJson?: unknown;
+  /** `--step-status` 原始 spec 数组，仅 set。 */
+  stepUpdates?: unknown;
+  /** `--clear-steps`，仅 set。 */
+  clearSteps?: unknown;
 }
 
-/** 建项缺群时的报错：写清楚三种写法（管家照着改命令即可）。 */
-export const ADD_CHAT_REQUIRED_MESSAGE = 'board add 要关联这件事所在的飞书群：--link chat=oc_…'
-  + '（可带标签 --link "chat=oc_…|评审群"，不带标签就用查到的群名）。'
-  + '挂多个群时第一个是主群，或用 --primary-chat oc_… 指定。'
+/** 建项缺群时的报错：写清楚群 / 话题与无群原因三种写法（管家照着改命令即可）。 */
+export const ADD_CHAT_REQUIRED_MESSAGE = 'board add 要关联这件事所在的飞书群或话题：群级任务用 --link chat=oc_…，话题任务用 --link thread=oc_…/omt_…'
+  + '（chat 可带标签 --link "chat=oc_…|评审群"，不带标签就用查到的群名）。'
+  + '挂多个群时第一个 chat 是主群，或用 --primary-chat oc_… 指定。'
   + '确实没有群（只有 issue、还没开工、管家自己处理）：--no-chat "<原因>"，看板上显示「无群：<原因>」。';
 
 /**
@@ -422,7 +438,7 @@ export class DecisionBoardService {
    * 原始的无群原因只在没有群时有意义：已经有群时不把库里残留的值带出去（CLI 和 Dashboard 同一口径）。
    */
   private withoutStaleReason<T extends Pick<BoardItem, 'noChatReason'>>(item: T, links: readonly BoardLink[]): T {
-    if (!item.noChatReason || !links.some(l => l.kind === 'chat')) return item;
+    if (!item.noChatReason || !links.some(l => l.kind === 'chat' || l.kind === 'thread')) return item;
     const { noChatReason: _stale, ...rest } = item;
     return rest as T;
   }
@@ -445,7 +461,7 @@ export class DecisionBoardService {
   guide(): { effective: string; preset: string } {
     const locale = this.deps.locale();
     const steward = this.deps.steward();
-    return { effective: composeStewardGuide(steward, locale), preset: stewardGuidePreset(locale, steward) };
+    return { effective: composeStewardGuide(steward, locale, this.deps.ownerOpenId()), preset: stewardGuidePreset(locale, steward) };
   }
 
   // ─── CLI ─────────────────────────────────────────────────────────────────
@@ -506,8 +522,8 @@ export class DecisionBoardService {
       if (typeof req.noChat !== 'string' || !req.noChat.trim()) throw new BoardError('no_chat_reason_required', '--no-chat 要写明为什么没有群');
       patch.noChatReason = req.noChat.trim();
       // 不联网就能判的冲突在查群之前拒，免得先等一轮查群、再报一个误导人的「查不到群」。
-      if (patch.links?.some(l => l.kind === 'chat')) {
-        throw new BoardError('no_chat_conflict', '同时给了群（--link chat=）和无群原因（--no-chat），只能二选一');
+      if (patch.links?.some(l => l.kind === 'chat' || l.kind === 'thread')) {
+        throw new BoardError('no_chat_conflict', '同时给了群/话题（--link chat= 或 --link thread=）和无群原因（--no-chat），只能二选一');
       }
     }
     if (req.closeWhen !== undefined) {
@@ -540,6 +556,43 @@ export class DecisionBoardService {
       const value = req.waitingOn.trim();
       patch.waitingOn = !value || value.toLowerCase() === 'none' ? null : value;
     }
+    if (req.steps !== undefined && req.stepsJson !== undefined) {
+      throw new BoardError('invalid_steps', '--step 与 --steps-json 只能二选一');
+    }
+    if (req.steps !== undefined) {
+      if (!Array.isArray(req.steps)) throw new BoardError('invalid_steps', '--step 必须是字符串数组');
+      const steps: BoardStep[] = [];
+      for (const spec of req.steps) {
+        if (typeof spec !== 'string') throw new BoardError('invalid_steps', '--step 必须是字符串');
+        const parsed = parseBoardStepSpec(spec);
+        if (!parsed.ok) throw new BoardError('invalid_steps', parsed.error);
+        steps.push(parsed.value);
+      }
+      const normalized = normalizeBoardSteps(steps);
+      if (!normalized.ok) throw new BoardError('invalid_steps', normalized.error);
+      patch.steps = normalized.value;
+    }
+    if (req.stepsJson !== undefined) {
+      if (typeof req.stepsJson !== 'string') throw new BoardError('invalid_steps', '--steps-json 必须是 JSON 数组文本');
+      let raw: unknown;
+      try { raw = JSON.parse(req.stepsJson); } catch { throw new BoardError('invalid_steps', '--steps-json 不是合法 JSON'); }
+      if (!Array.isArray(raw)) throw new BoardError('invalid_steps', '--steps-json 必须是 JSON 数组');
+      const normalized = normalizeBoardSteps(raw);
+      if (!normalized.ok) throw new BoardError('invalid_steps', normalized.error);
+      patch.steps = normalized.value;
+    }
+    if (req.stepUpdates !== undefined) {
+      if (!Array.isArray(req.stepUpdates)) throw new BoardError('invalid_step_update', '--step-status 必须是字符串数组');
+      const updates: BoardStepUpdate[] = [];
+      for (const spec of req.stepUpdates) {
+        if (typeof spec !== 'string') throw new BoardError('invalid_step_update', '--step-status 必须是字符串');
+        const parsed = parseBoardStepUpdateSpec(spec);
+        if (!parsed.ok) throw new BoardError('invalid_step_update', parsed.error);
+        updates.push(parsed.value);
+      }
+      patch.stepUpdates = updates;
+    }
+    if (req.clearSteps === true) patch.steps = null;
     if (req.clearAsk === true) {
       patch.question = null;
       patch.options = [];
@@ -572,8 +625,8 @@ export class DecisionBoardService {
   }
 
   /**
-   * 写 chat 关联前逐个核实：查到了记 verified 和群名（群名单独存，不顶替管家的标签）；查不到时整次
-   * 写入拒绝，除非显式 --allow-unverified-chat（记 unverified）。同一个群在一次请求里只查一次，几个群
+   * 写 chat / thread 关联前逐个核实（thread 查其 chat 部分，不伪造 chatCheck）：chat 查到了记 verified 和群名；
+   * 查不到时整次写入拒绝，除非显式 --allow-unverified-chat（chat 记 unverified，thread 保持原关联形状）。同一个群在一次请求里只查一次，几个群
    * 之间限并发（{@link CHAT_VERIFY_CONCURRENCY}），共用一份总时长（{@link CHAT_VERIFY_BUDGET_MS}）。
    *
    * 已核实过的群，只有拿到「群确实不存在」的证据（{@link lookupProvesChatNotFound}）才按查不到处理
@@ -583,9 +636,10 @@ export class DecisionBoardService {
    * 没核实过的新群行为不变：查不到就要 --allow-unverified-chat。
    */
   private async verifyChatLinks(patch: ItemPatch, allowUnverified: boolean, existing: readonly BoardLink[]): Promise<void> {
-    const chats = patch.links?.filter(l => l.kind === 'chat') ?? [];
+    const chats = patch.links?.filter(l => l.kind === 'chat' || l.kind === 'thread') ?? [];
     if (!chats.length) return;
-    const refs = [...new Set(chats.map(l => l.ref))];
+    const chatIdOf = (link: BoardLink): string => link.kind === 'thread' ? link.ref.split('/')[0]! : link.ref;
+    const refs = [...new Set(chats.map(chatIdOf))];
     const results = new Map<string, ChatLookupResult>();
     const queue = [...refs];
     const deadline = Date.now() + CHAT_VERIFY_BUDGET_MS;
@@ -603,15 +657,17 @@ export class DecisionBoardService {
     }));
     const failed = new Set<Extract<ChatLookupResult, { ok: false }>>();
     patch.links = patch.links!.map(link => {
-      if (link.kind !== 'chat') return link;
-      const result = results.get(link.ref)!;
+      if (link.kind !== 'chat' && link.kind !== 'thread') return link;
+      const result = results.get(chatIdOf(link))!;
       if (result.ok) {
+        if (link.kind === 'thread') return link;
         const name = result.name ? cleanChatName(result.name) : '';
         return { ...link, ...(name ? { chatName: name } : {}), chatCheck: 'verified' as const };
       }
-      const wasVerified = existing.some(l => l.kind === 'chat' && l.ref === link.ref && l.chatCheck === 'verified');
+      const wasVerified = link.kind === 'chat'
+        && existing.some(l => l.kind === 'chat' && l.ref === link.ref && l.chatCheck === 'verified');
       if (wasVerified && !lookupProvesChatNotFound(result)) return link;
-      if (allowUnverified) return { ...link, chatCheck: 'unverified' as const };
+      if (allowUnverified) return link.kind === 'chat' ? { ...link, chatCheck: 'unverified' as const } : link;
       failed.add(result);
       return link;
     });
@@ -660,7 +716,9 @@ export class DecisionBoardService {
           pendingDecisions: i.pendingDecisions, updatedAt: i.updatedAt, lastActivityAt: i.lastActivityAt, ownActivityAt: i.ownActivityAt,
           ...(i.nextCheckAt !== undefined ? { nextCheckAt: i.nextCheckAt } : {}),
           ...(i.waitingOn ? { waitingOn: i.waitingOn } : {}),
+          ...(i.steps?.length ? { steps: i.steps } : {}),
           ...(i.parent ? { parentSeq: i.parent.seq } : {}), ...(i.childStats ? { childStats: i.childStats } : {}),
+          ...(i.children?.length ? { children: i.children } : {}),
           ...this.itemLinks(i.seq),
           ...this.chatState(i, i.links),
           ...(this.withVisibleHint(i).hint ? { hint: i.hint } : {}),
@@ -674,6 +732,7 @@ export class DecisionBoardService {
           item: this.itemOut(seq),
           ...(detail.parent ? { parent: detail.parent } : {}),
           ...(detail.children.length ? { children: detail.children, childStats: detail.childStats } : {}),
+          ...(detail.item.steps?.length ? { stepSummary: summarizeBoardSteps(detail.item.steps) } : {}),
           lastActivityAt: detail.lastActivityAt,
           links: this.renderLinks(detail.links, detail.item.primaryChat),
           // owner 没提交的草稿（收进历史留底的）不给管家看：草稿点提交才发给管家。
@@ -689,7 +748,7 @@ export class DecisionBoardService {
         if (!title?.trim()) throw new BoardError('title_required', '缺少标题');
         // 只在真正新建时强制带群：带已有 key 的 add 等于 set，存量事项不强制。
         const existingSeq = patch.key ? store.resolveSeq(app, { key: patch.key }) : undefined;
-        if (existingSeq === undefined && !patch.links?.some(l => l.kind === 'chat') && patch.noChatReason === undefined) {
+        if (existingSeq === undefined && !patch.links?.some(l => l.kind === 'chat' || l.kind === 'thread') && patch.noChatReason === undefined) {
           throw new BoardError('chat_required', ADD_CHAT_REQUIRED_MESSAGE);
         }
         const existing = existingSeq !== undefined ? store.links(app, existingSeq) : [];
@@ -858,8 +917,8 @@ export class DecisionBoardService {
     };
   }
 
-  /** 各项关联群的状态（排除管家群）。读不到会话 inventory 时各群都是「读不到」。 */
-  private async chatStatesFor(lists: ReadonlyArray<readonly string[]>, fresh = false): Promise<Map<string, ChatTaskState>> {
+  /** 各项关联群/话题的状态（排除管家群）。读不到会话 inventory 时各作用域都是「读不到」。 */
+  private async chatStatesFor(lists: ReadonlyArray<readonly ChatTaskScope[]>, fresh = false): Promise<Map<string, ChatTaskState>> {
     if (!this.chatTaskReader) return new Map();
     return this.chatTaskReader.read(lists.flat(), { fresh });
   }
@@ -867,7 +926,8 @@ export class DecisionBoardService {
   private taskView(item: Pick<BoardItem, 'primaryChat' | 'state' | 'updatedAt' | 'stewardEventAt' | 'createdAt'>, links: readonly BoardLink[],
     states: Map<string, ChatTaskState>): ItemTaskView {
     if (!this.chatTaskReader) return {};
-    const chats = itemChatIds(item, links, this.deps.steward()?.chatId).map(id => states.get(id) ?? { chatId: id, kind: 'unreadable' as const });
+    const chats = itemChatScopes(item, links, this.deps.steward()?.chatId).map(scope =>
+      states.get(chatTaskScopeKey(scope)) ?? { ...scope, kind: 'unreadable' as const });
     if (chats.length === 0) return {};
     const hint = itemTaskHint(item, chats);
     return {
@@ -881,7 +941,7 @@ export class DecisionBoardService {
   async listView(view: BoardView, author: string, query?: string) {
     const base = this.list(view, author, query);
     const stewardChat = this.deps.steward()?.chatId;
-    const states = await this.chatStatesFor(base.items.map(i => itemChatIds(i, i.links, stewardChat)));
+    const states = await this.chatStatesFor(base.items.map(i => itemChatScopes(i, i.links, stewardChat)));
     const items = base.items.map(i => ({ ...i, ...this.taskView(i, i.links, states) }));
     if (view === 'active') {
       const order = new Map(items.map((i, n) => [i.seq, n]));
@@ -894,7 +954,7 @@ export class DecisionBoardService {
   async detailView(seq: number, author: string) {
     const base = this.detail(seq, author);
     const stewardChat = this.deps.steward()?.chatId;
-    const states = await this.chatStatesFor([itemChatIds(base.item, base.links, stewardChat)]);
+    const states = await this.chatStatesFor([itemChatScopes(base.item, base.links, stewardChat)]);
     return { ...base, ...this.taskView(base.item, base.links, states) };
   }
 
@@ -936,19 +996,41 @@ export class DecisionBoardService {
     let entries: TaskNoticeEntry[] = [];
     try {
       const watched = chats.filter(c => c !== steward.chatId);
-      if (!this.store().itemsForChats(this.appId, watched).length) return 0;
-      const states = await this.chatStatesFor([watched], true);
+      const initialCandidates = this.store().itemsForChats(this.appId, watched);
+      if (!initialCandidates.length) return 0;
+      const states = await this.chatStatesFor([initialCandidates.flatMap(({ item, links }) =>
+        itemChatScopes(item, links, steward.chatId).filter(scope => watched.includes(scope.chatId)))], true);
       const locale = this.deps.locale();
-      // 读状态可能花了一阵：按此刻的事项判断（期间管家可能已经更新、关掉或改了关联）。
-      for (const { item, links, taskNotified } of this.store().itemsForChats(this.appId, watched)) {
+      // 读取可能花了一阵：必须按此刻的最新事项/关联/去重记录判断，不能用 await 前的
+      // 快照提醒已关闭、已改绑或已被其他写入处理过的事项。新出现的 thread scope 没读
+      // 过状态时排下一轮，绝不拿旧 scope 的结果顶替。
+      const candidates = this.store().itemsForChats(this.appId, watched);
+      const missing = new Set<string>();
+      for (const { item, links } of candidates) {
+        for (const scope of itemChatScopes(item, links, steward.chatId)) {
+          if (watched.includes(scope.chatId) && !states.has(chatTaskScopeKey(scope))) missing.add(scope.chatId);
+        }
+      }
+      if (missing.size) this.retryTaskChats([...missing]);
+      const entryKeys = new Set<string>();
+      for (const { item, links, taskNotified } of candidates) {
         const since = stewardUpdatedAt(item);
         const itemLinks = this.itemLinks(item.seq);
         const link = itemLinks.appLink ?? itemLinks.url;
-        for (const chatId of itemChatIds(item, links, steward.chatId)) {
-          const state = watched.includes(chatId) ? states.get(chatId) : undefined;
+        const scopes = itemChatScopes(item, links, steward.chatId)
+          .sort((a, b) => Number(!!b.threadId) - Number(!!a.threadId));
+        for (const scope of scopes) {
+          const state = watched.includes(scope.chatId) ? states.get(chatTaskScopeKey(scope)) : undefined;
           const hint = state ? taskHintForChat(state, since) : undefined;
           if (!hint || taskNotified.includes(hint.key)) continue;
-          const chatLink = links.find(l => l.kind === 'chat' && l.ref === chatId);
+          // chat-only 与 thread 可能同时命中同一 session/turn；同一事项的同一结果只
+          // 提醒一次，优先保留更具体的 thread 链接。持久去重 key 保持原协议不变。
+          const entryKey = `${item.seq}:${hint.key}`;
+          if (entryKeys.has(entryKey)) continue;
+          entryKeys.add(entryKey);
+          const chatLink = links.find(l => (scope.threadId
+            ? l.kind === 'thread' && l.ref === `${scope.chatId}/${scope.threadId}`
+            : l.kind === 'chat' && l.ref === scope.chatId));
           entries.push({
             seq: item.seq, title: item.title, hint,
             ...(chatLink ? { chatText: linkText(chatLink, locale) } : {}),
@@ -979,10 +1061,13 @@ export class DecisionBoardService {
   }
 
   /** Owner-only UI action; never calls submit, submitCard, deliverBatch or deliver. */
-  closeInChat(seq: number, baseRev: number, actorRef: string) {
+  closeInChat(seq: number, baseRev: number, actorRef: string, options: { reason?: string; closeChildren?: boolean } = {}) {
     this.requireSteward();
-    const result = this.store().closeInChat(this.appId, seq, baseRev, actorRef, undefined, this.deps.locale());
-    this.syncCard(seq);
+    const result = this.store().closeInChat(this.appId, seq, baseRev, actorRef, undefined, this.deps.locale(), options);
+    // closedSeqs 只表示本次新写入；幂等重试也要给上次没刷成功的子孙卡片一次定向对账机会。
+    const cardSeqs = result.closedSeqs.length ? result.closedSeqs
+      : result.duplicate && options.closeChildren ? this.store().subtreeSeqs(this.appId, seq) : [seq];
+    for (const cardSeq of cardSeqs) this.syncCard(cardSeq);
     return result;
   }
 
@@ -1177,6 +1262,7 @@ export class DecisionBoardService {
       rev: item.rev,
       ...(item.parentSeq !== undefined ? { parentSeq: item.parentSeq } : {}),
       ...(item.waitingOn ? { waitingOn: item.waitingOn } : {}),
+      ...(item.steps?.length ? { steps: item.steps } : {}),
       ...(primary ? { primaryChatId: primary.ref } : {}),
       links: rendered.map(l => ({ kind: l.kind, ref: l.ref, text: l.text, ...(l.url ? { url: l.url } : {}), ...(l.primary ? { primary: true as const } : {}) })),
       createdAt: item.createdAt,

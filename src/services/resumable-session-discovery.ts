@@ -22,8 +22,9 @@ import { basename, join } from 'node:path';
 import { assertOpenedInsideTree } from '../core/context-rewind.js';
 import type { ResumableSession } from '../adapters/cli/types.js';
 import { isInternalCodexSessionMeta } from './codex-session-meta.js';
+import { isSyntheticRolloutPreamble } from './codex-rollout-preamble.js';
 import { isBotmuxGoalObjective } from '../workflows/v3/contract.js';
-import { stripBotmuxDisplayBlocks } from '../utils/prompt-display-strip.js';
+import { stripBotmuxDisplayBlocks, unwrapClaudePastedContent } from '../utils/prompt-display-strip.js';
 
 const TITLE_MAX = 80;
 
@@ -464,19 +465,22 @@ export function claudeFirstUserTurn(
   if (rec.isSidechain === true || rec.type !== 'user') return undefined;
   const raw = rawClaudeUserText(rec.message);
   if (!raw) return undefined;
-  if (isBotmuxInjected(raw)) return { botmux: true };
+  // Claude's paste shell is transport framing, not the session's first prompt.
+  // Remove one matching layer before both origin classification and title cleanup.
+  const unwrapped = unwrapClaudePastedContent(raw);
+  if (isBotmuxInjected(unwrapped)) return { botmux: true };
   // isMeta turns are written by Claude itself (skill body expansion,
   // local-command caveat, hook output), not typed by the user: they still
   // go through the origin check above, but never become the title.
   if (rec.isMeta === true) return undefined;
-  const clean = cleanUserPromptForTitle(raw);
+  const clean = cleanUserPromptForTitle(unwrapped);
   return clean ? { botmux: false, prompt: clean } : undefined;
 }
 
 /** Pull plain user text out of a Claude `message` field (string content or the
  *  first text part of array content), trimmed. Returns null for tool-result /
- *  non-text messages. No filtering — used both for botmux-origin detection
- *  (which must see the raw wrapper) and as the source for the title. */
+ *  non-text messages. No filtering at extraction: the caller applies validated
+ *  transport unwrapping before origin detection and title cleanup. */
 function rawClaudeUserText(message: unknown): string | null {
   const msg = asRecord(message);
   if (!msg || msg.role !== 'user') return null;
@@ -517,26 +521,6 @@ export async function discoverClaudeFamilySessions(
 }
 
 // ─── Codex / TRAE rollout (codex, traex) ─────────────────────────────────────
-
-/** Codex >=0.147 rollouts no longer emit `event_msg`/`user_message`; user turns
- *  then live in `response_item` message role:user entries. The FIRST of those is
- *  a synthetic startup preamble, never a real prompt. Observed shapes (verified
- *  against ~80 live ~/.codex rollouts): the `<environment_context>` block, the
- *  `<recommended_plugins>` list, the legacy `<permissions>` block, and codex's
- *  `# AGENTS.md instructions for …` injection (which may share the message with
- *  `<environment_context>` via multiple input_text blocks). */
-const SYNTHETIC_PREAMBLE_PATTERNS: readonly RegExp[] = [
-  // 锚定行首：合成 preamble 总是独立条目或以 tag 开头；不锚定会误杀散文中
-  // 提及这些标签的真实 prompt（如「<environment_context> 是什么意思」）。
-  /^<environment_context\b/,
-  /^<recommended_plugins\b/,
-  /^<permissions\b/,
-];
-
-function isSyntheticPreamble(text: string): boolean {
-  if (SYNTHETIC_PREAMBLE_PATTERNS.some((re) => re.test(text))) return true;
-  return /^# AGENTS\.md instructions\b/.test(text);
-}
 
 /** Join all `input_text` blocks of a rollout `response_item` message payload —
  *  content is an array of `{type, text}` and a single user turn may span several
@@ -713,7 +697,7 @@ async function parseRolloutTranscript(
   const isBotmuxTurn = (text: string): boolean =>
     isBotmuxInjected(text) || (traex && isBotmuxGoalObjective(text));
   const recordCanonicalUserText = (text: string): boolean | undefined => {
-    if (!text || isSyntheticPreamble(text) || isTraexContextReminder(text)) return;
+    if (!text || isSyntheticRolloutPreamble(text) || isTraexContextReminder(text)) return;
     if (isBotmuxTurn(text)) {
       acc.botmux = true;
       return true;
@@ -722,7 +706,7 @@ async function parseRolloutTranscript(
     return Boolean(acc.id && acc.cwd && acc.fallbackTitle);
   };
   const isUserTurnText = (text: string): boolean =>
-    Boolean(text) && !isSyntheticPreamble(text) && !isTraexContextReminder(text);
+    Boolean(text) && !isSyntheticRolloutPreamble(text) && !isTraexContextReminder(text);
   // First-turn rule (see the table above). Weak verdict = phase "weak".
   const inFirstTurn = (turnId: string | undefined): boolean =>
     !acc.weakDecided || acc.weakTurnId === undefined || turnId === undefined || turnId === acc.weakTurnId;
@@ -807,7 +791,7 @@ async function parseRolloutTranscript(
       // still wins when the rollout carries both).
       const text = rolloutResponseItemText(payload);
       if (!text) return; // empty / non-text content — not a title candidate
-      if (isSyntheticPreamble(text)) return; // startup preamble, not a user turn
+      if (isSyntheticRolloutPreamble(text)) return;
       if (isBotmuxInjected(text)) { acc.botmux = true; return true; } // botmux-origin → drop
       if (!acc.weakTitle) acc.weakTitle = titleFromUserText(text);
       // 新格式（>=0.147）rollout 没有 event_msg/user_message，acc.title 永远

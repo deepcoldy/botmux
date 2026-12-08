@@ -17,6 +17,7 @@ import {
   type BoardLinkKind,
   type BoardOption,
   type BoardState,
+  type BoardStep,
   type BoardView,
 } from './model.js';
 
@@ -83,6 +84,8 @@ export interface OwnerBoardItem {
   parentSeq?: number;
   /** 管家写的「在等谁」。 */
   waitingOn?: string;
+  /** 显式分步骤进度；没有时不带。 */
+  steps?: BoardStep[];
   links: OwnerBoardLink[];
   createdAt: number;
   updatedAt: number;

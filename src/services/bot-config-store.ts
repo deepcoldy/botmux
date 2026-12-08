@@ -7,6 +7,7 @@ import { normalizeStewardConfig } from '../core/decision-board/model.js';
 import { normalizeBotTaskRoutingConfig } from '../core/task-routing/model.js';
 import { normalizeIdleSpinSuspendConfig } from '../core/idle-spin-config.js';
 import { formatZcodeModelChoice, resolveZcodeModelReference, zcodeAmbiguousModelIds } from './zcode-models.js';
+import { buildQoderModelChoiceLabels } from './qoder-model-catalog.js';
 import { parseSandboxNetworkPolicy, networkPolicySupportError } from '../core/sandbox-network-policy.js';
 /**
  * `/config` 远程编辑 bot 运营字段。与 oncall-store / grant-prefs-store / brand-store
@@ -213,6 +214,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'replyCardActions', configKey: 'replyCardActions', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复卡右下角操作菜单（打开终端/切换模型/关闭会话）on|off，默认关闭' },
   { key: 'replyCardNextStep', configKey: 'replyCardNextStep', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复卡「下一步」按钮 on|off，默认关闭：把 CLI 给出的下一轮推荐输入（目前是 Claude Code 输入框里的置灰提示）放在本轮最后一张回复卡签名上方，点击即以点击人身份发给本会话；不支持的 CLI 不显示' },
   { key: 'taskProgressInCard', configKey: 'taskProgressInCard', kind: 'boolean', effect: 'immediate', clearable: true, hint: '卡片内嵌话题任务与子会话进度 on|off；unset 跟随全局设置（默认 off）：旁路读取 CLI 步骤计划（TodoWrite/update_plan/update_steps）与关联子话题/原生 Subagent 进度，嵌入流式卡与统一回复卡；零额外提示词与模型开销' },
+  { key: 'botToBotSerialInput', configKey: 'botToBotSerialInput', kind: 'boolean', effect: 'immediate', clearable: true, hint: 'Bot 间消息串行排队 on|off；unset 跟随全局 config.json 的 botToBotSerialInput（默认 on）：on 时其他 Bot 发来的消息在本 Bot 当前回合结束后再输入，仅正文首行显式 @steer 可插队；off 时其他 Bot 的消息与真人一样，在支持忙时输入的 CLI（Claude Code、Codex、Codex App、Remote Runner）上可直接插入当前回合；群级 groupSerialInput 仍独立生效；立即生效，无需重启' },
   { key: 'taskProgressMinSteps', configKey: 'taskProgressMinSteps', kind: 'number', effect: 'immediate', clearable: true, min: 2, max: 10, hint: '卡片内展示任务进度的最少步数阈值（2–10，unset 跟随全局默认 3）：步骤数达到阈值或存在关联子话题/子会话时自动显示' },
   { key: 'replyCardRecap', configKey: 'replyCardRecap', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复卡「本轮回顾」on|off，默认关闭：Claude Code 会话每轮结束、空闲且输入框为空时，botmux 让它认为终端失焦，它约 3 分钟后自己写一段回顾，放到本轮最后一张回复卡签名上方的折叠面板里；下一条消息、打开 Web 终端或回顾写完时恢复聚焦。每轮多一次后台总结（主模型以缓存读取的方式读一遍当前上下文，输出几十 token）；Claude 跳过的回合、其它 CLI 都不出面板' },
   { key: 'summaryMemory', configKey: 'summaryMemory', kind: 'boolean', effect: 'immediate', clearable: false, hint: '/summary 写入当前项目 summary.md 的问题解决记录 on|off' },
@@ -310,7 +312,7 @@ export function configBooleanOn(spec: Pick<ConfigFieldSpec, 'defaultOn'>, value:
 
 /** 展示某字段当前值的人类可读文本。`cfg` 供 enumDefault 为函数的字段求缺省值。 */
 function formatFieldValue(spec: ConfigFieldSpec, value: unknown, cfg: BotConfig): string {
-  if ((spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard') && typeof value !== 'boolean') return 'inherit';
+  if ((spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard' || spec.configKey === 'botToBotSerialInput') && typeof value !== 'boolean') return 'inherit';
   if (spec.kind === 'boolean') return configBooleanOn(spec, value) ? 'on' : 'off';
   if (spec.kind === 'allowedUsers' || spec.kind === 'stringList') {
     const arr = Array.isArray(value) ? value : [];
@@ -941,7 +943,7 @@ async function applyConfigFieldInternal(
       if (spec.configKey === 'cotEnabled') delete entry.thinkingCard; // [legacy-thinkingCard] 懒迁移，同上
       // 只持久化「非默认」的一侧，bots.json 保持干净：默认 OFF 的字段 true 才写、
       // false 删 key；默认 ON（defaultOn）的字段 false 才写、true 删 key。
-      if (spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard') {
+      if (spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard' || spec.configKey === 'botToBotSerialInput') {
         entry[spec.configKey] = effective === true;
       } else if (spec.defaultOn) {
         if (effective === false) entry[spec.configKey] = false;
@@ -1022,7 +1024,7 @@ async function applyConfigFieldInternal(
   } else if (effective === null) {
     (bot.config as any)[spec.configKey] = undefined;
   } else if (spec.kind === 'boolean') {
-    (bot.config as any)[spec.configKey] = spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard'
+    (bot.config as any)[spec.configKey] = spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard' || spec.configKey === 'botToBotSerialInput'
       ? effective === true : spec.defaultOn
       ? (effective === false ? false : undefined)
       : (effective || undefined);
@@ -1724,7 +1726,10 @@ export function getConfigCardData(larkAppId: string, modelChoices: readonly stri
   const options = limitModelOptions(candidates, selectedModel ?? undefined, true);
   const modelChoiceLabels = cfg.cliId === 'zcode'
     // Same model name behind two gateways must stay distinguishable in the card.
-    ? Object.fromEntries(options.map(m => [m, formatZcodeModelChoice(m, zcodeEnv, zcodeAmbiguousModelIds(zcodeEnv))])) : undefined;
+    ? Object.fromEntries(options.map(m => [m, formatZcodeModelChoice(m, zcodeEnv, zcodeAmbiguousModelIds(zcodeEnv))]))
+    : cfg.cliId === 'qodercli'
+      ? buildQoderModelChoiceLabels(selectedModel && !options.includes(selectedModel) ? [selectedModel, ...options] : options)
+      : undefined;
   return {
     larkAppId,
     botName: cfg.displayName ?? bot.botName ?? cfg.cliId,

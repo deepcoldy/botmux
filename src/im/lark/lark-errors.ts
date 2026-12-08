@@ -54,6 +54,8 @@ export const LARK_CODE_MESSAGE_UPDATE_EXPIRED = 230031;
 export const LARK_CODE_FORWARD_RESTRICTED = 230070;
 /** 消息正在发送中——官方口径「请重试」。 */
 export const LARK_CODE_MESSAGE_BEING_SENT = 230049;
+/** 目标消息对当前操作者（机器人/用户）不可见（常见于机器人进群前发出的历史话题根消息）。 */
+export const LARK_CODE_MESSAGE_INVISIBLE = 230050;
 /** 消息 API 单会话频控。 */
 export const LARK_CODE_CHAT_RATE_LIMITED = 230020;
 /** 卡片内容被拒（含 ErrCode 200570 的无效图片 key 子类，见 card-image-fallback）。 */

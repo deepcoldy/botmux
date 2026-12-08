@@ -4,7 +4,7 @@
  * 校验失败、成功写盘与响应形状。期望值来自重构前基线的逐字对比（重构前后 4085 次请求的
  * 响应与 bots.json 落盘内容完全一致）。
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -284,6 +284,40 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(persistedBot()).not.toHaveProperty('defaultWorkingDirAutoWorktreeNotify');
   });
 
+  it('validates, creates, echoes, preserves and clears the Oncall trace directory through IPC', async () => {
+    const route = '/api/bot-working-dir-mode';
+    const traceDir = join(dir, 'new-trace');
+    const save = (extra: object) => put(route, JSON.stringify({ mode: 'oncall', workingDir: dir, ...extra }));
+    const before = readFileSync(configPath, 'utf8');
+    for (const [extra, error] of [
+      [{ traceDir: null }, 'invalid_trace_dir'],
+      [{ traceDir, createTraceDir: 'true' }, 'invalid_create_trace_dir'],
+      [{ traceDir: '/' }, 'invalid_trace_dir'],
+      [{ traceDir }, 'traceDir_not_found'],
+    ] as const) {
+      const response = await save(extra);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ ok: false, error });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+    }
+    expect(existsSync(traceDir)).toBe(false);
+    const created = await save({ traceDir: ` ${traceDir} `, createTraceDir: true });
+    expect(created.status).toBe(200);
+    expect(await created.json()).toMatchObject({ ok: true, resolvedTraceDir: realpathSync(traceDir), defaultOncall: { traceDir } });
+    expect(statSync(traceDir).mode & 0o777).toBe(0o700);
+    const defaults = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+    expect(await defaults.json()).toMatchObject({ defaultOncall: { traceDir } });
+    for (const extra of [{ mode: 'off' }, { mode: 'default', traceDir: 'ignored' }, {}]) {
+      expect(await (await save(extra)).json()).toMatchObject({ ok: true, defaultOncall: { traceDir } });
+      expect(persistedBot().defaultOncall.traceDir).toBe(traceDir);
+    }
+    const cleared = await (await save({ traceDir: '  ', createTraceDir: true })).json();
+    expect(cleared.ok).toBe(true);
+    expect(cleared.defaultOncall).not.toHaveProperty('traceDir');
+    expect(persistedBot().defaultOncall).not.toHaveProperty('traceDir');
+    expect(existsSync(traceDir)).toBe(true);
+  });
+
   it('triggers a task board card refresh after a successful steward config PUT', async () => {
     const refresh = vi.fn();
     setDecisionBoardService({ taskBoardCard: { refresh } } as unknown as DecisionBoardService);
@@ -558,6 +592,49 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(persistedBot()).not.toHaveProperty('suppressResumeSuccessNotice');
     expect(getBot(APP_ID).config.suppressResumeSuccessNotice).toBeUndefined();
     expect(await shown()).toBe(false);
+  });
+
+  it('/api/bot-card-prefs botToBotSerialInput tri-state round-trips through PUT, disk and the defaults GET', async () => {
+    // 三态开关的在线投影必须与写路径一致：Dashboard 刷新后聚合行取自
+    // GET /api/bot-default-oncall 的显式字段枚举；漏投影会让已保存的
+    // true/false 弹回「跟随全局」。这里钉住真实 PUT → 落盘 → GET 读回。
+    const shown = async (): Promise<unknown> => {
+      const res = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      expect(res.status).toBe(200);
+      return (await res.json()).botToBotSerialInput;
+    };
+    // 缺省 = 跟随全局，投影为 null。
+    expect(await shown()).toBeNull();
+
+    const off = await put('/api/bot-card-prefs', '{"botToBotSerialInput":false}');
+    expect(off.status).toBe(200);
+    expect(await off.json()).toMatchObject({ ok: true, botToBotSerialInput: false });
+    expect(persistedBot().botToBotSerialInput).toBe(false);
+    expect(getBot(APP_ID).config.botToBotSerialInput).toBe(false);
+    expect(await shown()).toBe(false);
+
+    const on = await put('/api/bot-card-prefs', '{"botToBotSerialInput":true}');
+    expect(on.status).toBe(200);
+    expect(await on.json()).toMatchObject({ ok: true, botToBotSerialInput: true });
+    expect(persistedBot().botToBotSerialInput).toBe(true);
+    expect(getBot(APP_ID).config.botToBotSerialInput).toBe(true);
+    expect(await shown()).toBe(true);
+
+    // 非法类型被拒且不落盘。
+    const beforeInvalid = readFileSync(configPath, 'utf8');
+    const bad = await put('/api/bot-card-prefs', '{"botToBotSerialInput":"off"}');
+    expect(bad.status).toBe(400);
+    expect(await bad.json()).toMatchObject({ ok: false, error: 'invalid_botToBotSerialInput' });
+    expect(readFileSync(configPath, 'utf8')).toBe(beforeInvalid);
+    expect(await shown()).toBe(true);
+
+    // null = 跟随全局：删键，投影回到 null。
+    const inherit = await put('/api/bot-card-prefs', '{"botToBotSerialInput":null}');
+    expect(inherit.status).toBe(200);
+    expect(await inherit.json()).toMatchObject({ ok: true, botToBotSerialInput: null });
+    expect(persistedBot()).not.toHaveProperty('botToBotSerialInput');
+    expect(getBot(APP_ID).config.botToBotSerialInput).toBeUndefined();
+    expect(await shown()).toBeNull();
   });
 
   it('/api/bot-env merges and removes keys, then clears an empty merge result', async () => {

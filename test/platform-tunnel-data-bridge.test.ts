@@ -1,8 +1,8 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import { connect, createServer, type Server as NetServer, type Socket } from 'node:net';
 import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
-import { bridgeDataChannel } from '../src/platform/tunnel-client.js';
+import { bridgeDataChannel, type PlatformDataBridgeHandle } from '../src/platform/tunnel-client.js';
 
 /**
  * The platform tunnel's data channel: WebSocket ↔ local dashboard TCP bridge.
@@ -191,6 +191,45 @@ describe('platform tunnel data bridge', () => {
     expect(got.length).toBe(size);
     expect(got.equals(payload)).toBe(true);
   }, 30_000);
+
+  it('closes the WebSocket and loopback TCP legs and notifies onClosed via the handle', async () => {
+    // R2 P2-1: when a tunnel is stopped/revoked its established data bridges must
+    // be torn down too; a surviving bridge kept serving requests after unbind.
+    const tcpConns: Socket[] = [];
+    const tcpPort = await new Promise<number>((resolve) => {
+      const srv = createServer((s) => { tcpConns.push(s); s.on('error', () => { /* teardown */ }); });
+      servers.push(srv);
+      srv.listen(0, '127.0.0.1', () => resolve((srv.address() as { port: number }).port));
+    });
+    const wss = new WebSocketServer({ port: 0, perMessageDeflate: false });
+    servers.push(wss);
+    await new Promise<void>((r) => wss.on('listening', () => r()));
+    let handle: PlatformDataBridgeHandle | undefined;
+    let closedNotified = 0;
+    const serverSocks: WebSocket[] = [];
+    wss.on('connection', (sock) => {
+      sockets.push(sock);
+      serverSocks.push(sock);
+      handle = bridgeDataChannel(sock, tcpPort, { onClosed: () => { closedNotified += 1; } });
+    });
+    const wsPort = (wss.address() as { port: number }).port;
+    const client = clientTo(wsPort);
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('ws open timeout')), 8_000);
+      client.on('open', () => { clearTimeout(t); resolve(); });
+      client.on('error', reject);
+    });
+    await vi.waitFor(() => expect(tcpConns).toHaveLength(1), { timeout: 5_000 });
+    expect(handle).toBeDefined();
+
+    handle!.close();
+    await vi.waitFor(() => expect(closedNotified).toBe(1), { timeout: 5_000 });
+    await vi.waitFor(() => expect(serverSocks[0]!.readyState).toBe(WebSocket.CLOSED), { timeout: 5_000 });
+    await vi.waitFor(() => expect(tcpConns[0]!.destroyed).toBe(true), { timeout: 5_000 });
+    // Close is idempotent and the notification fires exactly once.
+    expect(() => handle!.close()).not.toThrow();
+    expect(closedNotified).toBe(1);
+  }, 20_000);
 
   // 源码结构护栏(K1)：发版的单文件二进制跑在 Bun 上，ws 的 createWebSocketStream 在 Bun 里直接抛
   // `Not supported yet`；vitest 跑在 Node 上，行为测试结构上触达不到这个差异（fc966dc165）。

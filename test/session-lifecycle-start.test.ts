@@ -8948,6 +8948,45 @@ describe('bot→bot queue marker', () => {
     const message = worker.send.mock.calls.at(-1)?.[0];
     expect(message).toMatchObject({ turnId: 'om_handoff', queueAfterActiveTurn: true });
     expect(message).not.toHaveProperty('foreignBotInput');
+    expect(message).not.toHaveProperty('steeredBotInput');
+  });
+
+  it('marks a foreign bot\'s @steer input, which goes into the running turn', () => {
+    const { ds, worker } = claudeSession();
+    expect(sendWorkerInput(ds, 'stop now', 'om_steer', {
+      trustedCaller: peerBot, foreignBotSender: true, botSteerRequested: true,
+    })).toBe(true);
+    const message = worker.send.mock.calls.at(-1)?.[0];
+    expect(message).toMatchObject({ turnId: 'om_steer', steeredBotInput: true });
+    expect(message).not.toHaveProperty('queueAfterActiveTurn');
+    expect(message).not.toHaveProperty('foreignBotInput');
+  });
+
+  it('does not mark an @steer that a serial rule still queues', () => {
+    const { ds, worker } = claudeSession();
+    expect(sendWorkerInput(ds, 'node handoff', 'om_handoff', {
+      trustedCaller: peerBot, foreignBotSender: true, botSteerRequested: true, queueAfterActiveTurn: true,
+    })).toBe(true);
+    expect(worker.send.mock.calls.at(-1)?.[0]).not.toHaveProperty('steeredBotInput');
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'claude-code', groupSerialInput: { [ds.chatId]: true } }));
+    expect(sendWorkerInput(ds, 'group fifo', 'om_group', {
+      trustedCaller: { ...peerBot, requestLarkAppId: ds.larkAppId }, foreignBotSender: true, botSteerRequested: true,
+    })).toBe(true);
+    const grouped = worker.send.mock.calls.at(-1)?.[0];
+    expect(grouped).toMatchObject({ turnId: 'om_group', queueAfterActiveTurn: true });
+    expect(grouped).not.toHaveProperty('steeredBotInput');
+  });
+
+  it('does not mark an @steer where the bot→bot rule does not apply', () => {
+    const { ds, worker } = claudeSession();
+    const steer = { trustedCaller: peerBot, foreignBotSender: true as const, botSteerRequested: true as const };
+    const adopted = makeDs({ worker, adoptedFrom: { tmuxTarget: 'bmx-1', originalCliPid: 1 } as any, session: { ...ds.session, cliId: 'claude-code' } });
+    expect(sendWorkerInput(adopted, 'adopted steer', 'om_adopted', steer)).toBe(true);
+    expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({ turnId: 'om_adopted' });
+    expect(worker.send.mock.calls.at(-1)?.[0]).not.toHaveProperty('steeredBotInput');
+    expect(sendWorkerInput(ds, 'durable steer', 'om_durable', { ...steer, dispatchAttempt: 1 })).toBe(true);
+    expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({ turnId: 'om_durable', dispatchAttempt: 1 });
+    expect(worker.send.mock.calls.at(-1)?.[0]).not.toHaveProperty('steeredBotInput');
   });
 });
 
@@ -14089,6 +14128,42 @@ describe('folded-turn reply relay', () => {
   const reply = (turnId: string, answer: string, source: 'text' | 'thinking' = 'text', replyUuid = `${turnId}-a1`) =>
     ({ type: 'absorbed_reply', turnId, answer, replyUuid, source });
   const settle = () => new Promise(resolveTick => setTimeout(resolveTick, 20));
+
+  it('relays ordinary Antigravity progress without followUpReply and acknowledges only a successful post', async () => {
+    vi.useFakeTimers();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', followUpReply: false }));
+    const sessionReply = vi.fn(async (..._args: unknown[]) => 'om_progress')
+      .mockRejectedValueOnce(new Error('transient'));
+    const { ds, worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+    worker.emit('message', { ...reply('om_task', 'Checking implementation'), progress: true, antigravityProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(ds.finalOutputDeliveriesInFlight?.size ?? 0).toBe(0);
+    expect(worker.send.mock.calls.some(([msg]: any[]) => msg.type === 'absorbed_reply_delivered')).toBe(false);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(sessionReply).toHaveBeenCalledTimes(2);
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'absorbed_reply_delivered', turnId: 'om_task', replyUuid: 'om_task-a1',
+    }));
+  });
+
+  it.each(['turn_terminal', 'final_output'] as const)('cancels an Antigravity progress retry at %s', async terminal => {
+    vi.useFakeTimers();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', followUpReply: false }));
+    const sessionReply = vi.fn(async (..._args: unknown[]) => 'om_reply')
+      .mockRejectedValueOnce(new Error('transient'));
+    const { ds, worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+    worker.emit('message', { ...reply('om_task', 'STALE_PROGRESS'), progress: true, antigravityProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+    worker.emit('message', terminal === 'turn_terminal'
+      ? { type: terminal, sessionId: ds.session.sessionId, turnId: 'om_task', status: 'completed' }
+      : { type: terminal, sessionId: ds.session.sessionId, turnId: 'om_task', lastUuid: 'final', content: 'FINAL' });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(sessionReply.mock.calls.filter(call => String(call[1]).includes('STALE_PROGRESS'))).toHaveLength(1);
+    worker.emit('message', { ...reply('om_task', 'LATE_PROGRESS', 'text', 'late'), progress: true, antigravityProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply.mock.calls.some(call => String(call[1]).includes('LATE_PROGRESS'))).toBe(false);
+  });
 
   it('delivers Antigravity background text without followUpReply and retries through a superseded terminal', async () => {
     vi.useFakeTimers();

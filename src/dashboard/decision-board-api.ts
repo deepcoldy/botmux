@@ -213,18 +213,25 @@ export async function handleDecisionBoardApi(
     const bots = deps.bots().filter(b => b.steward?.enabled === true);
     const boards = await Promise.all(bots.map(async b => {
       let counts: unknown;
+      let effectiveSteward: { enabled: boolean; ready: boolean; chatId?: string } | undefined;
       if (b.online) {
         try {
           const r = await deps.proxyToDaemon(b.larkAppId, `${PREFIX}/meta`, { method: 'GET' });
-          const body = await r.json().catch(() => undefined) as { ok?: boolean; counts?: unknown } | undefined;
-          if (r.ok && body?.ok) counts = body.counts;
+          const body = await r.json().catch(() => undefined) as { ok?: boolean; counts?: unknown; steward?: { enabled?: unknown; ready?: unknown; chatId?: unknown } } | undefined;
+          if (r.ok && body?.ok) {
+            counts = body.counts;
+            if (typeof body.steward?.enabled === 'boolean' && typeof body.steward.ready === 'boolean') {
+              effectiveSteward = { enabled: body.steward.enabled, ready: body.steward.ready,
+                ...(typeof body.steward.chatId === 'string' ? { chatId: body.steward.chatId } : {}) };
+            }
+          }
         } catch { /* 离线或慢：只是不显示计数 */ }
       }
       return {
         larkAppId: b.larkAppId,
         botName: b.botName,
         online: b.online,
-        steward: { enabled: true, ready: !!b.steward?.chatId, ...(b.steward?.chatId ? { chatId: b.steward.chatId } : {}) },
+        steward: effectiveSteward ?? { enabled: true, ready: !!b.steward?.chatId, ...(b.steward?.chatId ? { chatId: b.steward.chatId } : {}) },
         ...(counts ? { counts } : {}),
       };
     }));
@@ -283,11 +290,15 @@ export async function handleDecisionBoardApi(
   mm = /^\/items\/(\d{1,9})\/close-in-chat$/.exec(rest);
   if (method === 'POST' && mm) {
     const body = await readBody(JSON_BODY_MAX_BYTES);
-    if (!body || body.confirmed !== true || !Number.isSafeInteger(body.baseRev)) {
+    if (!body || body.confirmed !== true || !Number.isSafeInteger(body.baseRev)
+      || (body.reason !== undefined && (typeof body.reason !== 'string' || body.reason.trim().length > 200))
+      || (body.closeChildren !== undefined && typeof body.closeChildren !== 'boolean')) {
       json(res, 400, { ok: false, error: 'bad_request' }); return true;
     }
     await post(`${PREFIX}/items/${mm[1]}/close-in-chat`, {
       confirmed: true, baseRev: body.baseRev, submitter: decisionBoardSubmitter(deps.identity),
+      ...(typeof body.reason === 'string' ? { reason: body.reason } : {}),
+      ...(typeof body.closeChildren === 'boolean' ? { closeChildren: body.closeChildren } : {}),
     });
     return true;
   }

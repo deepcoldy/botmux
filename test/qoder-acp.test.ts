@@ -162,6 +162,9 @@ function ensureSession(id, cwd) {
 }
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+if (process.env.FAKE_ACP_SEED_SESSION) {
+  ensureSession(process.env.FAKE_ACP_SEED_SESSION, process.cwd());
+}
 
 rl.on('line', (line) => {
   if (!line.trim()) return;
@@ -2319,6 +2322,64 @@ describe('QoderAcpSession protocol & lifecycle', () => {
       expect(abortTransitions).toEqual([true, false]);
     } finally {
       await abortSession.close(true);
+    }
+  });
+
+  it('forwards additionalDirectories consistently across session/resume, session/load, and session/fork', async () => {
+    const extraDirs = ['/tmp/qoder-extra-a', '/tmp/qoder-extra-b'];
+
+    // 1. Initial open via session/resume
+    const fResume = createFixture();
+    const resumeSession = new QoderAcpSession({
+      executable: fResume.bin,
+      cwd: fResume.root,
+      env: fResume.env,
+      nativeSessionId: 'qoder-sess-resume-1',
+      additionalDirectories: extraDirs,
+      idleTimeoutMs: 60_000,
+    });
+    try {
+      await resumeSession.open();
+      const entries = fResume.readLog();
+      const resumeMsg = entries.find(e => e.message?.method === 'session/resume')?.message;
+      expect(resumeMsg?.params?.additionalDirectories).toEqual(extraDirs);
+
+      // Explicit switch via loadSession & resumeSession inherit session additionalDirectories
+      await resumeSession.loadSession('qoder-sess-load-2');
+      await resumeSession.resumeSession('qoder-sess-resume-3', { additionalDirectories: ['/tmp/override-dir'] });
+      // Explicit fork() inherits session additionalDirectories
+      await resumeSession.fork({ sessionId: 'qoder-sess-resume-3' });
+
+      const afterEntries = fResume.readLog();
+      const loadMsg = afterEntries.find(e => e.message?.method === 'session/load')?.message;
+      expect(loadMsg?.params?.additionalDirectories).toEqual(extraDirs);
+      const secondResume = afterEntries.filter(e => e.message?.method === 'session/resume')[1]?.message;
+      expect(secondResume?.params?.additionalDirectories).toEqual(['/tmp/override-dir']);
+      const forkMsg = afterEntries.find(e => e.message?.method === 'session/fork')?.message;
+      expect(forkMsg?.params?.additionalDirectories).toEqual(extraDirs);
+    } finally {
+      await resumeSession.close(true);
+    }
+
+    // 2. Initial open via session/fork
+    const fFork = createFixture();
+    const forkSession = new QoderAcpSession({
+      executable: fFork.bin,
+      cwd: fFork.root,
+      env: { ...fFork.env, FAKE_ACP_SEED_SESSION: 'qoder-sess-src-1' },
+      nativeSessionId: 'qoder-sess-src-1',
+      forkSession: true,
+      additionalDirectories: extraDirs,
+      idleTimeoutMs: 60_000,
+    });
+    try {
+      const forkedState = await forkSession.open();
+      expect(forkedState.sessionId).toBe('qoder-fork-1');
+      const forkEntries = fFork.readLog();
+      const initialForkMsg = forkEntries.find(e => e.message?.method === 'session/fork')?.message;
+      expect(initialForkMsg?.params?.additionalDirectories).toEqual(extraDirs);
+    } finally {
+      await forkSession.close(true);
     }
   });
 });

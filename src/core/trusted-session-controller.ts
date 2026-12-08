@@ -1,6 +1,8 @@
 import type { TrustedCaller } from '../types.js';
 import type { DaemonSession } from './types.js';
 import { getBot } from '../bot-registry.js';
+import { readGlobalConfig } from '../global-config.js';
+import { resolveBotToBotSerialInput } from './bot-to-bot-serial-input.js';
 import { isCodexAppCliId } from '../adapters/cli/types.js';
 import { isRemoteRunnerSessionCli } from './remote-runner-passthrough.js';
 
@@ -20,13 +22,29 @@ export function isSerialGroupInput(ds: DaemonSession, caller?: TrustedCaller): b
  * that is running — another bot's message silently rewrites someone else's task.
  * Codex App (codexAppSteerable) and Remote Runner (durable activeTurnSteer)
  * already enforce the same rule inside their runners; adopted sessions keep
- * the external CLI's own input handling. An idle CLI still takes it at once. */
+ * the external CLI's own input handling. An idle CLI still takes it at once.
+ *
+ * The operator switch `botToBotSerialInput` (global default ON, per-bot
+ * tri-state override via resolveBotToBotSerialInput) turns this Queue rule off
+ * for the bot: when the effective value is false the foreign-bot message is
+ * admitted through the ordinary busy-input path exactly like a human message
+ * (the three execution paths share the same resolved value). The explicit
+ * `@steer` lane is unaffected in either direction. The group-level
+ * `groupSerialInput` rule (isSerialGroupInput) is independent and still queues
+ * when configured. */
 export function foreignBotInputWaitsForActiveTurn(
   ds: DaemonSession,
   input: { foreignBotSender?: true; botSteerRequested?: true },
 ): boolean {
   if (input.foreignBotSender !== true || input.botSteerRequested === true) return false;
   if (ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode) return false;
+  // Hot-read the effective policy: per-bot bots.json override > global
+  // config.json > built-in true. A Dashboard flip reaches this ingress decision
+  // within the global reader's short TTL (and immediately in the writing
+  // process); the per-bot registry is synced in memory by the config stores.
+  if (!resolveBotToBotSerialInput(getBot(ds.larkAppId).config, readGlobalConfig())) {
+    return false;
+  }
   // Same precedence as worker-pool's sessionCliId.
   const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId;
   if (isCodexAppCliId(cliId)) return false;

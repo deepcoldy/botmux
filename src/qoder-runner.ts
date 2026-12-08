@@ -11,10 +11,16 @@ import {
   parseQoderIdleTimeout,
   type QoderAcpMcpServer,
   type QoderAcpModeId,
+  type QoderAcpSessionInfo,
+  type QoderAcpUsageUpdate,
   type QoderImagePromptBlock,
   type QoderMcpServersInput,
   type QoderPromptBlock,
 } from './services/qoder-acp.js';
+import {
+  compactQoderSessionInfo,
+  compactQoderUsageUpdate,
+} from './services/qoder-live-notifications.js';
 import {
   findQoderBuiltinModel,
   isQoderReasoningEffort,
@@ -37,6 +43,7 @@ const output = new RunnerControlWriter();
 const values = new Map<string, string>();
 const pluginDirs: string[] = [];
 const addDirs: string[] = [];
+const seenAddDirs = new Set<string>();
 let yoloFlag = false;
 let forkSessionFlag = false;
 let effortOptionalFlag = false;
@@ -71,7 +78,16 @@ for (let i = argOffset; i < process.argv.length; ) {
     continue;
   }
   if (key === '--add-dir') {
-    if (value.trim()) addDirs.push(resolve(value));
+    const trimmed = value.trim();
+    if (!trimmed || /[\x00-\x1f\x7f]/.test(value) || trimmed.startsWith('-')) {
+      output.error('qoder runner: invalid --add-dir\n');
+      process.exit(2);
+    }
+    const resolvedDir = resolve(trimmed);
+    if (!seenAddDirs.has(resolvedDir)) {
+      seenAddDirs.add(resolvedDir);
+      addDirs.push(resolvedDir);
+    }
     i += 2;
     continue;
   }
@@ -184,6 +200,8 @@ let nativeSessionId = values.get('--native-session-id')?.trim() || undefined;
 let observedModeId: string | undefined;
 let hasPublishedReasoningEffort = false;
 let lastPublishedReasoningEffort: string | null | undefined;
+let lastPublishedUsageKey: string | undefined;
+let lastPublishedSessionInfoKey: string | undefined;
 
 function publishReasoningEffort(reasoningEffort: string | null): void {
   if (closing || !nativeSessionId) return;
@@ -191,6 +209,34 @@ function publishReasoningEffort(reasoningEffort: string | null): void {
   hasPublishedReasoningEffort = true;
   lastPublishedReasoningEffort = reasoningEffort;
   output.marker('reasoning_observed', { nativeSessionId, reasoningEffort });
+}
+
+function publishUsageUpdate(usage: QoderAcpUsageUpdate): void {
+  if (closing || !nativeSessionId) return;
+  const compact = compactQoderUsageUpdate(usage);
+  if (!compact) return;
+  const payload = {
+    threadId: nativeSessionId,
+    ...compact,
+  };
+  const key = JSON.stringify(payload);
+  if (key === lastPublishedUsageKey) return;
+  lastPublishedUsageKey = key;
+  output.marker('usage_update', payload);
+}
+
+function publishSessionInfo(info: QoderAcpSessionInfo): void {
+  if (closing || !nativeSessionId) return;
+  const compact = compactQoderSessionInfo(info);
+  if (!compact) return;
+  const payload = {
+    threadId: nativeSessionId,
+    ...compact,
+  };
+  const key = JSON.stringify(payload);
+  if (key === lastPublishedSessionInfoKey) return;
+  lastPublishedSessionInfoKey = key;
+  output.marker('session_info', payload);
 }
 
 const initialModel = values.get('--model') ? resolveQoderModelId(values.get('--model')!) || undefined : undefined;
@@ -221,8 +267,11 @@ const session = new QoderAcpSession({
     // Publish immediately so a mid-turn runner crash still preserves this session for resume.
     if (nativeSessionId === sessionId) return;
     nativeSessionId = sessionId;
+    observedModeId = undefined;
     hasPublishedReasoningEffort = false;
     lastPublishedReasoningEffort = undefined;
+    lastPublishedUsageKey = undefined;
+    lastPublishedSessionInfoKey = undefined;
     if (!closing) output.marker('thread', { threadId: sessionId });
   },
   onStateChange(state) {
@@ -250,6 +299,12 @@ const session = new QoderAcpSession({
   },
   onReasoningEffort(reasoningEffort) {
     publishReasoningEffort(reasoningEffort);
+  },
+  onSessionInfo(info) {
+    publishSessionInfo(info);
+  },
+  onUsageUpdate(usage) {
+    publishUsageUpdate(usage);
   },
   onWarning(warning) {
     // Non-fatal gateway reconcile diagnostic (the turn still runs; the
@@ -424,6 +479,8 @@ async function drain(): Promise<void> {
           },
         }, controller.signal);
         if (!closing) {
+          if (result.latestUsage) publishUsageUpdate(result.latestUsage);
+          if (result.sessionInfo) publishSessionInfo(result.sessionInfo);
           if (result.stopReason === 'cancelled' || activeInterrupted) {
             // Fence CoT on ACP-reported cancel so no trailing entries leak after cancel.
             cot.abort(cotGen);

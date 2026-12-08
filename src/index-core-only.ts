@@ -48,7 +48,7 @@ if (process.env.BOTMUX_CORE_SKIP_DOTENV !== '1') {
 // Same boot-env hygiene as index-daemon: a daemon is never a session, so scrub
 // any session-scoped vars that a parent (e.g. a botmux session that spawned us)
 // might have leaked, or hook-runner / worker isolation would misbehave.
-for (const k of ['BOTMUX_SESSION_ID', 'BOTMUX_LARK_APP_ID', 'BOTMUX_CHAT_ID', 'BOTMUX_CHAT_TYPE', 'BOTMUX_ROOT_MESSAGE_ID', 'BOTMUX_OWNER_OPEN_ID', '__OWNER_OPEN_ID']) {
+for (const k of ['BOTMUX_SESSION_ID', 'BOTMUX_LARK_APP_ID', 'BOTMUX_CHAT_ID', 'BOTMUX_CHAT_TYPE', 'BOTMUX_ONCALL_TRACE_DIR', 'BOTMUX_ROOT_MESSAGE_ID', 'BOTMUX_OWNER_OPEN_ID', '__OWNER_OPEN_ID']) {
   delete process.env[k];
 }
 // Marker-driven cleanup of pane-inherited ATOMCODE_HOME (BOTMUX=1 is not in

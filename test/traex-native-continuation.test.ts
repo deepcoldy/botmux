@@ -430,7 +430,7 @@ describe('Worker resetTraexAutoModelBeforePendingTurn & flushPending during TRAE
     if (opts.switchToBackupFirst) {
       expect(controller.commitSwitch({
         kind: 'switch',
-        reason: 'available_model',
+        reason: 'capacity_timeout',
         turnId: 'om_1',
         fromModel: 'core',
         toModel: 'backup',

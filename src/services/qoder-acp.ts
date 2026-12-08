@@ -259,7 +259,7 @@ export interface QoderAcpSessionOptions {
   loadHistory?: boolean;
   /** MCP servers normalized into Qoder's ACP wire schema. */
   mcpServers?: QoderMcpServersInput;
-  /** Additional workspace directories passed to `session/new`. */
+  /** Additional workspace directories passed to `session/new`, `session/resume`, `session/load`, and `session/fork`. */
   additionalDirectories?: readonly string[];
   /** Initial permission mode to apply via `session/set_mode`. */
   modeId?: QoderAcpModeId | string;
@@ -1208,11 +1208,15 @@ class QoderAcpConnection {
 
       if (opts.nativeSessionId && opts.forkSession) {
         const sourceSessionId = opts.nativeSessionId;
-        const control = await conn.request('session/fork', {
+        const forkParams: Json = {
           sessionId: sourceSessionId,
           cwd: opts.cwd,
           mcpServers: opts.mcpServers,
-        }, conn.requestTimeoutMs, result => {
+        };
+        if (opts.additionalDirectories?.length) {
+          forkParams.additionalDirectories = [...opts.additionalDirectories];
+        }
+        const control = await conn.request('session/fork', forkParams, conn.requestTimeoutMs, result => {
           if (typeof result.sessionId === 'string' && result.sessionId.trim() && result.sessionId !== sourceSessionId) {
             conn.sessionId = result.sessionId;
             conn.state.sessionId = result.sessionId;
@@ -1232,11 +1236,15 @@ class QoderAcpConnection {
           conn.replayUpdateSink = opts.onReplayUpdate;
         }
         try {
-          const control = await conn.request(method, {
+          const resumeParams: Json = {
             sessionId: conn.sessionId,
             cwd: opts.cwd,
             mcpServers: opts.mcpServers,
-          }, conn.requestTimeoutMs, result => {
+          };
+          if (opts.additionalDirectories?.length) {
+            resumeParams.additionalDirectories = [...opts.additionalDirectories];
+          }
+          const control = await conn.request(method, resumeParams, conn.requestTimeoutMs, result => {
             if (result.sessionId === undefined || result.sessionId === conn.sessionId) {
               conn.observeState(result);
             }
@@ -1427,6 +1435,7 @@ class QoderAcpConnection {
     sessionId?: string;
     cwd: string;
     mcpServers: QoderAcpMcpServer[];
+    additionalDirectories?: readonly string[];
     switchToFork?: boolean;
     onCommit?: (sessionId: string) => void;
   }): Promise<QoderAcpForkResult> {
@@ -1453,6 +1462,7 @@ class QoderAcpConnection {
         sessionId: sourceSessionId,
         cwd: params.cwd,
         mcpServers: params.mcpServers,
+        ...(params.additionalDirectories?.length ? { additionalDirectories: [...params.additionalDirectories] } : {}),
       }, this.requestTimeoutMs, value => {
         if (typeof value.sessionId !== 'string' || !value.sessionId) {
           throw new Error('qoder_acp_fork_invalid');
@@ -1524,6 +1534,7 @@ class QoderAcpConnection {
       sessionId: string;
       cwd: string;
       mcpServers: QoderAcpMcpServer[];
+      additionalDirectories?: readonly string[];
       onReplayUpdate?: (update: Json) => void;
       onCommit?: (sessionId: string) => void;
     },
@@ -1551,6 +1562,7 @@ class QoderAcpConnection {
         sessionId: params.sessionId,
         cwd: params.cwd,
         mcpServers: params.mcpServers,
+        ...(params.additionalDirectories?.length ? { additionalDirectories: [...params.additionalDirectories] } : {}),
       }, this.requestTimeoutMs, result => {
         if (result.sessionId !== undefined && result.sessionId !== params.sessionId) {
           throw new Error('qoder_acp_resume_mismatch');
@@ -2545,6 +2557,7 @@ export class QoderAcpSession {
       sessionId?: string;
       cwd?: string;
       mcpServers?: QoderMcpServersInput;
+      additionalDirectories?: readonly string[];
       switchToFork?: boolean;
     } = {},
     signal?: AbortSignal,
@@ -2605,10 +2618,14 @@ export class QoderAcpSession {
       const mcpServers = options.mcpServers !== undefined
         ? normalizeQoderAcpMcpServers(options.mcpServers)
         : this.mcpServers;
+      const additionalDirectories = options.additionalDirectories !== undefined
+        ? (options.additionalDirectories.length > 0 ? [...options.additionalDirectories] : undefined)
+        : this.additionalDirectories;
       const result = await this.awaitExclusiveOperation(conn, () => conn!.fork({
         sessionId: options.sessionId,
         cwd: options.cwd ?? this.cwd,
         mcpServers,
+        additionalDirectories,
         switchToFork: options.switchToFork,
         onCommit: switching ? commitIdentity : undefined,
       }), opSignal, undefined, rollbackAfterAbort);
@@ -2663,7 +2680,12 @@ export class QoderAcpSession {
 
   async loadSession(
     sessionId: string,
-    options: { cwd?: string; mcpServers?: QoderMcpServersInput; onReplayUpdate?: (update: Json) => void } = {},
+    options: {
+      cwd?: string;
+      mcpServers?: QoderMcpServersInput;
+      additionalDirectories?: readonly string[];
+      onReplayUpdate?: (update: Json) => void;
+    } = {},
     signal?: AbortSignal,
   ): Promise<QoderAcpObservedState> {
     return this.switchSession('session/load', sessionId, options, signal);
@@ -2671,7 +2693,11 @@ export class QoderAcpSession {
 
   async resumeSession(
     sessionId: string,
-    options: { cwd?: string; mcpServers?: QoderMcpServersInput } = {},
+    options: {
+      cwd?: string;
+      mcpServers?: QoderMcpServersInput;
+      additionalDirectories?: readonly string[];
+    } = {},
     signal?: AbortSignal,
   ): Promise<QoderAcpObservedState> {
     return this.switchSession('session/resume', sessionId, options, signal);
@@ -2754,7 +2780,12 @@ export class QoderAcpSession {
   private async switchSession(
     method: 'session/resume' | 'session/load',
     sessionId: string,
-    options: { cwd?: string; mcpServers?: QoderMcpServersInput; onReplayUpdate?: (update: Json) => void },
+    options: {
+      cwd?: string;
+      mcpServers?: QoderMcpServersInput;
+      additionalDirectories?: readonly string[];
+      onReplayUpdate?: (update: Json) => void;
+    },
     signal?: AbortSignal,
   ): Promise<QoderAcpObservedState> {
     if (this.disposed) throw new Error('qoder_acp_closed');
@@ -2822,10 +2853,14 @@ export class QoderAcpSession {
       const mcpServers = options.mcpServers !== undefined
         ? normalizeQoderAcpMcpServers(options.mcpServers)
         : this.mcpServers;
+      const additionalDirectories = options.additionalDirectories !== undefined
+        ? (options.additionalDirectories.length > 0 ? [...options.additionalDirectories] : undefined)
+        : this.additionalDirectories;
       const state = await this.awaitExclusiveOperation(conn, () => conn!.switchSession(method, {
         sessionId: targetSessionId,
         cwd: options.cwd ?? this.cwd,
         mcpServers,
+        additionalDirectories,
         onReplayUpdate: options.onReplayUpdate,
         onCommit: commitIdentity,
       }), opSignal, undefined, rollbackAfterAbort);

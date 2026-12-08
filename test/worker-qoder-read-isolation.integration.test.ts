@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -49,7 +49,7 @@ function seedHost(root: string, marker: string): void {
 
 function writeProbeRunner(path: string): void {
   writeFileSync(path, `
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const argv = process.argv.slice(2);
 const arg = (name) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : null; };
@@ -63,7 +63,12 @@ const capture = {
   isolatedAuth: configDir ? read(join(configDir, '.auth', 'user')) : null,
   customFlag: process.env.CUSTOM_FLAG ?? null,
 };
-writeFileSync(join(process.cwd(), 'capture.jsonl'), JSON.stringify(capture) + '\\n', { flag: 'a' });
+const dir = process.cwd();
+const stamp = String(process.hrtime.bigint()).padStart(20, '0');
+const capturePath = join(dir, \`capture-\${stamp}-\${process.pid}.json\`);
+const tmpPath = join(dir, \`.capture-\${process.pid}-\${stamp}.tmp\`);
+writeFileSync(tmpPath, JSON.stringify(capture));
+renameSync(tmpPath, capturePath);
 process.stdout.write('Qoder integration runner ready\\n›\\n');
 setInterval(() => {}, 1000);
 `);
@@ -78,6 +83,7 @@ function startWorker(input: {
   ambientQoder?: string;
 }) {
   let logs = '';
+  let closed = false;
   const messages: unknown[] = [];
   const env = {
     ...process.env,
@@ -94,24 +100,97 @@ function startWorker(input: {
     cwd: resolve('.'), env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
   activeWorkers.push(worker);
+  worker.once('close', () => { closed = true; });
   worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
   worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
   worker.on('message', msg => messages.push(msg));
-  return { worker, logs: () => logs, messages };
+  return { worker, logs: () => logs, isClosed: () => closed, messages };
 }
 
-function captures(path: string): RunnerCapture[] {
-  if (!existsSync(path)) return [];
-  return readFileSync(path, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line) as RunnerCapture);
+function captureFiles(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter(name => name.startsWith('capture-') && name.endsWith('.json'))
+    .sort()
+    .map(name => join(dir, name));
 }
 
-async function waitForCaptures(path: string, count: number, logs: () => string): Promise<RunnerCapture[]> {
-  const deadline = Date.now() + 30_000;
-  while (captures(path).length < count) {
-    if (Date.now() >= deadline) throw new Error(logs() || `timed out waiting for ${count} captures`);
+function readCaptures(dir: string): { rows: RunnerCapture[]; lastParseError?: string } {
+  const rows: RunnerCapture[] = [];
+  let lastParseError: string | undefined;
+  for (const filePath of captureFiles(dir)) {
+    try {
+      const raw = readFileSync(filePath, 'utf8');
+      if (raw.trim().length > 0) {
+        rows.push(JSON.parse(raw) as RunnerCapture);
+      } else {
+        lastParseError = 'empty file';
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        // File vanished or not yet visible; retry on next poll.
+      } else if (err instanceof SyntaxError) {
+        lastParseError = err.message;
+      } else {
+        throw err;
+      }
+    }
+  }
+  return { rows, lastParseError };
+}
+
+async function waitForCaptures(
+  dir: string,
+  count: number,
+  worker: ReturnType<typeof spawnNodeTsScript>,
+  logs: () => string,
+  timeoutMs = 30_000,
+): Promise<RunnerCapture[]> {
+  const deadline = Date.now() + timeoutMs;
+  let lastParseError: string | undefined;
+  while (true) {
+    const { rows, lastParseError: parseError } = readCaptures(dir);
+    if (parseError) lastParseError = parseError;
+    if (rows.length >= count) return rows;
+    if (worker.exitCode !== null || worker.signalCode !== null) {
+      const detail = lastParseError ? ` (last parse error: ${lastParseError})` : '';
+      const out = logs();
+      throw new Error(
+        `worker exited (code=${worker.exitCode}, signal=${worker.signalCode}) before producing ${count} captures in ${dir}${detail}${out ? `\n${out}` : ''}`,
+      );
+    }
+    if (Date.now() >= deadline) {
+      const detail = lastParseError ? ` (last parse error: ${lastParseError})` : '';
+      const out = logs();
+      throw new Error(
+        `timed out after ${timeoutMs}ms waiting for ${count} captures in ${dir}${detail}${out ? `\n${out}` : ''}`,
+      );
+    }
     await new Promise(r => setTimeout(r, 25));
   }
-  return captures(path);
+}
+
+async function waitForWorkerClose(
+  isClosed: () => boolean,
+  hasUnexpectedCapture: () => boolean,
+  timeoutMs = 30_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!isClosed() && !hasUnexpectedCapture() && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 25));
+  }
+}
+
+async function waitForLogSubstring(
+  getLogs: () => string,
+  needle: string,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!getLogs().includes(needle) && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 25));
+  }
 }
 
 describe('Qoder worker read-isolation production integration', () => {
@@ -136,9 +215,9 @@ describe('Qoder worker read-isolation production integration', () => {
       larkAppId: 'cli_qoder_custom', larkAppSecret: 'test-secret', sandbox: true, env: { CUSTOM_FLAG: 'kept' },
       model: 'byok/custom-fast', reasoningEffort: 'high', reasoningEffortOptional: true,
     });
-    await waitForCaptures(join(home, 'capture.jsonl'), 1, logs);
+    await waitForCaptures(home, 1, worker, logs);
     worker.send({ type: 'restart', attemptId: 'custom-respawn' });
-    const rows = await waitForCaptures(join(home, 'capture.jsonl'), 2, logs);
+    const rows = await waitForCaptures(home, 2, worker, logs);
     const isolatedConfigDir = realpathSync(join(botmuxHome, 'bots', 'cli_qoder_custom', 'qoder'));
     for (const row of rows) {
       expect(row.customAuth).toBeNull();
@@ -175,9 +254,9 @@ describe('Qoder worker read-isolation production integration', () => {
       larkAppId: 'cli_qoder_explicit', larkAppSecret: 'test-secret', sandbox: true,
       model: 'byok/custom-fast', reasoningEffort: 'high', reasoningEffortOptional: false,
     });
-    await waitForCaptures(join(home, 'capture.jsonl'), 1, logs);
+    await waitForCaptures(home, 1, worker, logs);
     worker.send({ type: 'restart', attemptId: 'explicit-respawn' });
-    const rows = await waitForCaptures(join(home, 'capture.jsonl'), 2, logs);
+    const rows = await waitForCaptures(home, 2, worker, logs);
     const isolatedConfigDir = realpathSync(join(botmuxHome, 'bots', 'cli_qoder_explicit', 'qoder'));
     for (const row of rows) {
       const configDirIdx = row.argv.indexOf('--config-dir');
@@ -212,10 +291,11 @@ describe('Qoder worker read-isolation production integration', () => {
       larkAppId: 'cli_qoder_current', larkAppSecret: 'test-secret', sandbox: true,
       env: { QODER_CONFIG_DIR: otherBot },
     });
-    const [row] = await waitForCaptures(join(home, 'capture.jsonl'), 1, logs);
+    const [row] = await waitForCaptures(home, 1, worker, logs);
     expect(row.isolatedAuth).toBe('DEFAULT_AUTH');
     expect(row.isolatedAuth).not.toBe('OTHER_BOT_AUTH');
     expect(row.customAuth).toBeNull();
+    await waitForLogSubstring(logs, 'refusing Qoder provisioning source inside managed bots root');
     expect(logs()).toContain('refusing Qoder provisioning source inside managed bots root');
   }, 45_000);
 
@@ -232,21 +312,18 @@ describe('Qoder worker read-isolation production integration', () => {
     const runnerPath = join(home, 'fake-qoder-runner.mjs');
     writeProbeRunner(runnerPath);
     const sessionId = 'qoder-fallback-link-refusal';
-    const { worker, logs, messages } = startWorker({ sessionId, dataDir, home, runnerPath, customQoder: otherBot });
+    const { worker, logs, isClosed, messages } = startWorker({ sessionId, dataDir, home, runnerPath, customQoder: otherBot });
     worker.send({
       type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root', workingDir: home,
       cliId: 'qodercli', cliPathOverride: '/bin/true', backendType: 'pty', prompt: '', turnId: 'om_test',
       larkAppId: 'cli_qoder_current', larkAppSecret: 'test-secret', sandbox: true,
       env: { QODER_CONFIG_DIR: otherBot },
     });
-    const deadline = Date.now() + 15_000;
-    while (worker.exitCode === null && !messages.some(m => (m as { type?: string })?.type === 'error') && Date.now() < deadline) {
-      await new Promise(r => setTimeout(r, 25));
-    }
-    expect(existsSync(join(home, 'capture.jsonl'))).toBe(false);
+    await waitForWorkerClose(isClosed, () => captureFiles(home).length > 0);
+    expect(captureFiles(home)).toEqual([]);
     expect(`${logs()}\n${JSON.stringify(messages)}`).toContain('host ~/.qoder resolves inside managed bots root');
     expect(readFileSync(join(otherBot, '.auth', 'user'), 'utf8')).toBe('OTHER_BOT_AUTH');
-  }, 30_000);
+  }, 45_000);
 
   it.skipIf(!sandboxRuntime)('rejects a custom root containing workingDir before launching the runner', async () => {
     const root = makeTemp('botmux-qoder-worker-overlap-');
@@ -259,20 +336,115 @@ describe('Qoder worker read-isolation production integration', () => {
     const runnerPath = join(work, 'fake-qoder-runner.mjs');
     writeProbeRunner(runnerPath);
     const sessionId = 'qoder-overlap-refusal';
-    const { worker, logs, messages } = startWorker({ sessionId, dataDir, home, runnerPath, customQoder: work });
+    const { worker, logs, isClosed, messages } = startWorker({ sessionId, dataDir, home, runnerPath, customQoder: work });
     worker.send({
       type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root', workingDir: work,
       cliId: 'qodercli', cliPathOverride: '/bin/true', backendType: 'pty', prompt: '', turnId: 'om_test',
       larkAppId: 'cli_qoder_overlap', larkAppSecret: 'test-secret', sandbox: true,
       env: { QODER_CONFIG_DIR: work },
     });
-    const deadline = Date.now() + 15_000;
-    while (worker.exitCode === null && !messages.some(m => ['error', 'claude_exit'].includes((m as { type?: string })?.type ?? '')) && Date.now() < deadline) {
-      await new Promise(r => setTimeout(r, 25));
-    }
-    expect(existsSync(join(work, 'capture.jsonl'))).toBe(false);
+    await waitForWorkerClose(isClosed, () => captureFiles(work).length > 0);
+    expect(captureFiles(work)).toEqual([]);
     expect(`${logs()}\n${JSON.stringify(messages)}`).toMatch(/Qoder read-isolation layout.*workingDir/);
-  }, 30_000);
+  }, 45_000);
+
+  it.skipIf(!sandboxRuntime)('forwards safe sandboxPaths directories via --add-dir while excluding host Qoder, denied paths, and files under read isolation', async () => {
+    const root = makeTemp('botmux-qoder-worker-adddir-');
+    const botmuxHome = join(root, '.botmux');
+    const dataDir = join(botmuxHome, 'data');
+    const home = join(root, 'home');
+    const workspace = join(root, 'workspace');
+    const extraRw = join(root, 'extra-rw');
+    const extraRo = join(root, 'extra-ro');
+    const deniedDir = join(root, 'extra-denied');
+    const customQoder = join(root, 'qoder-custom');
+    const defaultHost = join(home, '.qoder');
+    const fileEntry = join(root, 'not-a-dir.txt');
+
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(extraRw, { recursive: true });
+    mkdirSync(extraRo, { recursive: true });
+    mkdirSync(deniedDir, { recursive: true });
+    writeFileSync(join(extraRw, 'rw.txt'), 'RW_OK');
+    writeFileSync(join(extraRo, 'ro.txt'), 'RO_OK');
+    writeFileSync(fileEntry, 'PLAIN_FILE');
+    seedHost(customQoder, 'CUSTOM_AUTH');
+    seedHost(defaultHost, 'DEFAULT_AUTH');
+
+    const runnerPath = join(workspace, 'fake-qoder-adddir-runner.mjs');
+    writeFileSync(runnerPath, `
+import { readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { join } from 'node:path';
+const argv = process.argv.slice(2);
+const addDirs = [];
+for (let i = 0; i < argv.length; i++) {
+  if (argv[i] === '--add-dir' && argv[i + 1]) addDirs.push(argv[i + 1]);
+}
+const read = (p) => { try { return readFileSync(p, 'utf8'); } catch { return null; } };
+const capture = {
+  argv,
+  addDirs,
+  rwContent: read(join(${JSON.stringify(extraRw)}, 'rw.txt')),
+  roContent: read(join(${JSON.stringify(extraRo)}, 'ro.txt')),
+  customAuth: read(join(${JSON.stringify(customQoder)}, '.auth', 'user')),
+  defaultAuth: read(join(${JSON.stringify(defaultHost)}, '.auth', 'user')),
+};
+// #4791 hardened capture layout: atomic capture-*.json files consumed by
+// waitForCaptures/readCaptures (the old capture.jsonl layout is gone).
+const stamp = Date.now();
+const capturePath = join(process.cwd(), 'capture-' + stamp + '-' + process.pid + '.json');
+const tmpPath = join(process.cwd(), '.capture-' + process.pid + '-' + stamp + '.tmp');
+writeFileSync(tmpPath, JSON.stringify(capture));
+renameSync(tmpPath, capturePath);
+process.stdout.write('Qoder add-dir runner ready\\n›\\n');
+setInterval(() => {}, 1000);
+`);
+
+    const sessionId = 'qoder-add-dir-isolation';
+    const { worker, logs } = startWorker({
+      sessionId,
+      dataDir,
+      home,
+      runnerPath,
+      customQoder,
+      ambientQoder: customQoder,
+    });
+    worker.send({
+      type: 'init',
+      sessionId,
+      chatId: 'oc_test',
+      rootMessageId: 'om_root',
+      workingDir: workspace,
+      cliId: 'qodercli',
+      cliPathOverride: '/bin/true',
+      backendType: 'pty',
+      prompt: '',
+      turnId: 'om_test',
+      larkAppId: 'cli_qoder_adddir',
+      larkAppSecret: 'test-secret',
+      sandbox: true,
+      sandboxPaths: {
+        readWrite: [extraRw, workspace, deniedDir, home],
+        readOnly: [extraRo, customQoder, defaultHost, fileEntry, botmuxHome],
+        deny: [deniedDir],
+      },
+    });
+    const rows = await waitForCaptures(workspace, 1, worker, logs);
+    const row = rows[0] as unknown as {
+      addDirs: string[];
+      rwContent: string | null;
+      roContent: string | null;
+      customAuth: string | null;
+      defaultAuth: string | null;
+    };
+    expect(row.addDirs).toEqual([realpathSync(extraRw), realpathSync(extraRo)]);
+    expect(row.rwContent).toBe('RW_OK');
+    expect(row.roContent).toBe('RO_OK');
+    expect(row.customAuth).toBeNull();
+    expect(row.defaultAuth).toBeNull();
+  }, 60_000);
 });
 
 describe.skipIf(!privateNsRuntime)('Qoder scratch resume (real COW, private mount namespace)', () => {
@@ -283,6 +455,7 @@ describe.skipIf(!privateNsRuntime)('Qoder scratch resume (real COW, private moun
     const run = runInPrivateMountNs(`
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { killProcessTree } from './test/helpers/process-tree.js';
 import { spawnNodeTsScript } from './test/helpers/ts-runner.js';
 const base = ${JSON.stringify(base)};
 const work = join(base, 'work');
@@ -293,7 +466,7 @@ mkdirSync(home, { recursive: true });
 mkdirSync(join(base, 'bin'), { recursive: true });
 const runnerPath = join(base, 'bin', 'fake-qoder-runner.mjs');
 writeFileSync(runnerPath, \`
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const argv = process.argv.slice(2);
 const arg = (name) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : null; };
@@ -308,7 +481,10 @@ if (!nativeSessionId && !hadTranscript) {
   writeFileSync(transcript, JSON.stringify({ type: 'workspace-directories', directories: [cwd] }) + '\\\\n');
 }
 const capture = { nativeSessionId: nativeSessionId ?? null, transcriptReadable: existsSync(transcript) };
-writeFileSync(join(process.env.BOTMUX_SEND_RELAY, 'capture-' + (hadTranscript ? 'second' : 'first') + '.json'), JSON.stringify(capture));
+const capturePath = join(process.env.BOTMUX_SEND_RELAY, 'capture-' + (hadTranscript ? 'second' : 'first') + '.json');
+const captureTmp = capturePath + '.tmp-' + process.pid;
+writeFileSync(captureTmp, JSON.stringify(capture));
+renameSync(captureTmp, capturePath);
 process.stdout.write('Qoder scratch runner ready\\\\n›\\\\n');
 setInterval(() => {}, 1000);
 \`);
@@ -335,9 +511,8 @@ async function launch(phase, resume) {
   worker.send({ type: 'init', sessionId: sid, chatId: 'oc_fixture', rootMessageId: 'om_fixture', workingDir: work,
     cliId: 'qodercli', cliPathOverride: '/bin/true', backendType: 'pty', prompt: '', larkAppId: 'app_test', larkAppSecret: 'fixture-secret',
     ...(resume ? { resume: true, cliSessionId: 'scratch-native' } : {}) });
-  await waitFor(() => !!read(phase), 60_000);
-  worker.kill('SIGKILL');
-  if (worker.exitCode === null) await new Promise(resolve => worker.once('exit', resolve));
+  await waitFor(() => !!read(phase) || worker.exitCode !== null || worker.signalCode !== null, 60_000);
+  await killProcessTree(worker);
 }
 await launch('first', false);
 await launch('second', true);

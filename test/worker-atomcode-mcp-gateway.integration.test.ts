@@ -1,9 +1,11 @@
 import type { ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { killProcessTree } from './helpers/process-tree.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { waitForJsonFile } from './helpers/wait-for-json-file.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { installLocalPlugin } from '../src/core/plugins/install.js';
 import { ensureGatewayEntry } from '../src/core/plugins/mcp/gateway-installer.js';
@@ -19,11 +21,25 @@ const roots: string[] = [];
 const sleep = (ms: number) => new Promise(resolveSleep => setTimeout(resolveSleep, ms));
 
 async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  child.kill('SIGTERM');
-  const timer = setTimeout(() => child.kill('SIGKILL'), 3_000);
-  await new Promise<void>(done => child.once('exit', () => done()));
-  clearTimeout(timer);
+  await killProcessTree(child);
+}
+
+async function waitForLaunchRecord<T>(
+  launchRecord: string,
+  worker: ChildProcess,
+  getLogs: () => string,
+  getErrorMessages?: () => unknown[],
+  timeoutMs = 30_000,
+): Promise<T> {
+  try {
+    return await waitForJsonFile<T>(launchRecord, {
+      timeoutMs,
+      shouldStop: () => worker.exitCode !== null || worker.signalCode !== null,
+    });
+  } catch (err) {
+    const errors = getErrorMessages ? `\n${JSON.stringify(getErrorMessages())}` : '';
+    throw new Error(`${(err as Error).message}\n${getLogs()}${errors}`);
+  }
 }
 
 afterEach(async () => {
@@ -81,8 +97,10 @@ describe('worker AtomCode MCP Gateway launch wiring', () => {
     const launchRecord = join(root, 'runner-launch.json');
     const fakeRunner = join(root, 'fake-atomcode-runner.mjs');
     writeFileSync(fakeRunner, `
-import { existsSync, writeFileSync } from 'node:fs';
-writeFileSync(${JSON.stringify(launchRecord)}, JSON.stringify({
+import { existsSync, renameSync, writeFileSync } from 'node:fs';
+const launchRecord = ${JSON.stringify(launchRecord)};
+const tmpRecord = \`\${launchRecord}.\${process.pid}.tmp\`;
+writeFileSync(tmpRecord, JSON.stringify({
   pid: process.pid,
   home: process.env.HOME,
   atomcodeHome: process.env.ATOMCODE_HOME,
@@ -92,6 +110,7 @@ writeFileSync(${JSON.stringify(launchRecord)}, JSON.stringify({
   installEntry: process.env.BOTMUX_MCP_GATEWAY_INSTALL_ENTRY ?? null,
   configExists: existsSync(${JSON.stringify(expectedConfig)}),
 }));
+renameSync(tmpRecord, launchRecord);
 process.stdout.write('AtomCode runner ready\\n›\\n');
 setInterval(() => {}, 1000);
 `);
@@ -129,20 +148,29 @@ setInterval(() => {}, 1000);
       prompt: '', larkAppId: 'app_test', larkAppSecret: 'secret',
     } satisfies DaemonToWorker);
 
-    const deadline = Date.now() + 30_000;
-    while ((!existsSync(launchRecord) || !readSessionMcpRuntimeManifest(sessionId, dataDir)?.entries.length)
-      && Date.now() < deadline) {
+    const launch = await waitForLaunchRecord<{
+      pid: number;
+      home?: string;
+      atomcodeHome?: string;
+      argv: string[];
+      gatewaySocketPresent: boolean;
+      gatewayRequired?: string;
+      installEntry: string | null;
+      configExists: boolean;
+    }>(
+      launchRecord,
+      worker,
+      () => logs.join(''),
+      () => messages.filter(m => m.type === 'error'),
+    );
+    fakePids.add(launch.pid);
+    const manifestDeadline = Date.now() + 10_000;
+    while (!readSessionMcpRuntimeManifest(sessionId, dataDir)?.entries.length && Date.now() < manifestDeadline) {
       if (worker.exitCode !== null || worker.signalCode !== null) {
-        throw new Error(`worker exited before runner launch\n${logs.join('')}`);
+        throw new Error(`worker exited before manifest populated\n${logs.join('')}`);
       }
       await sleep(50);
     }
-    if (!existsSync(launchRecord)) {
-      throw new Error(`runner did not launch\n${logs.join('')}\n${JSON.stringify(messages.filter(m => m.type === 'error'))}`);
-    }
-
-    const launch = JSON.parse(readFileSync(launchRecord, 'utf8'));
-    fakePids.add(launch.pid);
     expect(readSessionMcpRuntimeManifest(sessionId, dataDir)?.entries).toHaveLength(1);
     expect(launch.gatewaySocketPresent).toBe(true);
     expect(launch.gatewayRequired).toBe('1');
@@ -176,14 +204,17 @@ setInterval(() => {}, 1000);
     const launchRecord = join(root, 'runner-launch.json');
     const fakeRunner = join(root, 'fake-atomcode-runner.mjs');
     writeFileSync(fakeRunner, `
-import { existsSync, writeFileSync } from 'node:fs';
-writeFileSync(${JSON.stringify(launchRecord)}, JSON.stringify({
+import { existsSync, renameSync, writeFileSync } from 'node:fs';
+const launchRecord = ${JSON.stringify(launchRecord)};
+const tmpRecord = \`\${launchRecord}.\${process.pid}.tmp\`;
+writeFileSync(tmpRecord, JSON.stringify({
   pid: process.pid,
   gatewaySocketPresent: !!process.env.BOTMUX_MCP_GATEWAY_SOCKET,
   gatewayRequired: process.env.BOTMUX_MCP_GATEWAY_REQUIRED ?? null,
   installEntry: process.env.BOTMUX_MCP_GATEWAY_INSTALL_ENTRY ?? null,
   configExists: existsSync(${JSON.stringify(relocatedConfig)}),
 }));
+renameSync(tmpRecord, launchRecord);
 process.stdout.write('AtomCode runner ready\\n›\\n');
 setInterval(() => {}, 1000);
 `);
@@ -216,15 +247,13 @@ setInterval(() => {}, 1000);
       prompt: '', larkAppId: 'app_test', larkAppSecret: 'secret',
     } satisfies DaemonToWorker);
 
-    const deadline = Date.now() + 30_000;
-    while (!existsSync(launchRecord) && Date.now() < deadline) {
-      if (worker.exitCode !== null || worker.signalCode !== null) {
-        throw new Error(`worker exited before runner launch\n${logs.join('')}`);
-      }
-      await sleep(50);
-    }
-    expect(existsSync(launchRecord)).toBe(true);
-    const launch = JSON.parse(readFileSync(launchRecord, 'utf8'));
+    const launch = await waitForLaunchRecord<{
+      pid: number;
+      gatewaySocketPresent: boolean;
+      gatewayRequired: string | null;
+      installEntry: string | null;
+      configExists: boolean;
+    }>(launchRecord, worker, () => logs.join(''));
     fakePids.add(launch.pid);
     expect(launch.gatewaySocketPresent).toBe(false);
     expect(launch.gatewayRequired).toBeNull();
@@ -267,12 +296,15 @@ setInterval(() => {}, 1000);
     const launchRecord = join(root, 'runner-launch.json');
     const fakeRunner = join(root, 'fake-atomcode-runner.mjs');
     writeFileSync(fakeRunner, `
-import { existsSync, writeFileSync } from 'node:fs';
-writeFileSync(${JSON.stringify(launchRecord)}, JSON.stringify({
+import { existsSync, renameSync, writeFileSync } from 'node:fs';
+const launchRecord = ${JSON.stringify(launchRecord)};
+const tmpRecord = \`\${launchRecord}.\${process.pid}.tmp\`;
+writeFileSync(tmpRecord, JSON.stringify({
   pid: process.pid,
   expectedExists: existsSync(${JSON.stringify(expectedConfig)}),
   ambientExists: existsSync(${JSON.stringify(ambientConfig)}),
 }));
+renameSync(tmpRecord, launchRecord);
 process.stdout.write('AtomCode runner ready\\n›\\n');
 setInterval(() => {}, 1000);
 `);
@@ -306,15 +338,11 @@ setInterval(() => {}, 1000);
       prompt: '', larkAppId: 'app_test', larkAppSecret: 'secret',
     } satisfies DaemonToWorker);
 
-    const deadline = Date.now() + 30_000;
-    while (!existsSync(launchRecord) && Date.now() < deadline) {
-      if (worker.exitCode !== null || worker.signalCode !== null) {
-        throw new Error(`worker exited before runner launch\n${logs.join('')}`);
-      }
-      await sleep(50);
-    }
-    expect(existsSync(launchRecord)).toBe(true);
-    const launch = JSON.parse(readFileSync(launchRecord, 'utf8'));
+    const launch = await waitForLaunchRecord<{
+      pid: number;
+      expectedExists: boolean;
+      ambientExists: boolean;
+    }>(launchRecord, worker, () => logs.join(''));
     fakePids.add(launch.pid);
     expect(launch.expectedExists).toBe(true);
     expect(launch.ambientExists).toBe(false);

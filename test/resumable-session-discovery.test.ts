@@ -73,6 +73,21 @@ describe('discoverClaudeFamilySessions (Claude-family / Genius)', () => {
     });
   });
 
+  it('filters managed sessions and cleans external titles through a real Claude paste wrapper', async () => {
+    const wrapped = (content: string) => `\n\n<pasted_content id="0001">\n${content}\n</pasted_content id="0001">\n`;
+    writeSession('-root-managed', 'managed-wrapped', [
+      { type: 'user', cwd: '/root/proj', message: { role: 'user', content: wrapped('<user_message>\nhello\n</user_message>') } },
+      { type: 'assistant', message: { role: 'assistant', content: 'managed reply' } },
+    ]);
+    writeSession('-root-external', 'external-wrapped', [
+      { type: 'user', cwd: '/root/proj', message: { role: 'user', content: wrapped('hello external') } },
+      { type: 'assistant', message: { role: 'assistant', content: 'external reply' } },
+    ]);
+
+    const out = await discoverClaudeFamilySessions(dataDir, 10);
+    expect(out).toEqual([expect.objectContaining({ cliSessionId: 'external-wrapped', title: 'hello external' })]);
+  });
+
   it('prefers a customTitle that appears after the first user prompt', async () => {
     writeSession('-root-proj', 'rename-after-prompt', [
       { type: 'user', cwd: '/root/proj', message: { role: 'user', content: 'fix the parser bug' } },

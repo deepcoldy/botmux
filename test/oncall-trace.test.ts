@@ -1,0 +1,1714 @@
+import { createHash } from 'node:crypto';
+import {
+  appendFileSync, closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync,
+  readdirSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync,
+} from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, join, parse, sep } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildBotmuxEnvAssignments } from '../src/adapters/backend/tmux-backend.js';
+import { botHomePath } from '../src/adapters/cli/read-isolation.js';
+import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
+import type { DaemonSession } from '../src/core/types.js';
+import { __testOnly_resetBotRegistry, loadBotConfigs, registerBot, type BotConfig } from '../src/bot-registry.js';
+import {
+  captureOncallTraceInput, clearOncallTraceInputs, ensureSessionOncallTraceDir, isOncallTraceEligible, recordOncallTraceClosed, recordOncallTraceTurn,
+  suggestOncallTraceDir, validateOncallTraceDir, type OncallTraceMeta,
+} from '../src/services/oncall-trace.js';
+import { scrubTraceArtifactText, isTraceSecretKey } from '../src/services/oncall-trace-scrub.js';
+import { encodeTraceArtifact } from '../src/services/oncall-trace-artifact.js';
+import { readTranscriptArtifacts, traceTranscriptEnd, traceTranscriptSnapshot } from '../src/services/oncall-trace-transcript.js';
+import { ProtectedResultStore } from '../src/services/protected-result-store.js';
+import { applyOncallTraceDirEnv, scrubSessionTurnMarkerEnv } from '../src/utils/child-env.js';
+import { acquireFileLockSync } from '../src/utils/file-lock.js';
+import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import { once } from 'node:events';
+
+let dir: string;
+let bot: BotConfig;
+let session: Parameters<typeof ensureSessionOncallTraceDir>[0]['session'];
+let protection: ProtectedResultStore;
+let transcript: string;
+const start = new Date(2026, 11, 7, 8, 9, 10);
+const later = new Date(2026, 11, 8, 13, 14, 15);
+
+beforeEach(() => {
+  __testOnly_resetBotRegistry();
+  dir = realpathSync(mkdtempSync(join(tmpdir(), 'botmux-oncall-trace-')));
+  const workingDir = join(dir, 'project');
+  const traceDir = join(dir, 'trace');
+  mkdirSync(workingDir);
+  mkdirSync(traceDir);
+  const configPath = join(dir, 'bots.json');
+  writeFileSync(configPath, JSON.stringify([{
+    larkAppId: 'cli_oncall_trace',
+    larkAppSecret: 'test-secret',
+    cliId: 'claude-code',
+    defaultOncall: { enabled: true, workingDir, traceDir },
+    oncallChats: [{ chatId: 'oc_traced', workingDir }],
+  }]));
+  vi.stubEnv('BOTS_CONFIG', configPath);
+  vi.stubEnv('SESSION_DATA_DIR', join(dir, 'sessions'));
+  [bot] = loadBotConfigs();
+  registerBot(bot);
+  session = {
+    sessionId: 'abcdefgh-rest-of-id', chatId: 'oc_traced', chatType: 'group', title: 'First message',
+    chatDisplayName: '业务 // Ops', createdAt: start.toISOString(), cliId: bot.cliId, cliSessionId: 'native-trace-fixture',
+    workingDir, scope: 'thread', rootMessageId: 'om_first', status: 'active',
+  };
+  protection = new ProtectedResultStore(dir);
+  const project = workingDir.replace(/[^A-Za-z0-9-]/g, '-');
+  transcript = join(homedir(), '.claude', 'projects', project, `${session.cliSessionId}.jsonl`);
+});
+
+afterEach(() => {
+  if (session) clearOncallTraceInputs(session.sessionId);
+  if (transcript) rmSync(dirname(transcript), { recursive: true, force: true });
+  if (dir) rmSync(dir, { recursive: true, force: true });
+  __testOnly_resetBotRegistry();
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
+
+function prepare(input = session): string {
+  const path = ensureSessionOncallTraceDir({ bot, session: input, protection, model: 'model-fixture', now: start });
+  expect(path).toBeDefined();
+  input.oncallTraceDir = path;
+  input.oncallTraceRoot = dirname(dirname(path!));
+  return path!;
+}
+
+function appendTranscript(entries: object[]): void {
+  mkdirSync(dirname(transcript), { recursive: true });
+  appendFileSync(transcript, entries.map(entry => JSON.stringify(entry)).join('\n') + '\n');
+}
+
+function user(text: string, now = start) {
+  return { type: 'user', timestamp: now.toISOString(), message: { role: 'user', content: [{ type: 'text', text }] } };
+}
+
+function readMeta(path: string): OncallTraceMeta {
+  return JSON.parse(readFileSync(join(path, 'meta.json'), 'utf8'));
+}
+
+function readEvents(path: string): Record<string, unknown>[] {
+  return readFileSync(join(path, 'events.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+}
+
+function record(turnId: string, dispatchAttempt = 1, input = session) {
+  return recordOncallTraceTurn({
+    bot, session: input, protection, now: later,
+    turn: { turnId, dispatchAttempt, senderOpenId: 'ou_sender', status: 'completed' },
+  });
+}
+
+function claudeTool(id: string, input: unknown, output: unknown, error = false): object[] {
+  return [
+    { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input }] } },
+    { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: output, is_error: error }] } },
+  ];
+}
+
+function artifact(path: string, leaf: string): Record<string, unknown> {
+  return JSON.parse(readFileSync(join(path, leaf), 'utf8'));
+}
+
+describe('Oncall trace selection and path validation', () => {
+  it.each([
+    ['/data00/home/user/vca-knowledge', '/data00/home/user/vca-knowledge-oncall-trace'],
+    ['/data00/home/user/vca-knowledge/', '/data00/home/user/vca-knowledge-oncall-trace'],
+    ['~/vca-knowledge', '~/vca-knowledge-oncall-trace'],
+    ['/repos/my:project?', '/repos/myproject-oncall-trace'],
+    ['/', '~/botmux-oncall-trace'],
+    ['~/', '~/botmux-oncall-trace'],
+    ['', '~/botmux-oncall-trace'],
+  ])('suggests a sibling for %s', (workingDir, expected) => {
+    expect(suggestOncallTraceDir(workingDir)).toBe(expected);
+  });
+
+  it('canonicalizes an existing directory and only creates a missing path when requested', () => {
+    const root = bot.defaultOncall!.traceDir!;
+    const alias = join(dir, 'alias');
+    symlinkSync(root, alias);
+    expect(validateOncallTraceDir(alias + '/')).toEqual({ ok: true, resolvedPath: root });
+    const missing = join(alias, 'parent', 'new');
+    expect(validateOncallTraceDir(missing, { createIfMissing: false })).toEqual({ ok: false, error: 'traceDir_not_found' });
+    expect(existsSync(missing)).toBe(false);
+    expect(validateOncallTraceDir(missing, { createIfMissing: true })).toEqual({
+      ok: true, resolvedPath: join(root, 'parent', 'new'),
+    });
+    expect(statSync(missing).mode & 0o777).toBe(0o700);
+    expect(statSync(dirname(missing)).mode & 0o777).toBe(0o700);
+    expect(validateOncallTraceDir('~/')).toEqual({ ok: true, resolvedPath: realpathSync(homedir()) });
+  });
+
+  it('rejects unsafe paths, including symlinks into .git and dangling ancestors', () => {
+    const git = join(dir, '.git');
+    const file = join(dir, 'file');
+    const link = join(dir, 'linked-file');
+    const gitLink = join(dir, 'linked-git');
+    const dangling = join(dir, 'dangling');
+    mkdirSync(git);
+    writeFileSync(file, '');
+    symlinkSync(file, link);
+    symlinkSync(git, gitLink);
+    symlinkSync(join(dir, 'gone'), dangling);
+    symlinkSync('/', join(dir, 'linked-root'));
+    const rootEscape = join(dir, ...dir.split(sep).filter(Boolean).map(() => '..'));
+    expect(rootEscape).toBe(parse(dir).root);
+    for (const path of [
+      'relative', '/', rootEscape, dir + '/bad\0path', git, join(git, 'logs'), file,
+      link, join(link, 'new'), gitLink, join(gitLink, 'new'), dangling, join(dangling, 'new'),
+      join(dir, 'linked-root'),
+    ]) {
+      expect(validateOncallTraceDir(path, { createIfMissing: true }).ok, path).toBe(false);
+    }
+  });
+
+  it('enables only currently bound groups of an enabled and configured bot', () => {
+    expect(isOncallTraceEligible(bot, session)).toBe(true);
+    expect(isOncallTraceEligible(bot, { ...session, chatType: 'p2p' })).toBe(false);
+    expect(isOncallTraceEligible(bot, { ...session, chatId: 'oc_other' })).toBe(false);
+    expect(isOncallTraceEligible({ ...bot, larkAppId: 'cli_other' }, session)).toBe(false);
+    const defaultOncall = bot.defaultOncall!;
+    expect(isOncallTraceEligible({ ...bot, defaultOncall: { ...defaultOncall, enabled: false } }, session)).toBe(false);
+    expect(isOncallTraceEligible({ ...bot, defaultOncall: { ...defaultOncall, traceDir: ' ' } }, session)).toBe(false);
+    expect(ensureSessionOncallTraceDir({ bot, session: { ...session, chatType: 'p2p' }, protection })).toBeUndefined();
+  });
+});
+
+describe('Oncall session trace files', () => {
+  it('creates private files, snapshots scoped skills, and reuses the persisted directory on a later date', async () => {
+    const projectSkill = join(session.workingDir!, '.agents', 'skills', 'project');
+    const boundSkill = join(dir, 'linked-skills', 'bound');
+    const explicitSkill = join(homedir(), '.agents', 'skills', basename(dir) + '-explicit');
+    const unusedSkill = join(homedir(), '.agents', 'skills', basename(dir) + '-unused');
+    const text = '---\nname: example\n---\nSkill fixture.\n';
+    try {
+      for (const [folder, name] of [[projectSkill, 'project'], [boundSkill, 'bound'], [explicitSkill, 'explicit'], [unusedSkill, 'unused']]) {
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(join(folder, 'SKILL.md'), text.replace('example', name));
+      }
+      bot.oncallSelfImprovement = {
+        enabled: true, time: '18:00', timezone: 'UTC', analyzer: { kind: 'isolated-cli' }, teamRole: false,
+        skillPaths: [join(projectSkill, 'SKILL.md'), join(boundSkill, 'SKILL.md'), join(dir, 'missing', 'SKILL.md')],
+      };
+      bot.skills = { include: ['skill:explicit'] };
+
+      const path = prepare();
+      expect(path).toBe(join(bot.defaultOncall!.traceDir!, '2026-12-07', '080910-业务-Ops-abcdefgh'));
+      expect(statSync(path).mode & 0o777).toBe(0o700);
+      expect(statSync(dirname(path)).mode & 0o777).toBe(0o700);
+      expect(statSync(join(path, 'meta.json')).mode & 0o777).toBe(0o600);
+      const hash = (name: string) => createHash('sha256').update(text.replace('example', name)).digest('hex');
+      expect(readMeta(path)).toMatchObject({
+        schemaVersion: 1, sessionId: session.sessionId, chatId: session.chatId, larkAppId: bot.larkAppId,
+        chatName: session.chatDisplayName, rootMessageId: 'om_first', scope: 'thread', workingDir: session.workingDir,
+        cliId: 'claude-code', model: 'model-fixture', status: 'active', createdAt: start.toISOString(),
+        updatedAt: start.toISOString(), closedAt: null, turnCount: 0, recordedTurnIds: [],
+        loadedSkills: expect.arrayContaining([
+          { name: 'project', path: join(projectSkill, 'SKILL.md'), sha256: hash('project') },
+          { name: 'bound', path: join(boundSkill, 'SKILL.md'), sha256: hash('bound') },
+          { name: 'explicit', path: realpathSync(join(explicitSkill, 'SKILL.md')), sha256: hash('explicit') },
+        ]),
+      });
+      expect(readMeta(path).loadedSkills).toHaveLength(3);
+      const restored = { ...session, chatDisplayName: 'Renamed chat' };
+      writeFileSync(join(projectSkill, 'SKILL.md'), text.replace('example', 'updated'));
+      expect(ensureSessionOncallTraceDir({ bot, session: restored, protection, now: later })).toBe(path);
+      expect(readMeta(path).loadedSkills).toContainEqual({
+        name: 'updated', path: join(projectSkill, 'SKILL.md'), sha256: hash('updated'),
+      });
+    } finally {
+      rmSync(explicitSkill, { recursive: true, force: true });
+      rmSync(unusedSkill, { recursive: true, force: true });
+    }
+  });
+
+  it('writes only new structured messages, scrubs secrets, and deduplicates with the dispatch attempt', async () => {
+    const path = prepare();
+    appendTranscript([
+      user('first request token=sk-1234567890abcdef'),
+      {
+        type: 'assistant', timestamp: start.toISOString(), message: { role: 'assistant', content: [
+          { type: 'tool_use', id: 'tool1', name: 'Bash', input: { command: 'echo --password synthetic-do-not-log' } },
+        ] },
+      },
+      {
+        type: 'user', timestamp: start.toISOString(), message: { role: 'user', content: [
+          { type: 'tool_result', tool_use_id: 'tool1', content: 'done' },
+        ] },
+      },
+    ]);
+    await record('om_first');
+    await record('om_first', 1, { ...session });
+    appendTranscript([user('follow-up request', later)]);
+    await record('om_second');
+    await record('om_second', 2);
+    const events = readEvents(path);
+    expect(events).toHaveLength(3);
+    expect(events[0]).toMatchObject({
+      type: 'turn', at: later.toISOString(), turnId: 'om_first', dispatchAttempt: 1, status: 'success',
+      terminalStatus: 'completed', senderOpenId: 'ou_sender',
+      conversationDelta: { status: 'ok', messages: expect.arrayContaining([
+        expect.objectContaining({ role: 'user', text: 'first request token=<redacted>' }),
+        expect.objectContaining({ role: 'agent', event: expect.objectContaining({ kind: 'run' }) }),
+      ]) },
+    });
+    expect(events[1]).toMatchObject({ conversationDelta: { messages: [expect.objectContaining({ text: 'follow-up request' })] } });
+    expect(events[2]).toMatchObject({ turnId: 'om_second', dispatchAttempt: 2, conversationDelta: { status: 'ok', messages: [] } });
+    const log = JSON.stringify(events);
+    expect(log).not.toContain('1234567890abcdef');
+    expect(log).not.toContain('synthetic-do-not-log');
+    expect(statSync(join(path, 'events.jsonl')).mode & 0o777).toBe(0o600);
+    expect(readMeta(path)).toMatchObject({ turnCount: 3, updatedAt: later.toISOString() });
+    expect(readMeta(path).recordedTurnIds).toHaveLength(3);
+  });
+
+  it('does not replay earlier messages when a later identical command marks them as retries', async () => {
+    const path = prepare();
+    const tool = (id: string, now = start) => ({
+      type: 'assistant', timestamp: now.toISOString(), message: { role: 'assistant', content: [
+        { type: 'tool_use', id, name: 'Bash', input: { command: 'git status --short' } },
+      ] },
+    });
+    const result = (id: string, now = start) => ({
+      type: 'user', timestamp: now.toISOString(), message: { role: 'user', content: [
+        { type: 'tool_result', tool_use_id: id, content: 'done' },
+      ] },
+    });
+    appendTranscript([user('first request'), tool('tool-one'), result('tool-one')]);
+    await record('om_first_command');
+    const firstDelta = readEvents(path)[0].conversationDelta as { throughOffset: number };
+    appendTranscript([user('second request', later), tool('tool-two', later), result('tool-two', later)]);
+    await record('om_second_command');
+    const secondDelta = readEvents(path)[1].conversationDelta as {
+      fromOffset: number; throughOffset: number; messages: Array<{ text?: string }>;
+    };
+    expect(secondDelta.fromOffset).toBe(firstDelta.throughOffset);
+    expect(secondDelta.throughOffset).toBe(firstDelta.throughOffset + 2);
+    expect(secondDelta.messages).toHaveLength(2);
+    expect(secondDelta.messages[0]).toMatchObject({ text: 'second request' });
+    expect(JSON.stringify(secondDelta.messages)).not.toContain('first request');
+  });
+
+  it.each(['session flag', 'durable protection store'])('writes only the redacted placeholder when protected by %s', async source => {
+    const path = prepare();
+    const secret = 'undelivered protected result';
+    captureOncallTraceInput(session, 'om_protected', secret, 1);
+    appendTranscript([user(secret), ...claudeTool('protected', { command: secret }, secret)]);
+    if (source === 'session flag') session.protectedResults = true;
+    else protection.begin({
+      appId: bot.larkAppId, chatId: session.chatId, sessionId: session.sessionId,
+      turnId: 'om_protected', ownerUnionId: 'on_fixture', pluginId: 'test-plugin',
+    }, 'receipt_synthetic', 'a'.repeat(64));
+    await record('om_protected');
+    await record('om_protected');
+    await record('om_protected', 2);
+    const placeholder = {
+      type: 'turn_redacted', at: later.toISOString(), turnId: 'om_protected', status: 'success',
+      terminalStatus: 'completed', reason: 'protected_results',
+    };
+    expect(readEvents(path)).toEqual([placeholder, placeholder]);
+    expect(existsSync(join(path, 'inputs'))).toBe(false);
+    expect(existsSync(join(path, 'tools'))).toBe(false);
+    expect(readFileSync(join(path, 'meta.json'), 'utf8')).not.toContain(secret);
+    expect(readMeta(path).turnCount).toBe(2);
+  });
+
+  it.each(['existing meta', 'legacy empty marker', 'legacy empty marker with refresh', 'legacy gap already cleared'])('keeps failed protected checkpoints private with %s', async startingState => {
+    const path = prepare();
+    const privatePrompt = 'private protected prompt';
+    const privateCommand = 'private protected command';
+    appendTranscript([user(privatePrompt), ...claudeTool('protected-call', { command: privateCommand }, privatePrompt)]);
+    const hardlink = transcript + '.protected-checkpoint-rejected';
+    linkSync(transcript, hardlink);
+    session.protectedResults = true;
+    await record('om_protected_checkpoint_failure');
+    expect(readEvents(path)).toEqual([expect.objectContaining({ type: 'turn_redacted', reason: 'protected_results' })]);
+    if (startingState === 'existing meta' || startingState === 'legacy gap already cleared') {
+      expect(readMeta(path)).toMatchObject({ protectedGap: true, artifactBaselineRequired: true });
+      expect(readMeta(path)).not.toHaveProperty('artifactBaselineEmpty');
+    } else {
+      const meta = readMeta(path) as unknown as Record<string, unknown>;
+      delete meta.artifactBaselineRequired;
+      meta.artifactBaselineEmpty = true;
+      writeFileSync(join(path, 'meta.json'), JSON.stringify(meta));
+    }
+    session.protectedResults = false;
+    if (startingState === 'legacy empty marker with refresh') {
+      expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+      expect(readMeta(path)).toMatchObject({ artifactBaselineRequired: true });
+      expect(readMeta(path)).not.toHaveProperty('artifactBaselineEmpty');
+    }
+    unlinkSync(hardlink);
+    await record('om_visible_after_protection');
+    expect(readMeta(path)).toMatchObject({ artifactBaselineRequired: true });
+    expect(readMeta(path)).not.toHaveProperty('protectedGap');
+    if (startingState === 'legacy gap already cleared') {
+      const meta = readMeta(path) as unknown as Record<string, unknown>;
+      expect(meta.messageCursor).toBeDefined();
+      delete meta.artifactBaselineRequired;
+      meta.artifactBaselineEmpty = true;
+      writeFileSync(join(path, 'meta.json'), JSON.stringify(meta));
+    }
+    clearOncallTraceInputs(session.sessionId);
+    await record('om_restart_without_dispatch');
+
+    const visible = readEvents(path).slice(1);
+    expect(visible.map(event => event.turnId)).toEqual(['om_visible_after_protection', 'om_restart_without_dispatch']);
+    for (const event of visible) {
+      expect(event).toMatchObject({ type: 'turn', toolFilesTruncated: true });
+      expect(event).not.toHaveProperty('inputFile');
+      expect(event).not.toHaveProperty('toolFiles');
+    }
+    expect(existsSync(join(path, 'inputs'))).toBe(false);
+    expect(existsSync(join(path, 'tools'))).toBe(false);
+    expect(readMeta(path).artifactBaselineRequired).toBe(true);
+
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+    appendTranscript([user('verified visible prompt'), ...claudeTool('visible-call', {}, 'verified result')]);
+    await record('om_after_verified_refresh');
+    expect(artifact(path, 'inputs/om_after_verified_refresh.json')).toMatchObject({ text: 'verified visible prompt', source: 'transcript' });
+    expect(artifact(path, 'tools/om_after_verified_refresh-001.json')).toMatchObject({ callId: 'visible-call' });
+    expect(readdirSync(join(path, 'inputs'))).toEqual(['om_after_verified_refresh.json']);
+    expect(readdirSync(join(path, 'tools'))).toEqual(['om_after_verified_refresh-001.json']);
+    const events = JSON.stringify(readEvents(path));
+    expect(events).not.toContain(privatePrompt);
+    expect(events).not.toContain(privateCommand);
+  });
+
+  it('stores the complete dispatched Argos input, scrubs credentials, and retains query context', async () => {
+    const path = prepare();
+    const link = 'https://host/trace?logid=20261207abc&region=cn&meeting_id=123';
+    const card = `Argos 告警卡片\n${'说明：会议链路细节。'.repeat(100)}\n${link}`;
+    const prompt = `${card}\n${link}&token=opaque-secret&api_key=api-secret&viewToken=opaque-view&t=12345678&short=1&spare=sk-123456789abcdef\n`
+      + 'Authorization: Bearer bearer-fixture Basic dXNlcjpwYXNz u-abc1234567890123 t-def1234567890123 '
+      + 'BOTMUX_CUSTOM=environment-secret --api-key "quoted value" --keyword om_trace keypoint: reason';
+    captureOncallTraceInput(session, 'om_card', prompt, 1);
+    expect(existsSync(join(path, 'inputs'))).toBe(false);
+    appendTranscript([user('This is a different transcript text')]);
+    await record('om_card');
+    const leaf = 'inputs/om_card.json';
+    const saved = artifact(path, leaf);
+    expect(saved).toMatchObject({
+      schemaVersion: 1, turnId: 'om_card', dispatchAttempt: 1, senderOpenId: 'ou_sender',
+      at: later.toISOString(), source: 'dispatch', truncated: false,
+    });
+    expect(saved.text).toBe(`${card}\n${link}&token=<redacted>&api_key=<redacted>&viewToken=<redacted>&t=<redacted>&short=1&spare=<redacted>\n`
+      + 'Authorization: <redacted> <redacted> <redacted> <redacted> '
+      + 'BOTMUX_CUSTOM=<redacted> --api-key "<redacted>" --keyword om_trace keypoint: reason');
+    expect(readEvents(path)[0]).toMatchObject({ inputFile: leaf, skillsHash: [] });
+    expect(statSync(join(path, 'inputs')).mode & 0o777).toBe(0o700);
+    expect(statSync(join(path, leaf)).mode & 0o777).toBe(0o600);
+  });
+
+  it('captures an actual daemon-to-worker message without writing before settlement', async () => {
+    const { sendWorkerSessionInput } = await import('../src/core/worker-pool.js');
+    const path = prepare();
+    const send = vi.fn(() => true);
+    const ds = {
+      session, larkAppId: bot.larkAppId, chatId: session.chatId, worker: { send, connected: true },
+    } as unknown as DaemonSession;
+    const text = 'Argos trace details '.repeat(75) + 'https://host/trace?logid=123&region=cn';
+    const message = { type: 'message' as const, turnId: 'om_dispatched', dispatchAttempt: 1, content: text };
+    expect(sendWorkerSessionInput(ds, message)).toBe(true);
+    expect(send).toHaveBeenCalledWith(message);
+    expect(existsSync(join(path, 'inputs'))).toBe(false);
+    await record(message.turnId);
+    expect(artifact(path, 'inputs/om_dispatched.json')).toMatchObject({ text, source: 'dispatch' });
+  });
+
+  it('does not attribute tools from pre-existing native history to a new archive', async () => {
+    appendTranscript([user('prior request'), ...claudeTool('unrelated', { command: 'old' }, 'old')]);
+    const path = prepare();
+    appendTranscript([user('new request'), ...claudeTool('current', { command: 'new' }, 'new')]);
+    await record('om_new_request');
+    expect(readEvents(path)[0]).toMatchObject({ toolFiles: [{ callId: 'current' }] });
+    expect(artifact(path, 'inputs/om_new_request.json').text).toBe('new request');
+  });
+
+  it('keeps post-open native evidence when a rotated transcript refresh waits for the trace lock', async () => {
+    appendTranscript([user('original transcript')]);
+    const path = prepare();
+    renameSync(transcript, transcript + '.rotated');
+    appendTranscript([user('replacement transcript history')]);
+    const key = createHash('sha256').update(JSON.stringify([bot.larkAppId, session.sessionId])).digest('hex');
+    const lease = acquireFileLockSync(join(process.env.SESSION_DATA_DIR!, 'oncall-trace-locks', key));
+    let settled: Promise<void>;
+    try {
+      expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+      appendTranscript([user('prompt after open'), ...claudeTool('after-open-call', {}, 'current output')]);
+      settled = record('om_after_locked_open');
+    } finally { lease.release(); }
+    await settled;
+    expect(artifact(path, 'inputs/om_after_locked_open.json').text).toBe('prompt after open');
+    expect(readEvents(path)[0]).toMatchObject({ toolFiles: [{ callId: 'after-open-call' }] });
+  });
+
+  it('checkpoints a confirmed same-inode shrink before reading current tools', async () => {
+    appendTranscript([user('x'.repeat(1_500))]);
+    const path = prepare();
+    const inode = statSync(transcript).ino;
+    truncateSync(transcript, 0);
+    appendTranscript([user('short rewritten history'), ...claudeTool('rewritten-call', {}, 'history')]);
+    expect(statSync(transcript).ino).toBe(inode);
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+    await record('om_empty_after_shrink');
+    expect(readEvents(path)[0]).not.toHaveProperty('toolFiles');
+    appendTranscript([user('current after shrink'), ...claudeTool('current-after-shrink', {}, 'current')]);
+    await record('om_after_shrink');
+    expect(readEvents(path)[1]).toMatchObject({ toolFiles: [{ callId: 'current-after-shrink' }] });
+  });
+
+  it('recovers a full input from newly observed transcript entries after losing dispatch memory', async () => {
+    const path = prepare();
+    const prompt = '故障明细'.repeat(220) + ' https://host/trace?logid=123&region=cn';
+    captureOncallTraceInput(session, 'om_restarted', prompt, 1);
+    clearOncallTraceInputs(session.sessionId);
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+    appendTranscript([user(prompt)]);
+    await record('om_restarted');
+    await record('om_no_input');
+    expect(artifact(path, 'inputs/om_restarted.json')).toMatchObject({ source: 'transcript', text: prompt, truncated: false });
+    expect(readEvents(path)[1]).not.toHaveProperty('inputFile');
+    expect(readdirSync(join(path, 'inputs'))).toEqual(['om_restarted.json']);
+  });
+
+  it('bounds input and tool artifacts by JSON UTF-8 bytes and preserves the small counterpart', async () => {
+    const path = prepare();
+    captureOncallTraceInput(session, 'om_large', '长🙂"\n'.repeat(200_000), 1);
+    appendTranscript([user('large'), ...claudeTool('huge', { command: 'small' }, '长🙂"\n'.repeat(200_000))]);
+    await record('om_large');
+    const tool = 'tools/om_large-001.json';
+    const input = 'inputs/om_large.json';
+    for (const leaf of [tool, input]) {
+      expect(statSync(join(path, leaf)).size).toBeLessThanOrEqual(1024 * 1024);
+      expect(artifact(path, leaf).truncated).toBe(true);
+    }
+    const saved = artifact(path, tool);
+    expect(saved.input).toEqual({ command: 'small' });
+    expect(saved.output).toEqual(expect.stringMatching(/^长🙂"\n/));
+    expect(String(saved.output)).not.toContain('�');
+    expect(readEvents(path)[0]).toMatchObject({ inputFile: input, toolFiles: [{ file: tool, seq: 1, truncated: true }] });
+  });
+
+  it.each(['plain', 'URL-encoded'])('never archives a long JWT prefix cut by the input cap (%s)', async encoding => {
+    const path = prepare();
+    const jwtParts = ['eyJ' + 'h'.repeat(2000), 'p'.repeat(50), 'ss'];
+    const partialJwt = encoding === 'plain' ? jwtParts.join('.') : 'https://host/trace?value=' + jwtParts.join('%2E');
+    const useful = 'retain this triage context ';
+    const prefix = useful + ' '.repeat(1024 * 1024 - useful.length - partialJwt.length);
+    captureOncallTraceInput(session, 'om_truncated_jwt', prefix + partialJwt + 'signature-end', 1);
+    await record('om_truncated_jwt');
+    const saved = artifact(path, 'inputs/om_truncated_jwt.json');
+    expect(saved.truncated).toBe(true);
+    expect(String(saved.text).startsWith(useful)).toBe(true);
+    expect(String(saved.text).includes('eyJ')).toBe(false);
+    expect(/h{100}/.test(String(saved.text))).toBe(false);
+  });
+
+  it('archives raw Claude tool input and block output in call order, without duplicating them on the next turn', async () => {
+    const path = prepare();
+    const url = 'https://host/trace?logid=123&region=cn';
+    const raw = '原始查询返回'.repeat(700) + ` ${url}&view_token=private-view`;
+    appendTranscript([
+      user('run the incident query'),
+      ...claudeTool('call-1', { command: `trace --keyword my-log ${url}`, password: 'private-password' }, [{ type: 'text', text: raw }]),
+      ...claudeTool('call-2', { command: 'fail' }, 'failed', true),
+      claudeTool('call-3', { command: 'still running' }, undefined)[0]!,
+    ]);
+    await record('om_claude');
+    appendTranscript([user('follow-up'), ...claudeTool('new-call', { command: 'new' }, 'new result')]);
+    await record('om_next');
+    const a = 'tools/om_claude-001.json';
+    const b = 'tools/om_claude-002.json';
+    const c = 'tools/om_claude-003.json';
+    expect(artifact(path, a)).toMatchObject({
+      seq: 1, schemaVersion: 1, turnId: 'om_claude', callId: 'call-1', toolName: 'Bash', status: 'ok', truncated: false,
+      input: { command: `trace --keyword my-log ${url}`, password: '<redacted>' },
+      output: [{ type: 'text', text: raw.replace('private-view', '<redacted>') }],
+    });
+    expect(artifact(path, b)).toMatchObject({ seq: 2, callId: 'call-2', status: 'error' });
+    expect(artifact(path, c)).toMatchObject({ seq: 3, callId: 'call-3', status: 'pending' });
+    expect(artifact(path, c)).not.toHaveProperty('output');
+    expect(statSync(join(path, 'tools')).mode & 0o777).toBe(0o700);
+    expect(statSync(join(path, a)).mode & 0o777).toBe(0o600);
+    expect(readEvents(path)[0]).toMatchObject({ toolFiles: [
+      { file: a, seq: 1, callId: 'call-1', toolName: 'Bash', truncated: false },
+      { file: b, seq: 2, callId: 'call-2' }, { file: c, seq: 3, callId: 'call-3' },
+    ] });
+    expect(readEvents(path)[1]).toMatchObject({ toolFiles: [{ file: 'tools/om_next-001.json', seq: 1, callId: 'new-call' }] });
+    expect(readdirSync(join(path, 'tools'))).toHaveLength(4);
+  });
+
+  it('extracts both Codex tool dialects and refreshes metadata across native-session and path changes', async () => {
+    session.cliSessionId = undefined;
+    const path = prepare();
+    expect(readMeta(path)).not.toHaveProperty('cliSessionId');
+    expect(readMeta(path)).not.toHaveProperty('transcriptPath');
+    session.cliId = 'codex';
+    session.cliSessionId = 'bbbbbbbb-bbbb-7bbb-8bbb-bbbbbbbbbbbb';
+    const codexHome = join(dir, 'codex');
+    vi.stubEnv('CODEX_HOME', codexHome);
+    transcript = join(codexHome, 'sessions', '2026', '12', '07', `rollout-2026-12-07T08-09-10-${session.cliSessionId}.jsonl`);
+    const args = '{"cmd":"inf trace --token fixture-secret https://host/trace?logid=123&region=cn"}';
+    const output = 'Wall time: 0.1 seconds\nProcess exited with code 1\n' + '原始返回'.repeat(700);
+    const response = (type: string, data: object) => ({ type: 'response_item', payload: { type, ...data } });
+    const prompt = 'Codex query '.repeat(80);
+    appendTranscript([
+      { type: 'session_meta', payload: { id: session.cliSessionId } },
+      response('message', { role: 'user', content: [{ type: 'input_text', text: prompt }] }),
+      { type: 'event_msg', payload: { type: 'user_message', message: prompt } },
+      response('function_call', { call_id: 'exec-1', name: 'exec_command', arguments: args }),
+      response('function_call_output', { call_id: 'exec-1', output }),
+      response('custom_tool_call', { call_id: 'custom-1', name: 'apply_patch', input: 'patch t-0123456789abcd' }),
+      response('custom_tool_call_output', { call_id: 'custom-1', output: [{ type: 'text', text: 'ghp_abcdefghijklmnopqrstuvwxyz' }] }),
+    ]);
+    await record('om_codex');
+    expect(readMeta(path)).toMatchObject({ cliId: 'codex', cliSessionId: session.cliSessionId, transcriptPath: realpathSync(transcript) });
+    expect(artifact(path, 'inputs/om_codex.json')).toMatchObject({ text: prompt, source: 'transcript' });
+    expect(artifact(path, 'tools/om_codex-001.json')).toMatchObject({
+      callId: 'exec-1', status: 'error', input: args.replace('fixture-secret', '<redacted>'), output, truncated: false,
+    });
+    expect(artifact(path, 'tools/om_codex-002.json')).toMatchObject({
+      callId: 'custom-1', status: 'ok', input: 'patch <redacted>', output: [{ type: 'text', text: '<redacted>' }],
+    });
+    session.cliId = 'claude-code';
+    session.cliSessionId = 'another-native-session';
+    transcript = join(homedir(), '.claude', 'projects', session.workingDir!.replace(/[^A-Za-z0-9-]/g, '-'), `${session.cliSessionId}.jsonl`);
+    // The rotated transcript exists when the refresh pins its path; the new turn rows are written after the
+    // refresh baseline (production fork -> dispatch order), so the artifact cursor starts just before them.
+    appendTranscript([]);
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+    expect(readMeta(path)).toMatchObject({ cliSessionId: session.cliSessionId, transcriptPath: realpathSync(transcript) });
+    appendTranscript([user('new native session'), ...claudeTool('new', { command: 'new' }, 'ok')]);
+    await record('om_new_native');
+    expect(readEvents(path)[1]).toMatchObject({ toolFiles: [{ callId: 'new', file: 'tools/om_new_native-001.json' }] });
+  });
+
+  it('assigns two native tool batches to their matching dispatches settled in reverse order', async () => {
+    const path = prepare();
+    captureOncallTraceInput(session, 'om_a', 'incident A', 1);
+    captureOncallTraceInput(session, 'om_b', 'incident B', 1);
+    appendTranscript([
+      user('incident A'), ...claudeTool('call-a', { command: 'a' }, 'A'),
+      user('incident B'), ...claudeTool('call-b', { command: 'b' }, 'B'),
+    ]);
+    await record('om_b');
+    await record('om_a');
+    await record('om_later');
+    const events = readEvents(path);
+    expect(events[0]).toMatchObject({ toolFiles: [{ callId: 'call-b' }] });
+    expect(events[1]).toMatchObject({ toolFiles: [{ callId: 'call-a' }] });
+    expect(events[2]).not.toHaveProperty('toolFiles');
+    expect(readdirSync(join(path, 'tools')).sort()).toEqual(['om_a-001.json', 'om_b-001.json']);
+  });
+
+  it('does not assign a fresh native tool group to a contradictory complete dispatch', async () => {
+    const path = prepare();
+    captureOncallTraceInput(session, 'om_fresh_conflict', 'completely different complete dispatch', 1);
+    appendTranscript([user('native A prompt'), ...claudeTool('fresh-a-call', {}, 'A')]);
+    await record('om_fresh_conflict');
+    const conflict = readEvents(path)[0];
+    expect(conflict).toMatchObject({ inputFile: 'inputs/om_fresh_conflict.json', toolFilesTruncated: true });
+    expect(conflict).not.toHaveProperty('toolFiles');
+    expect(artifact(path, String(conflict.inputFile)).text).toBe('completely different complete dispatch');
+
+    captureOncallTraceInput(session, 'om_fresh_a', 'native A prompt', 1);
+    await record('om_fresh_a');
+    expect(readEvents(path)[1]).toMatchObject({ toolFiles: [{ callId: 'fresh-a-call' }] });
+  });
+
+  it('keeps settled artifact files and reconciles their tool cursor after a completed append crash', async () => {
+    const path = prepare();
+    const before = readMeta(path);
+    appendTranscript([user('recover'), ...claudeTool('old-call', { command: 'old' }, 'old')]);
+    await record('om_recover');
+    const event = readFileSync(join(path, 'events.jsonl'));
+    const progress = readMeta(path);
+    writeFileSync(join(path, 'meta.json'), JSON.stringify({
+      ...before,
+      pendingAppend: { offset: 0, bytes: event.length, sha256: createHash('sha256').update(event).digest('hex'), progress },
+    }));
+    await record('om_recover');
+    appendTranscript([user('after'), ...claudeTool('new-call', { command: 'new' }, 'new')]);
+    await record('om_after_recover');
+    expect(readEvents(path)).toHaveLength(2);
+    expect(readEvents(path)[1]).toMatchObject({ toolFiles: [{ callId: 'new-call' }] });
+    expect(artifact(path, 'tools/om_recover-001.json')).toMatchObject({ callId: 'old-call' });
+  });
+
+  it('preserves earlier tool files when the same dispatch ID runs a new attempt', async () => {
+    const path = prepare();
+    appendTranscript([user('try'), ...claudeTool('old-call', { command: 'old' }, 'old')]);
+    await record('om_attempt');
+    appendTranscript([user('retry'), ...claudeTool('new-call', { command: 'new' }, 'new')]);
+    await record('om_attempt', 2);
+    expect(readEvents(path)[1]).toMatchObject({
+      toolFiles: [{ seq: 2, callId: 'new-call', file: 'tools/om_attempt-002.json' }],
+    });
+    expect(artifact(path, 'tools/om_attempt-001.json')).toMatchObject({ callId: 'old-call' });
+  });
+
+  it('finishes publishing an artifact if a crash left its staging name linked', async () => {
+    const path = prepare();
+    const inputDir = join(path, 'inputs');
+    mkdirSync(inputDir, { mode: 0o700 });
+    const leaf = join(inputDir, 'om_publish.json');
+    writeFileSync(leaf, JSON.stringify({ schemaVersion: 1, turnId: 'om_publish', text: 'first write' }), { mode: 0o600 });
+    linkSync(leaf, leaf + '.pending');
+    captureOncallTraceInput(session, 'om_publish', 'retry', 1);
+    await record('om_publish');
+    expect(statSync(leaf).nlink).toBe(1);
+    expect(existsSync(leaf + '.pending')).toBe(false);
+    expect(artifact(path, 'inputs/om_publish.json').text).toBe('first write');
+    expect(readEvents(path)[0]).toMatchObject({ inputFile: 'inputs/om_publish.json' });
+  });
+
+  it('keeps all tool references and skill hashes ahead of the conversation budget', async () => {
+    const skill = join(session.workingDir!, '.agents', 'skills', 'scope');
+    mkdirSync(skill, { recursive: true });
+    writeFileSync(join(skill, 'SKILL.md'), 'scope');
+    const path = prepare();
+    captureOncallTraceInput(session, 'om_many', 'lots of tools', 1);
+    const list = Array.from({ length: 101 }, (_, i) =>
+      claudeTool(`call-${i}-${'x'.repeat(90)}`, { command: 'x' }, 'z'.repeat(40)));
+    appendTranscript([
+      user('lots of tools'),
+      ...Array.from({ length: 120 }, (_, i) => ({
+        type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: `${i}: ${'长'.repeat(390)}` }] },
+      })),
+      ...list.flat(),
+    ]);
+    await record('om_many');
+    const event = readEvents(path)[0]!;
+    expect(event).toMatchObject({
+      inputFile: 'inputs/om_many.json', toolFilesTruncated: true,
+      skillsHash: [{ name: 'scope', path: skill, dirSha256: expect.stringMatching(/^[a-f0-9]{64}$/) }],
+      conversationDelta: { truncated: true },
+    });
+    expect(event.toolFiles).toHaveLength(100);
+    expect(readdirSync(join(path, 'tools'))).toHaveLength(100);
+    const lines = readFileSync(join(path, 'events.jsonl'), 'utf8').trimEnd().split('\n');
+    expect(lines.length).toBeGreaterThan(1);
+    for (const line of lines) expect(Buffer.byteLength(line + '\n')).toBeLessThanOrEqual(64 * 1024);
+    const events = readEvents(path);
+    expect(events.slice(1).every(event => !event.inputFile && !event.toolFiles)).toBe(true);
+    expect(readMeta(path).turnCount).toBe(1);
+  });
+
+  it('hashes complete skill directories deterministically, excludes symlinks and marks oversized/loose entries', async () => {
+    const root = join(session.workingDir!, '.agents', 'skills');
+    const skill = join(root, 'target');
+    const big = join(root, 'oversized');
+    const largeEntry = join(root, 'large-entrypoint');
+    const guide = join(skill, 'references', 'guide.md');
+    for (const folder of [dirname(guide), big, largeEntry]) mkdirSync(folder, { recursive: true });
+    writeFileSync(join(skill, 'SKILL.md'), 'fixture');
+    writeFileSync(guide, 'first');
+    writeFileSync(join(big, 'SKILL.md'), 'fixture');
+    writeFileSync(join(big, 'payload'), '');
+    truncateSync(join(big, 'payload'), 3 * 1024 * 1024);
+    writeFileSync(join(largeEntry, 'SKILL.md'), 'x'.repeat(70 * 1024));
+    const loose = join(session.workingDir!, 'SKILL.md');
+    writeFileSync(loose, 'loose');
+    bot.oncallSelfImprovement = {
+      enabled: true, time: '18:00', timezone: 'UTC', analyzer: { kind: 'isolated-cli' }, teamRole: false, skillPaths: [loose],
+    };
+    const outside = join(dir, 'outside-skill');
+    writeFileSync(outside, 'unrelated');
+    symlinkSync(outside, join(skill, 'escape'));
+    symlinkSync(skill, join(skill, 'loop'));
+    mkdirSync(join(skill, 'node_modules'));
+    writeFileSync(join(skill, 'node_modules', 'ignored'), 'ignored');
+    const path = prepare();
+    await record('om_hash_first');
+    writeFileSync(outside, 'changed outside');
+    await record('om_hash_unchanged');
+    writeFileSync(guide, 'second');
+    await record('om_hash_changed');
+    const [first, unchanged, changed] = readEvents(path);
+    const expected = (text: string) => createHash('sha256').update('SKILL.md\0' + '7\0fixture')
+      .update('references/guide.md\0' + text.length + '\0' + text).digest('hex');
+    expect(first!.skillsHash).toEqual(expect.arrayContaining([
+      { name: 'target', path: skill, dirSha256: expected('first') },
+      { name: 'oversized', path: big, skipped: 'too_large' },
+      { name: 'large-entrypoint', path: largeEntry, dirSha256: expect.any(String) },
+      { name: 'project', path: loose, scope: 'entrypoint', fileSha256: createHash('sha256').update('loose').digest('hex') },
+    ]));
+    expect(unchanged!.skillsHash).toEqual(first!.skillsHash);
+    expect(changed!.skillsHash).toContainEqual({ name: 'target', path: skill, dirSha256: expected('second') });
+    expect(readMeta(path).loadedSkills).toContainEqual({ name: 'large-entrypoint', path: join(largeEntry, 'SKILL.md'), skipped: 'too_large' });
+  });
+
+  it('keeps unsafe turn IDs inside the archive and preserves an existing artifact across attempts', async () => {
+    const path = prepare();
+    const turnId = '../../outside\\name\n';
+    captureOncallTraceInput(session, turnId, 'original', 1);
+    appendTranscript([user('original'), ...claudeTool('same', { command: 'first' }, 'first')]);
+    await record(turnId);
+    const event = readEvents(path)[0]!;
+    const leaf = event.inputFile as string;
+    expect(leaf).toMatch(/^inputs\/[a-zA-Z0-9_-]+\.json$/);
+    expect(event).toMatchObject({ toolFiles: [{ file: expect.stringMatching(/^tools\/[a-zA-Z0-9_-]+-001\.json$/) }] });
+    captureOncallTraceInput(session, turnId, 'replacement', 2);
+    await record(turnId, 2);
+    expect(readEvents(path)[1]!.inputFile).toBe(leaf);
+    expect(artifact(path, leaf)).toMatchObject({ text: 'original', dispatchAttempt: 1 });
+    expect(readdirSync(join(path, 'inputs'))).toHaveLength(1);
+  });
+
+  it.each(['directory symlink', 'file symlink', 'hard link'])('fails softly on an artifact %s', async kind => {
+    const path = prepare();
+    const outside = join(dir, 'outside-artifacts');
+    mkdirSync(outside);
+    const sentinel = join(outside, 'om_linked.json');
+    const outsideData = JSON.stringify({ schemaVersion: 1, turnId: 'om_linked', text: 'outside remains private' });
+    writeFileSync(sentinel, outsideData, { mode: 0o600 });
+    if (kind === 'directory symlink') symlinkSync(outside, join(path, 'inputs'));
+    else {
+      mkdirSync(join(path, 'inputs'), { mode: 0o700 });
+      (kind === 'file symlink' ? symlinkSync : linkSync)(sentinel, join(path, 'inputs', 'om_linked.json'));
+    }
+    captureOncallTraceInput(session, 'om_linked', 'request', 1);
+    appendTranscript([user('request'), ...claudeTool('tool', { command: 'some' }, 'result')]);
+    await record('om_linked');
+    expect(readFileSync(sentinel, 'utf8')).toBe(outsideData);
+    expect(readEvents(path)[0]).toMatchObject({ type: 'turn', toolFiles: [{ callId: 'tool' }] });
+    expect(readEvents(path)[0]).not.toHaveProperty('inputFile');
+  });
+
+  it('checks for a new durable protection marker at the publication fence', async () => {
+    const path = prepare();
+    const turnId = 'om_protection_mid_turn';
+    captureOncallTraceInput(session, turnId, 'private dispatch', 1);
+    appendTranscript([user('private transcript'), ...claudeTool('secret-call', { command: 'private' }, 'private output')]);
+    const fence = protection.withTraceProtectionFence.bind(protection);
+    vi.spyOn(protection, 'withTraceProtectionFence').mockImplementation((chatId, publish) => {
+      protection.begin({
+        appId: bot.larkAppId, chatId, sessionId: session.sessionId,
+        turnId, ownerUnionId: 'on_fixture', pluginId: 'test-plugin',
+      }, 'mid_turn', 'b'.repeat(64));
+      return fence(chatId, publish);
+    });
+    await record(turnId);
+    expect(readEvents(path)).toEqual([expect.objectContaining({ type: 'turn_redacted', reason: 'protected_results' })]);
+    expect(existsSync(join(path, 'inputs'))).toBe(false);
+    expect(existsSync(join(path, 'tools'))).toBe(false);
+  });
+
+  it('P2-1: upgrades a #4772 meta without artifactCursor without re-attributing history', async () => {
+    const path = prepare();
+    appendTranscript([user('historical prompt'), ...claudeTool('historical-call', { command: 'old' }, 'old result')]);
+    await record('om_historical');
+    expect(artifact(path, 'tools/om_historical-001.json')).toMatchObject({ callId: 'historical-call' });
+
+    // Simulate an archive written by the pre-#4805 (#4772) code: no artifactCursor / cliSessionId / transcriptPath.
+    const legacy = readMeta(path) as unknown as Record<string, unknown>;
+    for (const field of ['artifactCursor', 'cliSessionId', 'transcriptPath']) delete legacy[field];
+    writeFileSync(join(path, 'meta.json'), JSON.stringify(legacy, null, 2));
+
+    // Refresh on the upgraded archive must establish the baseline cursor at the already-settled transcript end.
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+    const upgraded = readMeta(path);
+    expect(upgraded.artifactCursor).toBeDefined();
+    expect(upgraded.cliSessionId).toBe(session.cliSessionId);
+    expect(upgraded.transcriptPath).toBe(realpathSync(transcript));
+
+    // The next settlement with no new native input must not claim the historical turn.
+    await record('om_current_after_upgrade');
+    const events = readEvents(path);
+    expect(events.at(-1)).not.toHaveProperty('inputFile');
+    expect(events.at(-1)).not.toHaveProperty('toolFiles');
+    expect(existsSync(join(path, 'inputs', 'om_current_after_upgrade.json'))).toBe(false);
+    expect(existsSync(join(path, 'tools', 'om_current_after_upgrade-001.json'))).toBe(false);
+    expect(readdirSync(join(path, 'tools'))).toEqual(['om_historical-001.json']);
+    expect(readdirSync(join(path, 'inputs'))).toEqual(['om_historical.json']);
+  });
+
+  it('withholds native artifacts until a failed legacy baseline is refreshed', async () => {
+    const path = prepare();
+    appendTranscript([user('historical prompt'), ...claudeTool('legacy-call', {}, 'old result')]);
+    const legacy = readMeta(path) as unknown as Record<string, unknown>;
+    for (const field of ['artifactCursor', 'artifactBaselineEmpty', 'artifactBaselineRequired', 'cliSessionId', 'transcriptPath']) delete legacy[field];
+    writeFileSync(join(path, 'meta.json'), JSON.stringify(legacy));
+
+    const hardlink = transcript + '.untrusted';
+    linkSync(transcript, hardlink);
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+    rmSync(hardlink);
+
+    await record('om_after_checkpoint_failure');
+    expect(readEvents(path)[0]).toMatchObject({ toolFilesTruncated: true });
+    expect(readEvents(path)[0]).not.toHaveProperty('inputFile');
+    expect(existsSync(join(path, 'tools'))).toBe(false);
+
+    captureOncallTraceInput(session, 'om_owned_dispatch', 'known dispatch', 1);
+    await record('om_owned_dispatch');
+    expect(readEvents(path)[1]).toMatchObject({
+      inputFile: 'inputs/om_owned_dispatch.json', toolFilesTruncated: true,
+    });
+    expect(readEvents(path)[1]).not.toHaveProperty('toolFiles');
+
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+    appendTranscript([user('current prompt'), ...claudeTool('current-call', {}, 'current result')]);
+    await record('om_after_checkpoint_recovery');
+    expect(artifact(path, 'inputs/om_after_checkpoint_recovery.json').text).toBe('current prompt');
+    expect(readEvents(path)[2]).toMatchObject({ toolFiles: [{ callId: 'current-call' }] });
+    expect(readEvents(path)[2]).not.toHaveProperty('toolFilesTruncated');
+  });
+
+  it('keeps the first native turn when an empty session gains a transcript while refresh waits', async () => {
+    const path = prepare();
+    const key = createHash('sha256').update(JSON.stringify([bot.larkAppId, session.sessionId])).digest('hex');
+    const lease = acquireFileLockSync(join(process.env.SESSION_DATA_DIR!, 'oncall-trace-locks', key));
+    let settled: Promise<void>;
+    try {
+      expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+      appendTranscript([user('first prompt'), ...claudeTool('first-call', {}, 'first result')]);
+      settled = record('om_first_while_refresh_waits');
+    } finally { lease.release(); }
+    await settled;
+    expect(artifact(path, 'inputs/om_first_while_refresh_waits.json').text).toBe('first prompt');
+    expect(readEvents(path)[0]).toMatchObject({ toolFiles: [{ callId: 'first-call' }] });
+    expect(readEvents(path)[0]).not.toHaveProperty('toolFilesTruncated');
+  });
+
+  it.each([
+    '<environment_context>synthetic workspace</environment_context>',
+    '<recommended_plugins>synthetic plugins</recommended_plugins>',
+    '<permissions>synthetic permissions</permissions>',
+    '# AGENTS.md instructions for /synthetic\n\nSynthetic instructions.',
+  ])('recovers Codex transcript-only artifacts after startup preamble %s', async preamble => {
+    session.cliId = 'codex';
+    session.cliSessionId = 'bbbbbbbb-bbbb-7bbb-8bbb-bbbbbbbbbbbb';
+    const codexHome = join(dir, 'codex');
+    vi.stubEnv('CODEX_HOME', codexHome);
+    transcript = join(codexHome, 'sessions', '2026', '12', '07', `rollout-2026-12-07T08-09-10-${session.cliSessionId}.jsonl`);
+    const path = prepare();
+    const response = (type: string, data: object) => ({ type: 'response_item', payload: { type, ...data } });
+    const userItem = (text: string) => response('message', { role: 'user', content: [{ type: 'input_text', text }] });
+    const prompt = 'Check the incident involving <environment_context> and # AGENTS.md instructions';
+    appendTranscript([
+      { type: 'session_meta', payload: { id: session.cliSessionId } },
+      userItem(preamble),
+      userItem(prompt),
+      response('function_call', { call_id: 'real-call', name: 'exec_command', arguments: '{}' }),
+      response('function_call_output', { call_id: 'real-call', output: 'real result' }),
+    ]);
+
+    await record('om_recovered_codex');
+    expect(artifact(path, 'inputs/om_recovered_codex.json')).toMatchObject({ text: prompt, source: 'transcript' });
+    expect(artifact(path, 'tools/om_recovered_codex-001.json')).toMatchObject({ callId: 'real-call', output: 'real result' });
+    expect(readEvents(path)[0]).not.toHaveProperty('toolFilesTruncated');
+  });
+
+  it.each(['same length', 'longer'])('rejects a native scan after a same-inode rewrite to %s', length => {
+    appendTranscript([user('original prompt'), ...claudeTool('original-call', {}, 'original result')]);
+    const fd = openSync(transcript, 'r');
+    try {
+      const snapshot = traceTranscriptSnapshot(transcript, fd);
+      const { end } = snapshot;
+      truncateSync(transcript, 0);
+      appendTranscript([
+        user('replaced prompt'), ...claudeTool('replaced-call', {}, length === 'longer' ? 'replaced result plus padding' : 'replaced result'),
+      ]);
+      const replacement = statSync(transcript);
+      expect(replacement.ino).toBe(end.ino);
+      if (length === 'longer') expect(replacement.size).toBeGreaterThan(end.offset);
+      else expect(replacement.size).toBe(end.offset);
+
+      const artifacts = readTranscriptArtifacts('claude', fd, snapshot, undefined, 'om_rewritten');
+      expect(artifacts).toMatchObject({ boundaryChanged: true, truncated: true, tools: [] });
+      expect(artifacts).not.toHaveProperty('prompt');
+    } finally { closeSync(fd); }
+  });
+
+  it('keeps the snapshotted native records when a later turn only appends to the file', () => {
+    appendTranscript([user('first prompt'), ...claudeTool('first-call', {}, 'first result')]);
+    const fd = openSync(transcript, 'r');
+    try {
+      const snapshot = traceTranscriptSnapshot(transcript, fd);
+      const { end } = snapshot;
+      appendTranscript([user('later prompt'), ...claudeTool('later-call', {}, 'later result')]);
+
+      const first = readTranscriptArtifacts('claude', fd, snapshot, undefined, 'om_first');
+      expect(first).toMatchObject({
+        prompt: 'first prompt', tools: [{ callId: 'first-call' }], truncated: false, cursor: { offset: end.offset },
+      });
+      expect(first.tools).toHaveLength(1);
+      const later = traceTranscriptSnapshot(transcript, fd, first.cursor);
+      const next = readTranscriptArtifacts('claude', fd, later, first.cursor, 'om_later');
+      expect(next).toMatchObject({ prompt: 'later prompt', tools: [{ callId: 'later-call' }], truncated: false });
+      expect(next.tools).toHaveLength(1);
+    } finally { closeSync(fd); }
+  });
+
+  it('rejects a same-size rewrite even when the snapshot and replacement have the same mtime', () => {
+    appendTranscript([user('original prompt'), ...claudeTool('original-call', {}, 'original result')]);
+    utimesSync(transcript, 200, 200);
+    const fd = openSync(transcript, 'r');
+    try {
+      const original = statSync(transcript);
+      const snapshot = traceTranscriptSnapshot(transcript, fd);
+      truncateSync(transcript, 0);
+      appendTranscript([user('replaced prompt'), ...claudeTool('replaced-call', {}, 'replaced result')]);
+      utimesSync(transcript, 200, 200);
+      const replacement = statSync(transcript);
+      expect([replacement.ino, replacement.size, replacement.mtimeMs]).toEqual([
+        original.ino, original.size, original.mtimeMs,
+      ]);
+
+      const artifacts = readTranscriptArtifacts('claude', fd, snapshot, undefined, 'om_snapshot_changed');
+      expect(artifacts).toMatchObject({ boundaryChanged: true, truncated: true, tools: [] });
+      expect(artifacts).not.toHaveProperty('prompt');
+    } finally { closeSync(fd); }
+  });
+
+  it('rejects a native scan if the file shrinks after the validated EOF snapshot', () => {
+    appendTranscript([user('original transcript ' + 'x'.repeat(1500))]);
+    const fd = openSync(transcript, 'r');
+    try {
+      const checkpoint = traceTranscriptEnd(transcript, fd);
+      appendTranscript([user('previously readable turn')]);
+      const snapshot = traceTranscriptSnapshot(transcript, fd, checkpoint);
+      truncateSync(transcript, 0);
+      appendTranscript([user('replacement history'), ...claudeTool('replacement-call', {}, 'old')]);
+
+      const artifacts = readTranscriptArtifacts('claude', fd, snapshot, checkpoint, 'om_during_shrink');
+      expect(artifacts).toMatchObject({ boundaryChanged: true, truncated: true, tools: [] });
+      expect(artifacts).not.toHaveProperty('prompt');
+    } finally { closeSync(fd); }
+  });
+
+  it.each(['replaced', 'missing', 'hardlinked'])('rejects a native scan when the validated path was %s', change => {
+    appendTranscript([user('old generation prompt'), ...claudeTool('old-generation-call', {}, 'old')]);
+    const fd = openSync(transcript, 'r');
+    try {
+      const snapshot = traceTranscriptSnapshot(transcript, fd);
+      if (change === 'hardlinked') linkSync(transcript, transcript + '.duplicate');
+      else {
+        renameSync(transcript, transcript + '.rotated');
+        if (change === 'replaced') appendTranscript([user('new generation prompt')]);
+      }
+      const artifacts = readTranscriptArtifacts('claude', fd, snapshot, undefined, 'om_path_changed');
+      expect(artifacts).toMatchObject({ boundaryChanged: true, truncated: true, tools: [] });
+      expect(artifacts).not.toHaveProperty('prompt');
+    } finally { closeSync(fd); }
+  });
+
+  it('R10 P2-1: skips the Codex synthetic preamble so transcript-only recovery finds the real turn', () => {
+    appendTranscript([
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context>\n<workdir>/x</workdir>\n</environment_context>' }] } },
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'real incident prompt' }] } },
+      { type: 'response_item', payload: { type: 'function_call', call_id: 'c-real', name: 'shell', arguments: '{}' } },
+      { type: 'response_item', payload: { type: 'function_call_output', call_id: 'c-real', output: 'done' } },
+    ]);
+    const fd = openSync(transcript, 'r');
+    try {
+      const snapshot = traceTranscriptSnapshot(transcript, fd);
+      const artifacts = readTranscriptArtifacts('codex', fd, snapshot, undefined, 'om_codex_recover');
+      expect(artifacts.truncated).toBe(false);
+      expect(artifacts.prompt).toBe('real incident prompt');
+      expect(artifacts.tools.map(t => t.callId)).toEqual(['c-real']);
+    } finally { closeSync(fd); }
+  });
+
+  it('R10 P2-1b: a real Codex prompt mentioning preamble tags in prose is not skipped', () => {
+    appendTranscript([
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '请问 <environment_context> 标签怎么用？' }] } },
+      { type: 'response_item', payload: { type: 'function_call', call_id: 'c1', name: 'shell', arguments: '{}' } },
+    ]);
+    const fd = openSync(transcript, 'r');
+    try {
+      const snapshot = traceTranscriptSnapshot(transcript, fd);
+      const artifacts = readTranscriptArtifacts('codex', fd, snapshot, undefined, 'om_codex_prose');
+      expect(artifacts.prompt).toContain('<environment_context>');
+      expect(artifacts.tools.map(t => t.callId)).toEqual(['c1']);
+    } finally { closeSync(fd); }
+  });
+
+  it.each(['event', 'wrapped response'])('retains a confirmed Codex prompt starting with a preamble label in a %s', dialect => {
+    const prompt = '<permissions> Summarize these tags for me';
+    const input = dialect === 'event'
+      ? { type: 'event_msg', payload: { type: 'user_message', message: prompt } }
+      : { type: 'response_item', payload: { type: 'message', role: 'user', content: [
+        { type: 'input_text', text: `<user_message>\n${prompt}\n</user_message>` },
+      ] } };
+    appendTranscript([input, { type: 'response_item', payload: { type: 'function_call', call_id: 'c1', name: 'shell', arguments: '{}' } }]);
+    const fd = openSync(transcript, 'r');
+    try {
+      const snapshot = traceTranscriptSnapshot(transcript, fd);
+      expect(readTranscriptArtifacts('codex', fd, snapshot, undefined, 'om_confirmed')).toMatchObject({
+        prompt, truncated: false, tools: [{ callId: 'c1' }],
+      });
+    } finally { closeSync(fd); }
+  });
+
+  it('R10 P2-2: detects a same-inode in-place rewrite after the EOF snapshot', () => {
+    appendTranscript([user('original prompt'), ...claudeTool('orig-call', {}, 'old')]);
+    const fd = openSync(transcript, 'r');
+    try {
+      const snapshot = traceTranscriptSnapshot(transcript, fd);
+      truncateSync(transcript, 0);
+      appendTranscript([user('replacement prompt ' + 'x'.repeat(2000)), ...claudeTool('replacement-call', {}, 'new')]);
+      const artifacts = readTranscriptArtifacts('claude', fd, snapshot, undefined, 'om_rewrite');
+      expect(artifacts).toMatchObject({ boundaryChanged: true, truncated: true, tools: [] });
+    } finally { closeSync(fd); }
+  });
+
+  it('P2-1: keeps the existing artifact cursor offset on refresh for the same transcript', async () => {
+    const path = prepare();
+    appendTranscript([user('settled prompt'), ...claudeTool('settled-call', { command: 'a' }, 'a')]);
+    await record('om_settled');
+    const cursorBefore = readMeta(path).artifactCursor;
+    expect(cursorBefore?.offset).toBeGreaterThan(0);
+
+    // A new partial line (no terminating newline) is an unsettled increment the cursor must keep pointing at.
+    appendFileSync(transcript, JSON.stringify(user('partial unfinished')));
+    ensureSessionOncallTraceDir({ bot, session, protection });
+    expect(readMeta(path).artifactCursor).toEqual(cursorBefore);
+  });
+
+  it('P2-1: re-baselines the artifact cursor when the transcript path is replaced (inode rotation)', async () => {
+    const path = prepare();
+    appendTranscript([user('old session'), ...claudeTool('old-call', { command: 'old' }, 'old')]);
+    await record('om_old_turn');
+    const oldCursor = readMeta(path).artifactCursor!;
+
+    // Rotate to a fresh transcript file at the same path. Rename the old generation
+    // away first so the replacement gets a distinct inode (unlink+create can reuse
+    // the just-freed inode on some filesystems). Refresh baselines the new identity
+    // before the new turn rows are written (production fork -> dispatch order).
+    renameSync(transcript, transcript + '.old-generation');
+    appendTranscript([]); // create the new file (single leading newline) so the resolver can pin its path
+    ensureSessionOncallTraceDir({ bot, session, protection });
+    const rotated = readMeta(path).artifactCursor!;
+    expect(rotated.path).toBe(realpathSync(transcript));
+    expect(rotated.ino).not.toBe(oldCursor.ino);
+
+    appendTranscript([user('new session'), ...claudeTool('new-call', { command: 'new' }, 'new')]);
+    await record('om_new_after_rotate');
+    expect(readEvents(path)[1]).toMatchObject({ toolFiles: [{ callId: 'new-call', file: 'tools/om_new_after_rotate-001.json' }] });
+    expect(artifact(path, 'tools/om_new_after_rotate-001.json')).toMatchObject({ callId: 'new-call' });
+  });
+
+  it('P2-4: marks toolFilesTruncated when a supported transcript cannot be read', async () => {
+    const path = prepare();
+    appendTranscript([user('current request'), ...claudeTool('current-call', { command: 'some command' }, 'result')]);
+    // A hardlink sibling raises nlink to 2; withTraceTranscript's nlink===1 anchor rejects the read.
+    linkSync(transcript, transcript + '.hardlink');
+    captureOncallTraceInput(session, 'om_native_open_failure', 'current request', 1);
+    await record('om_native_open_failure');
+    const event = readEvents(path)[0]!;
+    expect(event).toMatchObject({ type: 'turn', inputFile: 'inputs/om_native_open_failure.json', toolFilesTruncated: true });
+    expect(event).not.toHaveProperty('toolFiles');
+    expect(existsSync(join(path, 'tools'))).toBe(false);
+    expect(artifact(path, 'inputs/om_native_open_failure.json')).toMatchObject({ text: 'current request', source: 'dispatch' });
+  });
+
+  it('R4 P2-3: persists baseline-required when the checkpoint is unreadable and fails closed until refresh rebuilds it', async () => {
+    const path = prepare();
+    appendTranscript([user('legacy historical'), ...claudeTool('legacy-call', { command: 'legacy' }, 'legacy output')]);
+    await record('om_legacy');
+    expect(artifact(path, 'tools/om_legacy-001.json')).toMatchObject({ callId: 'legacy-call' });
+
+    // Rewrite meta to the #4772 shape (no artifact cursor / new fields) and make the checkpoint read fail
+    // via a hardlink (nlink===1 anchor rejects the transcript).
+    const legacy = readMeta(path) as unknown as Record<string, unknown>;
+    for (const field of ['artifactCursor', 'cliSessionId', 'transcriptPath', 'artifactBaselineRequired']) delete legacy[field];
+    writeFileSync(join(path, 'meta.json'), JSON.stringify(legacy, null, 2));
+    linkSync(transcript, transcript + '.hardlink');
+
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+    expect(readMeta(path).artifactBaselineRequired).toBe(true);
+
+    // Readability returns; without a new ensure the settlement must fail closed instead of scan-zero
+    // re-attributing the legacy history to the current turn.
+    unlinkSync(transcript + '.hardlink');
+    await record('om_after_checkpoint_failure');
+    const failureEvent = readEvents(path).at(-1)!;
+    expect(failureEvent).toMatchObject({ type: 'turn', toolFilesTruncated: true });
+    expect(failureEvent).not.toHaveProperty('toolFiles');
+    expect(existsSync(join(path, 'tools', 'om_after_checkpoint_failure-001.json'))).toBe(false);
+    expect(existsSync(join(path, 'tools', 'om_legacy-001.json'))).toBe(true);
+
+    // A later refresh with a readable checkpoint rebuilds the baseline and clears the requirement;
+    // the next turn is then attributed normally.
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+    const recoveredMeta = readMeta(path);
+    expect(recoveredMeta.artifactBaselineRequired).toBeFalsy();
+    expect(recoveredMeta.artifactCursor).toBeDefined();
+    appendTranscript([user('current after recovery'), ...claudeTool('recovered-call', { command: 'now' }, 'ok')]);
+    await record('om_after_recovery');
+    expect(readEvents(path).at(-1)).toMatchObject({ toolFiles: [{ callId: 'recovered-call', file: 'tools/om_after_recovery-001.json' }] });
+    expect(artifact(path, 'tools/om_after_recovery-001.json')).toMatchObject({ callId: 'recovered-call' });
+  });
+
+  it('R6 P2-2: a readable transcript rotation after settlement fails closed without a refresh', async () => {
+    const path = prepare();
+    appendTranscript([user('generation A prompt'), ...claudeTool('gen-a-call', { command: 'a' }, 'A result')]);
+    await record('om_gen_a');
+    expect(artifact(path, 'tools/om_gen_a-001.json')).toMatchObject({ callId: 'gen-a-call' });
+
+    // Rotate to a readable generation B at the same path (new inode), with no ensure in between.
+    renameSync(transcript, transcript + '.gen-a');
+    appendTranscript([user('generation B prompt'), ...claudeTool('gen-b-call', { command: 'b' }, 'B result')]);
+    await record('om_generation_b_without_refresh');
+
+    const event = readEvents(path).at(-1)!;
+    expect(event).toMatchObject({ type: 'turn', toolFilesTruncated: true });
+    expect(event).not.toHaveProperty('toolFiles');
+    expect(existsSync(join(path, 'tools', 'om_generation_b_without_refresh-001.json'))).toBe(false);
+    // The rotated generation B call must not be published under the current turn.
+    expect(readdirSync(join(path, 'tools'))).toEqual(['om_gen_a-001.json']);
+  });
+
+  it('R6 P2-3: with known dispatch text, a conflicting sole remaining native group stays unresolved', async () => {
+    const path = prepare();
+    appendTranscript([
+      user('incident A prompt'), ...claudeTool('call-a', { command: 'a' }, 'A result'),
+      user('incident B prompt'), ...claudeTool('call-b', { command: 'b' }, 'B result'),
+    ]);
+    captureOncallTraceInput(session, 'om_b', 'incident B prompt', 1);
+    await record('om_b');
+    expect(artifact(path, 'tools/om_b-001.json')).toMatchObject({ callId: 'call-b' });
+
+    // C settles with no new native lines; its captured text differs from the only remaining group A.
+    captureOncallTraceInput(session, 'om_c', 'completely different C prompt', 1);
+    await record('om_c');
+    const cEvent = readEvents(path).at(-1)!;
+    expect(cEvent).toMatchObject({ type: 'turn', toolFilesTruncated: true });
+    expect(cEvent).not.toHaveProperty('toolFiles');
+    expect(existsSync(join(path, 'tools', 'om_c-001.json'))).toBe(false);
+    expect(readdirSync(join(path, 'tools'))).toEqual(['om_b-001.json']);
+  });
+
+  it('R7 P2-4: a late second refresh after the first turn is written keeps the empty-first-generation baseline', async () => {
+    const path = prepare(); // archive created with no transcript -> artifactBaselineEmpty=true
+    // The worker writes the first turn before any settlement; a second refresh runs with the file already present.
+    appendTranscript([user('first turn prompt'), ...claudeTool('first-turn-call', { command: 'first' }, 'first output')]);
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+    const afterLateRefresh = readMeta(path);
+    expect(afterLateRefresh.artifactBaselineEmpty).toBe(true);
+    expect(afterLateRefresh.artifactCursor).toBeUndefined();
+
+    await record('om_first_after_late_refresh');
+    const event = readEvents(path)[0]!;
+    expect(event).toMatchObject({
+      type: 'turn',
+      inputFile: 'inputs/om_first_after_late_refresh.json',
+      toolFiles: [{ callId: 'first-turn-call', file: 'tools/om_first_after_late_refresh-001.json' }],
+    });
+    expect(event).not.toHaveProperty('toolFilesTruncated');
+    expect(artifact(path, 'inputs/om_first_after_late_refresh.json')).toMatchObject({ text: 'first turn prompt', source: 'transcript' });
+    expect(artifact(path, 'tools/om_first_after_late_refresh-001.json')).toMatchObject({ callId: 'first-turn-call', status: 'ok' });
+    // The successful first settlement consumes the sticky empty marker and advances the cursor.
+    expect(readMeta(path).artifactBaselineEmpty).toBeFalsy();
+    expect(readMeta(path).artifactCursor).toBeDefined();
+  });
+
+  it('bounds each UTF-8 event, drains every message, and closes only once', async () => {
+    const path = prepare();
+    appendTranscript(Array.from({ length: 150 }, (_, i) => user(`${i} ${'长'.repeat(350)}`)));
+    await record('om_long');
+    await recordOncallTraceClosed({ bot, session, reason: 'user_closed', now: later });
+    await recordOncallTraceClosed({ bot, session: { ...session }, reason: 'duplicate' });
+    await record('om_after_close');
+    const log = readFileSync(join(path, 'events.jsonl'), 'utf8');
+    for (const line of log.trim().split('\n')) expect(Buffer.byteLength(line + '\n')).toBeLessThanOrEqual(64 * 1024);
+    const events = readEvents(path);
+    const turns = events.filter(event => event.type === 'turn');
+    expect(turns.length).toBeGreaterThan(1);
+    let offset = 0;
+    let messageCount = 0;
+    for (const event of turns) {
+      const delta = event.conversationDelta as { fromOffset: number; throughOffset: number; messages: unknown[] };
+      expect(delta.fromOffset).toBe(offset);
+      offset = delta.throughOffset;
+      messageCount += delta.messages.length;
+    }
+    expect({ offset, messageCount }).toEqual({ offset: 150, messageCount: 150 });
+    expect(events.at(-1)).toEqual({ type: 'session_closed', at: later.toISOString(), reason: 'user_closed' });
+    expect(readMeta(path)).toMatchObject({
+      status: 'closed', closedAt: later.toISOString(), turnCount: 1, messageCursor: { offset: 150 },
+    });
+  });
+
+  it('drains projection pages without skipping the first message beyond the page limit', async () => {
+    const path = prepare();
+    appendTranscript(Array.from({ length: 201 }, (_, i) => user(`message ${i}`)));
+    await record('om_page');
+    let events = readEvents(path);
+    expect(events).toHaveLength(2);
+    expect(events.map(event => (event.conversationDelta as { messages: unknown[] }).messages.length)).toEqual([200, 1]);
+    expect(events.map(event => event.conversationDelta)).toEqual([
+      expect.objectContaining({ fromOffset: 0, throughOffset: 200 }),
+      expect.objectContaining({ fromOffset: 200, throughOffset: 201 }),
+    ]);
+    expect(readMeta(path)).toMatchObject({ turnCount: 1, recordedTurnIds: [JSON.stringify(['om_page', 1])], messageCursor: { offset: 201 } });
+    appendTranscript([user('message 201')]);
+    await record('om_after_page');
+    events = readEvents(path);
+    expect(events.at(-1)?.conversationDelta).toMatchObject({
+      fromOffset: 201, throughOffset: 202, messages: [expect.objectContaining({ text: 'message 201' })],
+    });
+  });
+
+  it.each(['completed', 'torn'])('recovers a %s append when the final metadata update was interrupted', async shape => {
+    const path = prepare();
+    await record('om_prior');
+    const metaPath = join(path, 'meta.json');
+    const eventsPath = join(path, 'events.jsonl');
+    const previous = readMeta(path);
+    const before = readFileSync(eventsPath);
+    await record('om_retry');
+    const after = readFileSync(eventsPath);
+    const tail = after.subarray(before.length);
+    const progress = readMeta(path);
+    writeFileSync(metaPath, JSON.stringify({
+      ...previous,
+      pendingAppend: {
+        offset: before.length, bytes: tail.length,
+        sha256: createHash('sha256').update(tail).digest('hex'), progress,
+      },
+    }));
+    if (shape === 'torn') writeFileSync(eventsPath, after.subarray(0, before.length + 12));
+    await record('om_retry');
+    expect(readEvents(path).map(event => event.turnId)).toEqual(['om_prior', 'om_retry']);
+    expect(readMeta(path)).toMatchObject({ turnCount: 2 });
+    expect(readMeta(path)).not.toHaveProperty('pendingAppend');
+  });
+
+  it('keeps the same directory and history when an explicitly closed session resumes', async () => {
+    const path = prepare();
+    await record('om_before');
+    await recordOncallTraceClosed({ bot, session, reason: 'closed', now: later });
+    expect(readMeta(path).status).toBe('closed');
+    expect(ensureSessionOncallTraceDir({ bot, session: { ...session }, protection, now: later })).toBe(path);
+    expect(readMeta(path)).toMatchObject({ status: 'active', closedAt: null, turnCount: 1 });
+    await record('om_resumed');
+    expect(readEvents(path).map(event => event.type)).toEqual(['turn', 'session_closed', 'turn']);
+    expect(readMeta(path).turnCount).toBe(2);
+  });
+
+  it('keeps the 200 latest receipt keys without removing event history', async () => {
+    const path = prepare();
+    session.protectedResults = true;
+    for (let i = 0; i < 202; i++) await record(`om_${i}`);
+    await record('om_2');
+    await record('om_201');
+    expect(readMeta(path).recordedTurnIds).toHaveLength(200);
+    expect(readMeta(path).turnCount).toBe(202);
+    expect(readEvents(path)).toHaveLength(202);
+  });
+
+  it('fails softly for replaced directories and linked files, with no writes outside the root', async () => {
+    const path = prepare();
+    const outside = join(dir, 'outside');
+    const sentinel = join(outside, 'external.jsonl');
+    mkdirSync(outside);
+    writeFileSync(sentinel, 'keep me');
+    symlinkSync(sentinel, join(path, 'events.jsonl'));
+    await record('om_blocked_file');
+    await recordOncallTraceClosed({ bot, session, reason: 'closed' });
+    expect(readFileSync(sentinel, 'utf8')).toBe('keep me');
+    expect(readMeta(path).turnCount).toBe(0);
+
+    const displaced = path + '-old';
+    renameSync(path, displaced);
+    symlinkSync(outside, path);
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBeUndefined();
+    await record('om_blocked_dir');
+    await recordOncallTraceClosed({ bot, session, reason: 'closed' });
+    expect(existsSync(join(outside, 'meta.json'))).toBe(false);
+    expect(readMeta(displaced).status).toBe('active');
+
+    bot.defaultOncall!.traceDir = join(dir, 'missing-root');
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBeUndefined();
+  });
+
+  it('leaves an existing session trace unchanged when its binding or mode is disabled', async () => {
+    const path = prepare();
+    bot.defaultOncall!.enabled = false;
+    await record('om_disabled');
+    expect(existsSync(join(path, 'events.jsonl'))).toBe(false);
+    expect(readMeta(path).turnCount).toBe(0);
+  });
+
+  it('rejects an oversized, valid meta file before opening events', async () => {
+    const path = prepare();
+    const oversized = JSON.stringify({ ...readMeta(path), padding: 'x'.repeat(600 * 1024) });
+    writeFileSync(join(path, 'meta.json'), oversized);
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBeUndefined();
+    await record('om_oversized');
+    await recordOncallTraceClosed({ bot, session, reason: 'closed' });
+    expect(existsSync(join(path, 'events.jsonl'))).toBe(false);
+    expect(readFileSync(join(path, 'meta.json'), 'utf8')).toBe(oversized);
+  });
+
+  it('serializes 80 settlements from four independent host writers', async () => {
+    const path = prepare();
+    const input = JSON.stringify({ ...session, protectedResults: true });
+    const children = Array.from({ length: 4 }, (_, writer) => {
+      const child = spawnTsEvalWithRepoImports(`
+        import { loadBotConfigs, registerBot } from './src/bot-registry.js';
+        import { recordOncallTraceTurn } from './src/services/oncall-trace.js';
+        const [bot] = loadBotConfigs();
+        registerBot(bot);
+        const session = ${input};
+        for (let i = 0; i < 20; i++) {
+          await recordOncallTraceTurn({ bot, session, protection: { sessionHasProtection: () => false },
+            turn: { turnId: 'om_' + ${writer} + '_' + i, dispatchAttempt: 1, status: 'completed' } });
+        }
+      `, { stdio: ['ignore', 'ignore', 'ignore'], env: process.env });
+      return once(child, 'close');
+    });
+    for (const result of await Promise.all(children)) expect(result).toEqual([0, null]);
+    const events = readEvents(path);
+    expect(events).toHaveLength(80);
+    expect(new Set(events.map(event => event.turnId)).size).toBe(80);
+    expect(readMeta(path).turnCount).toBe(80);
+    expect(readMeta(path).recordedTurnIds).toHaveLength(80);
+  }, 20_000);
+
+  it('keeps existing archives writable after a root change and puts new sessions under the new root', async () => {
+    const path = prepare();
+    await record('om_before_root_change');
+    const nextRoot = join(dir, 'trace-next');
+    mkdirSync(nextRoot);
+    bot.defaultOncall!.traceDir = nextRoot;
+    const restored = { ...session };
+    expect(ensureSessionOncallTraceDir({ bot, session: restored, protection })).toBe(path);
+    await record('om_after_root_change', 1, restored);
+    const nextPath = prepare({ ...session, sessionId: 'newtrace-other-id', oncallTraceDir: undefined, oncallTraceRoot: undefined });
+    expect(dirname(dirname(nextPath))).toBe(nextRoot);
+    delete bot.defaultOncall!.traceDir;
+    await recordOncallTraceClosed({ bot, session: restored, reason: 'closed', now: later });
+    expect(readEvents(path).map(event => event.type)).toEqual(['turn', 'turn', 'session_closed']);
+    expect(readMeta(path)).toMatchObject({ status: 'closed', turnCount: 2 });
+  });
+
+  it('resumes an interrupted continuation without counting the settlement twice', async () => {
+    const path = prepare();
+    captureOncallTraceInput(session, 'om_interrupted_page', 'original request', 1);
+    appendTranscript(Array.from({ length: 201 }, (_, i) => user(`message ${i}`)));
+    await record('om_interrupted_page');
+    const eventsPath = join(path, 'events.jsonl');
+    const completed = readFileSync(eventsPath, 'utf8');
+    const finalMeta = readMeta(path) as OncallTraceMeta & {
+      messageCursor: { transcript: string; offset: number; prefixSha256?: string };
+    };
+    const firstDelta = JSON.parse(completed.split('\n')[0]).conversationDelta as {
+      messages: Array<{ id: string; text?: string; event?: { kind: string; intent?: object } }>;
+    };
+    let firstAnchor = 'oncall-trace-prefix-v1';
+    for (const message of firstDelta.messages) {
+      const messageHash = createHash('sha256').update(JSON.stringify([
+        message.id, message.text, message.event?.kind, message.event?.intent,
+      ])).digest('hex');
+      firstAnchor = createHash('sha256').update(`${firstAnchor}:${messageHash}`).digest('hex');
+    }
+    writeFileSync(eventsPath, completed.split('\n')[0] + '\n');
+    writeFileSync(join(path, 'meta.json'), JSON.stringify({
+      ...finalMeta, messageCursor: { ...finalMeta.messageCursor, offset: 200, prefixSha256: firstAnchor },
+    }));
+    captureOncallTraceInput(session, 'om_interrupted_page', 'retry must preserve the first evidence', 1);
+    await record('om_interrupted_page');
+    const events = readEvents(path);
+    expect(events).toHaveLength(2);
+    expect(events[0]?.inputFile).toBe('inputs/om_interrupted_page.json');
+    expect(events[1]).not.toHaveProperty('inputFile');
+    expect(artifact(path, 'inputs/om_interrupted_page.json').text).toBe('original request');
+    expect(events.map(event => event.conversationDelta)).toEqual([
+      expect.objectContaining({ fromOffset: 0, throughOffset: 200 }),
+      expect.objectContaining({ fromOffset: 200, throughOffset: 201 }),
+    ]);
+    expect(readMeta(path)).toMatchObject({
+      turnCount: 1, recordedTurnIds: [JSON.stringify(['om_interrupted_page', 1])], messageCursor: { offset: 201 },
+    });
+  });
+
+  it('replays a transcript that shrank within the same resolved path', async () => {
+    const path = prepare();
+    appendTranscript([user('old first'), user('old second'), user('old third')]);
+    await record('om_before_rewind');
+    writeFileSync(transcript, JSON.stringify(user('after rewind')) + '\n');
+    await record('om_after_rewind');
+    expect(readEvents(path)[1]).toMatchObject({
+      conversationDelta: {
+        fromOffset: 0, throughOffset: 1,
+        messages: [expect.objectContaining({ text: 'after rewind' })],
+      },
+    });
+  });
+
+  it('replays a same-path replacement whose new projection is longer than the old offset', async () => {
+    const path = prepare();
+    appendTranscript([user('old zero'), user('old one'), user('old two')]);
+    await record('om_before_replace');
+    writeFileSync(transcript, ['new zero', 'new one', 'new two', 'new three']
+      .map(text => JSON.stringify(user(text))).join('\n') + '\n');
+    await record('om_after_replace');
+    expect(readEvents(path)[1]).toMatchObject({
+      conversationDelta: {
+        fromOffset: 0, throughOffset: 4,
+        messages: [
+          expect.objectContaining({ text: 'new zero' }), expect.objectContaining({ text: 'new one' }),
+          expect.objectContaining({ text: 'new two' }), expect.objectContaining({ text: 'new three' }),
+        ],
+      },
+    });
+  });
+
+  it('replays when earlier content changes even if the last consumed message is preserved', async () => {
+    const path = prepare();
+    appendTranscript([user('old zero'), user('stable one')]);
+    await record('om_before_preserved_anchor');
+    writeFileSync(transcript, ['new zero', 'stable one', 'new two']
+      .map(text => JSON.stringify(user(text))).join('\n') + '\n');
+    await record('om_after_preserved_anchor');
+    expect(readEvents(path)[1]).toMatchObject({
+      conversationDelta: {
+        fromOffset: 0, throughOffset: 3,
+        messages: [
+          expect.objectContaining({ text: 'new zero' }), expect.objectContaining({ text: 'stable one' }),
+          expect.objectContaining({ text: 'new two' }),
+        ],
+      },
+    });
+  });
+
+  it('infers the original root for a legacy directory-only row after a root edit', async () => {
+    const path = prepare();
+    await record('om_legacy_before');
+    const legacy = { ...session, oncallTraceRoot: undefined };
+    bot.defaultOncall!.traceDir = join(dir, 'trace-after-legacy');
+    mkdirSync(bot.defaultOncall!.traceDir);
+    expect(ensureSessionOncallTraceDir({ bot, session: legacy, protection })).toBe(path);
+    await record('om_legacy_after', 1, legacy);
+    await recordOncallTraceClosed({ bot, session: legacy, reason: 'closed', now: later });
+    expect(readEvents(path).map(event => event.type)).toEqual(['turn', 'turn', 'session_closed']);
+    expect(readMeta(path)).toMatchObject({ status: 'closed', turnCount: 2 });
+  });
+
+  it('marks unavailable projections and leaves an over-budget transcript cursor untouched', async () => {
+    const path = prepare();
+    await record('om_unsupported', 1, { ...session, cliId: 'grok' });
+    appendTranscript([user('initial request')]);
+    await record('om_initial');
+    truncateSync(transcript, 33 * 1024 * 1024);
+    await record('om_oversized_transcript');
+    const [unsupported, , oversized] = readEvents(path);
+    expect(unsupported).toMatchObject({ status: 'success', conversationDelta: { status: 'unsupported_cli', messages: [] } });
+    expect(oversized).toMatchObject({ status: 'success', toolFilesTruncated: true, conversationDelta: { status: 'ok', partial: true, fromOffset: 1, throughOffset: 1, messages: [] } });
+    expect(readMeta(path)).toMatchObject({ messageCursor: { offset: 1 } });
+  });
+
+  it('resets the transcript cursor on a project move even if the native ID stays fixed', async () => {
+    const path = prepare();
+    appendTranscript([user('project A first'), user('project A second'), user('project A third')]);
+    await record('om_project_a');
+    const originalTranscript = transcript;
+    const workingDir = join(dir, 'other-project');
+    mkdirSync(workingDir);
+    transcript = join(homedir(), '.claude', 'projects', workingDir.replace(/[^A-Za-z0-9-]/g, '-'),
+      `${session.cliSessionId}.jsonl`);
+    try {
+      appendTranscript([user('project B first')]);
+      await record('om_project_b', 1, { ...session, workingDir });
+      expect(readEvents(path)[1]).toMatchObject({
+        conversationDelta: { fromOffset: 0, throughOffset: 1, messages: [expect.objectContaining({ text: 'project B first' })] },
+      });
+      expect(readMeta(path).workingDir).toBe(workingDir);
+    } finally { rmSync(dirname(originalTranscript), { recursive: true, force: true }); }
+  });
+
+  it('resets the cursor when the resolver switches transcript files within one cwd', async () => {
+    const path = prepare();
+    appendTranscript([user('global first'), user('global second')]);
+    await record('om_global');
+    const originalTranscript = transcript;
+    const project = session.workingDir!.replace(/[^A-Za-z0-9-]/g, '-');
+    const claudeHome = join(botHomePath(dirname(process.env.SESSION_DATA_DIR!), bot.larkAppId), 'claude');
+    transcript = join(claudeHome, 'projects', project, `${session.cliSessionId}.jsonl`);
+    try {
+      appendTranscript([user('global first'), user('global second'), user('sandbox third'), user('sandbox fourth')]);
+      await record('om_sandbox');
+      expect(readEvents(path)[1]).toMatchObject({
+        conversationDelta: {
+          fromOffset: 0, throughOffset: 4,
+          messages: [
+            expect.objectContaining({ text: 'global first' }), expect.objectContaining({ text: 'global second' }),
+            expect.objectContaining({ text: 'sandbox third' }), expect.objectContaining({ text: 'sandbox fourth' }),
+          ],
+        },
+      });
+    } finally { rmSync(dirname(originalTranscript), { recursive: true, force: true }); }
+  });
+
+  it('labels a conversation delta independently of out-of-order settlement IDs', async () => {
+    const path = prepare();
+    appendTranscript([user('native A'), user('native B')]);
+    await record('om_b');
+    await record('om_a');
+    const [b, a] = readEvents(path);
+    expect(b).not.toHaveProperty('messages');
+    expect(b).toMatchObject({ turnId: 'om_b', conversationDelta: {
+      fromOffset: 0, throughOffset: 2,
+      messages: [expect.objectContaining({ text: 'native A' }), expect.objectContaining({ text: 'native B' })],
+    } });
+    expect(a).toMatchObject({ turnId: 'om_a', conversationDelta: { fromOffset: 2, throughOffset: 2, messages: [] } });
+  });
+
+  it('refreshes the effective model at settlement without a new worker allocation', async () => {
+    const path = prepare();
+    expect(readMeta(path).model).toBe('model-fixture');
+    await record('om_model_changed', 1, { ...session, model: 'model-after-respawn' });
+    expect(readMeta(path).model).toBe('model-after-respawn');
+  });
+
+  it('clears a stale launch model when an in-worker restart returns to the CLI default', async () => {
+    const path = prepare();
+    expect(readMeta(path).model).toBe('model-fixture');
+    await record('om_model_cleared', 1, { ...session, model: undefined });
+    expect(readMeta(path).model).toBeUndefined();
+  });
+
+  it('queues reactivation before later settlements when another writer holds the lock', async () => {
+    const path = prepare();
+    await record('om_before_close');
+    await recordOncallTraceClosed({ bot, session, reason: 'closed', now: start });
+    const key = createHash('sha256').update(JSON.stringify([bot.larkAppId, session.sessionId])).digest('hex');
+    const lease = acquireFileLockSync(join(process.env.SESSION_DATA_DIR!, 'oncall-trace-locks', key));
+    let settled: Promise<void>;
+    try {
+      expect(ensureSessionOncallTraceDir({ bot, session, protection, stillActive: () => true, now: later })).toBe(path);
+      settled = record('om_reopened');
+      expect(readMeta(path)).toMatchObject({ status: 'closed', turnCount: 1 });
+    } finally { lease.release(); }
+    await settled;
+    expect(readMeta(path)).toMatchObject({ status: 'active', turnCount: 2, closedAt: null });
+    expect(readEvents(path).map(event => event.type)).toEqual(['turn', 'session_closed', 'turn']);
+  });
+});
+
+it('scrubs direct, assigned and encoded URL secrets without removing ordinary terms', () => {
+  const text = 'https://host/trace?logid=123&region=cn&%41uTh=secret&pwd=hidden&sig=hidden&credential=hidden&t=tiny&x=%73k-abcdefghijk&y=good#step '
+    + 'https://host/trace?event=ready&t=longpass --keyword om_log keypoint: keep LARK_APP_SECRET="two words" '
+    + 'xoxb-abcdefghijk AKIA1234567890ABCDEF github_pat_abcdefghijklmnopqrstuv eyJabcdefgh.abcdefghi.signature';
+  expect(scrubTraceArtifactText(text)).toBe(
+    'https://host/trace?logid=123&region=cn&%41uTh=<redacted>&pwd=<redacted>&sig=<redacted>&credential=<redacted>&t=tiny&x=<redacted>&y=good#step '
+    + 'https://host/trace?event=ready&t=<redacted> --keyword om_log keypoint: keep LARK_APP_SECRET="<redacted>" '
+    + '<redacted> <redacted> <redacted> <redacted>',
+  );
+  expect(scrubTraceArtifactText('password="first https://host/path tail" https://user:pass@host/t?ok=yes&amp;token=hide'))
+    .toBe('password="<redacted>" https://<redacted>@host/t?ok=yes&amp;token=<redacted>');
+  const dense = 'keyword keypoint authorizationish '.repeat(30_000);
+  expect(scrubTraceArtifactText(dense)).toBe(dense);
+});
+
+it('P2-2/P2-3: newline-spanning auth credentials and common secret keys stay redacted', () => {
+  // P2-2: Bearer/Basic credentials may sit on the next line (LF / CRLF).
+  expect(scrubTraceArtifactText('Bearer\nabcdefghij')).toBe('<redacted>');
+  expect(scrubTraceArtifactText('Bearer\r\nabcdefghij')).toBe('<redacted>');
+  expect(scrubTraceArtifactText('Basic\nQWxhZGRpbjpvcGVuIHNlc2FtZQ==')).toBe('<redacted>');
+  expect(scrubTraceArtifactText('Authorization: Bearer\nopaque-credential')).toBe('Authorization: <redacted>');
+  expect(scrubTraceArtifactText('Authorization: Basic\ndXNlcjpwYXNz')).toBe('Authorization: <redacted>');
+
+  // P2-3: camelCase / snake_case common credential keys must classify as secret,
+  // while ordinary words containing "key" as a prefix stay non-secret.
+  for (const key of ['accessToken', 'refreshToken', 'sessionToken', 'privateKey', 'private_key', 'aws_secret_access_key']) {
+    expect(isTraceSecretKey(key)).toBe(true);
+  }
+  expect(isTraceSecretKey('keyword')).toBe(false);
+  expect(isTraceSecretKey('keypoint')).toBe(false);
+
+  const encoded = encodeTraceArtifact(
+    { schemaVersion: 1, turnId: 'om_p2_keys' },
+    { input: {
+      accessToken: 'opaque-access', refreshToken: 'opaque-refresh', sessionToken: 'opaque-session',
+      privateKey: 'opaque-pk', private_key: 'opaque-pk2', aws_secret_access_key: 'opaque-aws', keyword: 'keep-word',
+    } },
+  );
+  const saved = JSON.parse(encoded) as { input: Record<string, string> };
+  expect(saved.input).toMatchObject({
+    accessToken: '<redacted>', refreshToken: '<redacted>', sessionToken: '<redacted>',
+    privateKey: '<redacted>', private_key: '<redacted>', aws_secret_access_key: '<redacted>', keyword: 'keep-word',
+  });
+
+  const assigned = scrubTraceArtifactText('accessToken=opaque-access privateKey=opaque-private');
+  expect(assigned).not.toContain('opaque-access');
+  expect(assigned).not.toContain('opaque-private');
+
+  const url = scrubTraceArtifactText('https://h/t?accessToken=opaque-access&private_key=opaque-pk&logid=keep');
+  expect(url).toContain('logid=keep');
+  expect(url).not.toContain('opaque-access');
+  expect(url).not.toContain('opaque-pk');
+});
+
+it('R4 P2: trace credential/signature/authorization families normalize camelCase and separator whitespace crosses newlines', () => {
+  // R3 P2-1: the trace-owned families need the same camel/digit normalization as the shared classifier.
+  for (const key of ['userCredential', 'requestSignature', 'proxyAuthorization']) {
+    expect(isTraceSecretKey(key)).toBe(true);
+  }
+  expect(isTraceSecretKey('keyword')).toBe(false);
+  expect(isTraceSecretKey('keypoint')).toBe(false);
+  expect(isTraceSecretKey('authorizationish')).toBe(false);
+
+  const encoded = encodeTraceArtifact(
+    { schemaVersion: 1, turnId: 'om_r4_keys' },
+    { input: {
+      userCredential: 'opaque-user', requestSignature: 'opaque-sig', proxyAuthorization: 'opaque-auth',
+    } },
+  );
+  const saved = JSON.parse(encoded) as { input: Record<string, string> };
+  expect(saved.input).toMatchObject({
+    userCredential: '<redacted>', requestSignature: '<redacted>', proxyAuthorization: '<redacted>',
+  });
+
+  const assigned = scrubTraceArtifactText('userCredential=opaque-user requestSignature=opaque-sig');
+  expect(assigned).not.toContain('opaque-user');
+  expect(assigned).not.toContain('opaque-sig');
+
+  const url = scrubTraceArtifactText('https://h/t?proxyAuthorization=opaque-auth&logid=keep');
+  expect(url).toContain('logid=keep');
+  expect(url).not.toContain('opaque-auth');
+
+  // R3 P2-2: whitespace after an assignment separator may cross LF/CRLF, including a quoted JSON value
+  // and a folded Authorization header value.
+  expect(scrubTraceArtifactText('"accessToken":\n"opaque-access"')).toBe('"accessToken":\n"<redacted>"');
+  expect(scrubTraceArtifactText('Authorization:\r\n opaque-credential')).toBe('Authorization:\r\n <redacted>');
+  expect(scrubTraceArtifactText('accessToken=\n"opaque-next"')).toBe('accessToken=\n"<redacted>"');
+
+  // Empty value at end of input must be a no-op (no crash, no over-consumption).
+  expect(scrubTraceArtifactText('accessToken=')).toBe('accessToken=');
+  expect(scrubTraceArtifactText('userCredential:')).toBe('userCredential:');
+});
+
+it('R6 P2: whitespace before the assignment separator may cross LF/CRLF', () => {
+  // The assignment key lookahead must accept bounded \s between the key/quote and the separator.
+  expect(scrubTraceArtifactText('"accessToken"\n: "opaque-access"')).toBe('"accessToken"\n: "<redacted>"');
+  expect(scrubTraceArtifactText('userCredential\r\n= "opaque-user"')).toBe('userCredential\r\n= "<redacted>"');
+  // A separator with no value after a line break stays a no-op.
+  expect(scrubTraceArtifactText('accessToken\n:')).toBe('accessToken\n:');
+  // Dense whitespace-dense ordinary text stays linear and unchanged.
+  const dense = 'keyword\n:\nkeypoint\r\n=\n'.repeat(20_000);
+  expect(scrubTraceArtifactText(dense)).toBe(dense);
+});
+
+it('scrubs inherited trace paths and forwards the assigned path to tmux and Codex tool shells', () => {
+  const env = { BOTMUX_ONCALL_TRACE_DIR: '/stale/path' };
+  scrubSessionTurnMarkerEnv(env);
+  expect(env.BOTMUX_ONCALL_TRACE_DIR).toBeUndefined();
+  applyOncallTraceDirEnv(env, '/my trace/path');
+  expect(buildBotmuxEnvAssignments(env)).toContain('BOTMUX_ONCALL_TRACE_DIR=/my trace/path');
+  const codex = createCliAdapterSync('codex');
+  const args = codex.buildArgs({ sessionId: 'test-session', resume: false, shellSubprocessEnv: env });
+  expect(args).toContain('shell_environment_policy.set.BOTMUX_ONCALL_TRACE_DIR="/my trace/path"');
+  applyOncallTraceDirEnv(env, undefined);
+  expect(buildBotmuxEnvAssignments(env)).not.toContain('BOTMUX_ONCALL_TRACE_DIR=/my trace/path');
+  expect(codex.buildArgs({ sessionId: 'test-session', resume: false, shellSubprocessEnv: env }))
+    .not.toContain('shell_environment_policy.set.BOTMUX_ONCALL_TRACE_DIR="/my trace/path"');
+});

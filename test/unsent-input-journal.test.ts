@@ -96,9 +96,11 @@ describe('unsent input journal', () => {
     expect(saveUnsentInputs(path, [
       { content: 'review result', turnId: 'om_bot', queueAfterActiveTurn: true, foreignBotInput: true, trustedCaller: bot },
       { content: 'group fifo', turnId: 'om_serial', queueAfterActiveTurn: true, trustedCaller: bot },
-    ], 1_000)).toBe(2);
+      { content: 'stop now', turnId: 'om_steer', steeredBotInput: true, trustedCaller: bot },
+    ], 1_000)).toBe(3);
     const { inputs } = takeUnsentInputs(path, { nowMs: 2_000 });
-    expect(inputs.map(isHeldBotInput)).toEqual([true, false]);
+    expect(inputs.map(isHeldBotInput)).toEqual([true, false, false]);
+    expect(inputs.map((input) => input.steeredBotInput === true)).toEqual([false, false, true]);
     settleTakenUnsentInputs(path);
   });
 

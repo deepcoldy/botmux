@@ -1,6 +1,6 @@
 import { existsSync, statSync } from 'node:fs';
 import { basename, isAbsolute, relative } from 'node:path';
-import { resolveSessionTranscriptPath } from '../transcript-resolver.js';
+import { resolveSessionTranscriptPath, type ResolvedTranscriptPath } from '../transcript-resolver.js';
 import { isReadPhase, isWritePhase, isInteractiveWaitTool } from './classify.js';
 import { buildSubagentLanes } from './subagent-reader.js';
 import { parseAntigravityInsight } from './antigravity-span-reader.js';
@@ -165,7 +165,7 @@ function conversationUnavailable(
   };
 }
 
-function parseForKind(kind: string, path: string, opts: { promptMax?: number } = {}): InsightParseResult | null {
+function parseForKind(kind: string, path: string, opts: import('./types.js').InsightReaderOptions = {}): InsightParseResult | null {
   if (kind === 'claude') return parseClaudeInsight(path, opts);
   if (kind === 'codex' || kind === 'traex') return parseCodexInsight(path, opts);
   if (kind === 'antigravity') return parseAntigravityInsight(path, opts);
@@ -1059,14 +1059,16 @@ function buildDetailTimelineFromParsed(parsed: InsightParseResult, slowThreshold
 function resolveAndParseForPrompt(
   q: InsightReportQuery,
   promptMax: number,
+  maxTranscriptBytes?: number,
+  resolution?: { resolved: ResolvedTranscriptPath | null },
 ): { parsed: InsightParseResult; kind: string } | { error: 'unsupported_cli' | 'transcript_missing' | 'parse_error' } {
   if (q.cliId && !SUPPORTED_CLI_IDS.has(q.cliId)) return { error: 'unsupported_cli' };
-  const resolved = resolveSessionTranscriptPath(q);
+  const resolved = resolution ? resolution.resolved : resolveSessionTranscriptPath(q);
   if (!resolved) return { error: 'transcript_missing' };
   if (!isSupportedTranscriptKind(resolved.kind)) return { error: 'unsupported_cli' };
   if (!existsSync(resolved.path)) return { error: 'transcript_missing' };
   try {
-    const parsed = parseForKind(resolved.kind, resolved.path, { promptMax });
+    const parsed = parseForKind(resolved.kind, resolved.path, { promptMax, maxTranscriptBytes });
     if (!parsed) return { error: 'unsupported_cli' };
     return { parsed, kind: resolved.kind };
   } catch {
@@ -1116,11 +1118,18 @@ export function buildSafeInsightTurnDetail(
 
 export function buildSafeInsightConversation(
   q: InsightReportQuery,
-  opts: BuildInsightTurnPromptOptions = {},
+  opts: BuildInsightTurnPromptOptions & {
+    maxTranscriptBytes?: number;
+    /** Internal callers may pin the exact resolution used for cursor identity. */
+    transcriptResolution?: ResolvedTranscriptPath | null;
+    /** Return the whole bounded projection once instead of a UI-sized page. */
+    returnAll?: boolean;
+  } = {},
 ): SafeInsightConversation {
   const offset = Math.max(0, Math.floor(opts.offset ?? 0));
   const limit = Math.min(Math.max(Math.floor(opts.limit ?? 50) || 50, 1), 200);
-  const resolved = resolveAndParseForPrompt(q, 400);
+  const resolved = resolveAndParseForPrompt(q, 400, opts.maxTranscriptBytes,
+    opts.transcriptResolution === undefined ? undefined : { resolved: opts.transcriptResolution });
   if ('error' in resolved) return conversationUnavailable(q, offset, limit, resolved.error);
   const turnTimeline = buildDetailTimelineFromParsed(resolved.parsed, DEFAULT_SLOW_THRESHOLD_MS);
   let all = filterConversationMessages(buildConversationProjection(turnTimeline), opts);
@@ -1135,19 +1144,20 @@ export function buildSafeInsightConversation(
     all = today.size ? all.filter(m => today.has(m.turnIndex) || context.has(m.turnIndex))
       .map(m => ({ ...m, turnAtMs: activity[m.turnIndex] })) : [];
   }
-  const messages = all.slice(offset, offset + limit);
+  const messages = opts.returnAll ? all.slice(offset) : all.slice(offset, offset + limit);
   const nextOffset = offset + messages.length;
-  const hasMore = nextOffset < all.length;
+  const hasMore = !opts.returnAll && nextOffset < all.length;
   return {
     sessionId: q.sessionId,
     cliId: q.cliId ?? 'unknown',
     status: 'ok',
     offset,
-    limit,
+    limit: opts.returnAll ? messages.length : limit,
     total: all.length,
     ...(hasMore ? { nextOffset } : {}),
     hasMore,
     messages,
+    ...(resolved.parsed.partial ? { partial: true as const } : {}),
   };
 }
 

@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { killProcessTree } from './helpers/process-tree.js';
 import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
 import { ProgramStatusFramingStream, type ProgramStatusEvent } from '../src/utils/program-status-parser.js';
 
@@ -351,13 +352,38 @@ const children: ChildProcessWithoutNullStreams[] = [];
 const servers: Server[] = [];
 const quote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
 
+async function terminateChild(child: ChildProcessWithoutNullStreams, graceMs = 5_000): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const closed = new Promise<void>(r => child.once('close', () => r()));
+  child.kill('SIGTERM');
+  let escalated = false;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  let hardTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    killTimer = setTimeout(() => {
+      escalated = true;
+      void killProcessTree(child);
+    }, graceMs);
+    killTimer.unref?.();
+    await Promise.race([
+      closed,
+      new Promise<void>(r => {
+        hardTimer = setTimeout(r, graceMs + 3_000);
+        hardTimer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (killTimer) clearTimeout(killTimer);
+    if (hardTimer) clearTimeout(hardTimer);
+  }
+  if (!escalated && child.exitCode === null && child.signalCode === null) {
+    await killProcessTree(child);
+  }
+}
+
 afterEach(async () => {
   for (const child of children.splice(0)) {
-    if (child.exitCode === null && child.signalCode === null) {
-      const closed = new Promise<void>(r => child.once('close', () => r()));
-      child.kill('SIGTERM');
-      await closed;
-    }
+    await terminateChild(child);
   }
   for (const server of servers.splice(0)) {
     const closed = new Promise<void>(r => server.close(() => r()));
@@ -1012,5 +1038,47 @@ describe('qoder-runner', () => {
       .flatMap(m => m.payload.entries as Array<Record<string, unknown>>);
     expect(recoveryCot.some(e => e.kind === 'tool_call' && e.id === 'tc-edit-1')).toBe(true);
     expect(recoveryCot.some(e => e.kind === 'tool_result' && e.result === 'edit src/app.ts (+1/-1)')).toBe(true);
+  }, HEAVY_TEST_TIMEOUT_MS);
+
+  it('deduplicates repeated --add-dir flags, forwards them on resume/fork, and rejects flag-like or control-char --add-dir', async () => {
+    const f = createFixture();
+    const extraA = join(f.root, 'extra-a');
+    const extraB = join(f.root, 'extra-b');
+    mkdirSync(extraA, { recursive: true });
+    mkdirSync(extraB, { recursive: true });
+
+    const r = startRunner(
+      [
+        '--native-session-id', 'qoder-resume-add-dir',
+        '--add-dir', extraA,
+        '--add-dir', extraA,
+        '--add-dir', extraB,
+      ],
+      { existingFixture: f },
+    );
+
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'message', content: 'ping', replyTurnId: 'turn-add-dir-resume', replyDispatchAttempt: 1 });
+    await waitForTurnSettled(() => r.h.stdout, 'turn-add-dir-resume');
+
+    r.h.child.kill('SIGTERM');
+    await r.h.closed;
+
+    const log = readLog(r.h.log);
+    const spawnEntry = log.find(e => e.type === 'spawn');
+    expect(spawnEntry?.args).toEqual([
+      '--acp',
+      '--config-dir', join(f.root, 'qoder-cfg'),
+      '--add-dir', extraA,
+      '--add-dir', extraB,
+    ]);
+    const resumeRpc = log.find(e => e.type === 'rpc' && e.msg.method === 'session/resume');
+    expect(resumeRpc?.msg.params.additionalDirectories).toEqual([extraA, extraB]);
+
+    // Reject flag-like and control-char --add-dir fail-closed with exit code 2.
+    const badFlag = startRunner(['--add-dir', '-injected'], { existingFixture: f });
+    expect((await badFlag.h.closed).code).toBe(2);
+    const badControl = startRunner(['--add-dir', `${extraA}\n/evil`], { existingFixture: f });
+    expect((await badControl.h.closed).code).toBe(2);
   }, HEAVY_TEST_TIMEOUT_MS);
 });

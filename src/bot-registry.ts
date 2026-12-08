@@ -1332,6 +1332,7 @@ export interface BotDefaultOncall {
   enabled: boolean;
   workingDir: string;
   since: number;
+  traceDir?: string;
 }
 
 export interface SubstituteTarget {
@@ -2645,6 +2646,17 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   taskProgressInCard?: boolean;
   /** Optional per-bot step threshold override (2..10); undefined inherits dashboard.taskProgressMinSteps (default 3). */
   taskProgressMinSteps?: number;
+  /** Tri-state override for the #4583 bot-to-bot serial queue (messages from
+   *  OTHER bots wait behind the active turn unless they carry a first-line
+   *  `@steer`): undefined = inherit the global top-level
+   *  `botToBotSerialInput` (config.json, itself default ON), true = force
+   *  serial queueing on, false = let foreign-bot messages enter the normal
+   *  busy-input/steer path like human messages on steer-capable CLIs
+   *  (Claude Code / Codex / Codex App / Remote Runner). Resolved by
+   *  resolveBotToBotSerialInput in core/bot-to-bot-serial-input.ts; read live
+   *  on every ingress decision, so a Dashboard save is hot without restart.
+   *  Independent of the per-group `groupSerialInput` rule. */
+  botToBotSerialInput?: boolean;
   /**
    * bot@bot 同目录拉起 (cross-bot working-dir inheritance). When a bot is @-ed
    * into a chat/thread where a sibling bot already has an active session, it
@@ -4748,7 +4760,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       const since = typeof rawDefault.since === 'number' && Number.isFinite(rawDefault.since)
         ? rawDefault.since
         : 0;
-      defaultOncall = { enabled: enabled && !!workingDir, workingDir, since };
+      const traceDir = typeof rawDefault.traceDir === 'string' ? rawDefault.traceDir.trim() : '';
+      defaultOncall = { enabled: enabled && !!workingDir, workingDir, since, ...(traceDir ? { traceDir } : {}) };
     }
 
     let defaultOncallAutoboundChats: string[] | undefined;
@@ -5513,6 +5526,12 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         && Number.isFinite(entry.taskProgressMinSteps)
         && entry.taskProgressMinSteps >= 2 && entry.taskProgressMinSteps <= 10
         ? Math.round(entry.taskProgressMinSteps)
+        : undefined,
+      // Tri-state bot-to-bot serial queue override: an explicit boolean is kept
+      // (true/false both meaningful); absent/garbage → undefined = follow the
+      // global config.json default (which itself defaults ON).
+      botToBotSerialInput: typeof entry.botToBotSerialInput === 'boolean'
+        ? entry.botToBotSerialInput
         : undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       botToBotSameDir: entry.botToBotSameDir === false ? false : undefined,

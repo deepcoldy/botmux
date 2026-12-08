@@ -35,10 +35,15 @@ import {
   type BoardLink,
   type BoardOption,
   type BoardState,
+  type BoardStep,
+  type BoardStepUpdate,
   type BoardUnlink,
   type BoardView,
+  applyBoardStepUpdates,
+  boardStepsFromJson,
   isBoardState,
   isInstantBatchSource,
+  normalizeBoardSteps,
   stateInView,
 } from '../core/decision-board/model.js';
 import {
@@ -72,7 +77,16 @@ export const decisionBoardFilesDir = (dataDir: string, appId: string): string =>
 // hint_notified / hint_dismissed）同理：都可空，存量行全是 NULL = 没写条件、没有提示，不升版本号。
 // 补列见 migrateHintColumns。「子任务提醒」的 board_items.task_notified 同理；父子任务的 parent_seq 和「在等谁」的
 // waiting_on 也一样（存量全是 NULL = 没有上级、没写在等谁，照常显示）。
+// 分步骤进度的 steps_json 同理：可空补列，存量全是 NULL = 没有显式步骤；旧构建的
+// SELECT * 与显式列 INSERT 不受影响，SCHEMA_VERSION 继续保持 3。
 const SCHEMA_VERSION = 3;
+
+export interface CloseItemOptions {
+  /** 可选关闭说明，trim 后最多 200 字。 */
+  reason?: string;
+  /** 同事务关闭全部未结束子孙；缺省只关本项。 */
+  closeChildren?: boolean;
+}
 
 /** 管家写入的字段补丁。undefined = 不动；null = 清空（仅可选字段）。 */
 export interface ItemPatch {
@@ -107,6 +121,10 @@ export interface ItemPatch {
   parentSeq?: number | null;
   /** 在等谁；null 或空串 = 清空。 */
   waitingOn?: string | null;
+  /** 显式步骤整组替换；null / 空数组 = 清空。 */
+  steps?: BoardStep[] | null;
+  /** 在 steps 替换后的结果上按 id / 序号 / 精确标题局部更新。 */
+  stepUpdates?: BoardStepUpdate[];
   note?: string;
 }
 
@@ -126,6 +144,8 @@ export interface ItemSummary extends BoardItem {
   parent?: BoardItemRef;
   /** 直接子任务的完成情况（按整张看板算）；没有子任务时不带。 */
   childStats?: ChildStats;
+  /** 直接子任务引用（按编号），供列表派生分步骤进度；没有子任务时不带。 */
+  children?: BoardItemRef[];
 }
 
 /** 页面上引用另一项时要的几个字段（上级、子任务列表）。 */
@@ -221,6 +241,8 @@ interface ItemRow {
   hint_json?: string | null; hint_notified?: string | null; hint_dismissed?: string | null;
   task_notified?: string | null;
   parent_seq?: number | null; waiting_on?: string | null;
+  /** 补列前的旧行没有这一列（undefined），与 null 同样处理。 */
+  steps_json?: string | null;
 }
 
 function rowToItem(r: ItemRow): BoardItem {
@@ -257,6 +279,7 @@ function rowToItem(r: ItemRow): BoardItem {
     ...withOptional('hint', hintFromJson(r.hint_json)),
     ...(typeof r.parent_seq === 'number' ? { parentSeq: r.parent_seq } : {}),
     ...(r.waiting_on ? { waitingOn: r.waiting_on } : {}),
+    ...withOptional('steps', boardStepsFromJson(r.steps_json)),
   };
 }
 
@@ -285,6 +308,14 @@ function attachSummary(files: BoardFile[]): string {
     count('image') ? `截图 ${count('image')} 张` : '',
   ].filter(Boolean);
   return `附了图文说明（${parts.join('、')}）`;
+}
+
+/** 每次显式步骤变更只留一条简明历史；完整步骤仍在事项字段里。 */
+function stepsEditText(steps: readonly BoardStep[]): string {
+  if (!steps.length) return '步骤进度：已清空';
+  const done = steps.filter(step => step.status === 'done').length;
+  const current = steps.find(step => step.status === 'blocked') ?? steps.find(step => step.status === 'active');
+  return `步骤进度：${done}/${steps.length} 完成${current ? `；当前：${current.label}` : done === steps.length ? '；全部完成' : ''}`;
 }
 
 function checkLen(field: string, value: string | null | undefined, max: number): void {
@@ -357,6 +388,12 @@ function migrateHintColumns(db: DatabaseSyncLike): void {
   }
 }
 
+/** 显式分步骤进度：可空补列，不回填、不升 schema 版本；旧构建可继续读写同一份 v3 库。 */
+function migrateStepsColumn(db: DatabaseSyncLike): void {
+  const have = new Set((db.prepare('PRAGMA table_info(board_items)').all() as Array<{ name?: unknown }>).map(c => c.name));
+  if (have.size > 0 && !have.has('steps_json')) db.exec('ALTER TABLE board_items ADD COLUMN steps_json TEXT;');
+}
+
 /**
  * 回滚到旧构建期间，旧构建删群关联不会清主群指定、挂群不会清无群原因。每次打开时在同一把写锁里
  * 收拾一遍（幂等，正常数据上什么都不改）：主群指向的群已不在关联里就清掉指定（否则那个群以后
@@ -414,7 +451,7 @@ function healChatFields(db: DatabaseSyncLike): void {
       WHERE l.app_id = board_items.app_id AND l.seq = board_items.seq AND l.kind = 'chat' AND l.ref = board_items.primary_chat);`);
   db.exec(`UPDATE board_items SET no_chat_reason = NULL
     WHERE no_chat_reason IS NOT NULL AND EXISTS (SELECT 1 FROM board_links l
-      WHERE l.app_id = board_items.app_id AND l.seq = board_items.seq AND l.kind = 'chat');`);
+      WHERE l.app_id = board_items.app_id AND l.seq = board_items.seq AND l.kind IN ('chat', 'thread'));`);
 }
 
 interface DraftRow {
@@ -520,6 +557,7 @@ export class DecisionBoardStore {
       migrateChatColumns(db);
       migrateCardColumns(db);
       migrateHintColumns(db);
+      migrateStepsColumn(db);
       migrateDraftColumns(db);
       migrateHintEventColumns(db);
       db.exec(`
@@ -563,6 +601,8 @@ export class DecisionBoardStore {
           parent_seq INTEGER,
           -- 管家写的「在等谁」。
           waiting_on TEXT,
+          -- 显式分步骤进度（JSON 数组，见 BoardStep）；NULL = 没有显式步骤。
+          steps_json TEXT,
           PRIMARY KEY (app_id, seq)
         ) WITHOUT ROWID;
         CREATE UNIQUE INDEX IF NOT EXISTS board_items_key ON board_items(app_id, item_key) WHERE item_key IS NOT NULL;
@@ -725,6 +765,25 @@ export class DecisionBoardStore {
     return row ? rowToItem(row) : undefined;
   }
 
+  /** 本项及全部子孙（按实际生效的父子关系），用于级联动作后的定向卡片对账。 */
+  subtreeSeqs(appId: string, seq: number): number[] {
+    const rows = this.stmt('SELECT * FROM board_items WHERE app_id = ? ORDER BY seq').all(appId) as ItemRow[];
+    const all = rows.map(rowToItem);
+    const parents = effectiveParents(all);
+    const out = [seq];
+    const seen = new Set(out);
+    for (let at = 0; at < out.length; at++) {
+      const current = out[at]!;
+      for (const child of all) {
+        if (parents.get(child.seq) === current && !seen.has(child.seq)) {
+          seen.add(child.seq);
+          out.push(child.seq);
+        }
+      }
+    }
+    return out;
+  }
+
   private insertEvent(appId: string, seq: number, at: number, actor: BoardActor, actorRef: string | undefined,
     kind: BoardEventKind, text: string, fileIds: string[] = [], batchId?: number, askKey?: string | null,
     dedupeKey?: string | null, hintKey?: string | null): number {
@@ -759,8 +818,8 @@ export class DecisionBoardStore {
     if (patch.noChatReason !== undefined && !patch.noChatReason.trim()) {
       throw new BoardError('no_chat_reason_required', '--no-chat 要写明为什么没有群');
     }
-    if (patch.noChatReason !== undefined && patch.links?.some(l => l.kind === 'chat')) {
-      throw new BoardError('no_chat_conflict', '同时给了群（--link chat=）和无群原因（--no-chat），只能二选一');
+    if (patch.noChatReason !== undefined && patch.links?.some(l => l.kind === 'chat' || l.kind === 'thread')) {
+      throw new BoardError('no_chat_conflict', '同时给了群/话题（--link chat= 或 --link thread=）和无群原因（--no-chat），只能二选一');
     }
     if (patch.dependsOn && patch.dependsOn.length > BOARD_LIMITS.linksPerItem) {
       throw new BoardError('too_many_depends', `依赖最多 ${BOARD_LIMITS.linksPerItem} 项`);
@@ -780,6 +839,10 @@ export class DecisionBoardStore {
     }
     if (patch.links && patch.links.length > BOARD_LIMITS.linksPerItem) {
       throw new BoardError('too_many_links', `关联对象最多 ${BOARD_LIMITS.linksPerItem} 个`);
+    }
+    if (patch.steps !== undefined) {
+      const parsed = normalizeBoardSteps(patch.steps);
+      if (!parsed.ok) throw new BoardError('invalid_steps', parsed.error);
     }
   }
 
@@ -810,8 +873,8 @@ export class DecisionBoardStore {
       if (l.label !== undefined) relabelLink.run(l.label, appId, seq, l.kind, l.ref);
       if (check) recheckLink.run(check, name, appId, seq, l.kind, l.ref);
     }
-    // 挂上了群，「无群原因」就不再成立：清掉，之后这项的群再被删光时会重新标成缺群。
-    if (links.some(l => l.kind === 'chat')) {
+    // 挂上了群或话题，「无群原因」就不再成立：清掉，之后这些关联再被删光时会重新标成缺群。
+    if (links.some(l => l.kind === 'chat' || l.kind === 'thread')) {
       this.stmt('UPDATE board_items SET no_chat_reason = NULL WHERE app_id = ? AND seq = ?').run(appId, seq);
     }
     const count = (this.stmt('SELECT COUNT(*) AS n FROM board_links WHERE app_id = ? AND seq = ?').get(appId, seq) as { n: number }).n;
@@ -855,12 +918,14 @@ export class DecisionBoardStore {
 
   /**
    * 主群 / 无群原因。在关联写完之后调用（同一事务），按写完后的关联核对：主群必须是这一项的
-   * chat 关联之一；有 chat 关联时不收无群原因。不改 rev（与关联一样不算待拍板内容）。
+   * chat 关联之一；有 chat 或 thread 关联时不收无群原因。不改 rev（与关联一样不算待拍板内容）。
    */
   private applyChatFields(appId: string, seq: number, patch: ItemPatch, at: number, actorRef?: string): void {
     if (patch.primaryChat === undefined && patch.noChatReason === undefined) return;
     const chats = new Set((this.stmt(`SELECT ref FROM board_links WHERE app_id = ? AND seq = ? AND kind = 'chat'`)
       .all(appId, seq) as Array<{ ref: string }>).map(r => r.ref));
+    const locationCount = (this.stmt(`SELECT COUNT(*) AS n FROM board_links
+      WHERE app_id = ? AND seq = ? AND kind IN ('chat', 'thread')`).get(appId, seq) as { n: number }).n;
     const row = this.itemRow(appId, seq)!;
     if (patch.primaryChat !== undefined) {
       if (!chats.has(patch.primaryChat)) {
@@ -872,8 +937,8 @@ export class DecisionBoardStore {
       }
     }
     if (patch.noChatReason !== undefined) {
-      if (chats.size > 0) {
-        throw new BoardError('chat_already_linked', `#${seq} 已经关联了群，--no-chat 只用于没有群的事项；要去掉群先 --unlink chat=oc_…`);
+      if (locationCount > 0) {
+        throw new BoardError('chat_already_linked', `#${seq} 已经关联了群或话题，--no-chat 只用于没有群的事项；要先去掉全部 chat/thread 关联`);
       }
       const reason = patch.noChatReason.trim();
       if ((row.no_chat_reason ?? '') !== reason) {
@@ -993,6 +1058,9 @@ export class DecisionBoardStore {
     { item: BoardItem; created: boolean } {
     this.validatePatch(patch);
     if (!patch.title.trim()) throw new BoardError('title_required', '缺少标题');
+    if (patch.stepUpdates?.length) throw new BoardError('invalid_steps', '新建时不能局部更新步骤，请直接传 steps');
+    const initialSteps = patch.steps === undefined ? undefined : normalizeBoardSteps(patch.steps);
+    if (initialSteps && !initialSteps.ok) throw new BoardError('invalid_steps', initialSteps.error);
     if (patch.key) {
       const existing = this.resolveSeq(appId, { key: patch.key });
       if (existing !== undefined) {
@@ -1014,18 +1082,20 @@ export class DecisionBoardStore {
       const waitingOn = patch.waitingOn?.trim() || null;
       this.stmt(`INSERT INTO board_items (app_id, seq, item_key, title, state, stage, kind, repo, summary, progress,
         question, options_json, recommend, recommend_reason, rev, created_at, updated_at, state_at,
-        close_when, depends_on, next_check_at, parent_seq, waiting_on)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        close_when, depends_on, next_check_at, parent_seq, waiting_on, steps_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
         appId, next, patch.key ?? null, patch.title.trim(), state, patch.stage ?? null, patch.kind ?? null,
         patch.repo ?? null, patch.summary ?? null, patch.progress ?? null, patch.question ?? null,
         JSON.stringify(patch.options ?? []), patch.recommend ?? null, patch.recommendReason ?? null, now, now, now,
         patch.closeWhen ? JSON.stringify(patch.closeWhen) : null,
         patch.dependsOn?.length ? JSON.stringify(patch.dependsOn) : null,
-        patch.nextCheckAt ?? null, parentSeq, waitingOn);
+        patch.nextCheckAt ?? null, parentSeq, waitingOn,
+        initialSteps?.ok && initialSteps.value ? JSON.stringify(initialSteps.value) : null);
       this.insertEvent(appId, next, now, 'steward', actorRef, 'create', patch.note?.trim() || patch.title.trim());
       const treeEdits = [
         parentSeq !== null ? `上级：#${parentSeq} ${this.getItem(appId, parentSeq)!.title}` : '',
         waitingOn ? `在等：${waitingOn}` : '',
+        initialSteps?.ok && initialSteps.value ? stepsEditText(initialSteps.value) : '',
       ].filter(Boolean);
       if (treeEdits.length) this.insertEvent(appId, next, now, 'steward', actorRef, 'edit', treeEdits.join('；'));
       // 新挂上一个没结束的子任务：上级的「可以收尾」不再成立，立刻清掉。
@@ -1074,6 +1144,24 @@ export class DecisionBoardStore {
       }
       const recommendChanged = textField('recommend', patch.recommend, before.recommend);
       textField('recommend_reason', patch.recommendReason, before.recommendReason);
+      let stepsChanged = false;
+      let nextSteps: BoardStep[] = before.steps ?? [];
+      if (patch.steps !== undefined) {
+        const parsed = normalizeBoardSteps(patch.steps);
+        if (!parsed.ok) throw new BoardError('invalid_steps', parsed.error);
+        nextSteps = parsed.value ?? [];
+      }
+      if (patch.stepUpdates?.length) {
+        const updated = applyBoardStepUpdates(nextSteps, patch.stepUpdates);
+        if (!updated.ok) throw new BoardError('step_not_found', updated.error);
+        nextSteps = updated.value;
+      }
+      if ((patch.steps !== undefined || patch.stepUpdates !== undefined)
+        && JSON.stringify(nextSteps) !== JSON.stringify(before.steps ?? [])) {
+        set('steps_json', nextSteps.length ? JSON.stringify(nextSteps) : null);
+        contentChanged = true;
+        stepsChanged = true;
+      }
       let stateChanged = false;
       if (patch.state !== undefined && patch.state !== before.state) {
         set('state', patch.state); set('state_at', now); contentChanged = true; stateChanged = true;
@@ -1081,6 +1169,7 @@ export class DecisionBoardStore {
       // 关闭条件 / 依赖 / 复查时间：不算待拍板内容（不升 rev），改了记一句历史。
       this.checkItemRefs(appId, seq, patch);
       const trackEdits: string[] = [];
+      if (stepsChanged) trackEdits.push(stepsEditText(nextSteps));
       let conditionChanged = false;
       if (patch.closeWhen !== undefined) {
         const value = patch.closeWhen ? JSON.stringify(patch.closeWhen) : null;
@@ -1185,29 +1274,56 @@ export class DecisionBoardStore {
     });
   }
 
-  /** Owner closes an item that no longer needs a decision. No batch/decision/outbox is created. */
-  closeInChat(appId: string, seq: number, baseRev: number, actorRef: string, now = Date.now(), locale: Locale = 'zh') {
+  /**
+   * Owner closes any unfinished item without creating a batch/decision/outbox. With closeChildren,
+   * all unfinished descendants are closed in the same transaction and each one's draft/hint is settled.
+   */
+  closeInChat(appId: string, seq: number, baseRev: number, actorRef: string, now = Date.now(), locale: Locale = 'zh',
+    options: CloseItemOptions = {}) {
+    if (options.reason !== undefined && typeof options.reason !== 'string') {
+      throw new BoardError('invalid_close_reason', '关闭原因必须是字符串');
+    }
+    if (options.closeChildren !== undefined && typeof options.closeChildren !== 'boolean') {
+      throw new BoardError('invalid_close_children', 'closeChildren 必须是布尔值');
+    }
+    const reason = options.reason?.trim() || undefined;
+    checkLen('关闭原因', reason, 200);
     return this.tx(() => {
       const row = this.itemRow(appId, seq);
       if (!row) throw new BoardError('item_not_found', `没有 #${seq}`);
       const item = rowToItem(row);
       // Retried acknowledgements are idempotent, including after a process restart.
-      if (isEndedState(item.state)) return { item, duplicate: true };
+      if (isEndedState(item.state)) return { item, duplicate: true, closedSeqs: [] as number[] };
       if (!Number.isSafeInteger(baseRev) || baseRev !== item.rev) {
         throw new BoardError('item_changed', '事项刚改过，请刷新后再确认关闭');
       }
-      if (item.state !== 'decide' && item.state !== 'accept') {
-        throw new BoardError('item_not_deciding', '这一项已经不再等待决定，请刷新看板');
+      const targets = new Set<number>(options.closeChildren ? this.subtreeSeqs(appId, seq) : [seq]);
+      const closedSeqs: number[] = [];
+      const parentHints = new Set<number>();
+      for (const target of targets) {
+        const targetRow = target === seq ? row : this.itemRow(appId, target);
+        if (!targetRow) continue;
+        const before = rowToItem(targetRow);
+        if (isEndedState(before.state)) continue;
+        this.dismissCurrentHint(appId, target, targetRow);
+        // owner 关闭也离开等待语境：直接状态更新不能留下以后重开时复活的 waiting_on。
+        this.stmt(`UPDATE board_items SET state = 'closed', state_at = ?, updated_at = ?, waiting_on = NULL, rev = rev + 1
+          WHERE app_id = ? AND seq = ?`).run(now, now, appId, target);
+        const baseText = target !== seq
+          ? (locale === 'en' ? `Closed by owner through parent #${seq}` : `本人关闭（由父项 #${seq} 联动结束）`)
+          : before.state === 'decide' || before.state === 'accept'
+            ? (locale === 'en' ? 'Owner closed this item (no further decision needed)' : '本人关闭（无需再拍板）')
+            : (locale === 'en' ? 'Owner closed this item (will not proceed)' : '本人关闭（不再推进）');
+        this.insertEvent(appId, target, now, 'owner', actorRef, 'state',
+          `${baseText}${reason ? `${locale === 'en' ? '; reason: ' : '；原因：'}${reason}` : ''}`);
+        // 每一项的草稿都在同一事务收进各自历史，之后的批量提交不会再带上原来的选项。
+        this.archiveStaleDrafts(appId, { seq: target, locale, now, before, ownerClosed: true });
+        if (before.parentSeq !== undefined) parentHints.add(before.parentSeq);
+        closedSeqs.push(target);
       }
-      this.dismissCurrentHint(appId, seq, row);
-      // owner 关闭也离开等待语境：直接状态更新不能绕过 updateItem 的 waiting_on 清理，否则重开为 waiting 会复活旧值。
-      this.stmt(`UPDATE board_items SET state = 'closed', state_at = ?, updated_at = ?, waiting_on = NULL, rev = rev + 1
-        WHERE app_id = ? AND seq = ?`).run(now, now, appId, seq);
-      this.insertEvent(appId, seq, now, 'owner', actorRef, 'state', locale === 'en'
-        ? 'Owner closed this item (no further decision needed)' : '本人关闭（无需再拍板）');
-      // 这一项的草稿收进历史（原话留底），之后的批量提交不会再带上它原来的选项。
-      this.archiveStaleDrafts(appId, { seq, locale, now, before: item, ownerClosed: true });
-      return { item: rowToItem(this.itemRow(appId, seq)!), duplicate: false };
+      // 所有子孙写完后再刷上级提示，避免级联中途的旧状态影响判断。
+      for (const parent of parentHints) this.refreshWrapUpHint(appId, parent);
+      return { item: rowToItem(this.itemRow(appId, seq)!), duplicate: false, closedSeqs };
     });
   }
 
@@ -1360,7 +1476,7 @@ export class DecisionBoardStore {
 
   // ─── 子任务提醒 ────────────────────────────────────────────────────────────────
 
-  /** 没结束、且关联了这些群之一的事项（含已提醒过的 key）。 */
+  /** 没结束、且关联了这些群之一的事项（chat 关联，或 thread 所属 chat；含已提醒过的 key）。 */
   itemsForChats(appId: string, chatIds: readonly string[]):
     Array<{ item: BoardItem; links: BoardLink[]; taskNotified: string[] }> {
     if (chatIds.length === 0) return [];
@@ -1371,7 +1487,9 @@ export class DecisionBoardStore {
       const item = rowToItem(row);
       if (isEndedState(item.state)) continue;
       const links = this.links(appId, item.seq);
-      const hit = (item.primaryChat && wanted.has(item.primaryChat)) || links.some(l => l.kind === 'chat' && wanted.has(l.ref));
+      const hit = (item.primaryChat && wanted.has(item.primaryChat)) || links.some(l =>
+        (l.kind === 'chat' && wanted.has(l.ref))
+        || (l.kind === 'thread' && wanted.has(l.ref.split('/')[0]!)));
       if (hit) out.push({ item, links, taskNotified: keyListFromJson(row.task_notified) });
     }
     return out;
@@ -1439,6 +1557,11 @@ export class DecisionBoardStore {
     const bySeq = new Map(all.map(i => [i.seq, i]));
     const childStats = boardChildStats(all);
     const parents = effectiveParents(all);
+    const childrenByParent = new Map<number, BoardItemRef[]>();
+    for (const child of all) {
+      const parent = parents.get(child.seq);
+      if (parent !== undefined) childrenByParent.set(parent, [...(childrenByParent.get(parent) ?? []), itemRef(child)]);
+    }
     const ownEvents = this.lastActivityTimes(appId);
     const activity = this.treeActivity(appId, all, ownEvents);
     const q = opts.query?.trim().toLowerCase();
@@ -1465,6 +1588,7 @@ export class DecisionBoardStore {
         ownActivityAt: Math.max(ownEvents.get(item.seq) ?? 0, item.updatedAt, item.createdAt),
         ...(parents.has(item.seq) ? { parent: itemRef(bySeq.get(parents.get(item.seq)!)!) } : {}),
         ...(childStats.has(item.seq) ? { childStats: childStats.get(item.seq) } : {}),
+        ...(childrenByParent.has(item.seq) ? { children: childrenByParent.get(item.seq) } : {}),
       });
     }
     // 待拍板按进入该状态的时间（先进先拍）；其它按最近更新。

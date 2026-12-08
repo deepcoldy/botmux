@@ -1,7 +1,7 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { DropdownMenu } from './dashboard-components.js';
-import { cliSearchTerms, fetchDetectedModels, mergeModelCandidates, modelSuggestionsForOption } from './bot-defaults.js';
+import { catalogModelLabels, cliSearchTerms, fetchDetectedModels, mergeModelCandidates, modelSuggestionsForOption, type ModelCapabilities } from './bot-defaults.js';
 import { ModelPickerField } from './field-controls.js';
 import { confirm } from './confirm-modal.js';
 import { t } from './ui.js';
@@ -857,7 +857,12 @@ function OnboardingForm(props: {
   );
   const modelDisabled = selectedCli?.gateway === 'ttadk' && selectedCli.acceptsModel === false;
   // live 探测当前 CLI 的可用模型（ttadk 网关项保持现状，只用静态建议列表）。
-  const [detectedModels, setDetectedModels] = useState<{ models: string[]; source: 'live' | 'static'; claudePickerReplace?: boolean } | null>(null);
+  const [detectedModels, setDetectedModels] = useState<{
+    models: string[];
+    source: 'live' | 'static';
+    modelCapabilities?: ModelCapabilities[];
+    claudePickerReplace?: boolean;
+  } | null>(null);
   const cliId = props.form.cliId;
   useEffect(() => {
     if (selectedCli?.gateway === 'ttadk') {
@@ -1104,6 +1109,7 @@ function OnboardingForm(props: {
             value={props.form.model}
             onChange={model => props.onFormChange({ ...props.form, model })}
             options={modelCandidates}
+            modelLabels={catalogModelLabels(modelCandidates, detectedModels?.modelCapabilities, props.form.cliId)}
             dataInput="ob-model"
             ariaLabel={t('botOnboarding.modelLabel')}
             defaultLabel={t('botDefaults.modelPickerDefault')}

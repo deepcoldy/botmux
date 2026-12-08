@@ -11,6 +11,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DecisionBoardService, TASK_ALERT_DEBOUNCE_MS, type DecisionBoardServiceDeps } from '../src/core/decision-board/service.js';
 import { normalizeStewardConfig, stewardGuidePreset, stewardTaskHintsOn, type StewardConfig } from '../src/core/decision-board/model.js';
 import type { ChatSessionRef } from '../src/core/decision-board/chat-task-reader.js';
+import { resolveStewardChat } from '../src/core/decision-board/steward-chat.js';
+import type { Session } from '../src/types.js';
 import type { SessionTaskFacts } from '../src/core/session-task-status.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { DecisionBoardStore, decisionBoardDbPath } from '../src/services/decision-board-store.js';
@@ -21,6 +23,7 @@ const MIN = 60_000;
 
 let dir: string;
 let steward: StewardConfig | undefined;
+let ownerSessions: Session[] | undefined;
 let sessions: Map<string, ChatSessionRef[]>;
 let rows: Map<string, SessionTaskFacts>;
 let delivered: Array<Parameters<DecisionBoardServiceDeps['deliver']>[0]>;
@@ -32,6 +35,7 @@ beforeEach(() => {
   vi.setSystemTime(T0);
   dir = mkdtempSync(join(tmpdir(), 'decision-board-task-'));
   steward = { enabled: true, chatId: 'oc_steward', taskHints: true };
+  ownerSessions = undefined;
   sessions = new Map();
   rows = new Map();
   delivered = [];
@@ -39,7 +43,7 @@ beforeEach(() => {
   service = new DecisionBoardService({
     dataDir: dir,
     larkAppId: () => APP,
-    steward: () => steward,
+    steward: () => ownerSessions ? resolveStewardChat(APP, steward, { owner: () => 'ou_owner', sessions: () => ownerSessions! }) : steward,
     locale: () => 'zh',
     brand: () => 'feishu',
     dashboardOrigin: () => 'https://dash.example',
@@ -87,6 +91,17 @@ async function elapse(ms: number) {
 }
 
 describe('子任务提醒', () => {
+  it('resolves the receiving bot owner DM before delivering a peer task event', async () => {
+    steward = { enabled: true, taskBoardCard: true, taskHints: true };
+    ownerSessions = [{ larkAppId: APP, chatType: 'p2p', chatId: 'oc_dm', ownerOpenId: 'ou_owner', creatorOpenId: 'ou_owner' } as Session];
+    await add('peer work', 'oc_peer');
+    await elapse(MIN);
+    turnEnded('oc_peer', 's-peer', 't-peer');
+    await elapse(TASK_ALERT_DEBOUNCE_MS);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]!.chatId).toBe('oc_dm');
+  });
+
   it('防抖：两分钟内的几个群的结果合成一条；事项状态不变', async () => {
     const a = await add('修登录', 'oc_a');
     const b = await add('改文档', 'oc_b');
@@ -183,6 +198,7 @@ describe('子任务提醒', () => {
     expect(delivered).toHaveLength(0);
 
     steward = { enabled: true, chatId: 'oc_steward', taskHints: true };
+  ownerSessions = undefined;
     expect((await service.listView('active', 'owner')).items.find(i => i.seq === a)!.taskHint)
       .toMatchObject({ kind: 'task_delivered', chatId: 'oc_a' });
     turnEnded('oc_a', 's-a', 't-3', 'delivered', '打开后这轮也好了');
