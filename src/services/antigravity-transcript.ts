@@ -1474,8 +1474,10 @@ function createdSubagentIds(content: string): string[] {
 
 /** Only the notification header supplies provenance; a report body may quote
  *  other agents' sender= strings. */
-function systemMessageHeader(content: string): string {
-  return systemMessagePayload(content).match(/^\[Message\] ([^\n]*)/)?.[1] ?? '';
+export function parseAntigravitySystemMessage(content: string): { header: string; sender?: string } {
+  const header = systemMessagePayload(content).match(/^\[Message\] ([^\n]*)/)?.[1] ?? '';
+  const sender = systemMessageHeaderMeta(header).match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
+  return { header, sender };
 }
 
 /** Strip only agy's system envelope, so legacy unheaded task results can be
@@ -1974,9 +1976,7 @@ function foldRecord(
 
   if (type === 'SYSTEM_MESSAGE') {
     const content = typeof obj.content === 'string' ? obj.content : '';
-    const header = systemMessageHeader(content);
-    const headerMeta = systemMessageHeaderMeta(header);
-    const sender = headerMeta.match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
+    const { header, sender } = parseAntigravitySystemMessage(content);
     // Sender provenance is sufficient for command/timer wakeups: schedule
     // delivers arbitrary user-defined prompts, not a fixed completion phrase.
     // Exclude NotificationTimeoutSeconds progress reminders ("Background
@@ -2345,9 +2345,7 @@ export function drainAntigravityTranscriptForRestartScan(
       crossTurnTimerHints = retainedStepHints;
     } else if (type === 'SYSTEM_MESSAGE') {
       const content = typeof obj.content === 'string' ? obj.content : '';
-      const header = systemMessageHeader(content);
-      const headerMeta = systemMessageHeaderMeta(header);
-      const sender = headerMeta.match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
+      const { header, sender } = parseAntigravitySystemMessage(content);
       const taskSender = sender !== undefined && TASK_NOTIFICATION_ID_RE.test(sender);
       const payload = header
         ? (header.match(/(?:^|\s)content=(.*)/)?.[1] ?? header)
@@ -2491,8 +2489,7 @@ function isExplicitUserInput(rec: any): boolean {
 function isTaskResultRecord(rec: any): boolean {
   if (rec?.type !== 'SYSTEM_MESSAGE' || typeof rec.content !== 'string') return false;
   const content = rec.content;
-  const header = systemMessageHeader(content);
-  const sender = systemMessageHeaderMeta(header).match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
+  const { header, sender } = parseAntigravitySystemMessage(content);
   if (sender !== undefined && /\/task-[A-Za-z0-9._-]+$/.test(sender)) return true;
   const payload = header
     ? (header.match(/(?:^|\s)content=(.*)/)?.[1] ?? header)

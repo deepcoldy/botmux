@@ -286,4 +286,22 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     expect(idlePlanEl?.tag).toBe('collapsible_panel');
     expect(idlePlanEl?.expanded).toBe(false);
   });
+
+  it('collapses idle Antigravity child reports into a receipt count', () => {
+    const taskProgress: SessionTaskProgressSnapshot = {
+      todos: null,
+      children: [
+        { kind: 'subagent', id: 'one', title: 'Overview', state: 'reported' },
+        { kind: 'subagent', id: 'two', title: 'Comparison', state: 'reported' },
+      ],
+    };
+    const card = JSON.parse(buildStreamingCard(
+      'sess_1', 'om_root_1', '', '测试任务', '', 'idle', 'antigravity', 'hidden', 'nonce1',
+      undefined, false, false, 'zh', undefined, undefined, false, { context: null, tokens: null, taskProgress },
+    ));
+    const panel = card.elements.find((element: any) => element.element_id === TASK_PROGRESS_STREAM_ELEMENT_ID);
+    expect(panel).toMatchObject({ tag: 'collapsible_panel', expanded: false });
+    expect(panel.header.title.content).toContain('2/2');
+    expect(panel.elements[0].content).toContain('Comparison');
+  });
 });
