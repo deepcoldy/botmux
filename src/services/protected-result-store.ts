@@ -119,11 +119,19 @@ export class ProtectedResultStore {
     }
     return value;
   }
-  private mutate<T>(chatId: string, work: (index: ChatIndex) => T): T {
+  private ensureRoot(): void {
     mkdirSync(this.root, { recursive: true, mode: 0o700 });
     const root = lstatSync(this.root);
     if (!root.isDirectory() || root.isSymbolicLink() || (root.mode & 0o077) !== 0
       || process.getuid && root.uid !== process.getuid()) throw new Error('protected_result_untrusted_store');
+  }
+  /** Serialize trace publication with a new protection record for this chat. */
+  withTraceProtectionFence<T>(chatId: string, publish: () => T): T {
+    this.ensureRoot();
+    return withFileLockSync(this.path(chatId), publish, { maxWaitMs: 0 });
+  }
+  private mutate<T>(chatId: string, work: (index: ChatIndex) => T): T {
+    this.ensureRoot();
     const path = this.path(chatId);
     return withFileLockSync(path, () => {
       const index = this.readPath(path) ?? { version: 1, chatId, deliveries: {} };

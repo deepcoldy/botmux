@@ -1,0 +1,76 @@
+import { createHash } from 'node:crypto';
+import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readlinkSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, join, sep } from 'node:path';
+import { readBoundedFileSync } from '../utils/bounded-file.js';
+
+const maxBytes = 2 * 1024 * 1024;
+const maxFiles = 200;
+const maxDepth = 8;
+const maxEntries = 2_000;
+const ignored = new Set(['.git', 'node_modules', '__pycache__', '.DS_Store']);
+const noFollow = constants.O_NOFOLLOW | constants.O_NONBLOCK;
+const tooLarge = Symbol('skill directory budget');
+
+export type SkillHash = { name: string; path: string } & (
+  { dirSha256: string } | { fileSha256: string; scope: 'entrypoint' } | { skipped: 'too_large' | 'unavailable' }
+);
+
+export function hashTraceSkill(name: string, entrypoint: string, project: string | undefined): SkillHash {
+  const root = dirname(entrypoint);
+  const identity = { name, path: root };
+  const files: Array<{ path: string; rel: string; size: number }> = [];
+  let total = 0;
+  let count = 0;
+  function walk(path: string, prefix: string, depth: number): void {
+    if (depth > maxDepth) throw tooLarge;
+    if (!lstatSync(path).isDirectory() || realpathSync(path) !== path) throw new Error('trace_skill_directory_changed');
+    const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | noFollow);
+    try {
+      const anchored = process.platform === 'linux' ? `/proc/self/fd/${fd}` : path;
+      if (realpathSync(anchored) !== path) throw new Error('trace_skill_directory_changed');
+      const dir = opendirSync(anchored);
+      try {
+        for (let entry; (entry = dir.readSync());) {
+          if (++count > maxEntries) throw tooLarge;
+          if (ignored.has(entry.name)) continue;
+          const stat = lstatSync(join(anchored, entry.name));
+          const child = join(path, entry.name);
+          const rel = prefix + entry.name;
+          if (stat.isDirectory()) walk(child, rel + '/', depth + 1);
+          else if (stat.isFile()) {
+            total += stat.size;
+            if (total > maxBytes || files.length >= maxFiles) throw tooLarge;
+            files.push({ path: child, rel, size: stat.size });
+          }
+        }
+      } finally { dir.closeSync(); }
+    } finally { closeSync(fd); }
+  }
+  function read(path: string, budget: number): Buffer {
+    if (realpathSync(path) !== path) throw new Error('trace_skill_file_changed');
+    const fd = openSync(path, constants.O_RDONLY | noFollow);
+    try {
+      if (process.platform === 'linux' && readlinkSync(`/proc/self/fd/${fd}`) !== path
+        || fstatSync(fd).nlink !== 1) throw new Error('trace_skill_file_changed');
+      const content = readBoundedFileSync(fd, budget);
+      if (!content) throw tooLarge;
+      return content;
+    } finally { closeSync(fd); }
+  }
+  try {
+    if (root === sep || root === realpathSync(homedir()) || root === project
+      || ['skills', '.agents', '.botmux', '.claude', '.codex'].includes(basename(root))) {
+      return { name, path: entrypoint, scope: 'entrypoint', fileSha256: createHash('sha256').update(read(entrypoint, maxBytes)).digest('hex') };
+    }
+    walk(root, '', 0);
+    const hash = createHash('sha256');
+    for (const file of files.sort((a, b) => a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0)) {
+      const content = read(file.path, file.size);
+      hash.update(file.rel + '\0' + content.length + '\0').update(content);
+    }
+    return { ...identity, dirSha256: hash.digest('hex') };
+  } catch (error) {
+    return { ...identity, skipped: error === tooLarge ? 'too_large' : 'unavailable' };
+  }
+}
