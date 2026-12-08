@@ -280,9 +280,17 @@ export function parseCookie(header: string | undefined): string | undefined {
   return undefined;
 }
 
+/**
+ * How long the owner cookie survives browser restarts. A session cookie (no
+ * Max-Age) forced the owner to re-run `?t=<token>` after every browser quit;
+ * this keeps a successful owner login effective across restarts. The cookie
+ * value is the active token, so rotating the token still invalidates it.
+ */
+const DASHBOARD_COOKIE_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
+
 /** Build the `Set-Cookie` header value for a fresh dashboard token. */
 export function buildSetCookie(token: string): string {
-  return `botmux_dashboard_token=${token}; HttpOnly; SameSite=Lax; Path=/`;
+  return `botmux_dashboard_token=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${DASHBOARD_COOKIE_MAX_AGE_SECONDS}`;
 }
 
 // ─── Per-request auth decision ──────────────────────────────────────────────
