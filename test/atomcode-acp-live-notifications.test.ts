@@ -50,6 +50,7 @@ let sessionId = process.env.FAKE_ATOMCODE_SESSION_ID || 'acp-768dcd96-0438-470a-
 let mode = 'bypass';
 let model = 'atom-pro';
 let effort = 'medium';
+let resumeAttempts = 0;
 
 function configOptions() {
   return [
@@ -99,6 +100,22 @@ rl.on('line', (line) => {
 
   if (method === 'session/resume' || method === 'session/load') {
     const reqSid = params.sessionId;
+    if (process.env.FAKE_ATOMCODE_LEASE_RETRY === '1') {
+      resumeAttempts += 1;
+      sessionId = reqSid;
+      if (resumeAttempts === 1) {
+        // Rejected lease-contention attempt: pre-commit metadata is buffered and
+        // must be discarded together with the buffer before the retry.
+        emitUpdate({ sessionUpdate: 'session_info_update', title: 'Stale Busy Title' }, reqSid);
+        emitUpdate({ sessionUpdate: 'usage_update', used: 77777, size: 200000 }, reqSid);
+        send({ id, error: { code: -32602, message: 'Invalid params', data: 'session is active in another atomcode process; close it before resuming' } });
+        return;
+      }
+      // Retry succeeds with NO early metadata: the rejected attempt's frames must
+      // not be replayed from the cleared buffer.
+      send({ id, result: { sessionId: reqSid, configOptions: configOptions() } });
+      return;
+    }
     if (process.env.FAKE_ATOMCODE_RESUME_FAIL_AFTER_META === '1') {
       emitUpdate({ sessionUpdate: 'session_info_update', title: 'Leaked Target Title' }, reqSid);
       emitUpdate({ sessionUpdate: 'usage_update', used: 77777, size: 200000 }, reqSid);
@@ -462,6 +479,41 @@ describe('AtomCode ACP — non-text agent_message_chunk resilience and live meta
       }
     }
   }, 15_000);
+
+  it('discards pre-commit metadata buffered during a rejected lease-busy resume before the retry succeeds', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-atomcode-lease-retry-'));
+    dirs.push(dir);
+    const fakeBin = makeFakeExecutable(dir, FAKE_ATOMCODE_LIVE_ACP);
+
+    const infos: AtomcodeAcpSessionInfo[] = [];
+    const usages: AtomcodeAcpUsageUpdate[] = [];
+    const session = new AtomcodeAcpSession({
+      executable: fakeBin,
+      cwd: dir,
+      env: { ...process.env, FAKE_ATOMCODE_LEASE_RETRY: '1' },
+      nativeSessionId: 'acp-lease-sid',
+      permission: 'full',
+      idleTimeoutMs: 0,
+      onUsageUpdate: u => usages.push(u),
+      onSessionInfo: i => infos.push(i),
+    });
+    try {
+      const result = await session.runTurn({
+        content: 'ping',
+        onUserInput: async () => ({ action: 'cancel' }),
+      }, new AbortController().signal);
+      // The lease-busy rejection was retried and the turn completed.
+      expect(result.content).toContain('echo:ping');
+      // The rejected attempt's stale metadata must never be announced or returned:
+      // the buffer clear on lease-busy is what makes this hold.
+      expect(infos).toEqual([]);
+      expect(usages).toEqual([]);
+      expect(result.sessionInfo).toBeUndefined();
+      expect(result.latestUsage).toBeUndefined();
+    } finally {
+      await session.close(false);
+    }
+  }, 20_000);
 });
 
 describe('AtomCode ACP live notifications — pure helpers', () => {
@@ -497,6 +549,12 @@ describe('AtomCode ACP live notifications — pure helpers', () => {
     });
     expect(u2?.credits).toBe(3.25);
     expect(u2?.costAmount).toBe(0.5);
+
+    // A later frame reporting a LOWER cumulative credits value must not downgrade
+    // the monotonic balance (mutation-pins the Math.max merge).
+    const u2b = mergeAtomcodeLiveUsage(u2, sid, { used: 68_000, size: 0, credits: 1.0 }, 2500);
+    expect(u2b?.credits).toBe(3.25);
+    expect(u2b?.contextUsage?.usedTokens).toBe(68_000);
 
     // Session switch resets state instead of leaking old session usage
     const u3 = mergeAtomcodeLiveUsage(u2, 'acp-native-2', { used: 1000, size: 100_000 }, 3000);
