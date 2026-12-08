@@ -39701,7 +39701,10 @@ function setupWorkerHandlers(
     // restart status card and lifts the workerReady fence, so a scope rejection
     // here leaves the card stuck at 重启超时 and fork/relay at worker_busy for a
     // CLI that is plainly back at its prompt — diagnosable at debug level only,
-    // which production never has on (2026-11-23).
+    // which production never has on (2026-11-23). The same applies to current
+    // worker readiness and input-receipt ACKs (ready, turn_input_received,
+    // turn_input_committed, session_ready_ack): dropping them silently strands
+    // workerReady or parks deferred scheduled runs until timeout.
     const logRejected = (reason: string) => {
       if (msg.type === 'plugin_result_delivery' && ds.worker === worker) {
         const delivery = /^host_[a-f0-9]{64}$/.test(msg.deliveryId) ? msg.deliveryId.slice(0, 24) : '-';
@@ -39711,12 +39714,15 @@ function setupWorkerHandlers(
         return;
       }
       if ((msg.type === 'managed_turn_origin' || msg.type === 'managed_turn_origin_revoked' || msg.type === 'session_identity_decision'
-        || msg.type === 'terminal_turn_started' || msg.type === 'restart_result' || msg.type === 'queued_activation_submitted') && ds.worker === worker) {
+        || msg.type === 'terminal_turn_started' || msg.type === 'restart_result' || msg.type === 'queued_activation_submitted'
+        || msg.type === 'ready' || msg.type === 'turn_input_received' || msg.type === 'turn_input_committed' || msg.type === 'session_ready_ack') && ds.worker === worker) {
         const detail = msg.type === 'restart_result'
           ? `attempt=${msg.attemptId.slice(0, 8)} status=${msg.status}`
           : msg.type === 'queued_activation_submitted'
             ? `token=${msg.activationToken.slice(0, 8)}`
-            : `turn=${msg.turnId ?? '-'}`;
+            : msg.type === 'session_ready_ack'
+              ? `request=${msg.requestId.slice(0, 8)}`
+              : `turn=${msg.turnId ?? '-'}`;
         logger.warn(`[${t}] Dropped ${msg.type} from current worker ${detail} reason=${reason}`);
       } else if (msg.type === 'final_output' && ds.worker === worker) {
         reportUndeliveredFinal(msg, reason);
