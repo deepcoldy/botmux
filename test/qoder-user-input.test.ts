@@ -104,6 +104,37 @@ describe('parseQoderForm', () => {
     expect(parsed.fields[0]?.options?.map(o => o.label)).toEqual(['Same (1)', 'Same (2)']);
   });
 
+  it('disambiguates duplicate titled oneOf options when a raw title already carries a suffix', () => {
+    const parsed = parseQoderForm({
+      mode: 'form',
+      message: 'Pick one',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          pick: {
+            type: 'string',
+            title: 'Choice',
+            oneOf: [
+              { const: 'alpha_1', title: 'Alpha' },
+              { const: 'alpha_2', title: 'Alpha' },
+              { const: 'alpha_suffix', title: 'Alpha (1)' },
+            ],
+          },
+        },
+        required: ['pick'],
+      },
+    });
+    const options = parsed.fields[0]?.options ?? [];
+    const labels = options.map(o => o.label);
+    expect(new Set(labels).size).toBe(3);
+    expect(labels).toEqual(['Alpha (2)', 'Alpha (3)', 'Alpha (1)']);
+    expect(options.map(o => [o.value, o.label])).toEqual([
+      ['alpha_1', 'Alpha (2)'],
+      ['alpha_2', 'Alpha (3)'],
+      ['alpha_suffix', 'Alpha (1)'],
+    ]);
+  });
+
   it('rejects unsupported modes, types, keywords, bounds, and prototype keys fail-closed', () => {
     expect(() => parseQoderForm({ mode: 'url', requestedSchema: {} })).toThrow();
     expect(() => parseQoderForm({
@@ -339,6 +370,45 @@ describe('bridgeQoderForm', () => {
       answers: { items: { answers: ['A'] } },
     }))).rejects.toThrow(/至少需要选择 2 项/);
   });
+
+  it('bridges titled oneOf options with pre-existing suffix labels without collision and maps values accurately', async () => {
+    const formParams = {
+      mode: 'form',
+      message: 'Pick an option',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          pick: {
+            type: 'string',
+            title: 'Option',
+            oneOf: [
+              { const: 'alpha_1', title: 'Alpha' },
+              { const: 'alpha_2', title: 'Alpha' },
+              { const: 'alpha_suffix', title: 'Alpha (1)' },
+            ],
+          },
+        },
+        required: ['pick'],
+      },
+    };
+
+    let askCalls = 0;
+    let seenLabels: string[] = [];
+    const duplicateRes = await bridgeQoderForm(ctx, formParams, new AbortController().signal, async (_c, params) => {
+      askCalls += 1;
+      seenLabels = (params as any).questions[0].options.map((o: any) => o.label);
+      return { answers: { pick: { answers: [seenLabels[1]!] } } };
+    });
+    expect(askCalls).toBe(1);
+    expect(new Set(seenLabels).size).toBe(3);
+    expect(seenLabels).toEqual(['Alpha (2)', 'Alpha (3)', 'Alpha (1)']);
+    expect(duplicateRes).toEqual({ action: 'accept', content: { pick: 'alpha_2' } });
+
+    const originalSuffixRes = await bridgeQoderForm(ctx, formParams, new AbortController().signal, async () => ({
+      answers: { pick: { answers: ['Alpha (1)'] } },
+    }));
+    expect(originalSuffixRes).toEqual({ action: 'accept', content: { pick: 'alpha_suffix' } });
+  });
 });
 
 describe('formatQoderPermissionPrompt & bridgeQoderPermission', () => {
@@ -465,6 +535,41 @@ describe('formatQoderPermissionPrompt & bridgeQoderPermission', () => {
         .rejects.toThrow(/不支持或不完整/);
     }
     expect(askCalls).toBe(0);
+  });
+
+  it('keeps permission labels unique when duplicates collide with pre-existing suffix labels and maps selections accurately', async () => {
+    const permParams = {
+      sessionId: 'q-1',
+      toolCall: { toolCallId: 'tc-collide', title: 'Run tool', kind: 'execute' },
+      options: [
+        { optionId: 'opt_a', name: 'Allow' },
+        { optionId: 'opt_b', name: 'Allow' },
+        { optionId: 'opt_c', name: 'Allow (1)' },
+      ],
+    };
+
+    let askCalls = 0;
+    let seenLabels: string[] = [];
+    const resDuplicate = await bridgeQoderPermission(ctx, permParams, new AbortController().signal, async (_c, params) => {
+      askCalls += 1;
+      seenLabels = (params as any).questions[0].options.map((o: any) => o.label);
+      return { answers: { permission: { answers: [seenLabels[1]!] } } };
+    });
+
+    expect(askCalls).toBe(1);
+    expect(seenLabels).toHaveLength(3);
+    expect(new Set(seenLabels).size).toBe(3);
+    expect(seenLabels).toEqual(['Allow (2)', 'Allow (3)', 'Allow (1)']);
+    expect(resDuplicate).toEqual({ outcome: { outcome: 'selected', optionId: 'opt_b' } });
+
+    let secondAskCalls = 0;
+    const resOriginalSuffix = await bridgeQoderPermission(ctx, permParams, new AbortController().signal, async () => {
+      secondAskCalls += 1;
+      return { answers: { permission: { answers: ['Allow (1)'] } } };
+    });
+
+    expect(secondAskCalls).toBe(1);
+    expect(resOriginalSuffix).toEqual({ outcome: { outcome: 'selected', optionId: 'opt_c' } });
   });
 });
 
