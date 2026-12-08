@@ -500,10 +500,7 @@ import {
 } from '../im/lark/app-slash-commands.js';
 import { pluginCommandGateway } from './plugins/commands/runtime.js';
 import { isValidPluginId } from './plugins/ids.js';
-import {
-  getCardActionProvenanceStore,
-  type CardActionProvenanceSource,
-} from './plugins/card-action-provenance.js';
+import { getCardActionProvenanceStore } from './plugins/card-action-provenance.js';
 import { buildScopeDeepLink } from '../setup/verify-permissions.js';
 import { sessionConfiguredRuntimeDisplayName } from './cli-runtime-display.js';
 import { locateLimiter } from './dashboard-locate.js';
@@ -3641,8 +3638,42 @@ ipcRoute('POST', '/api/sessions/:sessionId/card-provenance-record', async (req, 
   const source = body.source;
   if (!/^om_[A-Za-z0-9_-]{1,128}$/.test(messageId)
       || !isValidPluginId(pluginId)
-      || !['cli-send', 'plugin-command', 'plugin-card-response'].includes(String(source))) {
+      || source !== 'cli-send') {
     return jsonRes(res, 400, { ok: false, error: 'invalid_provenance_record' });
+  }
+  // Object-level authorization: the session capability alone must not turn
+  // this route into a generic arbitrary-messageId binding primitive. Verify
+  // with the HOST's bot credentials that the om_ is a real message the
+  // session's own bot delivered into this session's chat/topic (the delivery
+  // receipt). A fabricated/foreign/other-topic id is rejected before any write,
+  // so a confined CLI/agent cannot first-write a hijack binding for a card it
+  // did not send. This mirrors the feedback-bind route's chat/topic checks.
+  let message: { chat_id?: string } | undefined;
+  try {
+    const detail = await getMessageDetail(ds.larkAppId, messageId, { userCardContent: false });
+    message = (detail as { items?: Array<{ chat_id?: string }> })?.items?.[0]
+      ?? (detail as { chat_id?: string } | undefined);
+  } catch (error) {
+    return jsonRes(res, 404, {
+      ok: false,
+      error: 'provenance_message_unverifiable',
+      ...(error instanceof Error ? { detail: error.message } : {}),
+    });
+  }
+  if (!message?.chat_id || message.chat_id !== ds.chatId) {
+    return jsonRes(res, 403, { ok: false, error: 'provenance_message_wrong_chat' });
+  }
+  if (ds.session.rootMessageId && ds.session.rootMessageId !== ds.chatId
+      && messageId !== ds.session.rootMessageId) {
+    try {
+      const sourceThread = await getMessageThreadId(ds.larkAppId, messageId);
+      const rootThread = await getMessageThreadId(ds.larkAppId, ds.session.rootMessageId);
+      if (!sourceThread || sourceThread !== rootThread) {
+        return jsonRes(res, 403, { ok: false, error: 'provenance_message_wrong_topic' });
+      }
+    } catch {
+      return jsonRes(res, 403, { ok: false, error: 'provenance_topic_unverifiable' });
+    }
   }
   try {
     // Authoritative app identity: the session belongs to exactly one Lark app.
@@ -3650,7 +3681,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/card-provenance-record', async (req, 
       messageId,
       larkAppId: ds.larkAppId,
       pluginId,
-      source: String(source) as CardActionProvenanceSource,
+      source: 'cli-send',
     });
     // Do not echo the stored binding: this route is a write primitive and the
     // response must not become an arbitrary-message owner enumeration oracle.
