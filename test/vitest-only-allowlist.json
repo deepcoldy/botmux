@@ -240,6 +240,7 @@
   "test/manual-resume-usage-limit.test.ts",
   "test/meego-auth-file-race.test.ts",
   "test/meego-auth.test.ts",
+  "test/meego-authorization-continuation.test.ts",
   "test/message-listener-preflight.test.ts",
   "test/message-queue.test.ts",
   "test/message-quota-enforcement.test.ts",
