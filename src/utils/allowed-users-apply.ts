@@ -196,6 +196,13 @@ export function applyAllowedUsersResolve(
 
   const fullyRecovered = usedFallback && !transientMissWithoutCache && resolved.length > 0;
   const hasPermanentBatchError = input.resolveResult.hasPermanentBatchError === true;
+  if (hasPermanentBatchError && rawEntries.some(e => !e.startsWith('ou_') && !e.startsWith('on_'))) {
+    // 应用级永久错误最常见的原因：邮箱/手机号走 batch_get_id 却缺这项 tenant 权限。
+    // 给出可操作的两条路，而不是只说「检查 contact API」。
+    notice +=
+      ` Email/mobile entries need tenant scope contact:user.id:readonly (batch_get_id); ` +
+      `alternatively use the user's union_id (on_…), which only needs contact:user.base:readonly.`;
+  }
   return { resolved, map: outMap, usedFallback, failed: true, notice, fullyRecovered, hasPermanentBatchError };
 }
 

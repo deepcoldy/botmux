@@ -56,7 +56,7 @@ import { clearRequiredScopeNotice, recordRequiredScopeNoticeDelivered, requiredS
 import { beginVcScopeObservation, notifyVcMissingScopesOnce } from '../../services/vc-scope-notify-store.js';
 import { getDocComment, isBotAuthoredReply, hasBotSentinel, commentTriggerAllowed, fetchDocTitle, BOT_REPLY_SENTINEL, addCommentReactionChecked } from './doc-comment.js';
 import {
-  BOTMUX_REQUIRED_SCOPES,
+  requiredScopesForBotConfig,
   DOC_FEATURE_SCOPES,
   DOC_WATCH_SCOPES,
   DOC_COMMENT_EVENT,
@@ -832,6 +832,9 @@ export async function checkRequiredScopes(larkAppId: string): Promise<void> {
 
 async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boolean): Promise<void> {
   const bot = getBot(larkAppId);
+  // 默认必需清单 + 由身份配置推导的条件项（allowedUsers/blockedUsers 含邮箱或手机号时
+  // 需要 batch_get_id 的 contact:user.id:readonly）。只用 ou_/on_ 的 bot 与默认清单相同。
+  const requiredScopes = requiredScopesForBotConfig(bot.config);
   const vcObservationId = beginVcScopeObservation();
   const brand = normalizeBrand(bot.config.brand);
   const openApi = larkHosts(brand, bot.config.openApiBaseUrl).openApi;
@@ -863,7 +866,7 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
       }
       // 有有效网页登录态时静默补齐全部必需权限，用户无需操作；审核中同样直接返回。
       if (brand === 'feishu') {
-        const requiredNow = BOTMUX_REQUIRED_SCOPES.map(s => ({ name: s.name, desc: s.desc }));
+        const requiredNow = requiredScopes.map(s => ({ name: s.name, desc: s.desc }));
         const fixed = await tryWebAutoFixScopes(larkAppId, bot, brand, requiredNow, [], { disableQrLogin: true });
         if (fixed.kind !== 'failed' || !isCurrent()) return;
       }
@@ -1029,23 +1032,23 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
 
     if (!isCurrent()) return;
     const required = registrationScopeBuckets(filterScopeManifest(
-      readDefaultScopeManifest(), BOTMUX_REQUIRED_SCOPES.map(scope => scope.name),
+      readDefaultScopeManifest(), requiredScopes.map(scope => scope.name),
     ));
     const missingBuckets = diffScopeBuckets(required, grantedScopeBuckets);
     const missingNames = new Set([...missingBuckets.tenant, ...missingBuckets.user]);
-    const rawMissingCritical = BOTMUX_REQUIRED_SCOPES.filter(scope =>
+    const rawMissingCritical = requiredScopes.filter(scope =>
       scope.critical && (!grantedScopes.has(scope.name) || missingBuckets.tenant.includes(scope.name)),
     );
     if (rawMissingCritical.length === 0) {
       clearRequiredScopeNotice(config.session.dataDir, larkAppId);
     }
     const criticalNames = new Set(rawMissingCritical.map(scope => scope.name));
-    const rawMissingOptional = BOTMUX_REQUIRED_SCOPES.filter(scope => !criticalNames.has(scope.name)
+    const rawMissingOptional = requiredScopes.filter(scope => !criticalNames.has(scope.name)
       && (missingNames.has(scope.name) || (!scope.critical && !grantedScopes.has(scope.name))),
     );
     // 网页静默补齐沿用 master 的判定：只补名字整项缺失的可选权限。只缺用户身份那一份的
     // 不在此列，否则这类存量应用每次重启都会被静默提交一个新版本。
-    const rawWholeMissingOptional = BOTMUX_REQUIRED_SCOPES.filter(scope => !scope.critical && !grantedScopes.has(scope.name));
+    const rawWholeMissingOptional = requiredScopes.filter(scope => !scope.critical && !grantedScopes.has(scope.name));
     const filteredRequired = filterDeferredRequiredScopes(
       rawMissingCritical,
       rawMissingOptional,
@@ -1099,7 +1102,7 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
         }
         logger.debug(`[${larkAppId}] optional scopes missing: ${missingOptional.map(scope => scope.name).join(', ')}`);
       }
-      logger.info(`[${larkAppId}] all critical scopes granted (${BOTMUX_REQUIRED_SCOPES.filter(s => s.critical).length} checked)`);
+      logger.info(`[${larkAppId}] all critical scopes granted (${requiredScopes.filter(s => s.critical).length} checked)`);
       return;
     }
     if (underReview) {

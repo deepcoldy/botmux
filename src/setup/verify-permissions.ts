@@ -104,6 +104,43 @@ export const BOTMUX_REQUIRED_SCOPES: RequiredScope[] = [
   { name: 'application:application:self_manage', desc: '应用自查 (免审批)', critical: false },
 ];
 
+/**
+ * 按邮箱 / 手机号换 open_id（`contact/v3/users/batch_get_id`）所需的 tenant 权限。
+ *
+ * **不在** {@link BOTMUX_REQUIRED_SCOPES} 里：只有 allowedUsers / blockedUsers 含邮箱或手机号
+ * 条目的 bot 才依赖它（`ou_` 原样使用，`on_` 走单条用户查询，只需 `contact:user.base:readonly`）。
+ * 无条件加进去会让只用 `ou_` / `on_` 的存量 bot 在重启时被启动自愈静默补权并发布新版本。
+ * 含邮箱/手机号的 bot 缺它时，batch_get_id 返回 99991672，运行时白名单解析为空，
+ * 所有消息都会被拒，所以对这类 bot 按 critical 处理，见 {@link requiredScopesForBotConfig}。
+ */
+export const CONTACT_USER_ID_LOOKUP_SCOPE: RequiredScope = {
+  name: 'contact:user.id:readonly',
+  desc: '通过邮箱/手机号获取用户 ID（allowedUsers/blockedUsers 含邮箱或手机号时必需；缺失会让白名单解析为空、所有消息被拒）',
+  critical: true,
+};
+
+/**
+ * 身份条目是否要靠 batch_get_id（邮箱 / 手机号）解析。与 `resolveAllowedUsersWithMap`
+ * 的分流一致：`ou_` 原样保留、`on_` 单条查询，其余条目都按邮箱或手机号批量查询。
+ */
+export function identityEntryNeedsUserIdLookup(entry: string): boolean {
+  return entry.trim() !== '' && !entry.startsWith('ou_') && !entry.startsWith('on_');
+}
+
+/**
+ * 某个 bot 启动自检实际要核对的必需权限：默认清单，加上由该 bot 身份配置推导出的条件项。
+ * allowedUsers / blockedUsers 只含 `ou_` / `on_` 时原样返回 {@link BOTMUX_REQUIRED_SCOPES}。
+ */
+export function requiredScopesForBotConfig(cfg: {
+  allowedUsers?: readonly string[];
+  blockedUsers?: readonly string[];
+}): RequiredScope[] {
+  const entries = [...(cfg.allowedUsers ?? []), ...(cfg.blockedUsers ?? [])];
+  return entries.some(identityEntryNeedsUserIdLookup)
+    ? [...BOTMUX_REQUIRED_SCOPES, CONTACT_USER_ID_LOOKUP_SCOPE]
+    : BOTMUX_REQUIRED_SCOPES;
+}
+
 /** 文档评论入口（/watch-comment / /subscribe-lark-doc）专用的 app 权限。**不在** BOTMUX_REQUIRED_SCOPES
  *  里——它是 opt-in 特性，只对「已订阅过文档」的 bot 启动自检（见
  *  event-dispatcher.checkRequiredScopes 的文档就绪分支），不给没用该特性的 bot 添噪。

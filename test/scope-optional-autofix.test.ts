@@ -1001,3 +1001,65 @@ describe('checkRequiredScopes — approvalDeferredScopes 保护', () => {
     }));
   });
 });
+
+describe('checkRequiredScopes — 邮箱/手机号身份条目依赖的通讯录权限', () => {
+  // 邮箱/手机号 → open_id 走 batch_get_id，需要这项 tenant 权限（外部协议值）。
+  const USER_ID_LOOKUP = 'contact:user.id:readonly';
+  const defaultGranted = () => [...critical, ...optional];
+
+  it.each([
+    ['邮箱 owner', { allowedUsers: ['owner@example.com'] }],
+    ['手机号 owner', { allowedUsers: ['13011112222'] }],
+    ['黑名单里的邮箱', { allowedUsers: ['on_owner'], blockedUsers: ['blocked@example.com'] }],
+  ])('%s 缺该权限时启动自检按关键权限申请它', async (_label, identity) => {
+    h.bot = makeBot(identity);
+    stubLark({ granted: defaultGranted(), approveRepair: true });
+    await checkRequiredScopes(APP);
+    // 先尝试网页静默补齐（无登录态时失败），再走官方确认链接，只申请缺的这一项。
+    expect(h.automate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ appId: APP, disableQrLogin: true }));
+    expect(requested()).toEqual([USER_ID_LOOKUP]);
+    expect(h.dm.mock.calls[0]?.slice(0, 3)).toEqual([APP, 'ou_admin', expect.stringContaining(link)]);
+  });
+
+  it('邮箱 owner 有有效网页登录态时把该权限并入静默补齐的导入清单', async () => {
+    h.bot = makeBot({ allowedUsers: ['owner@example.com'] });
+    h.automate.mockResolvedValue({
+      ok: true, scopeCount: 1, skippedScopeCount: 0, privilegeRangeCount: 0,
+      subscribedEventCount: 0, versionId: 'ver_lookup', approvalAutoPassed: true,
+    });
+    stubLark({ granted: defaultGranted() });
+    await checkRequiredScopes(APP);
+    expect(h.automate).toHaveBeenCalledOnce();
+    expect(h.automate.mock.calls[0][0].scopeManifest.scopes.tenant).toContain(USER_ID_LOOKUP);
+    expect(h.register).not.toHaveBeenCalled();
+  });
+
+  it('自检 API 被拒（99991672）时，邮箱 owner 的静默补齐也带上该权限', async () => {
+    h.bot = makeBot({ allowedUsers: ['owner@example.com'] });
+    h.automate.mockResolvedValue({
+      ok: true, scopeCount: 3, skippedScopeCount: 0, privilegeRangeCount: 0,
+      subscribedEventCount: 0, versionId: 'ver_self', approvalAutoPassed: true,
+    });
+    stubLark({ code: 99991672 });
+    await checkRequiredScopes(APP);
+    expect(h.automate.mock.calls[0][0].scopeManifest.scopes.tenant).toContain(USER_ID_LOOKUP);
+  });
+
+  it('只用 ou_/on_ 的 bot 不因缺该权限补权、发版或打扰 owner', async () => {
+    h.bot = makeBot({ allowedUsers: ['ou_admin', 'on_teammate'], blockedUsers: ['on_blocked'] });
+    stubLark({ granted: defaultGranted() });
+    for (let check = 0; check < 2; check++) await checkRequiredScopes(APP);
+    expect(h.automate).not.toHaveBeenCalled();
+    expect(h.register).not.toHaveBeenCalled();
+    expect(h.dm).not.toHaveBeenCalled();
+  });
+
+  it('邮箱 owner 已开通该权限时无需补权', async () => {
+    h.bot = makeBot({ allowedUsers: ['owner@example.com'] });
+    stubLark({ granted: [...defaultGranted(), USER_ID_LOOKUP] });
+    await checkRequiredScopes(APP);
+    expect(h.automate).not.toHaveBeenCalled();
+    expect(h.register).not.toHaveBeenCalled();
+    expect(h.dm).not.toHaveBeenCalled();
+  });
+});
