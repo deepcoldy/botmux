@@ -211,6 +211,22 @@ describe('quota fallback chain switch', () => {
     expect(input.content).toContain(transcriptPath);
   });
 
+  it('includes qoder-jsonl native transcript path on cross-CLI quota fallback from qodercli', async () => {
+    registerBot({
+      larkAppId: APP, larkAppSecret: 'secret', cliId: 'qodercli', model: 'smodel', allowedUsers: ['ou_owner'],
+      quotaFallbackChain: { enabled: true, kinds: ['usage', 'rate'], steps: [{ cliId: 'traex', model: 'GPT-6.1-Sol' }] },
+    } as any);
+    const transcriptPath = '/tmp/qoder/projects/demo/qoder-native-1.jsonl';
+    resolveTranscriptMock.mockReturnValue({ path: transcriptPath, kind: 'qoder-jsonl' });
+    const ds = makeDs({}, { cliId: 'qodercli', model: 'smodel', cliSessionId: 'qoder-native-1' });
+    activeDs = ds;
+    expect(startQuotaFallbackChainSwitch(ds, trigger(ds).args)).toBe(true);
+    await settle();
+
+    const [, input] = forkWorkerMock.mock.calls[0]!;
+    expect(input.content).toContain(transcriptPath);
+  });
+
   it.each([
     { cliId: 'atomcode', kind: 'atomcode', path: '/tmp/atomcode/session.index' },
     { cliId: 'minimax', kind: 'minimax', path: '/tmp/minimax/runtime-state.sqlite' },

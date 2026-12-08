@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { improvementChatCandidates } from '../src/services/oncall-improvement/collector.js';
+import { improvementChatCandidates, IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT } from '../src/services/oncall-improvement/collector.js';
 
 it('keeps bound groups first and fills the 24 group budget in active order, excluding DM, duplicates, and opted-out groups', async () => {
   const groups = ['oc_bound'];
@@ -42,4 +42,55 @@ it('stops paging as soon as eligible groups fill the remaining budget', async ()
   expect(onFailure).not.toHaveBeenCalled();
   expect(truncated).toHaveBeenCalledOnce();
   expect(result.slice(groups.length)).toEqual(['oc_first', 'oc_second', 'oc_third'].map(id => [id, 'expansion']));
+});
+
+it('filters a rules expansion across pages and yields matches in listing order', async () => {
+  const read = vi.fn(async (_resource: string, params: URLSearchParams) => {
+    expect(params.get('sort_type')).toBeNull();
+    if (params.get('page_token') === null) {
+      return { code: 0, data: { has_more: true, page_token: 'p2', items: [
+        { chat_id: 'oc_alert_1', name: 'alert group' }, { chat_id: 'oc_plain_1', name: 'daily chat' },
+      ] } };
+    }
+    return { code: 0, data: { has_more: false, items: [{ chat_id: 'oc_alert_2', name: 'another alert' }] } };
+  });
+  const result: Array<[string, string]> = [];
+  for await (const candidate of improvementChatCandidates([],
+    { includeRules: [{ field: 'name', op: 'contains', pattern: 'alert' }] },
+    read, new AbortController().signal, vi.fn(), vi.fn())) result.push(candidate as [string, string]);
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(result).toEqual([['oc_alert_1', 'expansion'], ['oc_alert_2', 'expansion']]);
+});
+
+it('keeps rules expansion bounded at the collector page limit and fails expansion closed', async () => {
+  let cursor = 0;
+  const read = vi.fn(async () => ({
+    code: 0,
+    data: { items: [{ chat_id: `oc_rule_${cursor}` }], has_more: true, page_token: `c${++cursor}` },
+  }));
+  const onFailure = vi.fn();
+  const truncated = vi.fn();
+  const result: Array<[string, string]> = [];
+  for await (const candidate of improvementChatCandidates([],
+    { includeRules: [{ field: 'name', op: 'contains', pattern: 'never-matches-xyz' }] },
+    read, new AbortController().signal, onFailure, truncated)) result.push(candidate as [string, string]);
+  expect(read).toHaveBeenCalledTimes(IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT);
+  expect(onFailure).toHaveBeenCalledTimes(1);
+  expect(truncated).not.toHaveBeenCalled();
+  expect(result).toEqual([]);
+});
+
+it('keeps broad expansion bounded when no page fills the candidate budget', async () => {
+  let cursor = 0;
+  const read = vi.fn(async () => ({
+    code: 0,
+    data: { items: [{ chat_id: `oc_dissolved_${cursor}`, chat_status: 'dissolved' }], has_more: true, page_token: `b${++cursor}` },
+  }));
+  const onFailure = vi.fn();
+  const result: Array<[string, string]> = [];
+  for await (const candidate of improvementChatCandidates([], { kind: 'all' },
+    read, new AbortController().signal, onFailure, vi.fn())) result.push(candidate as [string, string]);
+  expect(read).toHaveBeenCalledTimes(IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT);
+  expect(onFailure).toHaveBeenCalledTimes(1);
+  expect(result).toEqual([]);
 });

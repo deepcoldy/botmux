@@ -1,4 +1,5 @@
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync } from 'node:fs';
+import { readBoundedFileSync } from '../../utils/bounded-file.js';
 
 export interface JsonlReadResult {
   entries: any[];
@@ -17,12 +18,16 @@ const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
 /** Full-file JSONL reader for pull-mode insight.
  *  It commits only complete newline-terminated rows and discards the trailing
  *  partial row, matching the live transcript bridge's half-write tolerance. */
-export function readCompleteJsonlObjects(path: string): JsonlReadResult {
-  const st = statSync(path);
-  if (st.size > MAX_TRANSCRIPT_BYTES) {
-    return { entries: [], asOf: new Date(st.mtimeMs).toISOString(), partial: true };
-  }
-  const raw = readFileSync(path, 'utf-8');
+export function readCompleteJsonlObjects(path: string, maxBytes = MAX_TRANSCRIPT_BYTES): JsonlReadResult {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  let asOf: string;
+  let content: Buffer | undefined;
+  try {
+    asOf = new Date(fstatSync(fd).mtimeMs).toISOString();
+    content = readBoundedFileSync(fd, Math.min(MAX_TRANSCRIPT_BYTES, maxBytes));
+  } finally { closeSync(fd); }
+  if (!content) return { entries: [], asOf, partial: true };
+  const raw = content.toString('utf8');
   const lastNl = raw.lastIndexOf('\n');
   const partial = raw.length > 0 && lastNl !== raw.length - 1;
   const committed = lastNl >= 0 ? raw.slice(0, lastNl) : '';
@@ -36,5 +41,5 @@ export function readCompleteJsonlObjects(path: string): JsonlReadResult {
       // Skip malformed committed rows defensively; insight is advisory.
     }
   }
-  return { entries, asOf: new Date(st.mtimeMs).toISOString(), partial };
+  return { entries, asOf, partial };
 }

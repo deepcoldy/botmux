@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { runInNewContext } from 'node:vm';
-import { createBracketedPasteCollector } from './helpers/bracketed-paste-collector.js';
+import { createBracketedPasteCollector, createBracketedPasteDecoder } from './helpers/bracketed-paste-collector.js';
 
 const paste = (text: string) => `\x1b[200~${text}\x1b[201~`;
 
@@ -36,6 +36,42 @@ for (const [name, create] of [
       collect('\r\n');
       collect(paste('later') + '\r');
       expect(submitted).toEqual(['later']);
+    });
+  });
+}
+
+for (const [name, create] of [
+  ['imported', createBracketedPasteDecoder],
+  ['embedded fake CLI', runInNewContext(`(${createBracketedPasteDecoder.toString()})`) as typeof createBracketedPasteDecoder],
+] as const) {
+  describe(`${name} bracketed paste decoder`, () => {
+    function decode(chunks: string[]) {
+      const events: Array<{ kind: 'plain' | 'paste'; text: string }> = [];
+      const input = create((text, bracketedPaste) => events.push({ kind: bracketedPaste ? 'paste' : 'plain', text }));
+      for (const chunk of chunks) input(chunk);
+      return events;
+    }
+
+    it('strips explicit frames and preserves a later independent Enter', () => {
+      expect(decode([paste('/effort xhigh'), '\r', ...paste('multi\nline'), '\r'])).toEqual([
+        { kind: 'paste', text: '/effort xhigh' },
+        { kind: 'plain', text: '\r' },
+        { kind: 'paste', text: 'multi\nline' },
+        { kind: 'plain', text: '\r' },
+      ]);
+    });
+
+    it('holds split start/end markers and multiline content across callbacks', () => {
+      expect(decode(['prefix\x1b[2', '00~first', '\nsecond\x1b[20', '1~\rrest'])).toEqual([
+        { kind: 'plain', text: 'prefix' },
+        { kind: 'paste', text: 'first\nsecond' },
+        { kind: 'plain', text: '\rrest' },
+      ]);
+    });
+
+    it('passes an ordinary coalesced Enter burst through unchanged', () => {
+      const burst = '/effort xhigh\rfirst question\r';
+      expect(decode([burst])).toEqual([{ kind: 'plain', text: burst }]);
     });
   });
 }
