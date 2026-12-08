@@ -784,7 +784,11 @@ describe('AtomCode 5.2.9 native ACP parity: --add-dir & dynamic HTTP/stdio mcpSe
         const launchRecord = opts.scratch
           ? join(sessionDataDir, 'sandboxes', opts.sessionId, 'outbox', 'worker-launch.json')
           : join(root, `worker-launch-${opts.sessionId}.json`);
-        const probeRunner = join(root, `probe-runner-${opts.sessionId}.mjs`);
+        // The probe must live inside the bound cwd (workDir): the scratch
+        // sandbox mounts a fresh /tmp tmpfs and re-binds only cwd/outbox, so a
+        // probe written as a sibling of workDir under a /tmp-backed test root is
+        // invisible inside the sandbox and the runner exits code 1 (R2 P2).
+        const probeRunner = join(workDir, `probe-runner-${opts.sessionId}.mjs`);
         writeFileSync(probeRunner, `
 import { renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -923,6 +927,83 @@ setInterval(() => {}, 1000);
         expect(scratch.mcpServersEnv).toBeNull();
         expect(scratch.rawHttpTokenPresent).toBe(false);
       }
+    }, 60_000);
+  });
+
+  describe('cross-CLI env boundary (AtomCode MCP secret must not reach other CLIs)', () => {
+    it('scrubs BOTMUX_ATOMCODE_MCP_SERVERS_JSON for a strict qodercli spawn', async () => {
+      const crossSecret = 'CROSS-CLI-BEARER-SECRET';
+      const atomMcpJson = JSON.stringify([
+        {
+          name: 'botmux',
+          type: 'http' as const,
+          url: 'http://127.0.0.1:44123/mcp',
+          headers: [{ name: 'Authorization', value: `Bearer ${crossSecret}` }],
+        },
+      ]);
+      const qoderProbe = join(workDir, 'probe-runner-qoder-cross.mjs');
+      const recordPath = join(root, 'qoder-cross-launch.json');
+      writeFileSync(qoderProbe, [
+        "import { renameSync, writeFileSync } from 'node:fs';",
+        `const record = ${JSON.stringify(recordPath)};`,
+        "const tmp = record + '.' + process.pid + '.tmp';",
+        'writeFileSync(tmp, JSON.stringify({',
+        '  atomMcpEnv: process.env.BOTMUX_ATOMCODE_MCP_SERVERS_JSON ?? null,',
+        "  rawHttpTokenPresent: 'BOTMUX_MCP_GATEWAY_HTTP_TOKEN' in process.env,",
+        '}));',
+        'renameSync(tmp, record);',
+        'setInterval(() => {}, 1000);',
+        '',
+      ].join('\n'));
+
+      let logs = '';
+      const worker = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+        cwd: resolve('.'),
+        env: {
+          ...process.env,
+          NODE_ENV: 'test',
+          HOME: home,
+          SESSION_DATA_DIR: join(root, '.botmux', 'data'),
+          BOTMUX_SESSION_ID: 'qoder-cross-1',
+          BOTMUX_TEST_QODER_RUNNER_PATH: qoderProbe,
+          [ATOMCODE_MCP_SERVERS_ENV]: atomMcpJson,
+          BOTMUX_MCP_GATEWAY_HTTP_TOKEN: 'cross-cli-raw-token',
+        },
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      });
+      children.push(worker);
+      worker.stdout?.on('data', c => { logs += c.toString(); });
+      worker.stderr?.on('data', c => { logs += c.toString(); });
+
+      const initMsg: DaemonToWorker = {
+        type: 'init',
+        sessionId: 'qoder-cross-1',
+        chatId: 'oc_test',
+        rootMessageId: 'om_root',
+        workingDir: workDir,
+        cliId: 'qodercli',
+        cliPathOverride: '/bin/true',
+        backendType: 'pty',
+        larkAppId: 'cli_test_app',
+        larkAppSecret: 'cli_test_secret',
+        prompt: '',
+        envPolicy: { mode: 'strict' },
+      };
+      worker.send(initMsg);
+
+      const captured = await waitForJsonFile<{ atomMcpEnv: string | null; rawHttpTokenPresent: boolean }>(recordPath, {
+        timeoutMs: 25_000,
+        shouldStop: () => worker.exitCode !== null || worker.signalCode !== null,
+      }).catch(err => {
+        throw new Error(`${(err as Error).message}\n${logs}`);
+      });
+      await killProcessTree(worker);
+
+      // Positive control: the ambient marker is the AtomCode-only secret we
+      // injected; without the cli-gated scrub it would be inherited by qoder.
+      expect(atomMcpJson).toContain(crossSecret);
+      expect(captured.atomMcpEnv).toBeNull();
+      expect(captured.rawHttpTokenPresent).toBe(false);
     }, 60_000);
   });
 

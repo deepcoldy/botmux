@@ -47271,6 +47271,20 @@ async function spawnCliBody(
     delete childEnv.BOTMUX_MCP_GATEWAY_TOKEN;
     delete perBotInjectEnv.BOTMUX_MCP_GATEWAY_HTTP_TOKEN;
     delete perBotInjectEnv.BOTMUX_MCP_GATEWAY_TOKEN;
+  } else {
+    // BOTMUX_ATOMCODE_MCP_SERVERS_JSON rides the CLI-agnostic
+    // BOTMUX_INJECTED_ENV_KEYS pane transport so the AtomCode tmux pane receives
+    // it; the worker only synthesizes/consumes that value for atomcode. An
+    // ambient copy inherited from the daemon environment (e.g. under strict
+    // env policy) must not reach other CLIs and their tool processes, since the
+    // normalized JSON may carry AtomCode MCP Bearer headers or stdio secrets.
+    // Scrub both env layers before planChildSpawnEnv copies them into the spawn.
+    delete childEnv[ATOMCODE_MCP_SERVERS_ENV];
+    delete perBotInjectEnv[ATOMCODE_MCP_SERVERS_ENV];
+    delete childEnv.BOTMUX_MCP_GATEWAY_HTTP_TOKEN;
+    delete childEnv.BOTMUX_MCP_GATEWAY_TOKEN;
+    delete perBotInjectEnv.BOTMUX_MCP_GATEWAY_HTTP_TOKEN;
+    delete perBotInjectEnv.BOTMUX_MCP_GATEWAY_TOKEN;
   }
 
   // Credential-only children also get the rotating managed-origin claim through
