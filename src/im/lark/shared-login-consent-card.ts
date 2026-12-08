@@ -30,12 +30,16 @@ export function sharedLoginConsentCard(args: { openId: string; provider: string;
   });
 }
 
-export function sharedLoginConsentResultCard(allowed: boolean, provider: string, locale?: Locale): string {
+export function sharedLoginConsentResultCard(result: 'allowed' | 'continuing' | 'denied', provider: string, locale?: Locale): string {
   return JSON.stringify({
     config: { wide_screen_mode: true },
     elements: [{
       tag: 'markdown',
-      content: t(allowed ? 'card.shared_login_consent.allowed' : 'card.shared_login_consent.denied', { provider }, locale),
+      content: t({
+        allowed: 'card.shared_login_consent.allowed',
+        continuing: 'card.shared_login_consent.allowed_continuing',
+        denied: 'card.shared_login_consent.denied',
+      }[result], { provider }, locale),
     }],
   });
 }

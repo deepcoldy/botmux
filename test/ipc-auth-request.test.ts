@@ -21,6 +21,7 @@ import * as larkCliAuth from '../src/services/lark-cli-auth.js';
 import { __resetUnattendedNoticesForTest } from '../src/core/capability-authorization.js';
 import { sessionAuthRequests } from '../src/core/session-auth-requests.js';
 import { __resetProviderAuthForTest } from '../src/core/provider-auth-request.js';
+import { meegoAuthorizationContinuation } from '../src/core/meego-authorization-continuation.js';
 import { __resetPersonDirectoryForTest } from '../src/services/person-directory.js';
 import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
 import { __resetPlatformAuthorizationRequestForTest } from '../src/core/platform-authorization-request.js';
@@ -887,6 +888,45 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
     expect(dm.mock.calls[0][2]).toContain(MEEGO_URL);
     expect(replies).toHaveLength(1);
     expect(replies.join('')).not.toContain(MEEGO_URL);
+  });
+
+  it('a delivered link tells both sides the turn continues by itself and arms that continuation', async () => {
+    meegoAuthorizationContinuation.dispose();
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const body = await (await ask()).json() as Record<string, unknown>;
+    expect(body).toMatchObject({ status: 'delivered', delivery: 'dm' });
+    expect(body.message).toContain(t('provider_auth.meego_auto_continue'));
+    expect(dm.mock.calls[0][2]).toContain(t('auth_link.meego_footer_auto_continue'));
+    expect(meegoAuthorizationContinuation.loginCompleted('ou_sender', 'dcar')).toBe(0);
+    expect(meegoAuthorizationContinuation.loginCompleted('ou_sender', undefined)).toBe(1);
+  });
+
+  it('a link for another speaker of the turn promises and arms no continuation', async () => {
+    meegoAuthorizationContinuation.dispose();
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      triggerUserAuth: { enabled: true, tools: ['bytedcli'], allowSpeakerSwitch: true },
+    } } as any);
+    session.managedTurnOrigin.speakers = [{ openId: 'ou_sender', turnId: 'om_turn' }, { openId: 'ou_other', turnId: 'om_other' }];
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const body = await (await ask({ as: 'ou_other' })).json() as Record<string, unknown>;
+    expect(body).toMatchObject({ status: 'delivered', delivery: 'dm' });
+    expect(dm.mock.calls[0][1]).toBe('ou_other');
+    expect(body.message).not.toContain(t('provider_auth.meego_auto_continue'));
+    expect(dm.mock.calls[0][2]).toContain(t('auth_link.meego_footer'));
+    expect(meegoAuthorizationContinuation.loginCompleted('ou_other', undefined)).toBe(0);
+  });
+
+  it('an undeliverable link or a ready login arms no continuation', async () => {
+    meegoAuthorizationContinuation.dispose();
+    vi.spyOn(larkClient, 'sendUserMessage').mockRejectedValue(new Error('230013 user not in scope'));
+    vi.spyOn(larkClient, 'sendEphemeralCard').mockRejectedValue(new Error('18053 topic group'));
+    const undeliverable = await (await ask()).json() as Record<string, unknown>;
+    expect(undeliverable).toMatchObject({ status: 'undeliverable' });
+    expect(undeliverable.message).not.toContain(t('provider_auth.meego_auto_continue'));
+    vi.mocked(meegoAuth.requestMeegoLogin).mockResolvedValue({ state: 'ready' });
+    expect(await (await ask()).json()).toMatchObject({ status: 'ready' });
+    expect(meegoAuthorizationContinuation.loginCompleted('ou_sender', undefined)).toBe(0);
   });
 
   it('DM fails: a card only the sender can see, in this chat; the link is never a group message', async () => {

@@ -413,6 +413,7 @@ import { deliverAuthLink, authLinkCard, AuthLinkWriteCancelledError, type AuthLi
 import { outOfRangeEscalation } from './auth-link-escalation.js';
 import { requestBytedcliActorAuthorization } from './bytedcli-actor-authorization.js';
 import { AUTH_PROVIDERS, PROVIDER_LABEL, deliverProviderLink, meegoLoginCommand, platformAuthLink, requestProviderAuth, type AuthProvider, type ProviderAuthResult } from './provider-auth-request.js';
+import { meegoAuthorizationContinuation } from './meego-authorization-continuation.js';
 import { sharedLoginConsented, sharedLoginDeclined } from '../services/shared-login-consent.js';
 import { sharedLoginConsentCard } from '../im/lark/shared-login-consent-card.js';
 import { extractLarkBusinessCode } from '../im/lark/lark-errors.js';
@@ -6471,9 +6472,12 @@ async function handleProviderAuthRequest(
         && (source === 'local' || !platformAuthorizeUrl());
     } catch { return false; }
   } : undefined;
+  // The continuation is admitted as the turn principal, so only their own authorization resumes the turn.
+  const autoContinue = provider === 'meego' && openId === callerOpenId;
   const result = await requestProviderAuth({
     provider: provider as AuthProvider, openId, locale: loc, chatId: ds.chatId,
     ...(tenant ? { tenant: tenant as MeegoTenant } : {}),
+    autoContinue,
   }, {
     requestMeegoLogin: (person, meegoTenant) => requestMeegoLogin(person, meegoTenant, ds.larkAppId),
     meegoLinkDelivered: confirmMeegoLoginLinkDelivery,
@@ -6501,6 +6505,10 @@ async function handleProviderAuthRequest(
   });
   if (localBytecloudPolicyCurrent?.() === false) {
     return refuse('auth_policy_changed', 'the ByteCloud credential route changed; retry under the current policy');
+  }
+  if (autoContinue && (result.status === 'delivered' || result.status === 'pending')) {
+    meegoAuthorizationContinuation.register(ds, { openId, tenant: tenant as MeegoTenant | undefined, turnId: origin.turnId });
+    result.message = `${result.message}\n${t('provider_auth.meego_auto_continue', undefined, loc)}`;
   }
   return jsonRes(res, 200, { ok: true, provider, ...result });
 }

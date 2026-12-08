@@ -77,7 +77,7 @@ export function meegoLoginCommand(tenant?: MeegoTenant): string {
 const recent = new Map<string, { at: number; status: 'pending' | 'undeliverable' | 'out_of_range' }>();
 
 export async function requestProviderAuth(
-  input: { provider: AuthProvider; openId: string; locale?: Locale; chatId?: string; tenant?: MeegoTenant },
+  input: { provider: AuthProvider; openId: string; locale?: Locale; chatId?: string; tenant?: MeegoTenant; autoContinue?: boolean },
   deps: ProviderAuthDeps,
 ): Promise<ProviderAuthResult> {
   const { provider, openId, locale, tenant } = input;
@@ -97,7 +97,8 @@ export async function requestProviderAuth(
     link = {
       authUrl: login.authUrl,
       ...(login.deliveryId ? { deliveryId: login.deliveryId } : {}),
-      text: [t('auth_link.meego_title', undefined, locale), login.authUrl, '', t('auth_link.meego_footer', undefined, locale)].join('\n'),
+      text: [t('auth_link.meego_title', undefined, locale), login.authUrl, '',
+        t(input.autoContinue ? 'auth_link.meego_footer_auto_continue' : 'auth_link.meego_footer', undefined, locale)].join('\n'),
       command: meegoLoginCommand(tenant),
     };
   } else {

@@ -69,6 +69,7 @@ import { declineSharedLoginConsent, grantSharedLoginConsent, sharedLoginConsente
 import { requireMeegoConsentForPublishedIdentities } from '../../core/cli-identity.js';
 import { noteSenderUnionId } from '../../core/platform-credential-source.js';
 import { SHARED_LOGIN_CONSENT_ACTION, SHARED_LOGIN_CONSENT_CARD_TTL_MS, sharedLoginConsentResultCard } from './shared-login-consent-card.js';
+import { meegoAuthorizationContinuation } from '../../core/meego-authorization-continuation.js';
 import {
   checkNonce,
   claimPendingGrant,
@@ -2016,8 +2017,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         return { toast: { type: 'error', content: t('card.shared_login_consent.unsaved', undefined, loc) } };
       }
       requireMeegoConsentForPublishedIdentities(config.session.dataDir, operatorOpenId);
+      return JSON.parse(sharedLoginConsentResultCard('denied', 'Meego', loc));
     }
-    return JSON.parse(sharedLoginConsentResultCard(allowed, 'Meego', loc));
+    const continuing = meegoAuthorizationContinuation.consentGranted(larkAppId, operatorOpenId) > 0;
+    return JSON.parse(sharedLoginConsentResultCard(continuing ? 'continuing' : 'allowed', 'Meego', loc));
   }
   // ─── 群内授权卡片动作（限制提交 + grant/revoke，talk-only）──────────────────
   // 不绑定 session，必须在 session 解析之前处理。owner 强闸门 + nonce 校验。
