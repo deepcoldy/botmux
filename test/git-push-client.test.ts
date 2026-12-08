@@ -71,7 +71,7 @@ describe.skipIf(process.platform === 'win32')('mixed-mode Git push client', () =
     const f = fixture(); let request: any;
     const port = await host((body, _req, res) => { request = body; reply(body, res); });
     expect(await run(f, port, ['push']).result).toBe(0);
-    expect(parseBytedcliOperation(request.argv).resources.branch).toBe('topic/test');
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources.branch).toBe('topic/test');
   });
   it.each(['GIT_CONFIG_SYSTEM', 'GIT_CONFIG_GLOBAL'])('pushes with unreadable inherited %s without changing the caller environment', async key => {
     const f = fixture(); writeFileSync(join(f.root, 'file.txt'), 'new'); f.git('add', '.'); f.git('commit', '-m', 'new');
@@ -132,7 +132,7 @@ describe.skipIf(process.platform === 'win32')('mixed-mode Git push client', () =
     const port = await host((body, _req, res) => { request = body; reply(body, res); });
     const invocation = run(f, port, ['push']);
     expect(await invocation.result).toBe(0);
-    expect(parseBytedcliOperation(request.argv).resources)
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources)
       .toEqual({ repo: 'ecom/mix', branch: 'master', commit: f.base });
   });
   it('still refuses an unsupported global push.default=matching without an HTTP call', async () => {
@@ -162,7 +162,7 @@ describe.skipIf(process.platform === 'win32')('mixed-mode Git push client', () =
     const invocation = run(f, port, ['push']);
     expect(await invocation.result).toBe(0);
     expect(invocation.stderr()).toBe('');
-    expect(parseBytedcliOperation(request.argv).resources)
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources)
       .toEqual({ repo: 'ecom/mix', branch: 'topic/test', commit: f.base });
     // The caller environment is untouched; only the per-child env drops the channel.
     expect(process.env.GIT_CONFIG_PARAMETERS).toContain('include.path');
@@ -179,7 +179,7 @@ describe.skipIf(process.platform === 'win32')('mixed-mode Git push client', () =
     let request: any;
     const port = await host((body, _req, res) => { request = body; reply(body, res); });
     expect(await run(f, port, ['push']).result).toBe(0);
-    expect(parseBytedcliOperation(request.argv).resources.repo).toBe('ecom/mix');
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources.repo).toBe('ecom/mix');
   });
   it('resolves a relative GIT_CONFIG_GLOBAL against the -C target cwd, not the client cwd', async () => {
     const cwdFixture = fixture();
@@ -212,8 +212,64 @@ describe.skipIf(process.platform === 'win32')('mixed-mode Git push client', () =
     const invocation = run(f, port, ['push']);
     expect(await invocation.result).toBe(0);
     expect(invocation.stderr()).toBe('');
-    expect(parseBytedcliOperation(request.argv).resources)
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources)
       .toEqual({ repo: 'ecom/mix', branch: 'topic/test', commit: f.base });
+  });
+  it('degrades a broken XDG default global config directory instead of failing preparation', async () => {
+    const f = fixture();
+    const fakeHome = join(f.root, 'xdg-home'); mkdirSync(fakeHome, { recursive: true });
+    const xdgHome = join(f.root, 'xdg-config');
+    mkdirSync(join(xdgHome, 'git'), { recursive: true });
+    mkdirSync(join(xdgHome, 'git', 'config'));
+    vi.stubEnv('HOME', fakeHome);
+    vi.stubEnv('XDG_CONFIG_HOME', xdgHome);
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    let request: any;
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(0);
+    expect(invocation.stderr()).toBe('');
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources)
+      .toEqual({ repo: 'ecom/mix', branch: 'topic/test', commit: f.base });
+  });
+  it('keeps a healthy XDG global config participating when no default HOME config exists', async () => {
+    const f = fixture();
+    f.git('remote', 'add', 'backup', 'git@code.example.com:ecom/backup.git');
+    const fakeHome = join(f.root, 'xdg-good-home'); mkdirSync(fakeHome, { recursive: true });
+    const xdgHome = join(f.root, 'xdg-good');
+    mkdirSync(join(xdgHome, 'git'), { recursive: true });
+    writeFileSync(join(xdgHome, 'git', 'config'), '[remote]\n\tpushDefault = backup\n');
+    vi.stubEnv('HOME', fakeHome);
+    vi.stubEnv('XDG_CONFIG_HOME', xdgHome);
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    let request: any;
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(0);
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources)
+      .toEqual({ repo: 'ecom/backup', branch: 'topic/test', commit: f.base });
+  });
+  it('preserves a healthy XDG global when the default HOME .gitconfig is an unreadable directory', async () => {
+    const f = fixture();
+    f.git('remote', 'add', 'backup', 'git@code.example.com:ecom/backup.git');
+    const fakeHome = join(f.root, 'mixed-home'); mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(join(fakeHome, '.gitconfig'));
+    const xdgHome = join(f.root, 'mixed-xdg');
+    mkdirSync(join(xdgHome, 'git'), { recursive: true });
+    writeFileSync(join(xdgHome, 'git', 'config'), '[remote]\n\tpushDefault = backup\n');
+    vi.stubEnv('HOME', fakeHome);
+    vi.stubEnv('XDG_CONFIG_HOME', xdgHome);
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    let request: any;
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(0);
+    expect(invocation.stderr()).toBe('');
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources)
+      .toEqual({ repo: 'ecom/backup', branch: 'topic/test', commit: f.base });
   });
   it.each([
     ['push', '--force', 'origin'], ['push', '--delete', 'origin', 'master'], ['push', '--mirror'],
@@ -314,5 +370,33 @@ describe('gitPushLocalChildEnv', () => {
     const emptyHome = mkdtempSync(join(tmpdir(), 'git-push-env-home-empty-')); roots.push(emptyHome);
     const absent = gitPushLocalChildEnv({ HOME: emptyHome });
     expect(absent.GIT_CONFIG_GLOBAL).toBeUndefined();
+  });
+  it('handles the two default global sources (HOME .gitconfig and XDG git/config) without masking a healthy one', () => {
+    const root = mkdtempSync(join(tmpdir(), 'git-push-env-xdg-')); roots.push(root);
+    // Bad HOME .gitconfig + healthy XDG -> pin the healthy XDG file.
+    const badHome = join(root, 'home-bad'); mkdirSync(join(badHome, '.gitconfig'), { recursive: true });
+    const xdgGood = join(root, 'xdg-good');
+    const xdgGoodConfig = join(xdgGood, 'git', 'config');
+    mkdirSync(join(xdgGood, 'git'), { recursive: true });
+    writeFileSync(xdgGoodConfig, '[remote]\n\tpushDefault = backup\n');
+    const mixed = gitPushLocalChildEnv({ HOME: badHome, XDG_CONFIG_HOME: xdgGood });
+    expect(mixed.GIT_CONFIG_GLOBAL).toBe(xdgGoodConfig);
+    // Healthy HOME + bad XDG directory -> pin the healthy HOME file.
+    const goodHome = join(root, 'home-good');
+    const homeGit = join(goodHome, '.gitconfig');
+    mkdirSync(goodHome, { recursive: true }); writeFileSync(homeGit, '[user]\n\tname = T\n');
+    const xdgBad = join(root, 'xdg-bad'); mkdirSync(join(xdgBad, 'git', 'config'), { recursive: true });
+    const pinHome = gitPushLocalChildEnv({ HOME: goodHome, XDG_CONFIG_HOME: xdgBad });
+    expect(pinHome.GIT_CONFIG_GLOBAL).toBe(homeGit);
+    // Both sources unreadable -> /dev/null.
+    const bothBadHome = join(root, 'home-both-bad'); mkdirSync(join(bothBadHome, '.gitconfig'), { recursive: true });
+    const bothBadXdg = join(root, 'xdg-both-bad'); mkdirSync(join(bothBadXdg, 'git', 'config'), { recursive: true });
+    const bothBad = gitPushLocalChildEnv({ HOME: bothBadHome, XDG_CONFIG_HOME: bothBadXdg });
+    expect(bothBad.GIT_CONFIG_GLOBAL).toBe('/dev/null');
+    // All default sources healthy/absent -> leave GIT_CONFIG_GLOBAL unset.
+    const cleanHome = join(root, 'home-clean'); mkdirSync(cleanHome, { recursive: true });
+    writeFileSync(join(cleanHome, '.gitconfig'), '[user]\n\tname = T\n');
+    const clean = gitPushLocalChildEnv({ HOME: cleanHome });
+    expect(clean.GIT_CONFIG_GLOBAL).toBeUndefined();
   });
 });

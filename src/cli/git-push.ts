@@ -49,6 +49,22 @@ function sanitizeConfigLocation(
   }
   if (defaultPath && existsSync(defaultPath) && !isReadableConfigFile(defaultPath)) env[key] = '/dev/null';
 }
+function resolveConfigPath(effectiveCwd: string, value: string): string {
+  return isAbsolute(value) ? value : resolve(effectiveCwd, value);
+}
+/**
+ * The two default global config files Git reads when GIT_CONFIG_GLOBAL is
+ * unset: `$HOME/.gitconfig` (higher precedence) and
+ * `$XDG_CONFIG_HOME/git/config`, falling back to `$HOME/.config/git/config`.
+ */
+function defaultGlobalConfigPaths(env: NodeJS.ProcessEnv, effectiveCwd: string): string[] {
+  const home = env.HOME || homedir();
+  const xdgConfigHome = env.XDG_CONFIG_HOME || join(home, '.config');
+  return [
+    resolveConfigPath(effectiveCwd, join(home, '.gitconfig')),
+    resolveConfigPath(effectiveCwd, join(xdgConfigHome, 'git', 'config')),
+  ];
+}
 /**
  * Environment for the client's local Git preparation children. The client only
  * parses the workspace repository and reconstructs the push resources; the
@@ -56,7 +72,7 @@ function sanitizeConfigLocation(
  *
  * Healthy system/global config keeps participating so remote/branch resolution
  * matches a normal `git push` (remote.pushDefault, push.default, ...); only a
- * config location Git cannot read is degraded to /dev/null.
+ * config location Git cannot read is degraded.
  *
  * GIT_CONFIG_PARAMETERS is an ambient `-c` channel that can carry
  * include.path to the same broken sources or override resolution past the
@@ -74,8 +90,25 @@ export function gitPushLocalChildEnv(
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base, GIT_TERMINAL_PROMPT: '0' };
   delete env.GIT_CONFIG_PARAMETERS;
-  const home = env.HOME || homedir();
-  sanitizeConfigLocation(env, 'GIT_CONFIG_GLOBAL', effectiveCwd, join(home, '.gitconfig'));
+  const explicitGlobal = env.GIT_CONFIG_GLOBAL;
+  if (typeof explicitGlobal === 'string' && explicitGlobal.length > 0) {
+    // An explicit GIT_CONFIG_GLOBAL replaces the default global sources.
+    sanitizeConfigLocation(env, 'GIT_CONFIG_GLOBAL', effectiveCwd);
+  } else {
+    // The default global scope is two files (~/.gitconfig and the XDG file).
+    // When one source is unreadable (a directory/permissions make Git exit
+    // 128), point GIT_CONFIG_GLOBAL at the sole healthy source instead of
+    // masking the whole scope with /dev/null, which would silently drop the
+    // other healthy source's settings. With no bad source, leave the variable
+    // unset so Git merges both defaults with its normal precedence.
+    const healthy: string[] = [];
+    let hasUnreadable = false;
+    for (const path of defaultGlobalConfigPaths(env, effectiveCwd)) {
+      if (!existsSync(path)) continue;
+      if (isReadableConfigFile(path)) healthy.push(path); else hasUnreadable = true;
+    }
+    if (hasUnreadable) env.GIT_CONFIG_GLOBAL = healthy.length === 1 ? healthy[0]! : '/dev/null';
+  }
   // GIT_CONFIG_NOSYSTEM=1 already makes Git skip the system scope entirely.
   if (env.GIT_CONFIG_NOSYSTEM !== '1') sanitizeConfigLocation(env, 'GIT_CONFIG_SYSTEM', effectiveCwd, '/etc/gitconfig');
   return env;
