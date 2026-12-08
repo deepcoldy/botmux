@@ -70,7 +70,19 @@ import {
 // by every onboarding / allowedUsers write path) can use the same no-body GET
 // without importing this whole client graph. Re-exported for existing callers.
 import { larkGet, larkRequestDeadline, LarkCallTimeoutError, withLarkCallTimeout, type LarkRequestOptions } from './lark-get.js';
+import { parseThreadMessagePosition, threadPositionCache } from './thread-position-cache.js';
 export { larkGet, type LarkRequestOptions };
+
+/** One descending page contains the exact latest native topic position. */
+export async function getLatestThreadPosition(larkAppId: string, threadId: string, options?: LarkRequestOptions): Promise<number | undefined> {
+  if (!/^omt_[\w-]+$/.test(threadId)) return undefined;
+  try {
+    const res = await larkGet(getBotClient(larkAppId), '/open-apis/im/v1/messages', {
+      container_id_type: 'thread', container_id: threadId, sort_type: 'ByCreateTimeDesc', page_size: 1,
+    }, options);
+    return res?.code === 0 ? parseThreadMessagePosition(res.data?.items?.[0]?.thread_message_position) : undefined;
+  } catch { return undefined; }
+}
 
 // Cached lightweight Lark clients for all configured bots (for isInChat checks).
 //
@@ -448,6 +460,7 @@ export async function sendMessage(
 
     const messageId = res.data?.message_id;
     if (!messageId) throw new Error('No message_id in response');
+    threadPositionCache.markDirty(larkAppId, res.data?.thread_id);
     if (msgType === 'interactive') recordCardSnapshot(messageId, body, { larkAppId, chatId });
     logger.info(`Sent message ${messageId} to chat ${chatId}`);
     await recordPublishedGroupContext(larkAppId, res.data, body, msgType, chatId, options?.groupContextAuthorOrigin, { conversationScope: 'main' });
@@ -600,6 +613,7 @@ export async function replyMessage(
 
     const replyId = res.data?.message_id;
     if (!replyId) throw new Error('No message_id in reply response');
+    threadPositionCache.markDirty(larkAppId, res.data?.thread_id);
     if (replyInThread) {
       const threadRoot = typeof res.data?.root_id === 'string' && res.data.root_id ? res.data.root_id : messageId;
       rememberVisibleThreadMessage(larkAppId, threadRoot, replyId);
@@ -1097,6 +1111,7 @@ export async function sendUserMessageReceipt(
 
       const messageId = res.data?.message_id;
       if (!messageId) throw new Error('No message_id in response');
+      threadPositionCache.markDirty(larkAppId, res.data?.thread_id);
       logger.info(`Sent DM ${messageId} to user ${openId}`);
       return { messageId, chatId: res.data?.chat_id };
     },

@@ -1,0 +1,62 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {} }));
+
+import { getBot, registerBot } from '../src/bot-registry.js';
+import { getLatestThreadPosition, replyMessage, sendMessage, sendUserMessageReceipt } from '../src/im/lark/client.js';
+import { threadPositionCache } from '../src/im/lark/thread-position-cache.js';
+
+afterEach(() => vi.restoreAllMocks());
+
+function setup(app: string, response: unknown) {
+  registerBot({ larkAppId: app, larkAppSecret: 's', cliId: 'claude-code' });
+  const request = vi.fn(async () => response);
+  const create = vi.fn(async () => ({ code: 0, data: { message_id: 'om_sent', thread_id: 'omt_tracked' } }));
+  getBot(app).client = { request, im: { v1: { message: { create, reply: create } } } } as any;
+  return { request, create };
+}
+
+describe('latest native topic position lookup', () => {
+  it('makes one no-body descending thread GET and forwards the transport deadline', async () => {
+    const { request } = setup('position_http', { code: 0, data: { items: [{ thread_message_position: '73' }] } });
+    const controller = new AbortController();
+    expect(await getLatestThreadPosition('position_http', 'omt_native', { timeoutMs: 1_200, signal: controller.signal })).toBe(73);
+    expect(request).toHaveBeenCalledExactlyOnceWith({
+      method: 'GET', url: '/open-apis/im/v1/messages',
+      params: { container_id_type: 'thread', container_id: 'omt_native', sort_type: 'ByCreateTimeDesc', page_size: 1 },
+      timeout: 1_200, signal: controller.signal,
+    });
+    expect(request.mock.calls[0]![0]).not.toHaveProperty('data');
+  });
+  it.each([
+    { code: 0, data: { items: [{ thread_message_position: 0 }] }, expected: 0 },
+    { code: 0, data: { items: [{ thread_message_position: '9007199254740992' }] } },
+    { code: 0, data: { items: [{ thread_message_position: '1.2' }] } },
+    { code: 0, data: { items: [] } },
+    { code: 99991672 },
+  ])('falls back for unavailable or invalid native data %j', async ({ expected, ...response }) => {
+    setup('position_fallback', response);
+    expect(await getLatestThreadPosition('position_fallback', 'omt_native')).toBe(expected);
+  });
+  it('swallows transport errors and refuses non-native thread IDs without a request', async () => {
+    const { request } = setup('position_error', undefined);
+    request.mockRejectedValue(new Error('timeout'));
+    expect(await getLatestThreadPosition('position_error', 'omt_native')).toBeUndefined();
+    expect(await getLatestThreadPosition('position_error', 'om_root')).toBeUndefined();
+    expect(request).toHaveBeenCalledOnce();
+  });
+  it.each(['send', 'reply', 'user'] as const)('marks tracked topics dirty after a successful %s receipt with no extra read', async kind => {
+    const app = `position_${kind}`;
+    const { request, create } = setup(app, undefined);
+    const load = vi.fn(async () => 12);
+    await threadPositionCache.refresh(app, ['omt_tracked'], load);
+    if (kind === 'send') await sendMessage(app, 'oc_chat', 'hello');
+    else if (kind === 'reply') await replyMessage(app, 'om_parent', 'hello');
+    else await sendUserMessageReceipt(app, 'ou_owner', 'hello');
+    expect(create).toHaveBeenCalledOnce();
+    expect(request).not.toHaveBeenCalled();
+    expect(load).toHaveBeenCalledOnce();
+    await threadPositionCache.refresh(app, ['omt_tracked'], load);
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+});

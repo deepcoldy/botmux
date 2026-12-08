@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { buildTaskBoardCard, TaskBoardCard, TASK_BOARD_ACTION_DONE, type TaskBoardCardDeps } from '../src/core/decision-board/card.js';
+import { describe, expect, it, vi } from 'vitest';
+import { buildTaskBoardCard, taskBoardThreadIds, TaskBoardCard, TASK_BOARD_ACTION_DONE, type TaskBoardCardDeps } from '../src/core/decision-board/card.js';
 import type { BoardItem, BoardLink, BoardState } from '../src/core/decision-board/model.js';
 import { stampBotmuxCallbackMarkers } from '../src/im/lark/callback-button-marker.js';
 
@@ -126,7 +126,7 @@ describe('task board card', () => {
     expect(topics).toContain('原话题');
     expect(topics.match(/派发话题/g)).toHaveLength(2);
     expect(topics).toContain('owner \\[topic\\]');
-    expect(topics.match(/thread_position=0/g)).toHaveLength(3);
+    expect(topics.match(/thread_position=-1/g)).toHaveLength(3);
     expect(topics.match(/https:\/\/applink.larksuite.com/g)).toHaveLength(3);
     expect(topics).not.toContain('bad/');
     const top = table([entry(1, 20, 'decide', [{ kind: 'thread', ref: 'oc_s/omt_s' }])], { threadJumpMode: 'top' });
@@ -141,6 +141,33 @@ describe('task board card', () => {
     expect(JSON.stringify(result)).not.toContain('任务 1');
     expect(nodes(result).filter(node => node.tag === 'column_set').every(row => row.columns.length === 2)).toBe(true);
     expect(nodes(result).filter(node => node.tag === 'column_set').slice(1).every(row => row.columns.at(-1).elements[0].tag === 'button')).toBe(true);
+  });
+
+  it('uses cached exact positions only for latest links', () => {
+    const position = vi.fn(() => 73);
+    const item = entry(1, 20, 'decide', [{ kind: 'thread', ref: 'oc_s/omt_s' }]);
+    expect(JSON.stringify(table([item], {}, { threadPosition: position }))).toContain('thread_position=73');
+    position.mockClear();
+    const top = table([item], { threadJumpMode: 'top' }, { threadPosition: position });
+    expect(JSON.stringify(top)).toContain('thread_position=-1');
+    expect(position).not.toHaveBeenCalled();
+    expect(taskBoardThreadIds(top)).toEqual([]);
+  });
+
+  it('collects only retained generated topics after hidden columns, row overflow and size fitting', () => {
+    const tasks = Array.from({ length: 60 }, (_, i) => entry(i + 1, i, 'decide', Array.from({ length: 20 }, (_, j) => ({
+      kind: 'thread' as const, ref: `oc_worker/omt_${i}_${j}`, label: 'topic '.repeat(15),
+    }))));
+    expect(taskBoardThreadIds(table(tasks, { columns: ['task', 'done'] }))).toEqual([]);
+    const fitted = table(tasks);
+    const actual = [...new Set([...JSON.stringify(fitted).matchAll(/open_thread_id=(omt_[\w-]+)/g)].map(match => match[1]!))];
+    expect(taskBoardThreadIds(fitted)).toEqual(actual);
+    expect(actual.length).toBeGreaterThan(0);
+    expect(actual.length).toBeLessThan(60 * 20);
+    expect(taskBoardThreadIds(table(tasks, {}, { threadPosition: () => Number.MAX_SAFE_INTEGER }))).toEqual(actual);
+    const compact = card(tasks, { boardCard: { layout: 'compact', threadJumpMode: 'latest' } });
+    expect(taskBoardThreadIds(compact)).toEqual(['omt_59_0', 'omt_58_0', 'omt_57_0', 'omt_56_0', 'omt_55_0', 'omt_54_0', 'omt_53_0', 'omt_52_0']);
+    expect(taskBoardThreadIds(card(tasks, { retired: 'collapsed' }))).toEqual([]);
   });
 
   it.each([
@@ -232,7 +259,7 @@ describe('task board card', () => {
     expect(JSON.stringify(result)).not.toContain('dash.example');
     expect(result.body.elements[0].content).toContain('&lt;at id=all&gt;');
     expect(result.body.elements.at(-1).content).toBe('Footer');
-    expect(left(rows(result)[0])).toContain('thread_position=0');
+    expect(left(rows(result)[0])).toContain('thread_position=-1');
   });
 
   it('uses live steward config and item URLs when TaskBoardCard renders from the store', () => {
@@ -246,7 +273,7 @@ describe('task board card', () => {
     const result = new TaskBoardCard(deps).render().card;
     expect(JSON.stringify(result)).toContain('[#7](https://dash.example/board/cli_s/7)');
     expect(JSON.stringify(result)).toContain('Original');
-    expect(JSON.stringify(result)).toContain('thread_position=0');
+    expect(JSON.stringify(result)).toContain('thread_position=-1');
     expect(callbacks(result)[0].seq).toBe(7);
   });
 });

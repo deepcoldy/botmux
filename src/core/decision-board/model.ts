@@ -349,6 +349,7 @@ export function parseUnlinkSpec(raw: string): BoardUnlink | { error: string } {
 export interface LinkRenderContext {
   brand: Brand;
   threadJumpMode?: BoardCardConfig['threadJumpMode'];
+  threadPosition?(threadId: string): number | undefined;
   /** Dashboard 对外基址（不含尾斜杠）；没有时 session 链接不渲染。 */
   dashboardBase?: string;
 }
@@ -369,7 +370,7 @@ export function linkUrl(link: BoardLink, ctx: LinkRenderContext): string | undef
       return chatAppLink(link.ref, ctx.brand);
     case 'thread': {
       const [chatId, threadId] = link.ref.split('/');
-      return chatId && threadId ? threadAppLink(chatId, threadId, ctx.brand, ctx.threadJumpMode) : undefined;
+      return chatId && threadId ? threadAppLink(chatId, threadId, ctx.brand, ctx.threadJumpMode, ctx.threadJumpMode === 'latest' ? ctx.threadPosition?.(threadId) : undefined) : undefined;
     }
     case 'session':
       return ctx.dashboardBase ? `${ctx.dashboardBase}/#/sessions?session=${encodeURIComponent(link.ref)}` : undefined;

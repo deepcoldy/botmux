@@ -18,6 +18,7 @@ import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
 import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage } from './client.js';
 import { rememberVisibleThreadMessage } from './visible-thread-fallback.js';
+import { threadPositionCache } from './thread-position-cache.js';
 import * as larkClient from './client.js';
 import type { SubtopicMentionlessHandoff } from '../../services/subtopic-mentionless-handoff.js';
 import { listChats, type ChatBrief } from '../../services/groups-store.js';
@@ -9706,6 +9707,7 @@ export function createLarkEventDispatcherRuntime(
     'im.message.reaction.created_v1': () => {},
     'im.message.reaction.deleted_v1': () => {},
     'im.message.receive_v1': function receiveMessage(rawData: any, privateReceiptSettled = false): any {
+      threadPositionCache.markDirty(larkAppId, rawData?.message?.thread_id);
       // Redact and unwrap `<p>…</p>` rich-text wrappers at the earliest synchronous
       // boundary, before pre-ACK capture, slash-command routing, or durable Inbox
       // persistence can observe an alternate raw representation. The settled-receipt

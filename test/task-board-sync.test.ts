@@ -9,6 +9,7 @@ import { isBotmuxCardAction } from '../src/core/card-action-namespace.js';
 import { normalizeStewardConfig, type StewardConfig } from '../src/core/decision-board/model.js';
 import { resolveStewardChat } from '../src/core/decision-board/steward-chat.js';
 import type { Session } from '../src/types.js';
+import { ThreadPositionCache, type ThreadPositionLoader } from '../src/im/lark/thread-position-cache.js';
 
 const APP = 'cli_board';
 let dir: string;
@@ -22,6 +23,8 @@ let currentAtUpdate: string[];
 let deliver: ReturnType<typeof vi.fn>;
 let failSend: boolean;
 let failPatch: Error | undefined;
+let positions: ThreadPositionCache;
+let loadPosition: ReturnType<typeof vi.fn<ThreadPositionLoader>>;
 class Gone extends Error {}
 
 beforeEach(() => {
@@ -30,11 +33,14 @@ beforeEach(() => {
   ownerSessions = undefined;
   sent = []; updated = []; attempts = []; currentAtUpdate = []; failSend = false; failPatch = undefined;
   deliver = vi.fn(async () => ({ sessionId: 'unused' }));
+  positions = new ThreadPositionCache();
+  loadPosition = vi.fn(async () => 73);
   const deps: DecisionBoardServiceDeps = {
     dataDir: dir, larkAppId: () => APP, steward: () => ownerSessions ? resolveStewardChat(APP, steward, { owner: () => 'ou_owner', sessions: () => ownerSessions! }) : steward, locale: () => 'zh', brand: () => 'feishu',
     dashboardOrigin: () => 'https://example.test', ownerOpenId: () => 'ou_owner', ownerName: async () => 'Owner',
     timeZone: () => 'UTC', batchAttachmentsDir: () => dir, banner: () => '', deliver, log: () => {},
     lookupChat: async chatId => ({ ok: true, chatId, appId: APP, name: 'test' }),
+    threadPositions: { cache: positions, load: loadPosition },
     cards: {
       sendCard: async (chatId, json, uuid) => {
         attempts.push(uuid);
@@ -49,7 +55,7 @@ beforeEach(() => {
   };
   service = new DecisionBoardService(deps);
 });
-afterEach(() => { setDecisionCardService(undefined); service.close(); vi.restoreAllMocks(); rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => { setDecisionCardService(undefined); service.close(); vi.useRealTimers(); vi.restoreAllMocks(); rmSync(dir, { recursive: true, force: true }); });
 
 function add(title = '任务', now = Date.now() - 3_600_000) { return service.store().addItem(APP, { title }, 's', now).item; }
 function cardText(card: any) { return JSON.stringify(card); }
@@ -74,17 +80,108 @@ describe('task board synchronization', () => {
     expect(updated).toHaveLength(0);
     expect(deliver).not.toHaveBeenCalled();
   });
-  it('uses the current card jump mode for board links without changing their destination', () => {
+  it('uses cached exact positions for board links without doing I/O or changing their destination', async () => {
     const links = [{ kind: 'thread' as const, ref: 'oc_dispatch/omt_topic' }];
     const position = () => new URL(service.renderLinks(links)[0]!.url!);
     expect(position().searchParams.get('thread_position')).toBe('-1');
     steward.boardCard = { layout: 'table' };
     const latest = position();
-    expect(latest.searchParams.get('thread_position')).toBe('0');
+    expect(latest.searchParams.get('thread_position')).toBe('-1');
     expect(latest.searchParams.get('open_chat_id')).toBe('oc_dispatch');
     expect(latest.searchParams.get('open_thread_id')).toBe('omt_topic');
+    expect(loadPosition).not.toHaveBeenCalled();
+    await positions.refresh(APP, ['omt_topic'], loadPosition);
+    expect(position().searchParams.get('thread_position')).toBe('73');
     steward.boardCard.threadJumpMode = 'top';
     expect(position().searchParams.get('thread_position')).toBe('-1');
+    expect(loadPosition).toHaveBeenCalledOnce();
+  });
+
+  it('does no lookups for classic, top, hidden topic columns, retired or ownerless cards', async () => {
+    const item = add();
+    service.store().updateItem(APP, item.seq, { links: [{ kind: 'thread', ref: 'oc_dispatch/omt_topic' }] });
+    await service.taskBoardCard!.refresh();
+    steward.boardCard = { layout: 'table', threadJumpMode: 'top' };
+    await service.taskBoardCard!.refresh();
+    steward.boardCard = { layout: 'table', columns: ['task', 'done'] };
+    await service.taskBoardCard!.refresh();
+    steward.enabled = false;
+    await service.taskBoardCard!.refresh();
+    expect(loadPosition).not.toHaveBeenCalled();
+    steward.enabled = true;
+    steward.boardCard = { layout: 'table' };
+    (service.taskBoardCard as any).deps.hasOwner = () => false;
+    service.store().putCard(APP, { seq: 0, chatId: 'oc_dm', messageId: '', hash: '' });
+    await service.taskBoardCard!.refresh();
+    expect(loadPosition).not.toHaveBeenCalled();
+  });
+
+  it('queries distinct rendered topics, uses warm cache without rebuilding, and dirties before board/history pushes', async () => {
+    steward.boardCard = { layout: 'table' };
+    for (let i = 0; i < 2; i++) {
+      const item = add();
+      service.store().updateItem(APP, item.seq, { links: [{ kind: 'thread', ref: 'oc_dispatch/omt_shared' }] });
+    }
+    await service.taskBoardCard!.refresh();
+    expect(loadPosition).toHaveBeenCalledOnce();
+    expect(cardText(sent[0]!.card)).toContain('thread_position=73');
+    const render = vi.spyOn(service.taskBoardCard!, 'render');
+    await service.taskBoardCard!.refresh();
+    expect(render).toHaveBeenCalledOnce();
+    expect(loadPosition).toHaveBeenCalledOnce();
+    await service.cli({ action: 'set', ref: '1', fields: { title: 'changed' } }, { sessionId: 's' });
+    await service.cardsIdle();
+    expect(loadPosition).toHaveBeenCalledTimes(2);
+    await service.cli({ action: 'history', ref: '1', text: 'new progress' }, { sessionId: 's' });
+    await service.cardsIdle();
+    expect(loadPosition).toHaveBeenCalledTimes(3);
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  it('looks up just the eight compact rows and skips additional topic links', async () => {
+    steward.boardCard = { layout: 'compact', threadJumpMode: 'latest' };
+    for (let i = 1; i <= 12; i++) {
+      const item = add(`Task ${i}`, Date.now() - i * 60_000);
+      service.store().updateItem(APP, item.seq, { links: [
+        { kind: 'thread', ref: `oc_dispatch/omt_${i}` }, { kind: 'thread', ref: `oc_dispatch/omt_extra_${i}` },
+      ] });
+    }
+    await service.taskBoardCard!.refresh();
+    expect(loadPosition.mock.calls.map(call => call[1])).toEqual(['omt_12', 'omt_11', 'omt_10', 'omt_9', 'omt_8', 'omt_7', 'omt_6', 'omt_5']);
+  });
+
+  it('rereads item state, owner and settings after awaited topic lookup', async () => {
+    steward.boardCard = { layout: 'table' };
+    const item = add('old title');
+    service.store().updateItem(APP, item.seq, { links: [{ kind: 'thread', ref: 'oc_dispatch/omt_topic' }] });
+    let release!: (position: number) => void;
+    loadPosition.mockImplementation(() => new Promise(resolve => { release = resolve; }));
+    const pending = service.taskBoardCard!.refresh();
+    await vi.waitFor(() => expect(loadPosition).toHaveBeenCalledOnce());
+    service.store().updateItem(APP, item.seq, { title: 'current title' });
+    steward.boardCard = { layout: 'compact', threadJumpMode: 'top' };
+    steward.chatId = 'oc_current';
+    release(94);
+    await pending;
+    expect(sent[0]!.chatId).toBe('oc_current');
+    expect(cardText(sent[0]!.card)).toContain('current title');
+    expect(cardText(sent[0]!.card)).toContain('thread_position=-1');
+    expect(cardText(sent[0]!.card)).not.toContain('old title');
+  });
+
+  it('sends within the push deadline even when all visible position lookups time out', async () => {
+    vi.useFakeTimers();
+    steward.boardCard = { layout: 'table' };
+    const item = add();
+    service.store().updateItem(APP, item.seq, { links: Array.from({ length: 8 }, (_, i) => ({ kind: 'thread', ref: `oc_dispatch/omt_${i}` })) });
+    loadPosition.mockImplementation(() => new Promise(() => {}));
+    const pending = service.taskBoardCard!.refresh();
+    await vi.advanceTimersByTimeAsync(1_600);
+    await pending;
+    expect(sent).toHaveLength(1);
+    expect(cardText(sent[0]!.card)).toContain('thread_position=-1');
+    await vi.advanceTimersByTimeAsync(1_600);
+    expect(loadPosition).toHaveBeenCalledTimes(8);
   });
   it('waits for a verified owner DM and then sends the task card there', async () => {
     steward = { enabled: true, taskBoardCard: true, decisionCards: false };

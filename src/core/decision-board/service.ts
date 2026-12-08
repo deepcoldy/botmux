@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import type { Locale } from '../../i18n/types.js';
 import { boardSummaryHash } from '../../dashboard/web/decision-board-model.js';
 import type { Brand } from '../../im/lark/lark-hosts.js';
+import { threadPositionCache, type ThreadPositionCache, type ThreadPositionLoader } from '../../im/lark/thread-position-cache.js';
 import type { LarkAttachment } from '../../types.js';
 import { parseDashboardImageUploads } from '../dashboard-images.js';
 import {
@@ -104,6 +105,7 @@ import {
   stewardCloseHintsOn,
   stewardReady,
   stewardTaskHintsOn,
+  stewardTaskBoardCardOn,
   type BoardBatch,
   type BoardFile,
   type BoardHint,
@@ -154,6 +156,7 @@ export interface DecisionBoardServiceDeps {
    * 只在写 chat 关联时调用；凭据只留在 daemon 进程内。`deadline` 是这条命令共用的截止时间。
    */
   lookupChat(chatId: string, opts: { deadline: number }): Promise<ChatLookupResult>;
+  threadPositions?: { cache?: ThreadPositionCache; load: ThreadPositionLoader };
   /**
    * 管家群里的拍板卡片（见 card.ts）。不接线时不发卡，其余行为不变。
    */
@@ -360,6 +363,8 @@ export class DecisionBoardService {
           return origin ? `${origin}/${boardSummaryHash({ appId: this.appId, view: 'all' })}` : undefined;
         },
         brand: () => this.deps.brand(), hasOwner: () => !!this.deps.ownerOpenId(),
+        threadPosition: threadId => this.positions.get(this.appId, threadId),
+        ...(deps.threadPositions ? { refreshThreadPositions: (ids: readonly string[]) => this.positions.refresh(this.appId, ids, deps.threadPositions!.load) } : {}),
         sendCard: (chatId, card, uuid) => sink.sendCard(chatId, card, uuid),
         updateCard: (messageId, card) => sink.updateCard(messageId, card),
         isCardGone: error => sink.isCardGone(error), log: (level, message) => this.deps.log(level, message),
@@ -369,8 +374,23 @@ export class DecisionBoardService {
 
   /** 卡片同步不挡看板写入：失败只记日志（DecisionCards 内部已兜住）。 */
   private syncCard(seq: number, create = false): void {
+    this.markThreadPositionsDirty(seq);
     if (this.cards) void this.cards.sync(seq, { create });
     if (this.taskBoardCard) void this.taskBoardCard.refresh();
+  }
+
+  private get positions(): ThreadPositionCache { return this.deps.threadPositions?.cache ?? threadPositionCache; }
+
+  private markThreadPositionsDirty(seq: number): void {
+    if (!this.deps.threadPositions || !stewardTaskBoardCardOn(this.deps.steward())
+      || resolveBoardCardConfig(this.deps.steward()?.boardCard).threadJumpMode !== 'latest') return;
+    try {
+      for (const link of this.store().links(this.appId, seq)) {
+        if (link.kind === 'thread') this.positions.markDirty(this.appId, link.ref.split('/')[1]);
+      }
+    } catch (error) {
+      this.deps.log('warn', `[decision-board] topic cache observation failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   /** 等卡片同步跑完（测试用）。 */
@@ -430,6 +450,7 @@ export class DecisionBoardService {
     const ctx = {
       brand: this.deps.brand(), dashboardBase: this.deps.dashboardOrigin(),
       threadJumpMode: resolveBoardCardConfig(this.deps.steward()?.boardCard).threadJumpMode,
+      threadPosition: (threadId: string) => this.positions.get(this.appId, threadId),
     };
     const locale = this.deps.locale();
     const primary = effectivePrimaryChat(links, primaryChat);
@@ -792,7 +813,10 @@ export class DecisionBoardService {
           actorRef: ctx.sessionId,
         });
         if (res.handled) this.syncCard(seq);
-        else if (this.taskBoardCard) void this.taskBoardCard.refresh();
+        else {
+          this.markThreadPositionsDirty(seq);
+          if (this.taskBoardCard) void this.taskBoardCard.refresh();
+        }
         return { seq, eventId: res.eventId, handledDecisions: res.handled, ...this.itemLinks(seq) };
       }
       case 'attach': {

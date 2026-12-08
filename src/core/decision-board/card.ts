@@ -350,6 +350,7 @@ export interface TaskBoardCardInput {
   stewardChatId?: string;
   boardCard?: BoardCardConfig;
   brand?: Brand;
+  threadPosition?(threadId: string): number | undefined;
   retired?: 'collapsed' | 'disabled';
 }
 
@@ -393,11 +394,14 @@ function compactTaskBoardCard(input: TaskBoardCardInput): Record<string, unknown
     const thread = links.find(link => link.kind === 'thread');
     const [chatId, threadId] = thread?.ref.split('/') ?? [];
     const title = md(oneLine(item.title));
-    const displayTitle = chatId && threadId ? `[${title}](${threadAppLink(chatId, threadId, input.brand, input.boardCard?.threadJumpMode)})` : title;
+    const latest = input.boardCard?.threadJumpMode === 'latest';
+    const displayTitle = chatId && threadId ? `[${title}](${threadAppLink(chatId, threadId, input.brand, input.boardCard?.threadJumpMode, latest ? input.threadPosition?.(threadId) : undefined)})` : title;
+    const titleCell = taskLine(`${positions[index]} ${displayTitle} · ${taskDuration(item.createdAt, input.now, input.locale)}`);
+    if (latest && chatId && threadId) taskThreadRefs.set(titleCell, [threadId]);
     elements.push({
       tag: 'column_set', flex_mode: 'none',
       columns: [
-        { tag: 'column', width: 'weighted', weight: 1, elements: [line(`${positions[index]} ${displayTitle} · ${taskDuration(item.createdAt, input.now, input.locale)}`)] },
+        { tag: 'column', width: 'weighted', weight: 1, elements: [titleCell] },
         { tag: 'column', width: 'auto', elements: [taskDoneButton(input, item)] },
       ],
     });
@@ -411,14 +415,32 @@ const TASK_BOARD_MAX_BYTES = 28_000;
 type TaskEntry = TaskBoardCardInput['items'][number];
 type TaskCard = { body: { elements: Array<{ tag?: string; content?: string }> } } & Record<string, unknown>;
 const taskLine = (content: string) => ({ tag: 'markdown', content });
+const taskThreadRefs = new WeakMap<object, readonly string[]>();
+
+/** Only generated links in cells retained by the final size fit count as visible. */
+export function taskBoardThreadIds(card: Record<string, unknown>): string[] {
+  const ids = new Set<string>();
+  const visit = (value: unknown): void => {
+    if (!value || typeof value !== 'object') return;
+    for (const id of taskThreadRefs.get(value) ?? []) ids.add(id);
+    for (const child of Object.values(value)) visit(child);
+  };
+  visit(card);
+  return [...ids];
+}
 const taskShell = (elements: unknown[]): Record<string, unknown> => ({
   schema: '2.0', config: { update_multi: true, width_mode: 'fill' }, body: { direction: 'vertical', elements },
 });
 
 function taskCardFits(card: Record<string, unknown>, input: TaskBoardCardInput): boolean {
+  if (countCardElements(card) > TASK_BOARD_MAX_COMPONENTS) return false;
+  let json = JSON.stringify(card);
+  // Reserve exact-position width so a successful lookup cannot change which topics fit.
+  if (resolveBoardCardConfig(input.boardCard).threadJumpMode === 'latest') {
+    json = json.replace(/thread_position=(?:-1|\d+)/g, `thread_position=${Number.MAX_SAFE_INTEGER}`);
+  }
   // Count text/icon tags too, and measure callback-stamped, double-serialized HTTP content.
-  return countCardElements(card) <= TASK_BOARD_MAX_COMPONENTS
-    && turnReplyCardRequestBytes(JSON.stringify(card), input.stewardChatId ?? `oc_${'0'.repeat(128)}`, '0'.repeat(40)) <= TASK_BOARD_MAX_BYTES;
+  return turnReplyCardRequestBytes(json, input.stewardChatId ?? `oc_${'0'.repeat(128)}`, '0'.repeat(40)) <= TASK_BOARD_MAX_BYTES;
 }
 
 function taskUrl(url?: string): string | undefined {
@@ -469,10 +491,12 @@ function tableTaskBoardCard(input: TaskBoardCardInput, config: Required<BoardCar
         const lines = shown.map((link, index) => {
           const [chatId, threadId] = link.ref.split('/');
           const kind = !input.stewardChatId ? (en ? 'Topic' : '话题') : chatId === input.stewardChatId ? (en ? 'Original' : '原话题') : (en ? 'Dispatch' : '派发话题');
-          return `${kind} · ${noticeMarkdownLink(clip(oneLine(link.label ?? `${index + 1}`), 40), threadAppLink(chatId!, threadId!, input.brand, config.threadJumpMode))}`;
+          return `${kind} · ${noticeMarkdownLink(clip(oneLine(link.label ?? `${index + 1}`), 40), threadAppLink(chatId!, threadId!, input.brand, config.threadJumpMode, config.threadJumpMode === 'latest' ? input.threadPosition?.(threadId!) : undefined))}`;
         });
         if (shown.length < topics.length) lines.push(en ? `${topics.length - shown.length} more topics` : `还有 ${topics.length - shown.length} 个话题`);
-        return taskLine(lines.join('\n') || '—');
+        const cell = taskLine(lines.join('\n') || '—');
+        if (config.threadJumpMode === 'latest') taskThreadRefs.set(cell, shown.map(link => link.ref.split('/')[1]!));
+        return cell;
       }
       case 'done': return taskDoneButton(input, item);
     }
@@ -784,6 +808,8 @@ export interface TaskBoardCardDeps extends DecisionCardDeps {
   summaryUrl(): string | undefined;
   brand(): Brand;
   timeZone?(): string | undefined;
+  threadPosition?(threadId: string): number | undefined;
+  refreshThreadPositions?(threadIds: readonly string[]): Promise<void> | undefined;
 }
 
 /** seq=0 is reserved for the single task board card. */
@@ -803,6 +829,7 @@ export class TaskBoardCard {
       .map(item => ({ item, links: store.links(app, item.seq), itemUrl: this.deps.links(item.seq).url }));
     const card = buildTaskBoardCard({ appId: app, locale: this.deps.locale(), now: Date.now(), timeZone: this.deps.timeZone?.(), items,
       summaryUrl: this.deps.summaryUrl(), brand: this.deps.brand(), boardCard: this.deps.steward()?.boardCard,
+      threadPosition: this.deps.threadPosition,
       stewardChatId: this.deps.steward()?.chatId, ...(retired ? { retired } : {}) });
     return { card, hash: decisionCardHash(card) };
   }
@@ -848,6 +875,16 @@ export class TaskBoardCard {
   }
 
   private async syncOnce(mode: 'refresh' | 'bottom', activity?: { lastMessageAt?: number; lastTurnAt?: number }): Promise<void> {
+    let planned: ReturnType<TaskBoardCard['render']> | undefined;
+    if (stewardTaskBoardCardOn(this.deps.steward())
+      && resolveBoardCardConfig(this.deps.steward()?.boardCard).threadJumpMode === 'latest'
+      && this.deps.refreshThreadPositions
+      && (this.deps.hasOwner() || this.deps.store().getCard(this.deps.appId(), 0)?.messageId)) {
+      planned = this.render();
+      const refreshing = this.deps.refreshThreadPositions(taskBoardThreadIds(planned.card));
+      if (refreshing) { await refreshing; planned = undefined; }
+    }
+    // Read the live store and settings after lookup: owner/config/item state may have changed.
     const store = this.deps.store();
     const app = this.deps.appId();
     const rec = store.getCard(app, 0);
@@ -860,12 +897,12 @@ export class TaskBoardCard {
     // （与 DecisionCards 的 hasOwner 口径一致）。已有卡片的原地刷新照常；
     // owner 解析出来后的下一次同步会补发或把卡移到新会话。
     const canPost = this.deps.hasOwner();
-    if (!rec || !rec.messageId) { if (canPost) await this.post(steward.chatId, rec); return; }
+    if (!rec || !rec.messageId) { if (canPost) await this.post(steward.chatId, rec, planned); return; }
     if (canPost && (rec.chatId !== steward.chatId || (mode === 'bottom' && Math.max(activity?.lastMessageAt ?? 0, activity?.lastTurnAt ?? 0) > rec.createdAt))) {
-      await this.post(steward.chatId, rec);
+      await this.post(steward.chatId, rec, planned);
       return;
     }
-    const rendered = this.render();
+    const rendered = planned ?? this.render();
     if (rendered.hash === rec.hash && mode !== 'bottom') return;
     try {
       await this.patch(rec, rendered, mode === 'bottom');
@@ -881,10 +918,10 @@ export class TaskBoardCard {
     this.deps.store().putCard(this.deps.appId(), { ...rec, hash: rendered.hash });
   }
 
-  private async post(chatId: string, previous?: BoardCardRecord): Promise<void> {
+  private async post(chatId: string, previous?: BoardCardRecord, planned?: ReturnType<TaskBoardCard['render']>): Promise<void> {
     const store = this.deps.store();
     const app = this.deps.appId();
-    const rendered = this.render();
+    const rendered = planned ?? this.render();
     let slot = previous;
     if (!slot || (!slot.messageId && slot.chatId !== chatId)) {
       store.putCard(app, { seq: 0, chatId, messageId: '', hash: '' });
