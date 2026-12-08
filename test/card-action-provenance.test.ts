@@ -132,4 +132,32 @@ describe('card action provenance store (sqlite)', () => {
     expect(store.get('om_card_1')).toBeUndefined();
     expect(store.get('om_card_2')).toBeUndefined();
   });
+
+  it('enforces the TTL on SQLite reads before physical pruning and keeps fresh rows readable', () => {
+    // R10 P3 gap: the SQLite `get` expiry guard must be pinned by a test that
+    // fails when the guard is removed (the physical row still exists until prune).
+    dir = mkdtempSync(join(tmpdir(), 'botmux-card-provenance-ttl-'));
+    const dbPath = join(dir, 'provenance.sqlite');
+    store = SqliteCardActionProvenanceStore.open(dbPath);
+    const now = Date.now();
+    store.record({
+      messageId: 'om_sqlite_expired', larkAppId: 'cli_a', pluginId: 'demo', source: 'cli-send',
+      createdAt: now - CARD_ACTION_PROVENANCE_TTL_MS - 1000,
+    });
+    store.record({
+      messageId: 'om_sqlite_fresh', larkAppId: 'cli_a', pluginId: 'demo', source: 'cli-send',
+      createdAt: now,
+    });
+
+    // Expired row is hidden by the read-side guard even though no prune ran.
+    expect(store.get('om_sqlite_expired')).toBeUndefined();
+    // Fresh row is served normally.
+    expect(store.get('om_sqlite_fresh')?.pluginId).toBe('demo');
+
+    // The expired row is still physically present: an explicit prune deletes it
+    // (proving the read assertion exercised the TTL guard, not a missing row).
+    expect(store.prune(now, CARD_ACTION_PROVENANCE_TTL_MS)).toBe(1);
+    expect(store.get('om_sqlite_expired')).toBeUndefined();
+    expect(store.get('om_sqlite_fresh')).toBeDefined();
+  });
 });
