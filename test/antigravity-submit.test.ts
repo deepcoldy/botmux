@@ -163,7 +163,9 @@ describe('antigravity writeInput — single-Enter submit', () => {
   it('Enter send failure bails with submitted:false and no recheck', async () => {
     resetHistory();
     const fake = makePty({ enterThrows: true });
-    const result = await adapter.writeInput(fake.pty, 'anything');
+    // Own instance: a failed Enter leaves the typed text in the composer, and
+    // the adapter then holds further writes until it sees the composer empty.
+    const result = await createAntigravityAdapter('/usr/local/bin/agy').writeInput(fake.pty, 'anything');
     expect(result).toEqual({ submitted: false });
   });
 
@@ -935,6 +937,9 @@ describe('antigravity writeInput — single-Enter submit', () => {
       expect(selected.isSessionBusy!({ cliSessionId: undefined, getCurrentScreen: () => idleComposerScreen })).toBe(false);
 
       const livePty = makePty();
+      // The failed Enter left 'dead pane' typed; the composer now reads empty
+      // via the authoritative fresh capture the fragment fence trusts.
+      livePty.pty.captureViewportAsync = async () => idleComposerScreen;
       expect((await selected.writeInput(livePty.pty, 'slow then respawn'))?.submitted).toBe(false);
       expect(selected.isSessionBusy!({ cliSessionId: undefined, getCurrentScreen: () => idleComposerScreen })).toBe(true);
       selected.buildArgs({ sessionId: 'agy-respawn', resume: false, reattach: false, cliVersion: '1.5.23' });

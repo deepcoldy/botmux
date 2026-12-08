@@ -103,6 +103,7 @@ import {
   newestBotmuxListener,
   recoverNewestBotmuxSocket,
   procStartTicks,
+  procIsBotmuxListener,
 } from './tmux-server-guard.js';
 
 /** A pid holding a unix socket bound to a pathname. */
@@ -157,6 +158,17 @@ interface ReaperSeam {
    *  tests so the recovery-before-bootstrap branch is exercisable without a
    *  real tmux server. */
   listeningServerPids?: (socketPath: string, platform: NodeJS.Platform) => number[] | null;
+  /** Process start-time order used by the recovery branch (defaults to procStartTicks). */
+  startTicks?: (pid: number) => number | null;
+  /**
+   * Live botmux-argv fingerprint for the SIGUSR1 recovery branch. Defaults to a
+   * fresh /proc (Linux) or ps (macOS) read per pid — NOT the startup `procs`
+   * snapshot, whose stale argv could be paired with a reused pid's new birth
+   * identity. Tests inject it to stay deterministic.
+   */
+  isBotmuxListener?: (pid: number) => boolean;
+  /** Socket-file presence check used by the recovery branch (defaults to lstatSync). */
+  socketFilePresent?: () => boolean | null;
   /** SIGUSR1 send used by the recovery branch (defaults to process.kill). */
   recreateSocket?: (pid: number) => void;
   env?: NodeJS.ProcessEnv;
@@ -303,6 +315,35 @@ function defaultSocketBindings(platform: NodeJS.Platform): SocketBinding[] {
  * backlog can momentarily overflow into ECONNREFUSED, which must never be
  * read as "down".
  */
+/**
+ * Classify a failed `tmux display-message -p '#{pid}'` invocation for the
+ * reaper's owner probe. Only authoritative "no server running" / missing socket
+ * file stderr counts as `'down'`; timeouts, signals, and transient connection
+ * failures (e.g. ECONNREFUSED when a live server's accept backlog overflows)
+ * stay `'unknown'` so the reaper never bootstraps a competing server against a
+ * busy live owner.
+ */
+export function classifyReaperOwnerProbeError(err: unknown): OwnerProbe {
+  const e = err as { code?: string; signal?: string; killed?: boolean; status?: unknown; stderr?: unknown } | null;
+  if (!e || e.code === 'ETIMEDOUT' || e.signal || e.killed) return { kind: 'unknown' };
+  if (typeof e.status !== 'number') return { kind: 'unknown' };
+  const stderr = String(e.stderr ?? '').trim();
+  // tmux's authoritative "no server" answers have two shapes (measured on
+  // tmux 3.3/3.5/3.6):
+  //   1. "no server running on <socket-path>" — tmux's own no-server line;
+  //   2. "error connecting to <socket-path> (<errno>)" — the kernel errno is
+  //      the FINAL parenthesised group.
+  // A raw substring match anywhere in stderr is unsafe: the socket path is
+  // interpolated into the message and TMUX_TMPDIR may contain words such as
+  // "no such file or directory" (or spaces). A real ECONNREFUSED from a busy
+  // accept backlog under such a path would otherwise be misread as authoritative
+  // absence and drive the bootstrap/reap path against a live server.
+  if (/^no server running\b/i.test(stderr)) return { kind: 'down' };
+  const trailingErrno = /\(([^()]*)\)\s*$/.exec(stderr)?.[1]?.trim().toLowerCase();
+  if (trailingErrno === 'no such file or directory') return { kind: 'down' };
+  return { kind: 'unknown' };
+}
+
 function probeOwnerOnSocket(socketName: SocketName): OwnerProbe {
   try {
     const out = execFileSync('tmux', [...tmuxSocketArgs(socketName), 'display-message', '-p', '#{pid}'], {
@@ -313,10 +354,8 @@ function probeOwnerOnSocket(socketName: SocketName): OwnerProbe {
     });
     const pid = Number(out.trim());
     return Number.isInteger(pid) && pid > 0 ? { kind: 'reachable', pid } : { kind: 'unknown' };
-  } catch (e: any) {
-    if (e?.code === 'ETIMEDOUT' || e?.signal) return { kind: 'unknown' };
-    if (e && typeof e.status === 'number') return { kind: 'down' };
-    return { kind: 'unknown' };
+  } catch (e: unknown) {
+    return classifyReaperOwnerProbeError(e);
   }
 }
 
@@ -581,84 +620,140 @@ export function ensureServerThenReapOrphanTmuxServers(
 
   let total = 0;
   for (const socketName of socketNames) {
-    const socketPath = defaultSocketPath(env, uid, socketName);
-    const socketPaths = socketPathSpellings(socketPath);
-    const listeners = bindings.filter(b => socketPaths.has(b.path));
-
-    // Census-first: nothing bound on this pathname ⇒ no server to identify and
-    // no orphan to reap. Never boot a server here — on the default socket that
-    // would recreate exactly the shared footprint #2107 removed, and on any
-    // socket it would be a boot with nothing to reclaim (restore itself
-    // replaces a stale/absent socket the normal way on first new-session).
-    if (listeners.length === 0) continue;
-
-    let owner = probeOwner(socketName);
+    // The reaper is a best-effort daemon-startup pass and runs inside daemon
+    // startup: any failure for ONE socket (a signal race, a census read error,
+    // a seam/probe throw) must be contained here and move to the next socket,
+    // never escape to the daemon's top-level catch and exit the process.
     let bootstrappedSession: string | null = null;
-    if (owner.kind === 'unknown') {
-      logger.warn(`[tmux-reaper] owner probe inconclusive on ${socketName ?? 'default'}; skipping this socket`);
-      continue;
-    }
-    if (owner.kind === 'down') {
-      // A listener exists but no reachable owner answers. Before booting a
-      // bootstrap server (which forks yet another generation), try the
-      // non-forking recovery first: on Linux, if the socket FILE is gone but a
-      // botmux server still LISTENs on the pathname, SIGUSR1 makes it recreate
-      // the socket (same pid, sessions survive). Covers the multi-orphan
-      // shape: recover the NEWEST botmux listener; older displaced generations
-      // are reaped below against the recovered owner.
-      if (platform === 'linux') {
-        const censusPids = opts.listeningServerPids ?? listeningServersOnPath;
-        const liveListeners = censusPids(socketPath, platform) ?? [];
-        const isBotmux = (pid: number) => {
-          const proc = procs.find(p => p.pid === pid);
-          return proc ? argvCarriesBotmuxSession(proc.cmd) : false;
-        };
-        const recoverPid = newestBotmuxListener(liveListeners, isBotmux, procStartTicks);
-        if (recoverPid !== null) {
-          const recovered = recoverNewestBotmuxSocket(socketPath, platform, recoverPid, {
-            listeningServerPids: censusPids, isBotmuxListener: isBotmux, recreateSocket: opts.recreateSocket,
-          });
-          if (recovered) {
-            // Give the server a beat to re-bind, then see if it now answers.
-            sleep(200);
-            const afterRecovery = probeOwner(socketName);
-            if (afterRecovery.kind === 'reachable') owner = afterRecovery;
-          }
-        }
+    try {
+      const socketPath = defaultSocketPath(env, uid, socketName);
+      const socketPaths = socketPathSpellings(socketPath);
+      const listeners = bindings.filter(b => socketPaths.has(b.path));
+
+      // Census-first: nothing bound on this pathname ⇒ no server to identify and
+      // no orphan to reap. Never boot a server here — on the default socket that
+      // would recreate exactly the shared footprint #2107 removed, and on any
+      // socket it would be a boot with nothing to reclaim (restore itself
+      // replaces a stale/absent socket the normal way on first new-session).
+      if (listeners.length === 0) continue;
+
+      let owner = probeOwner(socketName);
+      if (owner.kind === 'unknown') {
+        logger.warn(`[tmux-reaper] owner probe inconclusive on ${socketName ?? 'default'}; skipping this socket`);
+        continue;
       }
       if (owner.kind === 'down') {
-        // Recovery unavailable/failed: pin a fresh owner with a bootstrap
-        // session (original behaviour, behind the opt-in reaper switch).
-        bootstrappedSession = `${BOOTSTRAP_PREFIX}${process.pid}`;
-        if (!bootstrap(socketName, bootstrappedSession)) continue;
-        const reProbed = probeOwner(socketName);
-        if (reProbed.kind !== 'reachable') {
-          cleanupBootstrap(socketName, bootstrappedSession);
-          logger.warn(`[tmux-reaper] fresh owner unreachable after bootstrap on ${socketName ?? 'default'}; skipping this socket`);
-          continue;
+        // A listener exists but no reachable owner answers. Before booting a
+        // bootstrap server (which forks yet another generation), try the
+        // non-forking recovery first: on Linux and macOS, if the socket FILE is
+        // gone (ENOENT) while a botmux server still holds the bound pathname,
+        // SIGUSR1 makes it recreate the socket (same pid, sessions survive).
+        // Covers the multi-orphan shape: recover the strictly newest botmux
+        // listener (Linux monotonic ticks; macOS unique attested candidate);
+        // older displaced generations are reaped below against the recovered
+        // owner.
+        if (platform === 'linux' || platform === 'darwin') {
+          const censusPids = opts.listeningServerPids
+            ?? (opts.socketBindings !== undefined ? () => listeners.map(b => b.pid) : listeningServersOnPath);
+          const startTicks = opts.startTicks ?? ((pid: number) => procStartTicks(pid, platform));
+          const liveListeners = censusPids(socketPath, platform) ?? [];
+          // Fingerprint the CURRENT process on every recovery check. The
+          // `procs` snapshot above is taken once before the socket loop; a pid
+          // reused by a non-botmux listener after that snapshot would otherwise
+          // pair the stale botmux argv with the new process's birth identity and
+          // pass every generation check. Tests inject the seam for determinism.
+          const isBotmux = opts.isBotmuxListener
+            ?? ((pid: number) => procIsBotmuxListener(pid, platform));
+          // Darwin cannot order generations by wall-clock birth ids, and a
+          // fingerprint read failure is collapsed to false by the boolean
+          // reader, so with more than one RAW listener the generation-uniqueness
+          // proof is unavailable (one candidate may be an unreadable newer
+          // generation). Skip the whole socket this pass — no SIGUSR1, no
+          // bootstrap, no reap — rather than recover the wrong generation and
+          // let the orphan path SIGTERM the newer one. The worker boot gate
+          // independently fails closed to its bounded wait.
+          if (platform === 'darwin' && liveListeners.length !== 1) {
+            logger.warn(`[tmux-reaper] Darwin socket ${socketName ?? 'default'} census reports ${liveListeners.length} listener(s); generation uniqueness cannot be proven (wall-clock birth ids or unreadable fingerprint); skipping this socket this pass`);
+            continue;
+          }
+          const recoverPid = newestBotmuxListener(liveListeners, isBotmux, startTicks, {
+            requireUnique: platform === 'darwin',
+          });
+          if (recoverPid !== null) {
+            const expectedStartTicks = startTicks(recoverPid);
+            const recovered = recoverNewestBotmuxSocket(socketPath, platform, recoverPid, {
+              listeningServerPids: censusPids,
+              socketFilePresent: opts.socketFilePresent,
+              isBotmuxListener: isBotmux,
+              startTicks,
+              expectedStartTicks,
+              requireStartTicks: platform === 'darwin',
+              recreateSocket: opts.recreateSocket,
+            });
+            if (recovered) {
+              // Give the server a beat to re-bind, then see if it now answers.
+              sleep(200);
+              const afterRecovery = probeOwner(socketName);
+              if (afterRecovery.kind === 'reachable') {
+                owner = afterRecovery;
+              } else if (afterRecovery.kind === 'unknown') {
+                // The SIGUSR1 recovery was sent but the owner is still
+                // inconclusive (a busy accept backlog can answer ECONNREFUSED,
+                // or the probe can time out). Leaving the stale pre-recovery
+                // `down` in `owner` would fall through to the bootstrap below and
+                // then reap the very server the recovery just preserved (the
+                // stale census still lists it as a displaced listener). The
+                // reaper's standing invariant is "uncertain reachability means no
+                // kill": skip this socket for this pass. The worker boot gate
+                // retries session spawns on its own bounded cycle, and the next
+                // daemon startup runs this reaper again.
+                logger.warn(`[tmux-reaper] SIGUSR1 recovery on ${socketName ?? 'default'} left the owner probe inconclusive; skipping this socket instead of bootstrapping against a possibly-live recovered server`);
+                continue;
+              }
+              // `down` is tmux's authoritative absence answer; fall through to
+              // the bootstrap fallback below (the original recovery-failed path).
+            }
+          }
         }
-        owner = reProbed;
+        if (owner.kind === 'down') {
+          // Recovery unavailable/failed: pin a fresh owner with a bootstrap
+          // session (original behaviour, behind the opt-in reaper switch).
+          bootstrappedSession = `${BOOTSTRAP_PREFIX}${process.pid}`;
+          if (!bootstrap(socketName, bootstrappedSession)) continue;
+          const reProbed = probeOwner(socketName);
+          if (reProbed.kind !== 'reachable') {
+            cleanupBootstrap(socketName, bootstrappedSession);
+            logger.warn(`[tmux-reaper] fresh owner unreachable after bootstrap on ${socketName ?? 'default'}; skipping this socket`);
+            continue;
+          }
+          owner = reProbed;
+        }
       }
-    }
 
-    try {
-      total += reapSocketOrphans({
-        socketName,
-        liveOwnerPid: owner.pid,
-        socketPaths,
-        bindings: listeners,
-        procs,
-        kill,
-        isAlive,
-        sleep,
-        socketPathForLog: socketPath,
-        reProbe: () => {
-          const r = probeOwner(socketName);
-          return r.kind === 'reachable' ? r.pid : null;
-        },
-      });
-    } finally {
-      if (bootstrappedSession) cleanupBootstrap(socketName, bootstrappedSession);
+      try {
+        total += reapSocketOrphans({
+          socketName,
+          liveOwnerPid: owner.pid,
+          socketPaths,
+          bindings: listeners,
+          procs,
+          kill,
+          isAlive,
+          sleep,
+          socketPathForLog: socketPath,
+          reProbe: () => {
+            const r = probeOwner(socketName);
+            return r.kind === 'reachable' ? r.pid : null;
+          },
+        });
+      } finally {
+        if (bootstrappedSession) cleanupBootstrap(socketName, bootstrappedSession);
+      }
+    } catch (err) {
+      logger.warn(`[tmux-reaper] per-socket pass failed on ${socketName ?? 'default'}; skipping this socket to protect daemon startup: ${err instanceof Error ? err.message : String(err)}`);
+      if (bootstrappedSession) {
+        try { cleanupBootstrap(socketName, bootstrappedSession); } catch { /* best-effort cleanup */ }
+      }
     }
   }
   if (total > 0) {

@@ -49,6 +49,16 @@ describe('Antigravity transcript turn consumption receipt', () => {
     );
   });
 
+  it('acknowledges a generation-qualified record after transcript re-anchoring', () => {
+    const h = harness();
+    const userUuid = 'transcript#antigravity-generation-2:100';
+    h.observe({ turnId: 'om_reanchored', dispatchAttempt: 2, userUuid, started: true,
+      exactUserInputMatch: true }, { exactUserInputMatch: true });
+    expect(h.scope.acknowledgeNativeInputConsumed).toHaveBeenCalledExactlyOnceWith(
+      'om_reanchored', 'antigravity_transcript_user_input', 'native-current', userUuid, 2,
+    );
+  });
+
   it('withholds consumption while the attached path lacks authoritative identity', () => {
     const h = harness({ antigravityBridgeReceiptBindingIsAuthoritative: () => false });
     h.observe({ turnId: 'om_next', dispatchAttempt: 2, userUuid: 'transcript:100', started: true,

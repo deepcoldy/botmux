@@ -139,6 +139,13 @@ export function selectBunTargetFiles(allRunnable, requestedFiles) {
  * batch-only failure, rather than silently treating isolated retries as green.
  */
 export const BUN_ISOLATED_FILES = new Set([
+  // Leaves module/store state behind that breaks schedule-precondition-config's
+  // runtime rootMessageId binding cases when they follow it in one Bun process
+  // (5 failures; each file is green alone). Reproduced locally with only these
+  // two files: `bun test test/workflow-gate-actor-authority.test.ts
+  // test/schedule-precondition-config.test.ts`; CI run 48132226423 shard 3
+  // batch-only failure, isolated retries passed.
+  'test/workflow-gate-actor-authority.test.ts',
   // IPC capability/HMAC aperture assertions depend on process-global auth
   // state; a sibling in the shared batch mutates it (CI run 46794515062
   // shard 1 + local repro: 200→403 and 4→0 in-batch, green in isolation).

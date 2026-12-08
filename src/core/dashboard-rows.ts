@@ -22,6 +22,7 @@ import { type Brand, chatAppLink, threadAppLink } from '../im/lark/lark-hosts.js
 import { getSessionUsageWithContext, type SessionTokenUsage } from './cost-calculator.js';
 import { buildContextUsage } from './session-context-usage.js';
 import { sanitizeSessionUsageCredits } from './dashboard-usage-patch.js';
+import { mergeAtomcodeLiveUsageWithRowUsage } from '../services/atomcode-live-notifications.js';
 import { mergeQoderLiveUsageWithRowUsage } from '../services/qoder-live-notifications.js';
 import type { ObserveContext } from '../services/session-observe.js';
 import { readStatuslineSnapshot } from '../services/statusline-snapshot.js';
@@ -174,6 +175,10 @@ export interface SessionRow extends SessionMessagePreview {
   turnDeliveryBlocks?: Session['turnDeliveryBlocks'];
   /** Main turn ended but this many background tasks are still running (live rows only). */
   backgroundTaskCount?: number;
+  /** True only when the live busy status is held solely by background tasks after
+   *  the latest managed turn completed, with no newer managed turn or direct/wake
+   *  live-work episode open. */
+  backgroundOnly?: boolean;
   /** True only while a live busy turn is proven to be a silent scheduled run
    *  (no newer non-silent turn has opened on this session). */
   activeTurnSilentSchedule?: boolean;
@@ -474,6 +479,9 @@ function maybeSessionRowUsage(
   if (ds?.qoderLiveUsage && (!s.cliId || s.cliId === 'qodercli')) {
     return mergeQoderLiveUsageWithRowUsage(base, ds.qoderLiveUsage, s.cliSessionId);
   }
+  if (ds?.atomcodeLiveUsage && (!s.cliId || s.cliId === 'atomcode')) {
+    return mergeAtomcodeLiveUsageWithRowUsage(base, ds.atomcodeLiveUsage, s.cliSessionId);
+  }
   return base;
 }
 
@@ -578,6 +586,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     ...(ds.session.lastTurn ? { lastTurn: ds.session.lastTurn } : {}),
     ...(ds.session.turnDeliveryBlocks ? { turnDeliveryBlocks: ds.session.turnDeliveryBlocks } : {}),
     ...(ds.backgroundTaskCount !== undefined ? { backgroundTaskCount: ds.backgroundTaskCount } : {}),
+    ...(ds.backgroundOnly === true ? { backgroundOnly: true } : {}),
     ...(activeTurnSilentSchedule ? { activeTurnSilentSchedule: true } : {}),
     ...(ds.busySinceAt !== undefined ? { busySinceAt: ds.busySinceAt } : {}),
     ...maybeSessionRowUsage(ds.session, ds.workingDir, opts, undefined, ds),

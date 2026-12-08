@@ -45,12 +45,8 @@ import { logger } from '../utils/logger.js';
 import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
 import { forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices } from './worker-pool.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
-import { createCliAdapterSync, resolveCommandReal, resolveEffectiveCliId } from '../adapters/cli/registry.js';
+import { createCliAdapterSync, resolveEffectiveCliId } from '../adapters/cli/registry.js';
 import { hasRecoverableActivationHead } from './deferred-schedule-settlement.js';
-import { precheckTraexRuntime, traexLaunchUsesSharedRuntimeGate } from '../services/traex-runtime-gate.js';
-import { releaseDirForExecutable } from '../services/traex-runtime-snapshot.js';
-import { resolveTraexChildHome } from '../services/traex-paths.js';
-import { botInjectedEnv } from './env-policy.js';
 import { isCodexAppCliId, type CliAdapter } from '../adapters/cli/types.js';
 import { readPersistedExecutionContract } from './session-controller.js';
 import { isDurableArgvCliId, isExecutionPhaseConfirmedBeyondSubmitting, resolveQueuedActivationEffectiveTurn } from '../services/queued-activation-reconcile.js';
@@ -88,7 +84,6 @@ import {
   probePersistentBackendTargets,
   persistentBackendTargetKey,
   killOwnedPersistentBackendTarget,
-  isRemoteBackendType,
   type PersistentBackendType,
 } from './persistent-backend.js';
 import type { PersistentBackendTarget } from '../adapters/backend/types.js';
@@ -5904,18 +5899,6 @@ export async function executeScheduledTask(
   };
   await assertScheduledTargetCurrent(true);
 
-  // Managed TRAE runtime handoff: do not create an anchor, banner or session
-  // for a run that cannot start yet. The worker gate stays the authority
-  // immediately before exec; this read-only pre-check only parks the run early
-  // with its exact turn identity intact so the retry can deliver it exactly
-  // once. `unknown` proceeds — the worker holds the input itself. Runs on the
-  // FINAL landing point so it inspects the same session the dispatch selects.
-  const runtimeBlocker = scheduledTraexRuntimeBlocker(bot, task, larkAppId, activeSessions);
-  if (runtimeBlocker) {
-    logger.info(`[scheduler] Task "${task.name}" (${task.id}) deferred: ${runtimeBlocker}`);
-    return 'deferred';
-  }
-
   // Every fire gets a stable identity before it enters a worker queue. Besides
   // silent-output suppression, this identifies the exact shared-topic reply target.
   const scheduledTurnId = runtime?.turnId ?? `schedule:${task.id}:${randomUUID()}`;
@@ -6699,90 +6682,6 @@ export async function executeScheduledTask(
     settleFollowActiveSession();
     return 'dispatched';
   });
-}
-
-/**
- * Daemon-side cheap pre-check for the managed TRAE runtime handoff.
- *
- * The worker gate immediately before exec remains the authority; this only
- * avoids creating a session/anchor/banner for a run that is certain to wait.
- * `unknown` (registry unreadable/corrupt) ALSO defers: a run whose admission
- * cannot be proven must not be settled as dispatched. The caller keeps the
- * original run/turn/prompt and retries once the domain is readable.
- */
-function scheduledTraexRuntimeBlocker(
-  bot: {
-    config: Pick<
-      BotConfig,
-      'cliId' | 'cliPathOverride' | 'wrapperCli' | 'cliLaunchMode' | 'sandbox' | 'backendType' | 'env' | 'envUnset' | 'envPolicy'
-    >;
-  },
-  task: ScheduledTask,
-  larkAppId: string,
-  activeSessions: Map<string, DaemonSession>,
-): string | undefined {
-  // Only a RETAINED topic has a provable target before routing: its exact
-  // anchor is task.rootMessageId. New-topic / rootless task / chat top-level
-  // choose their session later; their target proof comes from the actual
-  // dispatch (onBeforeDispatch selectedSession), never from a guessed anchor.
-  if (resolveScheduledTaskExecutionPosition(task) !== 'topic' || !task.rootMessageId) {
-    return undefined;
-  }
-  const selected = activeSessions.get(sessionKey(task.rootMessageId, larkAppId));
-  const targetCliId = selected?.session.cliLaunchSnapshot?.cliId
-    ?? selected?.session.cliId
-    ?? bot.config.cliId;
-  if (targetCliId !== 'traex') return undefined;
-  // Injecting into a live worker does not start another runtime. If that worker
-  // later has to re-exec, its own final gate remains authoritative.
-  if (selected?.worker && !selected.worker.killed && selected.workerReady === true) return undefined;
-  const launchSnapshot = selected?.session.cliLaunchSnapshot;
-  const wrapperCli = launchSnapshot
-    ? launchSnapshot.wrapperCli
-    : selected?.session.wrapperCli ?? bot.config.wrapperCli;
-  const cliLaunchMode = launchSnapshot
-    ? launchSnapshot.cliLaunchMode
-    : selected?.session.cliLaunchMode ?? bot.config.cliLaunchMode;
-  // The worker does not acquire a shared-domain lease for these launch modes;
-  // the scheduler must not invent a blocker the actual dispatch will ignore.
-  if (!traexLaunchUsesSharedRuntimeGate({ wrapperCli, cliLaunchMode })) return undefined;
-  const sandbox = selected?.initConfig?.sandbox ?? selected?.session.sandbox ?? bot.config.sandbox;
-  const backendType = selected?.initConfig?.backendType ?? selected?.session.backendType
-    ?? bot.config.backendType ?? config.daemon.backendType;
-  // Scratch owns a session-private cache and remote backends do not exec in
-  // this daemon's local registry domain, exactly as in the worker gate.
-  if (sandbox === 'scratch' || isRemoteBackendType(backendType)) return undefined;
-  try {
-    const configuredPath = launchSnapshot
-      ? launchSnapshot.cliPathOverride
-      : selected?.session.cliPathOverride ?? bot.config.cliPathOverride;
-    const executablePath = resolveCommandReal(configuredPath?.trim() || 'traex');
-    // A script path is an opaque launcher just like wrapperCli. Do not hold a
-    // scheduled input on a gate its actual worker intentionally does not use.
-    if (!traexLaunchUsesSharedRuntimeGate({ wrapperCli, cliLaunchMode }, executablePath)) return undefined;
-    // Pre-check the SAME cache domain the CLI child will write. Using the
-    // daemon's ambient TRAE_HOME here would read a different domain whenever
-    // the bot has its own env.TRAE_HOME / envUnset, and could report
-    // `dispatched` while the worker actually waits in the target domain.
-    const traeHome = resolveTraexChildHome({
-      baseEnv: process.env,
-      envPolicy: bot.config.envPolicy,
-      envUnset: bot.config.envUnset,
-      perBotEnv: botInjectedEnv(bot.config.env, bot.config.envPolicy),
-    });
-    const check = precheckTraexRuntime({
-      traeHome,
-      releaseDir: releaseDirForExecutable(executablePath),
-      executablePath,
-    });
-    if (check.state === 'blocked') return check.detail;
-    if (check.state === 'unknown') return `runtime registry unavailable: ${check.detail}`;
-    return undefined;
-  } catch {
-    // A missing/unresolvable binary is the worker's error to report; it must
-    // not turn into an endless deferral here.
-    return undefined;
-  }
 }
 
 // ─── 决策看板：owner 提交的一批决定 → 管家群会话的一个回合 ─────────────────────

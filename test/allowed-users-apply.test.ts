@@ -3,6 +3,7 @@ import {
   applyAllowedUsersResolve,
   shouldSilenceAllowedUsersOwnerDm,
   classifyAllowedUsersTerminalNotice,
+  shouldOfferUserIdLookupGuidance,
 } from '../src/utils/allowed-users-apply.js';
 import type { EntryResolveStatus } from '../src/im/lark/client.js';
 
@@ -218,6 +219,42 @@ describe('applyAllowedUsersResolve', () => {
     expect(out.usedFallback).toBe(true);
     expect(out.fullyRecovered).toBe(true);
     expect(out.hasPermanentBatchError).toBe(true);
+  });
+
+  it('points email/mobile allowlists at the missing user-id lookup scope and the on_ alternative', () => {
+    // 外部协议值：batch_get_id 所需的 tenant 权限名。
+    const USER_ID_LOOKUP = 'contact:user.id:readonly';
+    const failedLookup = (rawEntries: string[], hasPermanentBatchError: boolean) => applyAllowedUsersResolve({
+      rawEntries,
+      previousResolvedMap: {},
+      resolveResult: {
+        ...result([], rawEntries.map(e => [e, 'transient'] as [string, EntryResolveStatus]), true),
+        hasPermanentBatchError,
+      },
+    });
+
+    for (const entry of ['owner@example.com', '13011112222']) {
+      const out = failedLookup([entry], true);
+      expect(out.resolved).toEqual([]);
+      expect(out.notice).toContain(USER_ID_LOOKUP);
+      expect(out.notice).toContain('on_');
+    }
+    // 只有 on_ 条目时这项权限无关；纯瞬时故障也不该把人引向权限。
+    expect(failedLookup(['on_owner'], true).notice).not.toContain(USER_ID_LOOKUP);
+    expect(failedLookup(['owner@example.com'], false).notice).not.toContain(USER_ID_LOOKUP);
+  });
+});
+
+describe('shouldOfferUserIdLookupGuidance — terminal diagnostic routing', () => {
+  it.each([
+    { entries: ['owner@example.com'], permanent: true, expected: true },
+    { entries: ['+86 130-1111-2222'], permanent: true, expected: true },
+    { entries: ['on_owner'], permanent: true, expected: false },
+    { entries: ['ou_owner'], permanent: true, expected: false },
+    { entries: ['owner@example.com'], permanent: false, expected: false },
+    { entries: [''], permanent: true, expected: false },
+  ])('entries=$entries permanent=$permanent → $expected', ({ entries, permanent, expected }) => {
+    expect(shouldOfferUserIdLookupGuidance(entries, permanent)).toBe(expected);
   });
 });
 

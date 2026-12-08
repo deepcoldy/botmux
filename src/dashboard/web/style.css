@@ -12905,33 +12905,6 @@ button.contrast:hover { background: var(--danger-soft); border-color: var(--dang
   font: 12px/1.5 var(--mono);
 }
 
-.bd-feedback-advanced {
-  margin-top: 12px;
-  border-top: 1px solid var(--border-soft);
-  padding-top: 10px;
-}
-.bd-feedback-advanced > summary {
-  width: fit-content;
-  cursor: pointer;
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 700;
-  user-select: none;
-}
-.bd-feedback-advanced > summary:hover { color: var(--fg); }
-.bd-feedback-advanced-body { padding-top: 4px; }
-.bd-tile textarea.bd-feedback-json {
-  min-height: 112px;
-  max-height: 320px;
-  resize: vertical;
-}
-.bd-feedback-chat-override {
-  margin-top: 16px;
-  border-top: 1px solid var(--border-soft);
-  padding-top: 14px;
-}
-.bd-feedback-chat-override > h4 { margin: 0 0 4px; }
-.bd-feedback-chat-override > .hint { margin: 0; }
 :root[data-theme="dark"] .bd-tile textarea,
 :root[data-theme="dark"] .bd-tile input[type=text],
 :root[data-theme="dark"] .bd-tile input[type=number] {
@@ -33369,6 +33342,28 @@ body:has(.workbench-route-host) { min-width: 0; }
   word-break: break-all;
 }
 
+/* 可点击的历史预览热区渲染成 <button>：清掉全局 button 基类的边框/居中/最小高度与
+   UA 文本居中，外观保持与只读预览框一致；透明 1px 边框常驻以免 hover 加边框时布局跳动，
+   hover 给浅底 + 边框反馈，键盘 focus 走全局 accent 轮廓。 */
+.kanban-card-preview-history {
+  width: 100%;
+  border: 1px solid transparent;
+  text-align: left;
+  justify-content: flex-start;
+  cursor: pointer;
+  transition: background var(--t-fast), border-color var(--t-fast);
+}
+
+.kanban-card-preview-history:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-soft);
+}
+
+.kanban-card-preview-history:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .kanban-card-foot {
   margin-top: 1px;
 }
@@ -33764,62 +33759,41 @@ a.card-menu-item {
   box-shadow: var(--sh-lg);
 }
 
-.drawer-more-pop > button,
-.drawer-more-item {
+/* 菜单内每一行（直接 <button>、LocateButton 的 <button id="locate-btn">、
+   以及「打开群聊」<a>）都带同一个 drawer-more-item class，且都是弹层的直接子项。
+   全局 button 基类带 justify-content:center，不显式写回 flex-start 会让按钮文案居中；
+   旧规则里的 .drawer-more-item{padding:0} 又把链接项（和定位按钮的包裹层）内边距清零，
+   导致 <a> 靠左贴边。这里与看板卡片菜单 .card-menu-item 用同一套下拉项口径。 */
+.drawer-more-pop > .drawer-more-item {
   display: flex;
   align-items: center;
+  justify-content: flex-start;
   width: 100%;
   min-height: 32px;
+  margin: 0;
   padding: 0 10px;
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--fg);
+  font: inherit;
   font-size: var(--fs-13);
+  line-height: 1.4;
   text-align: left;
+  text-decoration: none;
   cursor: pointer;
+  box-sizing: border-box;
   transition: background var(--t-fast);
 }
 
-.drawer-more-pop > button:hover:not(:disabled),
-.drawer-more-item:hover {
+.drawer-more-pop > .drawer-more-item:hover:not(:disabled),
+.drawer-more-pop > .drawer-more-item:focus-visible {
   background: var(--surface-hover);
 }
 
-.drawer-more-pop > button:disabled {
+.drawer-more-pop > .drawer-more-item:disabled {
   opacity: 0.5;
   cursor: not-allowed;
-}
-
-.drawer-more-item {
-  padding: 0;
-}
-
-.drawer-more-item > #locate-btn {
-  width: 100%;
-  min-height: 32px;
-  padding: 0 10px;
-  border: 0;
-  background: transparent;
-  color: var(--fg);
-  font-size: var(--fs-13);
-  text-align: left;
-  cursor: pointer;
-  border-radius: var(--radius-sm);
-}
-
-.drawer-more-item > #locate-btn:hover:not(:disabled) {
-  background: var(--surface-hover);
-}
-
-.drawer-more-item > #locate-btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.drawer-more-link {
-  text-decoration: none;
-  box-sizing: border-box;
 }
 
 /* ── 7. 骨架屏：首个快照到达前不闪「空」 ───────────────────────────── */
@@ -38502,22 +38476,44 @@ dialog.workspace-agents-dialog {
   background: var(--surface);
   color: var(--fg);
   box-shadow: var(--modal-shadow);
+  overflow: auto;
 }
 dialog.workspace-agents-dialog[open] { display: flex; flex-direction: column; gap: 12px; }
+dialog.workspace-agents-dialog > :not(.workspace-agents-body) { flex-shrink: 0; }
+dialog.workspace-agents-dialog.is-fullscreen {
+  position: fixed;
+  inset: var(--workspace-agents-viewport-top, 0px) auto auto var(--workspace-agents-viewport-left, 0px);
+  margin: 0; width: var(--workspace-agents-viewport-width, 100vw); max-width: none;
+  height: var(--workspace-agents-viewport-height, 100dvh); max-height: none;
+  border: 0; border-radius: 0; box-shadow: none;
+  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+}
 .workspace-agents-dialog::backdrop { background: var(--modal-backdrop); }
 .workspace-agents-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .workspace-agents-header h3 { margin: 0; display: flex; align-items: center; gap: 8px; }
+.workspace-agents-header-actions { display: flex; gap: 8px; align-items: center; }
+.workspace-agents-fullscreen { width: 34px; min-width: 34px; height: 34px; padding: 8px; border-radius: var(--radius-full); }
+.workspace-agents-fullscreen svg { display: block; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .workspace-agents-meta { display: flex; flex-direction: column; gap: 4px; min-width: 0; color: var(--mut); font-size: 12px; }
 .workspace-agents-path { font-family: var(--mono); }
 .workspace-agents-tabs { display: flex; gap: 8px; }
 .workspace-agents-tabs button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }
 .workspace-agents-body { min-height: 180px; min-width: 0; overflow: auto; }
+/* Keep an editable area when a keyboard leaves less room than the controls need.
+   The dialog scrolls as a fallback; sticky actions remain reachable. */
+.workspace-agents-dialog.is-fullscreen .workspace-agents-body { flex: 1; min-height: 120px; }
+.workspace-agents-dialog.is-fullscreen .workspace-agents-header,
+.workspace-agents-dialog.is-fullscreen .workspace-agents-actions { position: sticky; z-index: 1; background: var(--surface); }
+.workspace-agents-dialog.is-fullscreen .workspace-agents-header { top: 0; }
+.workspace-agents-dialog.is-fullscreen .workspace-agents-actions { bottom: 0; }
 .workspace-agents-body textarea {
   display: block; box-sizing: border-box; width: 100%; height: min(48dvh, 440px); min-height: 180px;
   resize: vertical; padding: 12px; border: 1px solid var(--border-soft); border-radius: var(--radius-lg);
   background: var(--bg); color: var(--fg); font: 13px/1.65 var(--mono); tab-size: 2;
 }
 .workspace-agents-preview { min-height: min(48dvh, 440px); overflow-wrap: anywhere; line-height: 1.65; }
+.workspace-agents-dialog.is-fullscreen textarea { height: 100% !important; min-height: 0; resize: none; }
+.workspace-agents-dialog.is-fullscreen .workspace-agents-preview { min-height: 100%; }
 .workspace-agents-preview pre { overflow: auto; padding: 12px; background: var(--bg); border-radius: var(--radius-lg); }
 .workspace-agents-preview table { max-width: 100%; border-collapse: collapse; }
 .workspace-agents-preview td, .workspace-agents-preview th { padding: 6px; border: 1px solid var(--border-soft); }
@@ -38789,4 +38785,300 @@ dialog.workspace-agents-dialog[open] { display: flex; flex-direction: column; ga
 .oncall-v2-skill-source {
   margin-inline-start: auto; flex: none; font-size: 11px; color: var(--muted);
   font-family: var(--mono); opacity: 0.85;
+}
+
+/* Final answer feedback in Cards and the Oncall workspace. */
+.bd-feedback-editor,
+.bd-feedback-head > div,
+.bd-feedback-field,
+.bd-feedback-advanced-body,
+.oncall-v2-feedback {
+  min-width: 0;
+}
+.bd-feedback-editor,
+.bd-feedback-field,
+.bd-feedback-advanced-body {
+  display: grid;
+  gap: 9px;
+}
+.bd-feedback-head,
+.bd-feedback-field-head,
+.bd-feedback-actions,
+.bd-feedback-presets,
+.bd-feedback-checks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.bd-feedback-head > div { flex: 1 1 210px; }
+.bd-feedback-head p,
+.bd-feedback-note,
+.bd-feedback-error p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.bd-feedback-head p, .bd-feedback-note { color: var(--muted); }
+.bot-defaults-page .bd-feedback-head .bd-section-title { margin: 0 0 3px; }
+.bot-defaults-page .bd-feedback-head .bd-section-title::before { display: none; }
+.bot-defaults-page .bd-feedback-head .bd-feedback-toggle {
+  min-height: var(--button-height);
+  margin: 0;
+  padding: 0 4px;
+  color: var(--fg);
+}
+.bot-defaults-page .bd-feedback-head .bd-feedback-toggle .toggle-tx strong { white-space: normal; }
+.bd-feedback-fields {
+  display: grid;
+  gap: 14px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  padding: clamp(10px, 2vw, 16px);
+  background: var(--surface-muted);
+}
+.bd-feedback-fields > .bd-feedback-field + .bd-feedback-field {
+  padding-top: 13px;
+  border-top: 1px solid var(--border-soft);
+}
+.bd-feedback-field h4 {
+  margin: 0;
+  color: var(--fg);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.bd-feedback-field-head { justify-content: space-between; }
+.bd-feedback-count {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.bd-feedback-segmented {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 3px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: var(--surface-muted);
+}
+.bd-feedback-segmented label { position: relative; flex: 1 1 auto; }
+.bd-feedback-segmented input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+.bd-feedback-segmented span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--button-height);
+  padding: 4px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.3;
+  text-align: center;
+}
+.bd-feedback-segmented input:checked + span {
+  border-color: var(--border-soft);
+  background: var(--surface);
+  color: var(--accent-strong);
+}
+.bd-feedback-segmented input:not(:disabled):hover + span { color: var(--accent-strong); }
+.bd-feedback-segmented input:disabled + span { cursor: default; }
+.bd-feedback-segmented input:focus-visible + span,
+.bd-feedback-editor :is(summary, button, select):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.bd-feedback-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 7px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.bd-feedback-chips li {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 3px 2px 9px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--fg);
+  font-size: 12px;
+}
+.bd-feedback-chips li span { overflow-wrap: anywhere; }
+.bot-defaults-page .bd-feedback-chips li button {
+  display: grid;
+  place-items: center;
+  flex: 0 0 28px;
+  width: 28px;
+  min-width: 0;
+  height: 28px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+}
+.bot-defaults-page .bd-feedback-chips li button:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.bd-feedback-presets { gap: 6px; }
+.bot-defaults-page .bd-feedback-presets button {
+  height: auto;
+  min-height: var(--button-height);
+  max-width: 100%;
+  padding: 4px 11px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12px;
+  white-space: normal;
+}
+.bot-defaults-page .bd-feedback-presets button[aria-pressed="true"],
+.bot-defaults-page .bd-feedback-head .bd-feedback-preset-action {
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--border-soft));
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+.bot-defaults-page .bd-feedback-presets button:hover:not(:disabled),
+.bot-defaults-page .bd-feedback-head .bd-feedback-preset-action:hover:not(:disabled) { border-color: var(--accent); }
+.bd-feedback-entry {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  max-width: 640px;
+  margin: 0;
+}
+.bd-feedback-entry input { min-width: 0; }
+.bd-feedback-error { color: var(--danger); }
+.bd-feedback-error:empty { display: none; }
+.bd-feedback-checks { padding-top: 2px; color: var(--fg); font-size: 12px; }
+.bd-feedback-checks label { display: inline-flex; align-items: center; gap: 6px; }
+.bd-feedback-checks input { margin: 0; accent-color: var(--accent); }
+.bd-feedback-actions { min-width: 0; }
+.bd-feedback-actions .oncall-status { overflow-wrap: anywhere; }
+.bot-defaults-page .bd-feedback-actions button,
+.bot-defaults-page .bd-feedback-preset-action {
+  height: auto;
+  min-height: var(--button-height);
+  max-width: 100%;
+  white-space: normal;
+  text-align: start;
+}
+.bot-defaults-page .bd-feedback-actions .bd-feedback-link {
+  margin-inline-start: auto;
+  border-color: transparent;
+  background: transparent;
+  color: var(--accent-strong);
+}
+.bot-defaults-page .bd-feedback-actions .bd-feedback-link:hover { background: var(--accent-soft); }
+.bd-feedback-advanced {
+  border-top: 1px solid var(--border-soft);
+  padding-top: 8px;
+}
+.bd-feedback-advanced > summary {
+  width: fit-content;
+  max-width: 100%;
+  padding-block: 4px;
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+}
+.bd-feedback-advanced > summary:hover { color: var(--fg); }
+.bd-feedback-advanced-body { padding-top: 7px; }
+.bd-feedback-advanced-body select {
+  width: min(100%, 360px);
+  min-width: 0;
+  min-height: var(--button-height);
+  padding: 0 9px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--fg);
+}
+.bd-feedback-effective {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 9px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--surface-muted);
+  color: var(--muted);
+  font-size: 12px;
+}
+.bd-feedback-effective strong { color: var(--fg); }
+.bot-defaults-page .bd-tile .bd-feedback-editor textarea.bd-feedback-json,
+.bd-feedback-editor pre {
+  box-sizing: border-box;
+  max-width: 100%;
+  max-height: 320px;
+  margin: 0;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: var(--surface-muted);
+  color: var(--fg);
+}
+.bot-defaults-page .bd-tile .bd-feedback-editor textarea.bd-feedback-json { min-height: 112px; }
+.bot-defaults-page .bd-tile .bd-feedback-editor textarea.bd-feedback-json:focus { border-color: var(--accent); }
+.bd-feedback-editor pre {
+  padding: 10px 12px;
+  overflow: auto;
+  font: 12px/1.5 var(--mono);
+}
+@media (max-width: 480px) {
+  .bot-defaults-page .bd-feedback-actions .bd-feedback-link { margin-inline-start: 0; }
+  .bd-feedback-head > div { flex-basis: 100%; }
+}
+
+.bd-feedback-fields.is-disabled-preview {
+  border-style: dashed;
+  background: var(--surface);
+}
+.bd-feedback-chat-overrides h4 {
+  margin: 0;
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 700;
+}
+.bd-feedback-warning,
+.bd-feedback-chips li.is-warning {
+  border: 1px solid color-mix(in srgb, var(--warning) 60%, var(--border-soft));
+  background: var(--warning-soft);
+  color: var(--fg);
+}
+.bd-feedback-warning {
+  display: grid;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.bd-feedback-warning p { margin: 0; }
+.bd-feedback-chips .bd-feedback-warning-icon {
+  flex: none;
+  color: var(--fg);
 }
