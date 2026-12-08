@@ -3,6 +3,8 @@ import {
   canWakeDormantBackendForAttach,
   wakeDormantBackendForAttach,
 } from '../src/cli/session-list-wake.js';
+import { isRealManagedSession } from '../src/cli/session-list-liveness.js';
+import type { Session } from '../src/types.js';
 
 const target = { backendType: 'tmux' as const, sessionName: 'bmx-deadbeef' };
 
@@ -38,6 +40,47 @@ describe('botmux list dormant backend wake', () => {
       attachBackend: 'tmux',
       target,
     })).toBe(false);
+  });
+
+  it('does not treat a pending /cli snapshot row as wakeable even when legacy target synthesis supplies tmux fields', () => {
+    // Mirrors the cli.ts buildRows wiring: realManagedSession is the NARROW
+    // transcript-backed predicate. A pending cliLaunchSnapshot with no
+    // top-level cliId/pid/backendType makes sessionBackingInfo synthesize the
+    // legacy tmux target (probe missing + attachBackend tmux), but the row
+    // has no transcript/backend to wake — offering Enter would cold-start the
+    // wrong backend and wait for a pane that never appears (R3 P2).
+    const pendingSnapshotRow = {
+      sessionId: '48000000-1111-2222-3333-444444444444',
+      status: 'active',
+      createdAt: '2026-09-06T00:00:00.000Z',
+      title: 'pending-cli-selection',
+      cliLaunchSnapshot: { state: 'pending', cliId: 'codex' },
+    } as Session;
+    expect(isRealManagedSession(pendingSnapshotRow)).toBe(false);
+    expect(canWakeDormantBackendForAttach({
+      isAdopt: false,
+      probe: 'missing',
+      realManagedSession: isRealManagedSession(pendingSnapshotRow),
+      attachBackend: 'tmux',
+      target: { backendType: 'tmux', sessionName: 'bmx-48000000' },
+    })).toBe(false);
+
+    // Legacy tmux positive control: a transcript-backed dormant row with the
+    // same synthesized target still gets the wake offer.
+    const dormantTmuxRow = {
+      ...pendingSnapshotRow,
+      cliLaunchSnapshot: undefined,
+      cliId: 'codex',
+      lastCliInput: 'resume this conversation',
+    } as Session;
+    expect(isRealManagedSession(dormantTmuxRow)).toBe(true);
+    expect(canWakeDormantBackendForAttach({
+      isAdopt: false,
+      probe: 'missing',
+      realManagedSession: isRealManagedSession(dormantTmuxRow),
+      attachBackend: 'tmux',
+      target: { backendType: 'tmux', sessionName: 'bmx-48000000' },
+    })).toBe(true);
   });
 
   it('wakes a missing hc terminal but keeps an inconclusive hc probe fail-closed', () => {

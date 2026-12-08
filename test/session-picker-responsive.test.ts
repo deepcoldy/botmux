@@ -92,6 +92,7 @@ function makeFixture(
   adoptTmuxTarget?: string,
   dormantTmux = false,
   wakeDaemonPort?: number,
+  pendingSnapshot = false,
 ): { root: string; dataDir: string } {
   const root = mkdtempSync(join(tmpdir(), 'botmux-picker-responsive-'));
   tempDirs.push(root);
@@ -160,6 +161,35 @@ function makeFixture(
       chmodSync(secretPath, 0o600);
     }
   }
+  if (pendingSnapshot) {
+    // R3 P2 shape: the newest row (cursor 0) is a pre-launch `/cli` selection.
+    // It carries a pending launch snapshot but NO top-level cliId/pid and NO
+    // backendType stamp, so sessionBackingInfo synthesizes the legacy tmux
+    // target (the undefined-backend compatibility path). A bot configured with
+    // backendType 'pty' would actually spawn PTY on wake; the picker must not
+    // offer the tmux "Enter 恢复并连接" action for this deferred-intent row.
+    const selectedId = `48000000-1111-2222-3333-444444444444`;
+    const selected = sessions[selectedId] as Record<string, unknown>;
+    delete selected.cliId;
+    delete selected.pid;
+    delete selected.backendType;
+    selected.cliLaunchSnapshot = { state: 'pending', cliId: 'codex' };
+    if (wakeDaemonPort !== undefined) {
+      selected.larkAppId = 'cli_test_wake';
+      const daemonDir = join(dataDir, 'dashboard-daemons');
+      mkdirSync(daemonDir, { recursive: true });
+      writeFileSync(join(daemonDir, 'cli_test_wake.json'), JSON.stringify({
+        larkAppId: 'cli_test_wake',
+        ipcPort: wakeDaemonPort,
+        lastHeartbeat: Date.now(),
+      }));
+      const configDir = join(root, '.botmux');
+      mkdirSync(configDir, { recursive: true });
+      const secretPath = join(configDir, '.dashboard-secret');
+      writeFileSync(secretPath, 'picker-wake-test-secret');
+      chmodSync(secretPath, 0o600);
+    }
+  }
   // The picker (`botmux list`) enumerates per-bot SQLite stores.
   seedPersistedSessionRows(dataDir, 'picker-app', sessions);
   return { root, dataDir };
@@ -174,6 +204,7 @@ async function spawnPicker(
   dormantTmux = false,
   wakeDaemonPort?: number,
   startupDelayMs?: number,
+  pendingSnapshot = false,
 ): Promise<AttachedPicker> {
   const fixture = makeFixture(
     multiBot,
@@ -181,6 +212,7 @@ async function spawnPicker(
     adoptTmuxTarget,
     dormantTmux,
     wakeDaemonPort,
+    pendingSnapshot,
   );
   const env: Record<string, string> = {
     ...(process.env as Record<string, string>),
@@ -541,4 +573,51 @@ describe.runIf(!isBunRuntime())('session picker real terminal responsiveness', (
     ], { cols: 80, rows: 24, name: 'xterm-256color' }), 80, false, 'crashing stand-in');
     await expect(picker.waitForRender(1)).rejects.toThrow(/exited \(code 3[\s\S]*boom: picker cannot start/);
   });
+
+  it('does not offer wake/attach for a pending cliLaunchSnapshot row without a backend stamp', async () => {
+    // R3 P2 regression: broadening isRealManagedSession for prune protection
+    // also flipped canWake for this row, because sessionBackingInfo synthesizes
+    // a legacy tmux target when backendType is undefined. The wake eligibility
+    // predicate must stay transcript-backed (no snapshot inheritance).
+    const picker = await spawnPicker(120, false, undefined, false, undefined, false, undefined, undefined, true);
+    const screen = inspectScreen(picker.terminal);
+    // Cursor 0 is the newest seeded row (id prefix 48000000, title session-48).
+    expect(screen.lines.some(line => line.includes('❯') && line.includes('48000000'))).toBe(true);
+    expect(screen.lines.some(line => line.includes('session-48'))).toBe(true);
+    // The wrong wake offer (ba9ff7fe rendered `-（Enter 恢复并连接）`).
+    expect(screen.lines.some(line => line.includes('Enter 恢复并连接'))).toBe(false);
+    expect(screen.lines.some(line => line.includes('⏎ 恢复'))).toBe(false);
+    // The row is classified as not connectable instead.
+    expect(screen.lines.some(line => line.includes('不可连接'))).toBe(true);
+    await closePicker(picker.child, picker.terminal);
+  }, 30_000);
+
+  it('shows the no-backend flash and sends no wake request on Enter for a pending snapshot row', async () => {
+    const requests: string[] = [];
+    const server = createServer((req, res) => {
+      requests.push(`${req.method} ${req.url ?? ''}`);
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('test daemon did not bind a TCP port');
+    try {
+      const picker = await spawnPicker(120, false, undefined, false, undefined, false, address.port, undefined, true);
+      await picker.waitForRender(1);
+      picker.child.write('\r');
+      // The fixed no-action branch paints this flash synchronously; event-driven
+      // wait avoids a fixed-budget race with the contended cold CLI start.
+      await picker.waitForOutput('该会话没有可连接的持久后端');
+      // Let any wrongly-issued wake request leave the process (under the bug the
+      // POST is dispatched within milliseconds of Enter).
+      await delay(1_000);
+      expect(requests.some(request => request.includes('/wake'))).toBe(false);
+      await closePicker(picker.child, picker.terminal);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, 30_000);
 });

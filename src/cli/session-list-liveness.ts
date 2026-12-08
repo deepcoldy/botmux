@@ -5,9 +5,63 @@ export interface SessionListMarkers {
   lastCliInput?: unknown;
   adoptedFrom?: unknown;
   codexAppDispatchLedger?: readonly unknown[];
+  /** Persisted per-session CLI launch selection (`state: 'pending'` before the
+   *  worker forks and promotes the top-level `cliId`). A deliberate `/cli`
+   *  choice or entry-agent selection is deferred user intent, not a disposable
+   *  picker scratch, so prune/disposition/sweep must keep the row. */
+  cliLaunchSnapshot?: unknown;
+  createdAt?: string | number;
+  lastMessageAt?: string | number;
+  lastActivityAt?: string | number;
 }
 
 export type SessionListDisposition = 'keep' | 'prune_scratch';
+
+/**
+ * Cold-start grace window during which `botmux list` (and the daemon's `/prune`
+ * route / offline prune) must never classify a row as a disposable scratch.
+ *
+ * A brand-new session writes its durable row to `sessions.db` before its forked
+ * worker finishes spawning the CLI and persisting `pid`, `cliId`,
+ * `lastCliInput`, or a backing pane. Pruning inside this window kills the live
+ * booting session and drops the user's opening message.
+ */
+export const SCRATCH_PRUNE_GRACE_MS = 60_000;
+
+function parseTimestampMs(value: string | number | undefined): number | undefined {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * True when the session row was created or had inbound activity within
+ * `graceMs` of `nowMs`. Missing or unparseable timestamps return `false` so
+ * legacy rows and minimal unit-test fixtures without timestamps stay
+ * backward-compatible.
+ */
+export function isWithinScratchPruneGrace(
+  session: Pick<SessionListMarkers, 'createdAt' | 'lastMessageAt' | 'lastActivityAt'>,
+  nowMs: number = Date.now(),
+  graceMs: number = SCRATCH_PRUNE_GRACE_MS,
+): boolean {
+  if (!Number.isFinite(nowMs) || graceMs <= 0) return false;
+  let latestMs: number | undefined;
+  for (const candidate of [
+    parseTimestampMs(session.createdAt),
+    parseTimestampMs(session.lastMessageAt),
+    parseTimestampMs(session.lastActivityAt),
+  ]) {
+    if (candidate !== undefined && (latestMs === undefined || candidate > latestMs)) {
+      latestMs = candidate;
+    }
+  }
+  if (latestMs === undefined) return false;
+  return nowMs - latestMs < graceMs;
+}
 
 /**
  * A "real" managed session is one that ever ran a CLI (frozen `cliId`), took a
@@ -17,9 +71,34 @@ export type SessionListDisposition = 'keep' | 'prune_scratch';
  * user-visible notice — never a dead end. A row with none of these markers
  * never became a real CLI session (an unconfirmed /adopt picker, /help, an
  * abandoned /relay picker): it is a disposable scratch, safe to prune silently.
+ *
+ * This is the TRANSCRIPT-BACKED discriminator. The interactive picker's
+ * wake/attach eligibility (`canWakeDormantBackendForAttach`) consumes it: a
+ * pre-launch `/cli` selection (`cliLaunchSnapshot` pending) has no transcript
+ * and no backend target, so it must NOT count as wakeable here. Maintenance
+ * prune/sweep protection uses the broader {@link isPruneProtectedSession}.
  */
 export function isRealManagedSession(session: SessionListMarkers): boolean {
   return !!(session.headless || session.cliId || session.lastCliInput || session.adoptedFrom);
+}
+
+/**
+ * Rows an automatic scratch prune / stopped sweep must never close: the
+ * transcript-backed managed sessions above PLUS rows carrying a persisted but
+ * not-yet-launched CLI launch selection (`cliLaunchSnapshot`, e.g. a `/cli <id>`
+ * chosen before the first business turn while the snapshot is still
+ * `state: 'pending'` and the top-level `cliId` is not promoted). That snapshot
+ * is deferred user intent (the same class `isRelayableRealSession` /
+ * `isDisposableCommandScratch` in worker-pool already protect), not a disposable
+ * picker scaffold.
+ *
+ * Deliberately broader than {@link isRealManagedSession}: list disposition,
+ * the offline prune transaction, the host-overload stopped sweep and
+ * `botmux delete stopped` use this; the picker wake path keeps the narrow
+ * predicate.
+ */
+export function isPruneProtectedSession(session: SessionListMarkers): boolean {
+  return isRealManagedSession(session) || !!session.cliLaunchSnapshot;
 }
 
 /**
@@ -43,6 +122,7 @@ export function isRealManagedSession(session: SessionListMarkers): boolean {
 export function sessionListDisposition(
   session: SessionListMarkers,
   runtime: { hasPid: boolean; hasBackingSession: boolean },
+  nowMs: number = Date.now(),
 ): SessionListDisposition {
   if (runtime.hasPid || runtime.hasBackingSession) return 'keep';
   if (session.suspendedColdResume === true) return 'keep';
@@ -56,7 +136,10 @@ export function sessionListDisposition(
   // This is the host-reboot fix — `restoreActiveSessions` keeps these rows, and
   // a subsequent `botmux list` must not re-close them (the co-tenant-poisoned
   // "is the backing gone?" signal is no longer a close trigger anywhere).
-  if (isRealManagedSession(session)) return 'keep';
+  if (isPruneProtectedSession(session)) return 'keep';
+  // Cold-start grace: a brand-new or recently active row may still be booting
+  // its worker and CLI before pid/backing/cliId/lastCliInput are persisted.
+  if (isWithinScratchPruneGrace(session, nowMs)) return 'keep';
   return 'prune_scratch';
 }
 
