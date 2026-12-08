@@ -4,6 +4,7 @@ import {
   chunkAscii,
   encodeRunnerInput,
   RUNNER_INPUT_CHUNK_BYTES,
+  RUNNER_INPUT_MAX_LINE_BYTES,
 } from '../src/adapters/cli/runner-input.js';
 import type { PtyHandle } from '../src/adapters/cli/types.js';
 
@@ -337,5 +338,46 @@ describe('writeRunnerInput — runner buffer hygiene (no cross-message contamina
     expect(bb).toEqual({ submitted: true, submissionDisposition: 'submitted' });
     expect(runner.enqueued).toContain('message B prime');
     expect(runner.enqueued).not.toContain('message B');
+  });
+});
+
+// PR #4797 R2 P2-1: an over-cap framed line must be rejected at the write
+// boundary (where the turn identity is known) as a proven non-write, instead of
+// being discarded inside the runner with no failure final for the committed turn.
+describe('writeRunnerInput — maxLineBytes pre-check', () => {
+  it('uses the same 4 MiB wire cap as the atomcode runner stdin limit', () => {
+    expect(RUNNER_INPUT_MAX_LINE_BYTES).toBe(4 * 1024 * 1024);
+  });
+
+  it('rejects an over-cap line as untouched before any pre-flush Enter or chunk write (tmux pty)', async () => {
+    const { pty, textChunks, enterCount } = fakeTmuxPty();
+    // 100 chars of content already produces a marker+base64 line far above 64 bytes.
+    const res = await writeRunnerInput(
+      pty, MARKER, 'x'.repeat(100),
+      undefined, 'oversized-turn', undefined, undefined, 1, 64,
+    );
+    expect(res).toEqual({ submitted: false, submissionDisposition: 'untouched' });
+    expect(textChunks).toHaveLength(0);
+    expect(enterCount()).toBe(0);
+  });
+
+  it('rejects an over-cap line on the raw PTY fallback without writing', async () => {
+    const { pty, writes } = fakeRawPty();
+    const res = await writeRunnerInput(
+      pty, MARKER, 'x'.repeat(100),
+      undefined, 'oversized-turn', undefined, undefined, 1, 64,
+    );
+    expect(res).toEqual({ submitted: false, submissionDisposition: 'untouched' });
+    expect(writes).toHaveLength(0);
+  });
+
+  it('accepts a line at or under the cap and writes it normally', async () => {
+    const { pty, writes } = fakeRawPty();
+    const res = await writeRunnerInput(
+      pty, MARKER, 'short',
+      undefined, 'ok-turn', undefined, undefined, 1, RUNNER_INPUT_MAX_LINE_BYTES,
+    );
+    expect(res).toEqual({ submitted: true, submissionDisposition: 'submitted' });
+    expect(writes).toHaveLength(1);
   });
 });

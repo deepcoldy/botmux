@@ -82,13 +82,13 @@ describe('reserved per-bot env warning on config load (#2007)', () => {
     expect(reservedWarnings()).toBe('');
   });
 
-  it('does not point a codex bot at cliConfigDir (it only applies to claude-code)', () => {
+  it('points a codex bot at cliConfigDir (Codex honors it via CODEX_HOME since #4811)', () => {
     parseBotConfigsFromText(
       JSON.stringify([{ larkAppId: 'envcx', larkAppSecret: 's', cliId: 'codex', env: { CODEX_HOME: '/c' } }]),
     );
     const msg = reservedWarnings();
     expect(msg).toContain('CODEX_HOME');
-    expect(msg).not.toContain('cliConfigDir');
+    expect(msg).toContain('cliConfigDir');
   });
 
   it('warns for other reserved keys but without the cliConfigDir hint', () => {

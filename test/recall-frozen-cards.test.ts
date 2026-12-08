@@ -568,6 +568,14 @@ describe('restoreUsageLimitRuntimeState', () => {
       undefined,
       // 29th arg: shared More-Actions panel pin state — no pin persisted in this fixture.
       false,
+      // 30th arg: live bot config threaded for the reply-footer effort-source
+      // display preference (replyFooterEffortSource defaults to on; the config
+      // object is the same mock bot config installed above).
+      {
+        larkAppId: APP_ID,
+        cliId: 'claude-code',
+        ...(configured === undefined ? {} : { streamingCardFoldedLayout: configured }),
+      },
     );
     expect(updateMessageMock).toHaveBeenCalledWith(APP_ID, 'om_live_limit', '{}');
   });
@@ -1900,8 +1908,8 @@ describe('refreshStreamingCardUsage (interval tick)', () => {
   it('does not PATCH during the new-turn handoff window (streamCardPending=true, old card still live)', () => {
     // beginNewTurn: live worker still `working`, OLD streamCardId still set, but
     // streamCardPending=true and currentTurnTitle already swapped to the new
-    // turn. A stray tick here must NOT PATCH the previous card with the new
-    // turn's title — it self-clears instead.
+    // turn. A stray tick must NOT PATCH the previous card with the new turn's
+    // title. The shared timer stays armed for Dashboard SSE only.
     vi.useFakeTimers();
     const ds = workingDs();
     syncUsageRefreshTimer(ds);
@@ -1912,6 +1920,9 @@ describe('refreshStreamingCardUsage (interval tick)', () => {
     vi.advanceTimersByTime(USAGE_REFRESH_INTERVAL_MS);
 
     expect(updateMessageMock).not.toHaveBeenCalled();
+    expect(ds.usageRefreshTimer).toBeDefined();
+    ds.lastScreenStatus = 'idle';
+    syncUsageRefreshTimer(ds);
     expect(ds.usageRefreshTimer).toBeUndefined();
   });
 });
@@ -1963,13 +1974,22 @@ describe('syncUsageRefreshTimer (state-boundary arm/clear)', () => {
     expect(updateMessageMock).not.toHaveBeenCalled();
   });
 
-  it('does not arm when usageDisplay is off', () => {
+  it('arms the shared SSE timer without rendering a card when usageDisplay is off', () => {
     vi.useFakeTimers();
     const ds = workingDs();
     resolveUsageDisplayMock.mockReturnValue('off' as any);
-    syncUsageRefreshTimer(ds);
-    expect(ds.usageRefreshTimer).toBeUndefined();
-    resolveUsageDisplayMock.mockReturnValue('streaming' as any);
+    try {
+      syncUsageRefreshTimer(ds);
+      expect(ds.usageRefreshTimer).toBeDefined();
+      vi.advanceTimersByTime(USAGE_REFRESH_INTERVAL_MS);
+      expect(buildStreamingCard).not.toHaveBeenCalled();
+      expect(updateMessageMock).not.toHaveBeenCalled();
+    } finally {
+      ds.lastScreenStatus = 'idle';
+      syncUsageRefreshTimer(ds);
+      expect(ds.usageRefreshTimer).toBeUndefined();
+      resolveUsageDisplayMock.mockReturnValue('streaming' as any);
+    }
   });
 
   it('re-arms after a CLI auto-restart (working card survives, worker re-readies)', () => {

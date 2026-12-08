@@ -84,6 +84,7 @@ export const CARD_BEHAVIOR_FIELD_LABEL_KEYS: Readonly<Record<CardBehaviorField, 
   replyFooterEnabled: ['botDefaults.replyFooterEnabled'],
   replyFooterBrand: ['botDefaults.replyFooterBrand'],
   replyFooterModel: ['botDefaults.replyFooterModel'],
+  replyFooterEffortSource: ['botDefaults.replyFooterEffortSource'],
   replyFooterUsage: ['botDefaults.replyFooterUsage'],
   replyFooterRecipients: ['botDefaults.replyFooterRecipients'],
   replyFooterVoice: ['botDefaults.replyFooterVoice'],
@@ -119,6 +120,10 @@ function cardBehaviorKeySupported(caps: BotProfileCapabilities, key: string): bo
   return fields.some(field => cardFieldSupported(caps, field));
 }
 
+export const FEEDBACK_CHAT_OVERRIDE_FIELD_KEYS: readonly string[] = [
+  'botDefaults.feedbackChatOverrides', 'botDefaults.feedbackChat', 'botDefaults.feedbackChatJson',
+];
+
 /** 区块里的某个配置项（按 i18n 键）是否出现。 */
 export function botProfileFieldSupported(
   caps: BotProfileCapabilities,
@@ -131,6 +136,7 @@ export function botProfileFieldSupported(
     if (rule.hidden.includes(key)) return false;
   }
   if (section === 'card-behavior') return cardBehaviorKeySupported(caps, key);
+  if (section === 'feedback' && FEEDBACK_CHAT_OVERRIDE_FIELD_KEYS.includes(key)) return caps.feedbackChatOverrides;
   if (section === 'agent' && !caps.agentExtended) {
     return ['botDefaults.agentCli', 'botDefaults.agentModel'].includes(key);
   }

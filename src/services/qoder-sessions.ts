@@ -90,12 +90,19 @@ interface ResumeInspectCacheEntry {
   readonly summary: CachedSyncResumeSummary;
 }
 
+export type QoderSessionsReadHookKind = 'discover' | 'resume';
+export type QoderSessionsReadHook = (
+  kind: QoderSessionsReadHookKind,
+  filePath: string,
+) => void | Promise<void>;
+
 const discoverMetaCache = new Map<string, DiscoverMetaCacheEntry>();
 const resumeInspectCache = new Map<string, ResumeInspectCacheEntry>();
 let discoverCacheHits = 0;
 let discoverCacheMisses = 0;
 let resumeCacheHits = 0;
 let resumeCacheMisses = 0;
+let qoderSessionsReadHookForTest: QoderSessionsReadHook | undefined;
 
 function fileStatSignature(st: BigIntStats): FileStatSignature {
   return {
@@ -147,6 +154,13 @@ export function clearQoderSessionsCache(): void {
   discoverCacheMisses = 0;
   resumeCacheHits = 0;
   resumeCacheMisses = 0;
+}
+
+/** Register or clear a test-only hook invoked between pre-read and post-read fstat checks. */
+export function __setQoderSessionsReadHookForTest(
+  hook: QoderSessionsReadHook | undefined,
+): void {
+  qoderSessionsReadHookForTest = hook;
 }
 
 /** Inspect bounded stat-cache sizes and hit/miss counters (intended for tests). */
@@ -598,6 +612,10 @@ function inspectJsonlForResumeSync(
         SYNC_CWD_TAIL_BYTES + (hasLead ? 1 : 0),
       );
       collectLines(splitTailSliceLines(tailBuf, hasLead));
+    }
+
+    if (qoderSessionsReadHookForTest) {
+      qoderSessionsReadHookForTest('resume', filePath);
     }
 
     const stAfter = fstatSync(fd, { bigint: true });
@@ -1211,6 +1229,10 @@ async function inspectQoderJsonlCandidate(
           lastActivityAt: maxTimestampMs ?? Math.round(bigintMtimeMs(stBefore.mtimeNs)),
           ...(model ? { model } : {}),
         };
+
+    if (qoderSessionsReadHookForTest) {
+      await qoderSessionsReadHookForTest('discover', candidate.filePath);
+    }
 
     const stAfter = await handle.stat({ bigint: true });
     const sigBefore = fileStatSignature(stBefore);

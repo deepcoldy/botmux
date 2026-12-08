@@ -158,6 +158,7 @@ import {
 } from './services/traex-auto-model.js';
 import { normalizeCardActionAckTimeoutMs } from './core/card-action-ack.js';
 import { normalizeSettledReplyCardProcess, normalizeSettledReplyCardProcessDelayMs } from './services/settled-reply-card-process.js';
+import { validateCodexConfigHome } from './services/codex-config-home.js';
 import { cliConfigDirEnvKey, cliSupportsConfigDir, normalizeCliConfigDir } from './core/cli-config-dir.js';
 import { normalizeStewardConfig, type StewardConfig } from './core/decision-board/model.js';
 import { normalizeBotTaskRoutingConfig, type BotTaskRoutingConfig } from './core/task-routing/model.js';
@@ -1331,6 +1332,7 @@ export interface BotDefaultOncall {
   enabled: boolean;
   workingDir: string;
   since: number;
+  traceDir?: string;
 }
 
 export interface SubstituteTarget {
@@ -1621,12 +1623,14 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** @deprecated Prefer cliRuntime.executable for newly configured runtimes. */
   cliPathOverride?: string;
   /**
-   * CLI 配置目录（config profile）。目前仅 claude-code：以
+   * CLI 配置目录（config profile）。claude-code 以
    * `CLAUDE_CONFIG_DIR=<dir>` 启动，settings.json / 登录态 / transcript 全部来自该
    * 目录，全局 `~/.claude/settings.json`（其 env 与 model 优先级高于进程环境）不再
    * 参与。botmux 推导的 hook 安装位置、transcript、`.claude.json`、MCP 网关也跟随该
    * 目录（见 core/cli-config-dir.ts）。绝对路径或 `~/` 开头；其它 CLI 读到时丢弃。
-   * 与文件沙盒兼容：沙盒仍重定向到 BOT_HOME，但改为从此目录预置 env / 凭证 / 状态。
+   * Claude 与文件沙盒兼容：沙盒仍重定向到 BOT_HOME，从此目录预置 env / 凭证 / 状态。
+   * 本地 Codex pty/tmux 以 CODEX_HOME 启动，profile、history 和 rollout 使用同一目录；
+   * 不与实例池、隔离认证、沙盒或外部 launcher 组合。
    * 按会话冻结（`Session.cliConfigDir`），改动只影响新会话。
    */
   cliConfigDir?: string;
@@ -2438,6 +2442,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   replyFooterEnabled?: boolean;
   replyFooterBrand?: boolean;
   replyFooterModel?: boolean;
+  /** Show selected/last-execution qualifiers beside reasoning effort. Default on; display only. */
+  replyFooterEffortSource?: boolean;
   replyFooterUsage?: boolean;
   replyFooterRecipients?: boolean;
   replyFooterVoice?: boolean;
@@ -2640,6 +2646,17 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   taskProgressInCard?: boolean;
   /** Optional per-bot step threshold override (2..10); undefined inherits dashboard.taskProgressMinSteps (default 3). */
   taskProgressMinSteps?: number;
+  /** Tri-state override for the #4583 bot-to-bot serial queue (messages from
+   *  OTHER bots wait behind the active turn unless they carry a first-line
+   *  `@steer`): undefined = inherit the global top-level
+   *  `botToBotSerialInput` (config.json, itself default ON), true = force
+   *  serial queueing on, false = let foreign-bot messages enter the normal
+   *  busy-input/steer path like human messages on steer-capable CLIs
+   *  (Claude Code / Codex / Codex App / Remote Runner). Resolved by
+   *  resolveBotToBotSerialInput in core/bot-to-bot-serial-input.ts; read live
+   *  on every ingress decision, so a Dashboard save is hot without restart.
+   *  Independent of the per-group `groupSerialInput` rule. */
+  botToBotSerialInput?: boolean;
   /**
    * bot@bot 同目录拉起 (cross-bot working-dir inheritance). When a bot is @-ed
    * into a chat/thread where a sibling bot already has an active session, it
@@ -4581,6 +4598,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     let cliConfigDir: string | undefined;
     try {
       cliConfigDir = cliSupportsConfigDir(entryCliId) ? normalizeCliConfigDir(entry.cliConfigDir) : undefined;
+      validateCodexConfigHome({ ...entry, cliId: entryCliId, cliConfigDir });
     } catch (e) {
       throw new Error(`Bot config [${i}]: ${(e as Error).message}`);
     }
@@ -4742,7 +4760,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       const since = typeof rawDefault.since === 'number' && Number.isFinite(rawDefault.since)
         ? rawDefault.since
         : 0;
-      defaultOncall = { enabled: enabled && !!workingDir, workingDir, since };
+      const traceDir = typeof rawDefault.traceDir === 'string' ? rawDefault.traceDir.trim() : '';
+      defaultOncall = { enabled: enabled && !!workingDir, workingDir, since, ...(traceDir ? { traceDir } : {}) };
     }
 
     let defaultOncallAutoboundChats: string[] | undefined;
@@ -4906,8 +4925,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     if (droppedReservedEnv.length > 0 && shouldWarnDroppedReservedEnv(entry.larkAppId, droppedReservedEnv)) {
       // The hint names the field that ACTUALLY carries this CLI's profile dir.
       // cliConfigDir only applies to clis for which cliConfigDirEnvKey() is set
-      // (claude-code → CLAUDE_CONFIG_DIR); a codex bot's CODEX_HOME has no
-      // cliConfigDir mapping, so pointing there would be a second silent failure.
+      // (Claude → CLAUDE_CONFIG_DIR, Codex → CODEX_HOME). Other CLIs must
+      // not be directed to a field their adapters ignore.
       const configDirKey = cliConfigDirEnvKey(entryCliId);
       const cliHomeKeys = configDirKey && droppedReservedEnv.includes(configDirKey) ? [configDirKey] : [];
       const cliHomeHint = cliHomeKeys.length > 0
@@ -5507,6 +5526,12 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         && Number.isFinite(entry.taskProgressMinSteps)
         && entry.taskProgressMinSteps >= 2 && entry.taskProgressMinSteps <= 10
         ? Math.round(entry.taskProgressMinSteps)
+        : undefined,
+      // Tri-state bot-to-bot serial queue override: an explicit boolean is kept
+      // (true/false both meaningful); absent/garbage → undefined = follow the
+      // global config.json default (which itself defaults ON).
+      botToBotSerialInput: typeof entry.botToBotSerialInput === 'boolean'
+        ? entry.botToBotSerialInput
         : undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       botToBotSameDir: entry.botToBotSameDir === false ? false : undefined,

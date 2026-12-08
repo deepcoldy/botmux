@@ -47,6 +47,20 @@ describe('parseBoardArgs', () => {
     expect(parseBoardArgs(['set', '3', '--unlink'])).toMatchObject({ ok: false });
   });
 
+  it('步骤：add/set 支持重复 --step 与 --steps-json，set 支持局部更新和清空，冲突与越界子命令拒绝', () => {
+    expect(parsed(['add', '多步骤', '--no-chat', '测试', '--step', '设计=done', '--step', '开发=active:实现中']).request)
+      .toEqual({ action: 'add', title: '多步骤', fields: {}, noChat: '测试', steps: ['设计=done', '开发=active:实现中'] });
+    expect(parsed(['set', '3', '--steps-json', '[{"label":"设计","status":"done"}]', '--step-status', '2=active']).request)
+      .toEqual({ action: 'set', ref: '3', fields: {}, stepsJson: '[{"label":"设计","status":"done"}]', stepUpdates: ['2=active'] });
+    expect(parsed(['set', '3', '--clear-steps']).request).toEqual({ action: 'set', ref: '3', fields: {}, clearSteps: true });
+    expect(parsed(['set', '3', '--step-status', '设计=done']).request).toMatchObject({ stepUpdates: ['设计=done'] });
+    expect(parseBoardArgs(['add', 't', '--step-status', '1=done'])).toMatchObject({ ok: false });
+    expect(parseBoardArgs(['add', 't', '--clear-steps'])).toMatchObject({ ok: false });
+    expect(parseBoardArgs(['set', '3', '--step', 'a', '--steps-json', '[]'])).toMatchObject({ ok: false });
+    expect(parseBoardArgs(['set', '3', '--clear-steps', '--step-status', '1=done'])).toMatchObject({ ok: false });
+    expect(parseBoardArgs(['show', '3', '--step', 'a'])).toMatchObject({ ok: false });
+  });
+
   it('群：--no-chat / --primary-chat / --allow-unverified-chat 只给 add、set，原样传给 daemon', () => {
     expect(parsed(['add', '整理 issue', '--no-chat', '只有 issue，还没开工']).request)
       .toEqual({ action: 'add', title: '整理 issue', fields: {}, noChat: '只有 issue，还没开工' });
@@ -203,6 +217,21 @@ describe('formatBoardResult', () => {
   it('add 区分新建与已存在', () => {
     expect(formatBoardResult('add', { created: true, item: { seq: 1, title: 't', stateLabel: '进行中' } })).toBe('#1 已创建：t（进行中）');
     expect(formatBoardResult('add', { created: false, item: { seq: 1, title: 't', stateLabel: '进行中', url: 'u' } })).toBe('#1 已存在，已更新：t（进行中）\nu');
+  });
+
+  it('show / list：显式步骤有紧凑摘要和逐步状态，完整 JSON 字段仍保留', () => {
+    const body = {
+      item: { seq: 8, title: '多步骤', stateLabel: '进行中', steps: [
+        { label: '设计', status: 'done' }, { label: '开发', status: 'active', note: '补测试' }, { label: '验收', status: 'pending' },
+      ] },
+      stepSummary: { completed: 1, finished: 1, total: 3, allDone: false, allFinished: false, current: { label: '开发', status: 'active' } },
+    };
+    const show = formatBoardResult('show', body);
+    expect(show).toContain('步骤 1/3 · 当前：开发');
+    expect(show).toContain('✓ 1. 设计');
+    expect(show).toContain('● 2. 开发 — 补测试');
+    expect(show).toContain('"stepSummary"');
+    expect(formatBoardResult('list', { items: [body.item] })).toBe('#8 进行中 多步骤  步骤 1/3 · 当前：开发');
   });
 
   it('pending：没有时说没有；提交后事项又被改过时提醒先 show', () => {

@@ -11,6 +11,7 @@ import { deploymentContinuationCandidate, claimDeploymentContinuation, deploymen
 import { canTalk } from '../im/lark/event-dispatcher.js';
 import { isSessionGroup, touchSessionGroup } from '../services/session-groups-store.js';
 import { renderStewardHintBlock } from './decision-board/model.js';
+import { resolveStewardChat } from './decision-board/steward-chat.js';
 import { buildZeroPromptInput, zeroPromptInjectionForBot, sessionPromptInjection, type PromptInjection } from './prompt-injection.js';
 /**
  * Session manager — session helper functions extracted from daemon.ts.
@@ -100,7 +101,7 @@ import { sameRuntimeIdentity, type CliRuntimeConfig, type CliRuntimeSnapshot } f
 import type { CliLaunchMode } from './cli-launch-mode.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { clearSessionPreviewTarget } from './session-preview-registry.js';
-import { composeRowFromActive, composeRowFromPersistedActive, setDashboardRestoreFailure } from './dashboard-rows.js';
+import { bulkDashboardRowOptions, composeRowFromActive, composeRowFromPersistedActive, setDashboardRestoreFailure } from './dashboard-rows.js';
 import {
   composeSpawnCodexAppContext,
   composeSpawnUserContent,
@@ -139,7 +140,7 @@ import { evaluateVcMeetingManagedSend } from '../services/vc-meeting-send-policy
 import { findVcMeetingDeliveryByKey } from '../services/vc-meeting-delivery-store.js';
 import { stagePendingRepoSetup, persistPendingRepoCardMessageId, restorePendingRepoRuntime, restoreQueuedActivationRawInput } from './pending-repo-journal.js';
 import { announceSessionRow, clearAgentAttention, markSessionActivity, stampHumanActivity, announcePendingRepoSession } from './session-activity.js';
-import { noteTurnDispatched, noteTurnStarted } from './turn-outcome.js';
+import { noteTurnDispatched, noteTurnStarted, recoverTurnDeliveryBlocksFromMarkers } from './turn-outcome.js';
 import { applyFollowActive, followActiveOpenedFreshTopic, recordFollowActiveFreshTopic } from './schedule-follow-active.js';
 import { resolveScheduleModelOverride } from './schedule-model-override.js';
 import { scanMultipleProjects } from '../services/project-scanner.js';
@@ -400,7 +401,7 @@ function quarantineUnregisteredRestoreSession(session: Session, reason: string):
   try {
     dashboardEventBus.publish({
       type: 'session.spawned',
-      body: { session: composeRowFromPersistedActive(session) },
+      body: { session: composeRowFromPersistedActive(session, bulkDashboardRowOptions) },
     });
   } catch (err) {
     // Visibility projection is best-effort; it must never turn one isolated
@@ -1136,7 +1137,7 @@ export function renderProjectGroupModeBlock(
 export function renderStewardContextBlock(larkAppId: string | undefined, chatId: string | undefined): string {
   if (!larkAppId || !chatId) return '';
   try {
-    const steward = getBot(larkAppId).config.steward;
+    const steward = resolveStewardChat(larkAppId, getBot(larkAppId).config.steward);
     if (steward?.enabled !== true || steward.chatId !== chatId) return '';
     return renderStewardHintBlock(chatId);
   } catch {
@@ -3499,6 +3500,16 @@ export async function restoreActiveSessions(
 ): Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice> | undefined> {
   const sessions = sessionStore.listSessions();
   for (const session of sessions) setDashboardRestoreFailure(session.sessionId, false);
+  for (const session of sessions) {
+    if (session.status !== 'active') continue;
+    try {
+      if (recoverTurnDeliveryBlocksFromMarkers(session, config.session.dataDir)) {
+        sessionStore.updateSession(session);
+      }
+    } catch (error) {
+      logger.warn(`Failed to recover task blocker markers for ${session.sessionId}: ${String(error)}`);
+    }
+  }
   try {
     reconcileClosedSessionTurns(config.session.dataDir,
       new Set(sessions.filter(session => session.status === 'closed').map(session => session.sessionId)));
@@ -4087,7 +4098,7 @@ export async function restoreActiveSessions(
           continue;
         }
         restoredByThisInvocation.push(ds);
-        announceSessionRow(ds);
+        announceSessionRow(ds, bulkDashboardRowOptions);
         forkAdoptWorker(ds, { restoredFromMetadata: true });
         logger.info(`[${session.sessionId.substring(0, 8)}] Restored adopt session (target: ${adoptTargetLabel(adopted)}, scope: ${scope})`);
         continue;
@@ -4201,7 +4212,7 @@ export async function restoreActiveSessions(
       restoredByThisInvocation.push(ds);
       // 重启后把待办池卡片重新广播给 dashboard，否则会从看板消失（#277 同款修复，
       // 我这条 queued 分支提前 continue 绕过了下面的 announceSessionRow，要自己补）。
-      announceSessionRow(ds);
+      announceSessionRow(ds, bulkDashboardRowOptions);
       if (restoredPendingRepo && !session.executionCapacity) {
         try {
           await resumeRestoredPendingRepoSetup(ds, activeSessions, options.prepareTurn);
@@ -4520,7 +4531,7 @@ export async function restoreActiveSessions(
       continue;
     }
     restoredByThisInvocation.push(ds);
-    announceSessionRow(ds);
+    announceSessionRow(ds, bulkDashboardRowOptions);
 
     if (session.initialUserTurnPending) {
       // `hasHistory: true` above means "there may be a CLI process/transcript to
@@ -4546,7 +4557,7 @@ export async function restoreActiveSessions(
           const current = sessionStore.getSessionFresh(session.sessionId);
           if (current?.status === 'active') {
             setDashboardRestoreFailure(current.sessionId, true);
-            dashboardEventBus.publish({ type: 'session.spawned', body: { session: composeRowFromPersistedActive(current) } });
+            dashboardEventBus.publish({ type: 'session.spawned', body: { session: composeRowFromPersistedActive(current, bulkDashboardRowOptions) } });
           }
         } catch (readError) {
           logger.warn(`Could not display restore failure for ${session.sessionId.substring(0, 8)}: ${String(readError)}`);

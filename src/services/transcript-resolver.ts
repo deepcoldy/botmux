@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
+import { expandHomePath } from '../utils/working-dir.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { botHomePath } from '../adapters/cli/read-isolation.js';
 import { assistantUserHome, isValidAssistantOpenId } from '../core/assistant-mode.js';
@@ -548,36 +549,6 @@ function sessionScratchMappings(q: TranscriptPathQuery): ScratchPathMapping[] | 
   }
 }
 
-/**
- * Resolve the AtomCode data root a LOCAL `atomcode resume <id>` must use.
- * Reuses the daemon's actual host/BOT_HOME/assistant transcript selection so
- * closed cards and local-terminal resume cannot silently fall back to the
- * operator's host home after a session was redirected. Always refreshes the
- * candidate so a sandbox flip cannot leave the command pinned to a stale root.
- * When launch facts supply `isolatedDataDir`, that root is authoritative: a
- * newer/stale host copy must never pull a frozen sandbox session out of its
- * BOT_HOME. Scratch sessions return null: their merged view is not portable.
- */
-export function resolveAtomcodeDataDirForLocalResume(
-  q: TranscriptPathQuery,
-  isolatedDataDir?: string,
-): string | null {
-  if (q.cliId !== 'atomcode') return null;
-  const nativeId = normalizeAtomcodeNativeSessionId(q.cliSessionId);
-  if (!nativeId) return null;
-  if (isolatedDataDir) {
-    const dataDir = resolve(isolatedDataDir);
-    try { return realpathSync(dataDir); } catch { return dataDir; }
-  }
-  if (sessionScratchMappings(q)) return null;
-  const resolved = resolveSessionTranscriptPath({ ...q, fresh: true });
-  if (!resolved || basename(resolved.path) !== `${nativeId}.index`) return null;
-  const sessionsDir = dirname(dirname(resolved.path));
-  if (basename(sessionsDir) !== 'sessions') return null;
-  const dataDir = dirname(sessionsDir);
-  try { return realpathSync(dataDir); } catch { return dataDir; }
-}
-
 export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTranscriptPath | null {
   const sid = q.cliSessionId || q.sessionId;
   // Scratch: every host-derived root below is read through the per-session
@@ -725,10 +696,15 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
     }
     case 'codex': {
       const session = getSession(q.sessionId);
-      if (session?.cliInstanceBinding && q.larkAppId && q.larkAppId !== session.larkAppId) return null;
+      const frozenHome = !session?.adoptedFrom ? session?.cliConfigDir ?? session?.codexProfileHome : undefined;
+      if ((session?.cliInstanceBinding || frozenHome) && q.larkAppId && q.larkAppId !== session?.larkAppId) return null;
       const binding = (!q.larkAppId || q.larkAppId === session?.larkAppId) ? session?.cliInstanceBinding : undefined;
       if (binding) {
         const path = codexRolloutInHome(q, binding.codexHome, binding.source !== 'legacy');
+        return path ? { path, kind: 'codex' } : null;
+      }
+      if (frozenHome) {
+        const path = codexRolloutInHome(q, resolve(expandHomePath(frozenHome)), false);
         return path ? { path, kind: 'codex' } : null;
       }
       // Resolve on every call: CODEX_HOME is intentionally dynamic, and the

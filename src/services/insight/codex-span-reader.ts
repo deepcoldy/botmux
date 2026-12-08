@@ -241,7 +241,7 @@ function contextPointFromTokenCount(turnIndex: number, payload: any, model: stri
 }
 
 export function parseCodexInsight(path: string, opts: InsightReaderOptions = {}): InsightParseResult {
-  const read = readCompleteJsonlObjects(path);
+  const read = readCompleteJsonlObjects(path, opts.maxTranscriptBytes);
   const spans: RawInsightSpan[] = [];
   const byCall = new Map<string, RawInsightSpan>();
   let firstEventMs: number | undefined;

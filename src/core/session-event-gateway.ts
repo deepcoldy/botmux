@@ -33,7 +33,10 @@ const immutableFacts = new Set(['turn_terminal', 'final_output', 'final_output_o
 // the notice itself must never bind a runtime or commit an input.
 // The final boolean carries the two narrowly validated worker-scoped notices
 // (structured recovery and OpenCode launch adaptation), never arbitrary user_notify.
-const workerEvents = new Set(['worker_ipc_ready', 'ready', 'worker_error', 'error', 'transfer_detached', 'runtime_binding', 'runtime_binding_started', 'runtime_binding_aborted', 'turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'turn_input_superseded', 'turn_interrupt_result', 'restart_result', 'session_ready_ack', 'persistent_backend_target', 'session_identity_decision', 'codex_app_btw_result', 'cli_input_backlog', 'protected_mcp_call_hold', 'terminal_viewer_presence', 'failed_turn_rewind', 'type_ahead_queued', 'type_ahead_delivered', 'type_ahead_turn_dropped', 'type_ahead_queue_snapshot', 'queued_activation_submitted', 'traex_runtime_deferred']);
+// cli_frozen is a physical-process observation. It may be reported before a
+// runtime or execution is bound; turnId is display context only. The daemon
+// revalidates session/worker/generation and restart eligibility.
+const workerEvents = new Set(['worker_ipc_ready', 'ready', 'worker_error', 'error', 'transfer_detached', 'runtime_binding', 'runtime_binding_started', 'runtime_binding_aborted', 'turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'turn_input_superseded', 'turn_interrupt_result', 'restart_result', 'session_ready_ack', 'persistent_backend_target', 'session_identity_decision', 'codex_app_btw_result', 'cli_input_backlog', 'protected_mcp_call_hold', 'terminal_viewer_presence', 'failed_turn_rewind', 'type_ahead_queued', 'type_ahead_delivered', 'type_ahead_turn_dropped', 'type_ahead_queue_snapshot', 'queued_activation_submitted', 'traex_runtime_deferred', 'cli_frozen']);
 /** A trusted channel supplies producer identity. An event cannot self-upgrade
  * to the current execution instance merely because its IPC worker survived. */
 export class SessionEventGateway {
@@ -112,8 +115,9 @@ export class SessionEventGateway {
     // An ephemeral workflow's first prompt can be observed under the launcher's
     // binding before its goal is dispatched. Only a recorded continuation of
     // this worker's runtime lets that observation mark the live runtime ready.
+    const continuedRuntimeObservation = ['active_runtime', 'native_reasoning', 'claude_effort', 'model_fallback', 'codex_service_tier'].includes(type);
     const continued = !!state.activeRuntime && !sameRuntime(state.activeRuntime, runtime) && sameWorker(state.worker, channel)
-      && (this.admitContinuedPromptReady && type === 'prompt_ready' && !context.scope.execution
+      && ((continuedRuntimeObservation || (this.admitContinuedPromptReady && type === 'prompt_ready')) && !context.scope.execution
         ? this.store.runtimeContinues(this.session, runtime, state.activeRuntime, channel)
         : this.store.continuedExecution(this.session, runtime, channel, context.scope.execution));
     if (!recovery && !observation && sameWorker(state.worker, channel) && (sameRuntime(state.activeRuntime, runtime) || continued) && state.lifecycle !== 'closed' && state.lifecycle !== 'closing') {

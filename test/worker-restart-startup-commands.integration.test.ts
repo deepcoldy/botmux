@@ -32,6 +32,7 @@ import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import { killProcessTree } from './helpers/process-tree.js';
 import { readJsonLines } from './helpers/read-json-lines.js';
+import { createBracketedPasteDecoder } from './helpers/bracketed-paste-collector.js';
 
 const tmuxAvailable = probeTmuxFunctional().ok;
 
@@ -86,7 +87,7 @@ const submit = () => {
   closeTurn();
   render();
 };
-process.stdin.on('data', buf => {
+const onData = buf => {
   for (const ch of buf.toString('utf8')) {
     // Claude's soft newline: a trailing backslash before Enter continues the draft.
     if (ch === '\\r' && composer.endsWith('\\\\')) composer = composer.slice(0, -1) + '\\n';
@@ -94,7 +95,9 @@ process.stdin.on('data', buf => {
     else composer += ch;
   }
   render();
-});
+};
+const decodeBracketedPaste = (${createBracketedPasteDecoder.toString()})(text => onData(Buffer.from(text)));
+process.stdin.on('data', decodeBracketedPaste);
 ev({ kind: 'ready' });
 render();
 setInterval(() => {}, 1000);

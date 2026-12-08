@@ -467,7 +467,7 @@ function qoderJsonlOpenPlan(jsonlPath: string): QoderJsonlOpenPlan {
  *  renames/symlink swaps cannot redirect the leaf. Darwin checks every path
  *  component atomically with O_NOFOLLOW_ANY. Other platforms fail closed rather
  *  than claiming a symlink boundary that their path-based open cannot enforce. */
-function openQoderJsonlNoSymlinks(jsonlPath: string, writableTreeRoot?: string): number {
+export function openQoderJsonlNoSymlinks(jsonlPath: string, writableTreeRoot?: string): number {
   if (writableTreeRoot) return openQoderJsonlUnderWritableRoot(jsonlPath, writableTreeRoot);
   const plan = qoderJsonlOpenPlan(jsonlPath);
   const parentPath = plan.projectDir

@@ -10,7 +10,7 @@ import { afterEach, beforeAll } from 'vitest';
 import { cleanupPrivateTmuxRoot } from './private-tmux-cleanup.js';
 import { nodeTsRunnerPrefix } from './ts-runner.js';
 import { privateTmuxEnv } from './private-tmux-env.js';
-import { workerTestModules, useWorkerTestModulesCleanup } from './worker-test-modules.js';
+import { workerTestModules, useWorkerTestModulesCleanup, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './worker-test-modules.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../../src/types.js';
 import { resolveCodexRpcInput } from '../../src/services/codex-rpc-input-policy.js';
 import { killWorkerTmuxSession } from './worker-tmux-session.js';
@@ -36,20 +36,23 @@ export const interruptionNotices = (messages: WorkerToDaemon[]) => messages.filt
       cliName: lookupCliDisplayName('traex') ?? 'CLI', noteDelivered,
     })));
 
-// Structural match for the capacity-switch notice, not a hard-coded copy line:
-// take the longest placeholder-free literal of the SAME zh template the worker
-// renders (the test worker runs with the default zh locale). A copy edit in
-// zh.ts then moves this fragment, the assertion and the worker-side delay hook
-// together, so the hook can never silently stop matching.
-export const modelOrderNoticeFragment = zhMessages['worker.traex_auto_model.available_model']
-  .split(/\{[^}]*\}/).map(part => part.trim()).filter(part => part.length >= 4)
+// Structural match for the capacity-switch notices, not a hard-coded copy line:
+// take a placeholder-free literal shared by both the initial and backup switch
+// zh templates (the test worker runs with the default zh locale). A copy edit
+// in zh.ts then moves this fragment, the assertion and the worker-side delay
+// hook together, so the hook can never silently stop matching.
+const capacitySwitchTemplate = zhMessages['worker.traex_auto_model.capacity_switch_with_load'];
+const backupSwitchTemplate = zhMessages['worker.traex_auto_model.queued_backup_with_load'];
+export const modelOrderNoticeFragment = backupSwitchTemplate
+  .split(/\{[^}]*\}/).map(part => part.trim())
+  .filter(part => part.length >= 4 && capacitySwitchTemplate.includes(part))
   .sort((a, b) => b.length - a.length)[0];
-// Fail at module load with an actionable message if the template is ever edited
-// down to placeholders only: otherwise the value would silently be undefined,
+// Fail at module load with an actionable message if the templates diverge so no
+// shared literal remains: otherwise the value would silently be undefined,
 // the worker delay hook would never match, and the regression would only show
 // up as a confusing notice-count timeout deep inside the test.
 if (!modelOrderNoticeFragment) {
-  throw new Error('worker.traex_auto_model.available_model has no >=4-char literal fragment to match');
+  throw new Error('capacity_switch_with_load and queued_backup_with_load share no >=4-char literal fragment to match');
 }
 
 export const children: ChildProcess[] = [];
@@ -169,7 +172,7 @@ const sharedScope: FixtureCleanupScope = {
 export function useTraexAutoModelIntegrationCleanup(): void {
   beforeAll(() => {
     workerTestModules({ forceSource: !!process.env.BOTMUX_TEST_WORKER_BINARY });
-  }, 120_000);
+  }, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
   useWorkerTestModulesCleanup();
   afterEach(async () => {
     await cleanupFixtureScope(sharedScope);
@@ -186,7 +189,7 @@ export async function fixture(enabled: boolean, loadData: false | 'busy' | 'orde
   delaySecondModelOrderNoticeMs = 0, exitFirstReplacement = false, holdPreferredSuccessor = false,
   quota?: { code: string; message?: string; trigger?: 'quota' | 'capacity'; queueModels?: string[];
     modelErrors?: Record<string, { codex_error_info: string; message?: string }>;
-    exhaustLast?: boolean; initial?: boolean; blocked?: boolean },
+    exhaustLast?: boolean; initial?: boolean; blocked?: boolean; effort?: 'high' },
   delayedHistoryReceipt?: { submission: number; ms: number },
   preflight?: { enabled: boolean; initialPrompt?: string; dispatchAttempt?: number;
     probe?: 'success' | 'timeout' | 'failure'; timeoutMs?: number; catalogModels?: string[];
@@ -195,6 +198,9 @@ export async function fixture(enabled: boolean, loadData: false | 'busy' | 'orde
   resumeRolloutDelayMs = 0, observation?: { runId: string; output: string; socket: string }) {
   const scope = sharedScope;
   const root = mkdtempSync(join(tmpdir(), 'botmux-auto-model-'));
+  // Private tmux starts the user's shell in this empty HOME. Suppress zsh's
+  // first-run wizard so it cannot consume the managed CLI launch command.
+  writeFileSync(join(root, '.zshrc'), '# isolated test shell\n');
   scope.roots.push(root);
   if (observation) writeFileSync(join(root, '.zshrc'), '# Isolated test HOME: suppress first-run shell wizard.\n');
   const dataDir = join(root, 'session');
@@ -673,8 +679,8 @@ if (__realSend) process.send = function (msg, callback) {
       reselectPerTurn,
       ...(loadData ? { modelSettings: {
         core: { reasoningEffort: 'high', modelBackendVariant: 'standard' },
-        backup: { reasoningEffort: 'xhigh', modelBackendVariant: 'standard' },
-        last: { reasoningEffort: 'xhigh', modelBackendVariant: 'max' },
+        backup: { reasoningEffort: quota?.effort ?? 'xhigh', modelBackendVariant: 'standard' },
+        last: { reasoningEffort: quota?.effort ?? 'xhigh', modelBackendVariant: 'max' },
       } } : {}),
     } } : {}),
     ...(bootstrap ? { sessionContract: bootstrap } : {}),

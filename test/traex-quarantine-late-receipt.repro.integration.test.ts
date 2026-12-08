@@ -15,13 +15,13 @@ import { readJsonLines } from './helpers/read-json-lines.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { killWorkerTmuxSession } from './helpers/worker-tmux-session.js';
 import { createBracketedPasteCollector } from './helpers/bracketed-paste-collector.js';
-import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
+import { useWorkerTestModulesCleanup, workerTestModules, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
 
 let workerModules: ReturnType<typeof workerTestModules> | undefined;
 useWorkerTestModulesCleanup();
 beforeAll(() => {
   if (!process.env.BOTMUX_TEST_WORKER_BINARY) workerModules = workerTestModules();
-}, 60_000);
+}, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
 
 const liveChildren = new Set<ChildProcess>();
 const liveTempDirs = new Set<string>();

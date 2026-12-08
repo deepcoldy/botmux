@@ -260,6 +260,9 @@ export interface BridgeSendMarker {
   /** Source session lifecycle captured when the provider delivery was accepted. */
   followThreadEpoch?: string;
   responseKind?: TurnSendKind;
+  /** Task meaning of a send into the current session: `--attention` reports a
+   *  blocker; an auxiliary send without it carries the task result. */
+  taskDelivery?: 'blocked' | 'result';
   turnId?: string;
   dispatchAttempt?: number;
   /** The last user-visible carrier left by this send. The daemon uses this

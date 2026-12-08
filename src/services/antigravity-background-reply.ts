@@ -4,7 +4,7 @@ import { bridgeGateInputForTurn, bridgePostText, shouldSuppressBridgeEmit, type 
 
 type BackgroundReply = Extract<WorkerToDaemon, { type: 'absorbed_reply' }>;
 
-/** 已生成的正文可以展示；后台任务是否完成仍由原有终态证据决定。 */
+/** 展示普通进度或后台等待正文；是否完成仍由原有终态证据决定。 */
 export class AntigravityBackgroundReplyPreview {
   private ownerKey: string | undefined;
   private seen = new Set<string>();
@@ -41,7 +41,8 @@ export class AntigravityBackgroundReplyPreview {
       type: 'absorbed_reply', turnId: owner.turnId,
       ...(owner.dispatchAttempt !== undefined ? { dispatchAttempt: owner.dispatchAttempt } : {}),
       answer: text, replyUuid: candidate.uuid, source: 'text',
-      progress: true, backgroundProgress: true,
+      progress: true,
+      ...(candidate.antigravityProgress ? { antigravityProgress: true } : { backgroundProgress: true }),
     };
   }
 
@@ -94,8 +95,14 @@ export function antigravityPreviewSuppressedByFinalSend(input: {
   );
 }
 
-/** 此自动交付仅适用于 Antigravity 的后台等待正文，不改变其它 CLI 的 opt-in。 */
+/** Antigravity 后台任务/子代理等待正文：始终自动交付，不依赖 followUpReply 开关。 */
 export function isAntigravityBackgroundReply(cliId: string | undefined, msg: BackgroundReply): boolean {
   return cliId === 'antigravity' && msg.backgroundProgress === true
+    && msg.progress === true && msg.source === 'text' && msg.turnReply !== true;
+}
+
+/** Antigravity 普通工具调用前播报：归入 bot 的 followUpReply 开关控制。 */
+export function isAntigravityOrdinaryProgress(cliId: string | undefined, msg: BackgroundReply): boolean {
+  return cliId === 'antigravity' && msg.antigravityProgress === true
     && msg.progress === true && msg.source === 'text' && msg.turnReply !== true;
 }

@@ -223,30 +223,23 @@ function permissionToolName(payload: unknown): string | null {
   return toolName && toolName !== 'AskUserQuestion' ? toolName : null;
 }
 
-/** 卡片问题正文会被截到 512 字，这里给每段留足余量，优先保住命令本体。 */
-const PERMISSION_INPUT_MAX = 360;
-
-function clip(text: string, max: number): string {
-  const oneLine = text.replace(/\s+/g, ' ').trim();
-  return oneLine.length > max ? `${oneLine.slice(0, max - 1)}…` : oneLine;
-}
-
+/** 批准的是整次工具调用：说明、命令和其余参数都原样完整展示，不截断、不只给路径。
+ *  卡片放不下时由发卡层附上全文附件，附件发不出则不发这张卡（见 im/lark/ask-card.ts）。 */
 function describeToolInput(toolInput: unknown): string[] {
   if (!toolInput || typeof toolInput !== 'object') return [];
   const ti = toolInput as Record<string, unknown>;
   const lines: string[] = [];
+  const shown = new Set<string>();
   if (typeof ti.description === 'string' && ti.description.trim()) {
-    lines.push(`说明：${clip(ti.description, 120)}`);
+    lines.push(`说明：${ti.description}`);
+    shown.add('description');
   }
   if (typeof ti.command === 'string') {
-    lines.push(`命令：${clip(ti.command, PERMISSION_INPUT_MAX)}`);
-  } else if (typeof ti.file_path === 'string') {
-    lines.push(`文件：${clip(ti.file_path, PERMISSION_INPUT_MAX)}`);
-  } else {
-    let json = '';
-    try { json = JSON.stringify(ti); } catch { /* 不可序列化 → 不展示参数 */ }
-    if (json && json !== '{}') lines.push(`参数：${clip(json, PERMISSION_INPUT_MAX)}`);
+    lines.push(`命令：${ti.command}`);
+    shown.add('command');
   }
+  const rest = Object.fromEntries(Object.entries(ti).filter(([key]) => !shown.has(key)));
+  if (Object.keys(rest).length) lines.push(`参数：${JSON.stringify(rest, null, 2)}`);
   return lines;
 }
 

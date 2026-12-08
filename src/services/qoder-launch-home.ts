@@ -1,13 +1,24 @@
-import { lstatSync, realpathSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { lstatSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { resolveLocalSandboxMode } from '../adapters/backend/sandbox.js';
 import { botHomePath, qoderReadIsolationRedirectSupported, shouldRedirectCliData } from '../adapters/cli/read-isolation.js';
-import { qoderConfigDir } from '../adapters/cli/qodercli.js';
 import { config } from '../config.js';
 import { assistantUserHome, isValidAssistantOpenId, type NextForkLaunchFacts } from '../core/assistant-mode.js';
 import type { DaemonSession } from '../core/types.js';
+import {
+  buildUntrustedChainForIsolatedDir,
+  isSafeUntrustedDirChain,
+} from './isolated-dir-chain.js';
 import { isolatedQoderConfigDir } from './qoder-isolated-home.js';
+export {
+  buildUntrustedChainForIsolatedDir,
+  isSafeUntrustedDirChain,
+} from './isolated-dir-chain.js';
+import {
+  canonicalizeDeepestExistingPath,
+  defaultQoderConfigDir,
+  qoderConfigDir,
+} from './qoder-paths.js';
 import {
   findQoderSessionJsonlPath,
   isValidQoderSessionId,
@@ -18,42 +29,10 @@ import { getSession } from './session-store.js';
 
 type MojoSandboxConfig = { cloud?: boolean; localDaemon?: boolean; wrapperCli?: string };
 
-/**
- * Canonicalize a directory path by resolving symlinks via `realpathSync` when
- * present, or canonicalizing the deepest existing ancestor and appending the
- * remaining segments (so symlinked parents like macOS `/var -> /private/var`
- * or symlinked `$HOME` canonicalize consistently even before leaf creation).
- */
-function canonicalizePathDeep(dir: string): string {
-  const abs = resolve(dir);
-  try {
-    return realpathSync(abs);
-  } catch {
-    const tail: string[] = [];
-    let current = abs;
-    while (true) {
-      const parent = dirname(current);
-      if (parent === current) return abs;
-      tail.unshift(basename(current));
-      current = parent;
-      try {
-        return join(realpathSync(current), ...tail);
-      } catch {
-        // Keep walking up until an existing ancestor is found.
-      }
-    }
-  }
-}
-
-function defaultHostQoderDir(baseEnv: NodeJS.ProcessEnv): string {
-  const home = baseEnv.HOME?.trim() || baseEnv.USERPROFILE?.trim() || homedir();
-  return join(home, '.qoder');
-}
-
 function isDefaultHostQoderDir(dir: string, baseEnv: NodeJS.ProcessEnv): boolean {
-  const defaultDir = defaultHostQoderDir(baseEnv);
+  const defaultDir = defaultQoderConfigDir(baseEnv);
   if (resolve(dir) === resolve(defaultDir)) return true;
-  return canonicalizePathDeep(dir) === canonicalizePathDeep(defaultDir);
+  return canonicalizeDeepestExistingPath(dir) === canonicalizeDeepestExistingPath(defaultDir);
 }
 
 function isDirectoryNoFollow(path: string): boolean {
@@ -63,29 +42,6 @@ function isDirectoryNoFollow(path: string): boolean {
   } catch {
     return false;
   }
-}
-
-/**
- * Verify that none of the untrusted (agent-writable) path components exist as a
- * symlink or non-directory. Missing (`ENOENT`) segments are allowed because a
- * session may be closed before creating its leaf directory; any existing
- * symlink or non-directory fails closed.
- *
- * Exported for the `/adopt` resume-import preflight (`isIsolatedResumeImportTargetUnavailable`),
- * which must apply the same chain gate as `qoderLocalResumeConfigDirForSession`
- * and the worker's `secureQoderHome` before accepting an isolated target.
- */
-export function isSafeUntrustedDirChain(paths: readonly string[]): boolean {
-  for (const p of paths) {
-    try {
-      const st = lstatSync(p);
-      if (st.isSymbolicLink() || !st.isDirectory()) return false;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      return false;
-    }
-  }
-  return true;
 }
 
 function regularFileMtimeNoFollow(path: string | null): number | null {
@@ -157,28 +113,6 @@ function assistantBotHomeQoderDir(
   } catch {
     return null;
   }
-}
-
-export function buildUntrustedChainForIsolatedDir(
-  resolvedIsolated: string,
-  larkAppId: string | undefined,
-  assistantOwnerOpenId: string | undefined,
-  sessionDataDir: string | undefined,
-): string[] {
-  if (larkAppId && sessionDataDir?.trim()) {
-    try {
-      const botHome = botHomePath(dirname(resolve(sessionDataDir)), larkAppId);
-      if (assistantOwnerOpenId && isValidAssistantOpenId(assistantOwnerOpenId)) {
-        const usersDir = join(botHome, 'users');
-        const userHome = assistantUserHome(botHome, assistantOwnerOpenId);
-        return [botHome, usersDir, userHome, resolvedIsolated];
-      }
-      return [botHome, resolvedIsolated];
-    } catch {
-      // Fall back to direct parent + leaf check below.
-    }
-  }
-  return [dirname(resolvedIsolated), resolvedIsolated];
 }
 
 /**
@@ -393,7 +327,7 @@ export function qoderLocalResumeConfigDirForSession(
       configDir: resolvedIsolated,
       env: effectiveEnv,
     });
-    if (isolatedProbe === true) return canonicalizePathDeep(resolvedIsolated);
+    if (isolatedProbe === true) return canonicalizeDeepestExistingPath(resolvedIsolated);
 
     const hostConfigDir = qoderConfigDir(effectiveEnv);
     if (isolatedProbe === false && resolve(hostConfigDir) !== resolvedIsolated) {
@@ -405,7 +339,7 @@ export function qoderLocalResumeConfigDirForSession(
         configDir: hostConfigDir,
         env: effectiveEnv,
       });
-      if (hostProbe === true) return canonicalizePathDeep(hostConfigDir);
+      if (hostProbe === true) return canonicalizeDeepestExistingPath(hostConfigDir);
     }
     // Inconclusive probe or no valid target on either root: suppress.
     return null;
@@ -427,12 +361,12 @@ export function qoderLocalResumeConfigDirForSession(
       configDir: ownerDir,
       env: effectiveEnv,
     });
-    return exists === true ? canonicalizePathDeep(ownerDir) : undefined;
+    return exists === true ? canonicalizeDeepestExistingPath(ownerDir) : undefined;
   }
 
   const primaryDir = effectiveEnv.QODER_CONFIG_DIR?.trim()
     ? qoderConfigDir(effectiveEnv)
-    : defaultHostQoderDir(baseEnv);
+    : defaultQoderConfigDir(baseEnv);
   const botQoderDir = botHomeQoderDir(input.larkAppId, sessionDataDir);
   const botHomeExists = botQoderDir
     ? qoderResumeTargetExists({
@@ -450,7 +384,7 @@ export function qoderLocalResumeConfigDirForSession(
       configDir: primaryDir,
       env: effectiveEnv,
     }) === true;
-    if (!primaryExists) return canonicalizePathDeep(botQoderDir);
+    if (!primaryExists) return canonicalizeDeepestExistingPath(botQoderDir);
     // Both copies hold the transcript (e.g. a session straddled a sandbox
     // flip): pick the newer regular transcript; ties keep the primary root.
     const primaryJsonl = findQoderSessionJsonlPath(nativeId, probeWorkingDir, primaryDir, effectiveEnv);
@@ -458,9 +392,9 @@ export function qoderLocalResumeConfigDirForSession(
     const primaryMtime = regularFileMtimeNoFollow(primaryJsonl);
     const botMtime = regularFileMtimeNoFollow(botJsonl);
     if (botMtime !== null && (primaryMtime === null || botMtime > primaryMtime)) {
-      return canonicalizePathDeep(botQoderDir);
+      return canonicalizeDeepestExistingPath(botQoderDir);
     }
-    return isDefaultHostQoderDir(primaryDir, baseEnv) ? undefined : canonicalizePathDeep(primaryDir);
+    return isDefaultHostQoderDir(primaryDir, baseEnv) ? undefined : canonicalizeDeepestExistingPath(primaryDir);
   }
 
   if (isDefaultHostQoderDir(primaryDir, baseEnv)) return undefined;
@@ -470,7 +404,7 @@ export function qoderLocalResumeConfigDirForSession(
     configDir: primaryDir,
     env: effectiveEnv,
   }) === true) {
-    return canonicalizePathDeep(primaryDir);
+    return canonicalizeDeepestExistingPath(primaryDir);
   }
   return undefined;
 }

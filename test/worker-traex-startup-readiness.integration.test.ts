@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, beforeAll, expect, it } from 'vitest';
 import { cleanupPrivateTmuxRoot } from './helpers/private-tmux-cleanup.js';
-import { workerTestModules, useWorkerTestModulesCleanup } from './helpers/worker-test-modules.js';
+import { workerTestModules, useWorkerTestModulesCleanup, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import { preferredManagedTmuxSocket, tmuxSocketArgs } from '../src/adapters/backend/tmux-socket.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
@@ -32,7 +32,7 @@ type Scenario = 'fresh' | 'resume' | 'loaded-banner' | 'blocked-screens' | 'host
 
 beforeAll(() => {
   workerTestModules({ forceSource: !!process.env.BOTMUX_TEST_WORKER_BINARY });
-}, 120_000);
+}, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
 useWorkerTestModulesCleanup();
 const activeCleanups = new Set<() => Promise<void>>();
 afterEach(async () => {

@@ -33,10 +33,22 @@ describe('conservative Bun batch classification', () => {
   it.each([
     'test/execution-capacity-birth-fixture-hygiene.test.ts',
     'test/guard-adequacy-224a.test.ts',
-  ])('keeps real receiver lifecycle fixture out of shared batches: %s', file => {
+    'test/qoder-runner.test.ts',
+    'test/atomcode-runner.test.ts',
+    'test/vitest-only-allowlist.test.ts',
+  ])('keeps explicitly isolated files out of shared batches: %s', file => {
     expect(classifyBunTestFile(file, 'it("owns its process", () => {});')).toMatchObject({
       batchable: false, reasons: ['BUN_ISOLATED_FILES'],
     });
+  });
+
+  it('pins worker-atomcode-program-status integration suite in BUN_ISOLATED_FILES', () => {
+    const result = classifyBunTestFile(
+      'test/worker-atomcode-program-status.integration.test.ts',
+      'it("owns its process", () => {});',
+    );
+    expect(result.batchable).toBe(false);
+    expect(result.reasons).toContain('BUN_ISOLATED_FILES');
   });
 
   it.each([

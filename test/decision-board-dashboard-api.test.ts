@@ -67,6 +67,19 @@ async function call(method: string, path: string, d: DecisionBoardApiDeps, body?
 }
 
 describe('handleDecisionBoardApi', () => {
+  it('uses online service meta for the effective DM without changing offline roster values', async () => {
+    const d = deps({
+      bots: () => [
+        { larkAppId: 'cli_s', botName: 'online', steward: { enabled: true, taskBoardCard: true }, online: true },
+        { larkAppId: 'cli_off', botName: 'offline', steward: { enabled: true, taskBoardCard: true }, online: false },
+      ],
+      proxyToDaemon: async () => new Response(JSON.stringify({ ok: true, steward: { enabled: true, ready: true, chatId: 'oc_dm' } })),
+    });
+    const result = await call('GET', '/api/decision-board/boards', d.deps);
+    expect(result.json.boards[0].steward).toEqual({ enabled: true, ready: true, chatId: 'oc_dm' });
+    expect(result.json.boards[1].steward).toEqual({ enabled: true, ready: false });
+  });
+
   it('close-in-chat only forwards confirmation/version with trusted actor, never decision fields', async () => {
     const d = deps({ canManageHost: false, identity: H5 });
     const r = await call('POST', '/api/decision-board/cli_s/items/3/close-in-chat', d.deps,
@@ -83,6 +96,28 @@ describe('handleDecisionBoardApi', () => {
     expect(denied.calls).toEqual([]);
     expect(d.calls).toHaveLength(1);
     expect(workbenchH5Capability('POST', '/api/decision-board/cli_s/items/3/close-in-chat')).toBe('board.decide');
+  });
+
+  it('close-in-chat 只透传关闭原因与 closeChildren，类型错误或超长原因在 Dashboard 拒绝', async () => {
+    const d = deps({ canManageHost: false, identity: H5 });
+    const r = await call('POST', '/api/decision-board/cli_s/items/3/close-in-chat', d.deps,
+      { confirmed: true, baseRev: 5, reason: ' 不再推进 ', closeChildren: true, choice: 'A', text: 'forged note' });
+    expect(r.out.status).toBe(200);
+    expect(JSON.parse(String(d.calls[0].init.body))).toEqual({
+      confirmed: true, baseRev: 5, submitter: 'u:on_owner', reason: ' 不再推进 ', closeChildren: true,
+    });
+    const falseResult = await call('POST', '/api/decision-board/cli_s/items/3/close-in-chat', d.deps,
+      { confirmed: true, baseRev: 5, closeChildren: false });
+    expect(falseResult.out.status).toBe(200);
+    expect(JSON.parse(String(d.calls[1].init.body))).toMatchObject({ closeChildren: false });
+    for (const body of [
+      { confirmed: true, baseRev: 5, reason: 1 },
+      { confirmed: true, baseRev: 5, reason: 'x'.repeat(201) },
+      { confirmed: true, baseRev: 5, closeChildren: 'true' },
+    ]) {
+      expect((await call('POST', '/api/decision-board/cli_s/items/3/close-in-chat', d.deps, body)).out.status).toBe(400);
+    }
+    expect(d.calls).toHaveLength(2);
   });
 
   it('不是看板路径不接手', async () => {

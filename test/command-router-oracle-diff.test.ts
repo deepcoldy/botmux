@@ -11,7 +11,7 @@
  * Run: bun run vitest run test/command-router-oracle-diff.test.ts
  */
 import { describe, it, expect } from 'vitest';
-import { classifySlash, type SlashRouteDecision, type SlashRouteInput } from '../src/core/command-router.js';
+import { classifySlash, parseSlashCommandInvocation, type SlashRouteDecision, type SlashRouteInput } from '../src/core/command-router.js';
 import { SESSION_PHASES, type SessionPhase } from '../src/core/session-phase.js';
 import {
   legacySlashRoute,
@@ -57,6 +57,12 @@ const PASSTHROUGH_CONFIGS: Array<{ name: string; cliId?: string; passthrough: Re
   // PR #4358 起 /effort 对 qodercli 登记为 existingOnly daemon 命令；该轴先暴露
   // 冻结 oracle 的 forward/unknown 行为，再由下方 INTENTIONAL 精确登记新决策。
   { name: 'qodercli 无 raw 面', cliId: 'qodercli', passthrough: new Set(), coldStart: new Set() },
+  // PR #4796 起 qodercli 的生效透传集从空集改为窄放行 /compact
+  // （resolvePassthroughCommands 的 NARROW_FRAMED_PASSTHROUGH_COMMANDS）。
+  // classifySlash 本身未改：该轴把新配置集同时喂给冻结 oracle 与新路由器做穷举
+  // 差分，覆盖 /compact 及其参数/多行形状在窄放行配置下的判定；qoder /effort 的
+  // 既有有意差异仍由下方 INTENTIONAL 的 #4358 规则按 cliId 吸收。
+  { name: 'qodercli 窄放行 /compact（#4796）', cliId: 'qodercli', passthrough: new Set(['/compact']), coldStart: new Set() },
 ];
 const SENDERS: Array<{ name: string; senderIsBot: boolean; acceptSlashFromBots: boolean }> = [
   { name: '真人', senderIsBot: false, acceptSlashFromBots: true },
@@ -345,5 +351,80 @@ describe('remote-runner delegation oracle delta (#3469)', () => {
         }
       }
     }
+  });
+});
+
+describe('qodercli /effort extra-level multiline payload header gating', () => {
+  it('accepts multiline /effort (auto|none|ultracode) strictly for qodercli and rejects them on other CLIs', () => {
+    for (const level of ['auto', 'none', 'ultracode'] as const) {
+      const multiline = `/effort ${level}\n检查构建状态\n/literal-line`;
+      const qoderDecision = classifySlash({
+        text: multiline,
+        context: 'thread',
+        phase: 'running',
+        cliId: 'qodercli',
+        passthrough: new Set(),
+        coldStartPassthrough: new Set(),
+        senderIsBot: false,
+        acceptSlashFromBots: true,
+      });
+      expect(parseSlashCommandInvocation(multiline, 'qodercli')).toEqual({
+        cmd: '/effort',
+        content: multiline,
+      });
+      expect(qoderDecision).toEqual({
+        kind: 'daemon',
+        cmd: '/effort',
+        content: multiline,
+        sessionPolicy: 'existing_only',
+      });
+
+      for (const otherCli of [undefined, 'codex', 'codex-app', 'atomcode', 'claude-code', 'antigravity'] as const) {
+        expect(parseSlashCommandInvocation(multiline, otherCli), `${String(otherCli)} /effort ${level}`).toBeNull();
+      }
+
+      for (const cfg of PASSTHROUGH_CONFIGS.filter(c => c.cliId !== 'qodercli')) {
+        const otherDecision = classifySlash({
+          text: multiline,
+          context: 'thread',
+          phase: 'dormant',
+          cliId: cfg.cliId,
+          passthrough: cfg.passthrough,
+          coldStartPassthrough: cfg.coldStart,
+          senderIsBot: false,
+          acceptSlashFromBots: true,
+        });
+        expect(otherDecision, `${cfg.name} /effort ${level}`).toEqual({ kind: 'forward', reason: 'discussion' });
+      }
+    }
+
+    // Codex's `ultra` is not a Qoder effort level, so multiline `/effort ultra` is rejected for qodercli
+    // while still accepted for codex / codex-app.
+    expect(classifySlash({
+      text: '/effort ultra\ncheck',
+      context: 'thread',
+      phase: 'running',
+      cliId: 'qodercli',
+      passthrough: new Set(),
+      coldStartPassthrough: new Set(),
+      senderIsBot: false,
+      acceptSlashFromBots: true,
+    })).toEqual({ kind: 'forward', reason: 'discussion' });
+
+    expect(classifySlash({
+      text: '/effort ultra\ncheck',
+      context: 'thread',
+      phase: 'running',
+      cliId: 'codex-app',
+      passthrough: new Set(),
+      coldStartPassthrough: new Set(),
+      senderIsBot: false,
+      acceptSlashFromBots: true,
+    })).toEqual({
+      kind: 'daemon',
+      cmd: '/effort',
+      content: '/effort ultra\ncheck',
+      sessionPolicy: 'existing_only',
+    });
   });
 });

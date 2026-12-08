@@ -18,6 +18,8 @@
 interface BridgedPeerEntry {
   registration: symbol;
   textFrames: boolean;
+  machineId?: string;
+  platformUrl?: string;
 }
 
 const bridgedPorts = new Map<number, BridgedPeerEntry>();
@@ -27,11 +29,16 @@ const bridgedPorts = new Map<number, BridgedPeerEntry>();
  *  reused by a newer bridge, the old close must not unregister the new one. */
 export function registerPlatformTunnelBridge(
   localPort: number | undefined,
-  options?: { textFrames?: boolean },
+  options?: { textFrames?: boolean; machineId?: string; platformUrl?: string },
 ): () => void {
   if (typeof localPort !== 'number' || !Number.isInteger(localPort) || localPort <= 0) return () => {};
   const registration = Symbol('platform-tunnel-bridge');
-  bridgedPorts.set(localPort, { registration, textFrames: Boolean(options?.textFrames) });
+  bridgedPorts.set(localPort, {
+    registration,
+    textFrames: Boolean(options?.textFrames),
+    machineId: options?.machineId,
+    platformUrl: options?.platformUrl,
+  });
   return () => {
     if (bridgedPorts.get(localPort)?.registration === registration) bridgedPorts.delete(localPort);
   };
@@ -45,6 +52,16 @@ export function isPlatformTunnelPeer(
 ): boolean {
   if (!socket?.remoteAddress || !LOOPBACK.has(socket.remoteAddress)) return false;
   return typeof socket.remotePort === 'number' && bridgedPorts.has(socket.remotePort);
+}
+
+/** Binding identity carried by this specific platform bridge, when known. */
+export function platformTunnelIdentityForPeer(
+  socket: { remoteAddress?: string | null; remotePort?: number | null } | undefined,
+): { machineId: string; platformUrl?: string } | null {
+  if (!socket?.remoteAddress || !LOOPBACK.has(socket.remoteAddress)) return null;
+  if (typeof socket.remotePort !== 'number') return null;
+  const entry = bridgedPorts.get(socket.remotePort);
+  return entry?.machineId ? { machineId: entry.machineId, platformUrl: entry.platformUrl } : null;
 }
 
 /** True when `socket` is bridged over a platform tunnel negotiated for JSON text

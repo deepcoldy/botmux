@@ -3005,7 +3005,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         if (pickerData.generation !== defaultPickerGeneration(larkAppId, current.config)) return {};
         return { card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, models, current.config.model, loc,
           refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly,
-          current.config.cliConfigDir ?? '', replaceBuiltIn)) } };
+          current.config.cliConfigDir ?? '', replaceBuiltIn, pickerData.modelLabels)) } };
       }
       const d = getConfigCardData(larkAppId, modelChoicesFor(getBot(larkAppId)));
       return d ? { card: { type: 'raw' as const, data: JSON.parse(buildConfigCard(d, loc)) } } : {};
@@ -3215,7 +3215,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (!pickerData) {
         return { toast: { type: pickerNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText}${pickerNote}` } };
       }
-      const { models: choices, load, customModelsOnly, cliConfigDir: dataCliConfigDir, replaceBuiltIn } = pickerData;
+      const { models: choices, load, customModelsOnly, cliConfigDir: dataCliConfigDir, replaceBuiltIn, modelLabels } = pickerData;
       if (defaultModelSelectionKey(larkAppId) !== cardSelectionKey || !botAcceptsLaunchModel(current.config)
         || !current.resolvedAllowedUsers.includes(operatorOpenId)
         || dataCliConfigDir !== (current.config.cliConfigDir ?? '')) {
@@ -3224,7 +3224,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return { toast: { type: pickerNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText}${pickerNote}` },
         card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, choices, current.config.model, loc,
           cardSelectionKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly,
-          current.config.cliConfigDir ?? '', replaceBuiltIn)) } };
+          current.config.cliConfigDir ?? '', replaceBuiltIn, modelLabels)) } };
     }
     const fieldNote = await agentManagedNoteSuffix(larkAppId, spec.key, loc);
     return { toast: { type: fieldNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText}${fieldNote}` }, ...(await reRender()) };
@@ -4165,7 +4165,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (changingModel && actionType !== pickerAction) return warning('card.session_settings.stale');
       const selected = typeof action?.option === 'string' ? action.option : '';
       const selection = await sessionModelPickerData(ds, { includeLoad: false });
-      const { models } = selection;
+      const { models, modelLabels: selectionModelLabels } = selection;
       const mutation = await tryWithBotTurnMutation(ds.larkAppId, 1000, () => {
         const current = getSessionByActionValue(activeSessions, rootId, ds.larkAppId, value.session_id, actionType);
         const currentConfig = getBot(ds.larkAppId).config;
@@ -4219,7 +4219,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       };
       if (!selection.isCurrent()) return feedback;
       const card = buildSessionModelPickerCard(ds, rootId, models, ds.activeModel ?? ds.session.model, loc, pickerAction,
-        undefined, privateRecipient);
+        undefined, privateRecipient, selectionModelLabels);
       if (!privateRecipient) return { ...feedback, card: { type: 'raw' as const, data: JSON.parse(card) } };
       const refreshVersion = claudeSettingsPickerVersion(ds);
       return { ...feedback, afterAck: async () => {
@@ -4272,12 +4272,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (!mutation.acquired) return warning('card.effort.busy');
       if (mutation.value !== 'saved') return warning(mutation.value === 'stale' ? 'card.topic_effort.stale' : `card.effort.${mutation.value}`);
       if (requested) return { toast: { type: 'info', content: t('card.topic_effort.restart_in_progress', undefined, loc) } };
-      const { models, load } = await sessionModelPickerData(ds);
+      const { models, load, modelLabels } = await sessionModelPickerData(ds);
       if (getSessionByActionValue(activeSessions, rootId, ds.larkAppId, value.session_id, actionType) !== ds
         || !canOperate(ds.larkAppId, ds.chatId, operatorOpenId)) return warning('card.topic_effort.stale');
       return { toast: { type: 'success', content: t('card.topic_effort.saved', undefined, loc) },
         card: { type: 'raw' as const, data: JSON.parse(buildSessionModelPickerCard(ds, rootId, models,
-          ds.activeModel ?? ds.session.model, loc, 'session_model_pick', load)) } };
+          ds.activeModel ?? ds.session.model, loc, 'session_model_pick', load, undefined, modelLabels)) } };
     }
 
     if (actionType === 'set_reasoning_effort') {
@@ -4882,6 +4882,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
           undefined,
           clickedCardMoreActionsPinned(ds, cardMessageId),
+          getBot(ds.larkAppId).config,
         );
         scheduleCardPatch(ds, cardJson);
       }
@@ -5667,6 +5668,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           // not ds.streamCardId: omit the pin control (the helper also covers
           // the nonce-mismatch frozen case via the message identity check).
           clickedCardMoreActionsPinned(ds, cardMessageId),
+          getBot(ds.larkAppId).config,
         );
         return { cardJson, unavailable };
       };
@@ -5942,6 +5944,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
           undefined,
           clickedCardMoreActionsPinned(ds, cardMessageId),
+          getBot(ds.larkAppId).config,
         );
         if (cardMessageId && cardMessageId !== ds.streamCardId) {
           updateMessage(ds.larkAppId, cardMessageId, cardJson).catch(err =>
@@ -6060,6 +6063,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
           undefined,
           clickedCardMoreActionsPinned(ds, cardMessageId),
+          getBot(ds.larkAppId).config,
         );
         return {
           toast: { type: 'success', content: t('card.action.stop_sent', { cliName: sessionCliDisplayName(ds) }, locDs) },
@@ -6495,6 +6499,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
           undefined,
           clickedCardMoreActionsPinned(ds, cardMessageId),
+          getBot(ds.larkAppId).config,
         );
         try { return JSON.parse(cardJson); } catch { /* fall through */ }
       }

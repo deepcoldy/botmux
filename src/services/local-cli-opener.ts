@@ -15,6 +15,7 @@ import { getSessionPersistentBackendType, persistentBackendTargetForSession } fr
 import { readGlobalConfig, type LocalCliOpenMode } from '../global-config.js';
 import { resolveCliSpawn } from '../core/self-spawn.js';
 import { probeHcAvailability } from '../setup/ensure-hc.js';
+import { atomcodeLocalResumeHomeForSession } from './atomcode-launch-home.js';
 import { qoderLocalResumeConfigDirForSession } from './qoder-launch-home.js';
 
 export const LOCAL_CLI_IDS = [
@@ -42,6 +43,7 @@ export const LOCAL_CLI_IDS = [
   'doubao',
   'codebuddy',
   'qodercli',
+  'atomcode',
 ] as const satisfies readonly CliId[];
 
 export type LocalCliId = typeof LOCAL_CLI_IDS[number];
@@ -73,6 +75,7 @@ const RESUME_COMMAND_PREFIXES: Record<Exclude<LocalCliId, 'oh-my-pi'>, string> =
   'doubao': 'doubao --resume',
   'codebuddy': 'codebuddy --resume',
   'qodercli': 'qodercli --resume',
+  'atomcode': 'atomcode resume',
 };
 
 type AdoptedMetadata = NonNullable<DaemonSession['adoptedFrom']> | NonNullable<DaemonSession['session']['adoptedFrom']>;
@@ -242,6 +245,20 @@ function quoteKnownResumeCommand(cliId: LocalCliId, raw: string): string | null 
     if (!sid || sid.startsWith("'")) return null;
     return `${RESUME_COMMAND_PREFIXES.qodercli} ${shellQuote(sid)}`;
   }
+  if (cliId === 'atomcode') {
+    const quoted = String.raw`'(?:[^']|'\\'')*'`;
+    const quotedMatch = new RegExp(`^atomcode resume (${quoted})(?![\\s\\S])`).exec(raw);
+    if (quotedMatch) {
+      const sid = quotedMatch[1].slice(1, -1).split("'\\''").join("'");
+      return sid && shellQuote(sid) === quotedMatch[1] ? raw : null;
+    }
+    const spacePrefix = `${RESUME_COMMAND_PREFIXES.atomcode} `;
+    if (!raw.startsWith(spacePrefix)) return null;
+    const sid = raw.slice(spacePrefix.length).trim();
+    // Reject malformed/trailing-payload single-quoted forms (e.g. `'sid'; pwn`).
+    if (!sid || sid.startsWith("'")) return null;
+    return `${RESUME_COMMAND_PREFIXES.atomcode} ${shellQuote(sid)}`;
+  }
   const prefix = `${RESUME_COMMAND_PREFIXES[cliId]} `;
   if (!raw.startsWith(prefix)) return null;
   const sid = raw.slice(prefix.length).trim();
@@ -409,7 +426,10 @@ function buildLocalCliResumeCommand(
   if (!workingDir) return fail('missing_working_dir', 'Session working directory is missing.');
 
   const runtimeExecutable = frozenRuntimeExecutable(ds, cliId);
-  const adapter = opts.adapterFactory?.(cliId) ?? createCliAdapterSync(cliId, runtimeExecutable);
+  const adapter = opts.adapterFactory?.(cliId) ?? createCliAdapterSync(cliId, runtimeExecutable, {
+    configDir: ds.session.adoptedFrom || ds.adoptedFrom ? undefined : ds.session.cliConfigDir
+      ?? (cliId === 'codex' ? ds.session.codexProfileHome : undefined),
+  });
   const rawResume = adapter.buildResumeCommand?.({
     sessionId: ds.session.sessionId,
     cliSessionId: nativeResumeId(ds),
@@ -433,6 +453,29 @@ function buildLocalCliResumeCommand(
   const configuredEnv = ds.initConfig?.env ?? (skipBotSet ? undefined : botCfg?.env);
   const configuredEnvUnset = ds.initConfig?.envUnset ?? botCfg?.envUnset;
   const sessionDataDir = process.env.SESSION_DATA_DIR ?? config.session.dataDir;
+  const localAtomcodeHome = cliId === 'atomcode'
+    ? atomcodeLocalResumeHomeForSession({
+        larkAppId: ds.larkAppId,
+        session: ds.session,
+        initConfig: ds.initConfig,
+        cliId,
+        // Uniform live-bot fallback across all three surfaces; the resolver
+        // honors explicit initConfig.readIsolation:false precedence itself.
+        botReadIsolation: botCfg?.readIsolation,
+        botWrapperCli: botCfg?.wrapperCli,
+        sessionDataDir,
+        env: configuredEnv,
+        envUnset: configuredEnvUnset,
+        // Use the same adopt-aware id/cwd the raw resume command and `cd` use.
+        cliSessionIdOverride: nativeResumeId(ds),
+        workingDirOverride: workingDir,
+      })
+    : undefined;
+  // A redirected AtomCode session with an unsafe path chain or unconstructible
+  // isolated root must not emit an exact-resume against the host default root.
+  if (localAtomcodeHome === null) {
+    return fail('missing_resume_id', 'AtomCode isolated resume root is unavailable or unsafe; exact resume suppressed.');
+  }
   const localQoderHome = cliId === 'qodercli'
     ? qoderLocalResumeConfigDirForSession({
         larkAppId: ds.larkAppId,
@@ -457,9 +500,11 @@ function buildLocalCliResumeCommand(
     return fail('missing_resume_id', 'Qoder isolated resume root is unavailable or unsafe; exact resume suppressed.');
   }
   const envOpts = {
-    env: localQoderHome
-      ? { ...configuredEnv, QODER_CONFIG_DIR: localQoderHome }
-      : configuredEnv,
+    env: localAtomcodeHome
+      ? { ...configuredEnv, ATOMCODE_HOME: localAtomcodeHome }
+      : localQoderHome
+        ? { ...configuredEnv, QODER_CONFIG_DIR: localQoderHome }
+        : configuredEnv,
     envUnset: configuredEnvUnset,
   };
   const finalResumeCommand = withResumeCommandEnv(

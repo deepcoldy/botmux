@@ -32,7 +32,7 @@ import { pathToFileURL } from 'node:url';
 import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
 import { scratchMountRuntimeAvailable } from './helpers/scratch-mount-probe.js';
 import { isBunRuntime, nodeTsRunnerPrefix, resolveNodeExecutable, spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
-import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
+import { useWorkerTestModulesCleanup, workerTestModules, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
 import {
   attachSandboxOutbox,
   mountsAtOrUnder,
@@ -66,7 +66,7 @@ useWorkerTestModulesCleanup();
 beforeAll(() => {
   workerModules = workerTestModules();
   nodeExecutable = resolveNodeExecutable();
-}, 60_000);
+}, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
 
 // Batch concurrent non-scratch tests into pairs behind an afterAll hook barrier
 // so bare `bun test` (default --max-concurrency=20) never starts later batches'

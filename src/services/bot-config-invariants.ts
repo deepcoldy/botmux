@@ -1,5 +1,6 @@
 import { isRemoteBackendId, resolvePairedBackendId } from '../core/remote-cli-ids.js';
 import { parseSandboxNetworkPolicy } from '../core/sandbox-network-policy.js';
+import { validateCodexConfigHome } from './codex-config-home.js';
 // 直接依赖叶子模块，勿改从 core/reply-delivery 取：reply-delivery import
 // bot-registry，而 bot-registry 经 turn-reply-card → card-handler →
 // bot-config-store → config-store 回到本文件，取道 reply-delivery 会闭合环，
@@ -8,6 +9,7 @@ import { parseSandboxNetworkPolicy } from '../core/sandbox-network-policy.js';
 import { scratchRefusesExplicitTranscript, zeroPromptInjectionUnsupportedReason } from '../core/zero-prompt-support.js';
 import { supportsTranscriptReplyDelivery } from '../services/structured-bridge-clis.js';
 export type BotConfigInvariantError =
+  | 'codex_config_home_conflict'
   | 'codex_browser_requires_codex_app'
   | 'codex_browser_config_conflict'
   | 'existing_app_server_sandbox_conflict'
@@ -52,6 +54,7 @@ export function zeroPromptBackendChangeError(
 /** Cross-field invariants shared by every bots.json writer. */
 export function botConfigInvariantError(entry: any): BotConfigInvariantError | undefined {
   if (!entry || typeof entry !== 'object') return undefined;
+  try { validateCodexConfigHome(entry); } catch { return 'codex_config_home_conflict'; }
   if (entry.sandboxNetworkPolicy !== undefined) {
     try { parseSandboxNetworkPolicy(entry.sandboxNetworkPolicy); } catch { return 'invalid_sandbox_network_policy'; }
     if ((entry.sandbox !== true && entry.sandbox !== 'oncall') || (entry.backendType ?? 'pty') !== 'pty' || entry.existingAppServer) return 'sandbox_network_policy_requires_local_pty_oncall';

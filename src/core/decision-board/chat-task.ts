@@ -16,8 +16,13 @@ export type ChatTaskKind = 'needs_you' | 'interrupted' | 'working' | 'unreadable
 /** 汇总里各状态的先后顺序。 */
 export const CHAT_TASK_KINDS: readonly ChatTaskKind[] = ['needs_you', 'interrupted', 'working', 'unreadable', 'delivered', 'idle', 'closed', 'no_session'];
 
-export interface ChatTaskState {
+export interface ChatTaskScope {
   chatId: string;
+  /** Native Lark topic id (`omt_…`); absent means aggregate the whole chat. */
+  threadId?: string;
+}
+
+export interface ChatTaskState extends ChatTaskScope {
   kind: ChatTaskKind;
   /** needs_you 的原因。 */
   reason?: NeedsYouReason;
@@ -112,6 +117,34 @@ export function itemChatIds(item: Pick<BoardItem, 'primaryChat'>, links: readonl
   for (const l of links) if (l.kind === 'chat' && !ids.includes(l.ref)) ids.push(l.ref);
   if (item.primaryChat && !ids.includes(item.primaryChat)) ids.unshift(item.primaryChat);
   return ids.filter(id => id !== stewardChatId);
+}
+
+export function chatTaskScopeKey(scope: ChatTaskScope): string {
+  return scope.threadId ? `${scope.chatId}/${scope.threadId}` : scope.chatId;
+}
+
+/**
+ * 事项要看的聊天作用域：chat 链接保留整群语义；thread 链接只读对应原生话题。
+ * 同一 chat 可同时存在整群与多个 thread 作用域，彼此不去重合并。
+ */
+export function itemChatScopes(item: Pick<BoardItem, 'primaryChat'>, links: readonly BoardLink[], stewardChatId?: string): ChatTaskScope[] {
+  const scopes: ChatTaskScope[] = [];
+  const add = (scope: ChatTaskScope, front = false): void => {
+    if (scope.chatId === stewardChatId) return;
+    const key = chatTaskScopeKey(scope);
+    if (scopes.some(existing => chatTaskScopeKey(existing) === key)) return;
+    if (front) scopes.unshift(scope);
+    else scopes.push(scope);
+  };
+  for (const link of links) {
+    if (link.kind === 'chat') add({ chatId: link.ref });
+    else if (link.kind === 'thread') {
+      const [chatId, threadId] = link.ref.split('/');
+      if (chatId && threadId) add({ chatId, threadId });
+    }
+  }
+  if (item.primaryChat) add({ chatId: item.primaryChat }, true);
+  return scopes;
 }
 
 export type TaskHintKind = 'task_needs_you' | 'task_interrupted' | 'task_delivered';

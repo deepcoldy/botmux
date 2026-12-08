@@ -631,10 +631,10 @@ export class SessionController {
       if (!proven || (context.scope.runtime && !sameRuntime(context.scope.runtime, proven.scope.runtime))
         || (context.scope.execution && proven.scope.execution && context.scope.execution.executionId !== proven.scope.execution.executionId)) return { kind: 'reject', reason: 'output_origin_conflict' };
     }
-    // A native conversation ID observes the runtime even when its opening
-    // input is still queued. Do not reconstruct execution authority from the
-    // notification's display-only turnId (or create an input admission for it).
-    if (message.type !== 'cli_session_id' && !context.scope.execution && typeof message.turnId === 'string' && context.scope.runtime && this.store.authorizedProducer(this.ref, context.scope.runtime, channel)) {
+    // Native conversation IDs and frozen-CLI observations describe the runtime,
+    // not execution acceptance. Never reconstruct/mint execution authority from
+    // their display-only turnIds.
+    if (message.type !== 'cli_session_id' && message.type !== 'cli_frozen' && !context.scope.execution && typeof message.turnId === 'string' && context.scope.runtime && this.store.authorizedProducer(this.ref, context.scope.runtime, channel)) {
       // Scenario 3B late-recovery final_output carries a synthetic `late-recovery-*`
       // turnId anchored to `replyTurnId`. Attach `execution_output` to the
       // originating execution instead of minting an unclosed synthetic contract.
@@ -699,9 +699,9 @@ export class SessionController {
     // describe this CLI now, so they land on the runtime it continued into.
     // Without this, every `working` frame of that turn is refused as a stale
     // runtime's, and the daemon keeps the turn looking idle until it ends.
-    const liveRuntime = runtime && (message.type === 'prompt_ready' || message.type === 'screen_update')
+    const liveRuntime = runtime && ['prompt_ready', 'screen_update', 'active_runtime', 'native_reasoning', 'claude_effort', 'model_fallback', 'codex_service_tier'].includes(message.type)
       ? this.continuedInto(runtime, channel) : runtime;
-    if (liveRuntime && ['prompt_ready', 'screen_update', 'active_runtime', 'claude_effort', 'native_reasoning', 'remote_backend_state', 'remote_usage', 'usage_update', 'cli_session_id'].includes(message.type)
+    if (liveRuntime && ['prompt_ready', 'screen_update', 'active_runtime', 'claude_effort', 'native_reasoning', 'model_fallback', 'codex_service_tier', 'remote_backend_state', 'remote_usage', 'usage_update', 'cli_session_id'].includes(message.type)
       && !this.store.acceptObservation(this.ref, channel, liveRuntime, context.sequence)) return { kind: 'reject', reason: 'stale_observation_sequence' };
     let event: ContractEvent | undefined;
     if (message.type === 'ready') event = { type: 'worker_online', worker: channel };

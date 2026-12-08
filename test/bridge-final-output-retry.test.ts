@@ -35,6 +35,7 @@ import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
 import { resolveAsyncTriggerState } from '../src/services/async-trigger-state.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import { privateGuidance, type GuidanceIo } from '../src/services/private-guidance.js';
+import { productionFunction } from './helpers/codex-async-answer-function-harness.js';
 
 const topicDetailMock = vi.fn(async () => ({ items: [{ message_id: 'om_root', deleted: true }] }));
 const settleCodexAppBtwQuotaMock = vi.hoisted(() => vi.fn(async () => true));
@@ -3971,6 +3972,286 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     afterEach(() => { vi.unstubAllEnvs(); });
 
     it.each([
+      { name: 'the exact reply target', expected: ['ou_requester'] },
+      { name: 'a retained requester after the short index is pruned', pruned: true, expected: ['ou_requester'] },
+      { name: 'a hidden footer', hiddenFooter: true, expected: ['ou_requester'] },
+      { name: 'a missing requester', missing: true, expected: [] },
+      { name: 'a bot requester', bot: true, expected: [] },
+      { name: 'a cross-chat requester with a local delivery target', crossChat: true, expected: [] },
+      { name: 'a scheduled result anchored to an old IM turn', turnId: 'schedule:job:run', expected: [] },
+      { name: 'a CLI scheduled result anchored to an old IM turn', turnId: 'scheduled-fire', expected: [] },
+    ])('uses turn-bound addressing for $name', async ({ expected, pruned, hiddenFooter, missing, bot, crossChat, turnId }) => {
+      const sessionReply = vi.fn().mockRejectedValueOnce(new Error('transient')).mockResolvedValue('om_reply');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      vi.mocked(getBot).mockReturnValue({ ...getBot('app_test'), config: {
+        ...getBot('app_test').config, cliId: 'codex', ...(hiddenFooter ? { replyFooterRecipients: false } : {}),
+      } });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.scope = 'chat';
+      ds.session.ownerOpenId = 'ou_owner';
+      ds.session.quoteTargetId = 'om_later';
+      ds.session.quoteTargetSenderOpenId = 'ou_later';
+      ds.session.turnReplyContexts = { om_question: {
+        target, sourceMessageId: 'om_question', quoteTargetId: 'om_quoted', replyTargetSenderOpenId: 'ou_quoted',
+        ...(pruned ? { requesterOpenId: 'ou_requester', requesterIsBot: false } : {}),
+        ...(crossChat ? { crossChatOrigin: { sourceChatId: ds.chatId, followedChatId: 'oc_other', followedRootMessageId: 'om_other' } } : {}),
+      } };
+      ds.session.replyTargets = pruned || missing ? {} : { om_question: {
+        updatedAt: new Date().toISOString(), rootMessageId: target.rootMessageId, senderOpenId: 'ou_requester',
+        participants: [{ openId: 'ou_requester', isBot: bot === true }, { openId: 'ou_later', isBot: false }],
+      } };
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+      deliver(ds, { ...finalOutputMsg(), turnId: turnId ?? 'om_later', replyTurnId: 'om_question' }, 'tag', 0);
+      await vi.advanceTimersByTimeAsync(0);
+      ds.session.replyTargets = {};
+      ds.session.turnReplyContexts = {};
+      await vi.advanceTimersByTimeAsync(5000);
+
+      expect(sessionReply).toHaveBeenCalledTimes(2);
+      for (const call of sessionReply.mock.calls) {
+        expect(call[4]).toBe('om_question');
+        expect(call[5]?.replyTarget).toEqual(target);
+        expect([...String(call[1]).matchAll(/<at id=(ou_\w+)><\/at>/g)].map(match => match[1])).toEqual(expected);
+        if (hiddenFooter) expectBodyOnlyMention(String(call[1]), 'ou_requester');
+      }
+    });
+
+    it.each([
+      { shape: 'persisted coarse false', hiddenFooter: false },
+      { shape: 'persisted coarse false', hiddenFooter: true },
+      { shape: 'legacy open id only', hiddenFooter: false },
+      { shape: 'legacy open id only', hiddenFooter: true },
+      { shape: 'restored output control', hiddenFooter: false },
+      { shape: 'restored output control', hiddenFooter: true },
+    ] as const)('keeps an unknown ordinary requester out of automatic mentions: $shape, hiddenFooter=$hiddenFooter',
+      async ({ shape, hiddenFooter }) => {
+        const sessionReply = vi.fn(async () => 'om_reply');
+        initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+        vi.mocked(getBot).mockReturnValue({ ...getBot('app_test'), config: {
+          ...getBot('app_test').config, cliId: 'codex', ...(hiddenFooter ? { replyFooterRecipients: false } : {}),
+        } });
+        const ds = makeDs();
+        ds.adoptedFrom = undefined;
+        ds.scope = 'chat';
+        ds.session.ownerOpenId = 'ou_owner';
+        ds.session.quoteTargetId = 'om_later';
+        ds.session.quoteTargetSenderOpenId = 'ou_later';
+        const openId = 'ou_unknown_requester';
+        let control: any;
+        if (shape === 'persisted coarse false') {
+          ds.session.turnReplyContexts = { om_unknown: {
+            target, requesterOpenId: openId, quoteTargetId: 'om_unknown',
+            replyTargetSenderOpenId: openId, replyTargetSenderIsBot: false,
+          } };
+          ds.session.replyTargets = { om_unknown: {
+            updatedAt: new Date().toISOString(), senderOpenId: openId, participants: [{ openId }],
+          } };
+        } else if (shape === 'legacy open id only') {
+          ds.session.turnReplyContexts = { om_unknown: { target, requesterOpenId: openId } };
+          ds.session.replyTargets = {};
+        } else {
+          ds.session.turnReplyContexts = {};
+          ds.session.replyTargets = {};
+          control = {
+            record: { sink: { kind: 'im', context: {
+              target, requesterOpenId: openId, replyTargetSenderOpenId: openId, replyTargetSenderIsBot: false,
+            }, chatId: ds.chatId, chatType: ds.chatType } },
+            owns: () => true,
+            freezeTransport: (_key: string, proposed: unknown) => proposed,
+            effect: vi.fn(),
+          };
+        }
+        const { logger } = await import('../src/utils/logger.js');
+        const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        try {
+          const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+          deliver(ds, { ...finalOutputMsg(), turnId: 'om_unknown' }, 'unknown-requester', 0,
+            undefined, control?.owns, target, undefined, undefined, undefined, undefined, control);
+          await vi.advanceTimersByTimeAsync(10);
+
+          expect(sessionReply).toHaveBeenCalledOnce();
+          const card = String(sessionReply.mock.calls[0][1]);
+          expect(card).not.toContain(`<at id=${openId}></at>`);
+          expect(warn).toHaveBeenCalledOnce();
+          expect(warn.mock.calls[0][0]).toContain('om_unknown');
+        } finally { warn.mockRestore(); }
+      });
+
+    it.each([
+      { name: 'a final in the original followed thread', kind: 'final', root: 'om_followed', attempt: 2, suppress: true },
+      { name: 'a final in a different thread', kind: 'final', root: 'om_other', attempt: 2, suppress: false },
+      { name: 'a final from an earlier attempt', kind: 'final', root: 'om_followed', attempt: 1, suppress: false },
+      { name: 'a progress send in the followed thread', kind: 'progress', root: 'om_followed', attempt: 2, suppress: false },
+    ] as const)('deduplicates a followed-thread final after $name only when it answered this attempt', async ({ kind, root, attempt, suppress }) => {
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.session.turnReplyContexts = { om_question: {
+        target, requesterOpenId: 'ou_requester', requesterIsBot: false,
+        crossChatOrigin: { sourceChatId: ds.chatId, followedChatId: 'oc_followed', followedRootMessageId: 'om_followed' },
+      } };
+      const ledger = new TurnSendLedger(config.session.dataDir);
+      await ledger.execute({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_question', dispatchAttempt: attempt },
+        kind, 'explicit reply', async () => 'om_explicit', { marker: {
+          content: 'explicit reply', responseKind: kind, deliveryKind: 'detoured_send', targetChatId: 'oc_followed', targetRootMessageId: root,
+        } });
+      const sessionReply = vi.fn(async () => 'om_transcript');
+      const onComplete = vi.fn();
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+      deliver(ds, { ...finalOutputMsg(), turnId: 'om_question', dispatchAttempt: 2 }, 'tag', 0, onComplete);
+      await vi.waitFor(() => expect(onComplete).toHaveBeenCalledWith(true, suppress ? 'om_explicit' : 'om_transcript'));
+
+      expect(sessionReply).toHaveBeenCalledTimes(suppress ? 0 : 1);
+    });
+
+    describe('adversarial followed-thread checkpoints', () => {
+      const turnId = 'om_followed_turn';
+      const chatId = 'oc_followed';
+      const rootMessageId = 'om_followed';
+      const messageId = 'om_explicit';
+      const crossChatOrigin = { sourceChatId: 'oc_chat', followedChatId: chatId, followedRootMessageId: rootMessageId };
+      function probeSession() {
+        const ds = makeDs();
+        ds.adoptedFrom = undefined;
+        ds.session.turnReplyContexts = { [turnId]: {
+          target, requesterOpenId: 'ou_requester', requesterIsBot: false, crossChatOrigin,
+        } };
+        return ds;
+      }
+      const explicitMarker = {
+        content: 'explicit reply', responseKind: 'final' as const, deliveryKind: 'detoured_send' as const,
+        targetChatId: chatId, targetRootMessageId: rootMessageId,
+      };
+      const keyFor = (ds: DaemonSession, dispatchAttempt: number) => ({
+        larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId, dispatchAttempt,
+      });
+      const automatic = { ...finalOutputMsg(), turnId, dispatchAttempt: 2 };
+      const usingReply = (sessionReply = vi.fn(async (..._args: any[]) => 'om_transcript')) => {
+        initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+        return sessionReply;
+      };
+
+      it('suppresses automatic output when current receipt lands before its queued first provider effect', async () => {
+        const ds = probeSession();
+        const sessionReply = usingReply();
+        const onComplete = vi.fn();
+        const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+        deliver(ds, automatic, 'probe', 0, onComplete);
+        await new TurnSendLedger(config.session.dataDir).execute(
+          keyFor(ds, 2), 'final', 'explicit reply', async () => messageId, { marker: explicitMarker },
+        );
+        await vi.advanceTimersByTimeAsync(10);
+        expect({ sends: sessionReply.mock.calls.length, complete: onComplete.mock.calls })
+          .toEqual({ sends: 0, complete: [[true, messageId]] });
+      });
+
+      it.each(['delivered', 'rejected'])('waits for an explicit provider response that is eventually %s', async outcome => {
+        const ds = probeSession();
+        const sessionReply = usingReply();
+        const onComplete = vi.fn();
+        const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+        let completeProvider!: (id: string) => void;
+        let rejectProvider!: (error: Error) => void;
+        let started!: () => void;
+        const start = new Promise<void>(resolve => { started = resolve; });
+        const ledger = new TurnSendLedger(config.session.dataDir);
+        const write = ledger.execute(keyFor(ds, 2), 'final', 'explicit reply',
+          () => { started(); return new Promise<string>((resolve, reject) => { completeProvider = resolve; rejectProvider = reject; }); },
+          { marker: explicitMarker, fenced: true, noSideEffect: () => true }).catch(error => error);
+        await start;
+        deliver(ds, automatic, 'probe', 0, onComplete);
+        await vi.advanceTimersByTimeAsync(25_000);
+        expect(sessionReply).not.toHaveBeenCalled();
+        expect(onComplete).not.toHaveBeenCalled();
+        if (outcome === 'delivered') completeProvider(messageId);
+        else rejectProvider(new Error('Explicit provider rejected the request'));
+        await write;
+        const expectedMessageId = outcome === 'delivered' ? messageId : 'om_transcript';
+        await vi.advanceTimersByTimeAsync(1_000);
+        await vi.waitFor(() => expect(onComplete).toHaveBeenCalledWith(true, expectedMessageId));
+        expect(sessionReply).toHaveBeenCalledTimes(outcome === 'delivered' ? 0 : 1);
+      });
+
+      it.each([false, true])('deduplicates a restored primary while attachment completion is %s', async attachmentsComplete => {
+        const ds = probeSession();
+        const ledger = new TurnSendLedger(config.session.dataDir);
+        const key = keyFor(ds, 2);
+        await ledger.execute(key, 'final', 'explicit reply + attachment', async () => messageId,
+          { marker: { ...explicitMarker, attachmentsExpected: 1 } });
+        const { upsertBridgeReplyMarker } = await import('../src/services/bridge-reply-marker.js');
+        if (attachmentsComplete) upsertBridgeReplyMarker({ dataDir: config.session.dataDir, sessionId: key.sessionId,
+          turnId, dispatchAttempt: 2, sentAtMs: Date.now(), ...explicitMarker,
+          messageId, attachmentsExpected: 1,
+          deliveryReceipt: { status: 'delivered', messages: [{ messageId, kind: 'primary' },
+            { messageId: 'om_attachment', kind: 'attachment' }] },
+        });
+        expect(ledger.readFinalForAttempt(key)?.marker?.deliveryReceipt).toBeUndefined();
+        const sessionReply = usingReply();
+        const onComplete = vi.fn();
+        const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+        deliver(probeSession(), automatic, 'probe', 0, onComplete);
+        await vi.advanceTimersByTimeAsync(10);
+        expect({ sends: sessionReply.mock.calls.length, complete: onComplete.mock.calls })
+          .toEqual({ sends: 0, complete: [[true, messageId]] });
+      });
+
+      it('preserves the followed-thread origin when retry outlives its context index', async () => {
+        const ds = probeSession();
+        const sessionReply = usingReply(vi.fn().mockRejectedValueOnce(new Error('transient')).mockResolvedValue('om_transcript'));
+        const onComplete = vi.fn();
+        const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+        deliver(ds, automatic, 'probe', 0, onComplete);
+        await vi.advanceTimersByTimeAsync(10);
+        expect(sessionReply).toHaveBeenCalledTimes(1);
+        await new TurnSendLedger(config.session.dataDir).execute(
+          keyFor(ds, 2), 'final', 'explicit reply', async () => messageId, { marker: explicitMarker },
+        );
+        ds.session.turnReplyContexts = {};
+        ds.session.replyTargets = {};
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect({ sends: sessionReply.mock.calls.length, complete: onComplete.mock.calls })
+          .toEqual({ sends: 1, complete: [[true, messageId]] });
+      });
+
+      it.each([false, true])('keeps a persisted cross-chat requester out of the local final, zero-injection=%s', async zeroPrompt => {
+        const ds = probeSession();
+        if (zeroPrompt) ds.session.promptInjection = 'none';
+        const sessionReply = usingReply();
+        const output = { ...automatic, sessionId: ds.session.sessionId };
+        const sink = { kind: 'im' as const, context: ds.session.turnReplyContexts![turnId],
+          chatId: ds.chatId, chatType: ds.chatType };
+        const journal = new OutputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+        try {
+          const record = journal.accept(outputSnapshot(ds.larkAppId, output), sink);
+          ds.session.turnReplyContexts = {};
+          const coordinator = new OutputDeliveryCoordinator(journal);
+          const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+          const run = coordinator.deliver(record, { owns: () => true, process: (_record, control) =>
+            new Promise(resolve => { deliver(ds, output, 'probe', 0,
+              (ok, id) => resolve(ok ? { status: 'delivered', messageId: id } : undefined), control.owns,
+              target, undefined, undefined, undefined, undefined, control); }), settled: vi.fn(), error: vi.fn() });
+          await vi.advanceTimersByTimeAsync(100);
+          await run;
+          expect(sessionReply).toHaveBeenCalledTimes(1);
+          expect(sessionReply.mock.calls[0][1]).not.toContain('<at id=ou_requester></at>');
+        } finally { journal.close(); }
+      });
+
+      it('cancels scheduled output after an operator closes the session', async () => {
+        const ds = probeSession();
+        const sessionReply = usingReply();
+        const onComplete = vi.fn();
+        const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+        deliver(ds, automatic, 'probe', 0, onComplete);
+        ds.session.status = 'closed';
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect({ sends: sessionReply.mock.calls.length, complete: onComplete.mock.calls })
+          .toEqual({ sends: 0, complete: [[true]] });
+      });
+    });
+
+    it.each([
       { source: 'bot handoff actor', isBot: true },
       { source: 'human handoff actor', isBot: false },
     ])('filters only bot recipients for a $source', async ({ isBot }) => {
@@ -4095,6 +4376,13 @@ describe('Bridge final_output delivery (P2 retry)', () => {
         capabilities: ['meeting.read'], ownedSinks: [], joinedAtIngestSeq: 0, outputChatId: ds.chatId,
       })).toMatchObject({ ok: true });
       ds.session.vcMeetingImTurnOrigins = { om_origin_turn: origin };
+      if (!isBot) {
+        // Current real ingress persists exact tri-state evidence for this turn.
+        // Legacy open-id-only rows stay unknown and are covered by the silent cases above.
+        ds.session.turnReplyContexts = { om_origin_turn: {
+          target, requesterOpenId: replyTargetSenderOpenId, requesterIsBot: false,
+        } };
+      }
       const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
       deliver(ds, { ...finalOutputMsg(), turnId: 'om_origin_turn' }, 'tag', 0);
       await vi.advanceTimersByTimeAsync(10);
@@ -4587,6 +4875,71 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       expect(sessionReply.mock.calls[2][5]).toMatchObject({ replyTarget: { mode: 'quote', rootMessageId: 'om_new_topic' } });
     },
   );
+
+  it('emits user-typed local turn starts for permission binding without widening other prompt modes', () => {
+    const send = vi.fn();
+    const sendStart = productionFunction('src/worker.ts', 'sendTerminalTurnStarted', {
+      zeroPromptTerminalSync: () => false,
+      sentTerminalTurnStarts: new WeakSet(),
+      send,
+    });
+
+    sendStart({ turnId: 'local-user', isLocal: true });
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'terminal_turn_started', turnId: 'local-user' }));
+    sendStart({ turnId: 'om_managed', isLocal: false });
+    sendStart({ turnId: 'local-headless-wake', isLocal: true, isBackgroundWake: true });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('the bridge queue callback emits user-typed local turn starts in default prompt mode', () => {
+    // R3 wiring regression: notifyTerminalTurnStarted is the callback handed to
+    // BridgeTurnQueue/CodexBridgeQueue. Its zero-prompt early return must not
+    // swallow the start frame of a genuine user-typed local turn in default
+    // prompt-injection mode — the daemon tracks activeTerminalLocalTurn only
+    // from this frame, and permission claims must match that exact turn.
+    const send = vi.fn();
+    const scope: Record<string, unknown> = {
+      zeroPromptTerminalSync: () => false,
+      sentTerminalTurnStarts: new WeakSet<object>(),
+      send,
+      log: () => {},
+      isSuppressedNonTerminalMonitorWake: () => false,
+      backgroundAuthorityHold: { isBackgroundHeld: () => false },
+    };
+    scope.sendTerminalTurnStarted = productionFunction('src/worker.ts', 'sendTerminalTurnStarted', scope);
+    const notify = productionFunction('src/worker.ts', 'notifyTerminalTurnStarted', scope);
+
+    notify({ turnId: 'local-user', isLocal: true, userUuid: 'u1' });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'terminal_turn_started', turnId: 'local-user' }));
+
+    // Headless Monitor micro-turns and scheduled/background wakes keep the
+    // previous suppression in default mode.
+    send.mockClear();
+    notify({ turnId: 'local-headless-mon1', isLocal: true, wakeNonTerminalMonitor: true });
+    notify({ turnId: 'scheduled-fire-1', isLocal: true, isScheduled: true });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('tracks the exact terminal-local execution in default prompt mode and clears only its own terminal', async () => {
+    initWorkerPool({ sessionReply: vi.fn(async () => 'om_reply'), getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.promptInjection = 'default';
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+    const terminal = (turnId: string) => ({
+      type: 'turn_terminal', sessionId: ds.session.sessionId, turnId, status: 'completed',
+    });
+
+    ds.worker!.emit('message', { type: 'terminal_turn_started', turnId: 'local-a', startedAtMs: Date.now() });
+    expect(ds.activeTerminalLocalTurn).toEqual({ turnId: 'local-a', workerGeneration: ds.workerGeneration });
+    ds.worker!.emit('message', { type: 'terminal_turn_started', turnId: 'local-b', startedAtMs: Date.now() });
+    expect(ds.activeTerminalLocalTurn).toEqual({ turnId: 'local-b', workerGeneration: ds.workerGeneration });
+    ds.worker!.emit('message', terminal('local-a'));
+    expect(ds.activeTerminalLocalTurn?.turnId).toBe('local-b');
+    ds.worker!.emit('message', terminal('local-b'));
+    expect(ds.activeTerminalLocalTurn).toBeUndefined();
+  });
 
   it('does not enable terminal final forwarding in ordinary or adopted sessions', async () => {
     const sessionReply = vi.fn(async () => 'om_reply');

@@ -78,6 +78,7 @@ import { ALL_CLI_IDS, cliAliasesSelecting, createCliAdapterSync, resolveCliName 
 import type { CliId, ResumableSession } from '../adapters/cli/types.js';
 import { resolveCliRuntime, runtimeInstallationKey } from '../adapters/cli/runtime.js';
 import { cliSelectionSnapshot, sessionCliPathOverride } from './cli-selection-snapshot.js';
+import { resolveSessionCliConfigDir } from './cli-config-dir.js';
 import { RPC_CAPABLE_CLIS } from '../codex-rpc-lifecycle.js';
 import { deleteMessage, sendMessage, sendUserMessage, sendEphemeralCard, replyMessage, listChatBotMembers, resolveUserUnionId, getChatModeStrict, getMessageThreadId, getMessageDetail, uploadImage, UserTokenMissingError, forwardMessage, getChatName } from '../im/lark/client.js';
 import type { OutboundMessageOptions } from '../im/lark/client.js';
@@ -230,7 +231,7 @@ import { runGroupContextSlashCommand } from './group-context-command.js';
 // normalization without a circular import; imported for internal use and
 // re-exported to keep callers (daemon.ts, tests) importing from command-handler
 // unchanged.
-import { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, normalizePassthroughCommand, parseCustomPassthroughInput, cliHasNoRawPassthroughSurface, slashInvocationHasArgs } from './passthrough-commands.js';
+import { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, normalizePassthroughCommand, parseCustomPassthroughInput, cliHasNoRawPassthroughSurface, narrowFramedPassthroughCommands, slashInvocationHasArgs } from './passthrough-commands.js';
 export { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS };
 import { antigravityTransport } from '../services/antigravity-transport.js';
 
@@ -443,7 +444,17 @@ export function resolvePassthroughCommands(larkAppId?: string, cliIdOverride?: s
   // external message. Riff turns every write into its own remote task, so a
   // typed command never reaches a slash parser. Keep all of these on the
   // normal structured turn path.
-  if (cliHasNoRawPassthroughSurface(effectiveCliId)) return new Set();
+  if (cliHasNoRawPassthroughSurface(effectiveCliId)) {
+    const narrow = narrowFramedPassthroughCommands(effectiveCliId);
+    if (narrow.length === 0) return new Set();
+    const narrowed = new Set(narrow);
+    if (includeCustom && larkAppId) {
+      for (const c of resolveBotDisabledPassthroughCommands(larkAppId)) {
+        narrowed.delete(c);
+      }
+    }
+    return narrowed;
+  }
   for (const c of resolveAdapterDefaultPassthroughCommands(larkAppId, effectiveCliId, transport)) {
     effective.add(c);
   }
@@ -1585,9 +1596,14 @@ export function configWriteFailureText(
 }
 
 function configEffectNote(effect: ConfigEffect, loc: Locale): string {
-  return effect === 'immediate'
-    ? t('cmd.config.effect_immediate', undefined, loc)
-    : t('cmd.config.effect_next_session', undefined, loc);
+  if (effect === 'immediate') {
+    return t('cmd.config.effect_immediate', undefined, loc);
+  }
+  if (effect === 'next-session') {
+    return t('cmd.config.effect_next_session', undefined, loc);
+  }
+  // followUpReply：Antigravity/adopt 走实时开关推送，Codex 沿用 worker 启动配置。
+  return t('cmd.config.effect_mixed_follow_up', undefined, loc);
 }
 
 function clearedUnsupportedNote(cleared: RemoteRunnerModelOptions | undefined, loc: Locale): string {
@@ -2357,15 +2373,15 @@ export async function reconcileRetiredEffortTaskInput(
   ds: DaemonSession, rootId: string, message: LarkMessage, deps: CommandHandlerDeps, larkAppId: string, nativeAudit?: { original: string; observed: string },
 ): Promise<boolean> {
   const replay = deps.effortTaskReplay;
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
   const confirmation = replay && findEffortTaskConfirmation(ds.session, message.messageId);
-  const command = parseEffortTaskCommand(message.content);
+  const command = parseEffortTaskCommand(message.content, cliId);
   const senderChanged = confirmation?.senderIdentityHash
     ? confirmation.senderIdentityHash !== effortTaskSenderFingerprint(message)
     : nativeAudit !== undefined && nativeAudit.original !== nativeAudit.observed;
   if (!replay || !confirmation || (!command?.task && confirmation.terminal !== 'ignored' && !senderChanged)) return false;
   const worker = ds.worker, workerGeneration = ds.workerGeneration;
   const generation = ds.session.workerGeneration, nativeId = ds.session.cliSessionId, sessionId = ds.session.sessionId;
-  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
   const committed = ds.session.durablePrimaryInputCommits?.some(proof => proof.turnId === message.messageId);
   const current = () => deps.activeSessions.get(sessionKey(rootId, larkAppId)) === ds
     && ds.session.sessionId === sessionId && ds.worker === worker && ds.workerGeneration === workerGeneration
@@ -2945,6 +2961,8 @@ export async function handleCommand(
           const previousState = {
             modelPin: ds.session.modelPin ? { ...ds.session.modelPin } : undefined,
             reasoningEffort: ds.session.reasoningEffort,
+            qoderEffortIntent: ds.session.qoderEffortIntent,
+            initQoderReasoningEffort: ds.initConfig?.qoderReasoningEffort,
             snapshotReasoningEffort: ds.session.cliLaunchSnapshot?.reasoningEffort,
             modelPinCleared: ds.modelPinCleared,
           };
@@ -3237,7 +3255,7 @@ export async function handleCommand(
           break;
         }
         const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
-        const effortCommand = parseEffortTaskCommand(message.content);
+        const effortCommand = parseEffortTaskCommand(message.content, cliId);
         if (!effortCommand) {
           const usageKey = cliId === 'atomcode'
             ? 'cmd.effort.atomcode_usage'
@@ -3274,7 +3292,7 @@ export async function handleCommand(
           ? new Promise<import('../types.js').QoderConfigResult>(resolve => { resolveQoderDeferred = resolve; })
           : undefined;
         let result: import('../types.js').CodexAppEffortResult = confirmation
-          ? { status: 'future_only', reason: cliId === 'codex' || cliId === 'atomcode' ? 'cli_next_turn' : undefined }
+          ? { status: 'future_only', reason: cliId === 'codex' || cliId === 'atomcode' || cliId === 'qodercli' ? 'cli_next_turn' : undefined }
           : cliId === 'qodercli'
             ? await updateQoderEffort(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message),
               { source: 'command', setBy: message.senderId }, async deferred => {
@@ -3294,12 +3312,14 @@ export async function handleCommand(
                 ? updateAtomcodeEffort
                 : updateCodexAppEffort)(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message), { source: 'command', setBy: message.senderId });
         const selectionAtConfirmation = JSON.stringify([
-          ds.session.modelPin, ds.session.reasoningEffort, ds.initConfig?.model, ds.initConfig?.reasoningEffort,
+          ds.session.modelPin, ds.session.reasoningEffort, ds.session.qoderEffortIntent,
+          ds.initConfig?.model, ds.initConfig?.reasoningEffort, ds.initConfig?.qoderReasoningEffort,
         ]);
         const canSubmitAttachedTask = () => current()
           && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message)
           && selectionAtConfirmation === JSON.stringify([
-            ds.session.modelPin, ds.session.reasoningEffort, ds.initConfig?.model, ds.initConfig?.reasoningEffort,
+            ds.session.modelPin, ds.session.reasoningEffort, ds.session.qoderEffortIntent,
+            ds.initConfig?.model, ds.initConfig?.reasoningEffort, ds.initConfig?.qoderReasoningEffort,
           ]);
         if (task && cliId === 'qodercli' && result.status === 'future_only' && !confirmation) {
           const deferred = await qoderDeferredOutcome!;
@@ -3319,7 +3339,7 @@ export async function handleCommand(
           try {
             recordEffortTaskConfirmation(ds.session, { messageId: message.messageId, inputHash: replay.inputHash,
               senderIdentityHash: effortTaskSenderFingerprint(message),
-              effort: effort as NonNullable<import('../types.js').Session['reasoningEffort']>, cliId: cliId!,
+              effort: effort as import('../services/codex-effort-task-state.js').EffortTaskConfirmation['effort'], cliId: cliId!,
               nativeId: ds.session.cliSessionId ?? nativeId, workerGeneration, sessionWorkerGeneration: generation });
             sessionStore.updateSession(ds.session);
             await replay.checkpoint(ds.session, current);
@@ -8720,7 +8740,7 @@ export async function handleCommand(
           );
         }
         try {
-          await upsertForkPanelCard(ds, loc, { preferredReplyToMessageId: message.messageId });
+          await upsertForkPanelCard(ds, loc, { preferredReplyToMessageId: message.messageId, dmTopicRootId: invocationThreadRoot(deps) });
         } catch (err) {
           logger.warn(
             `[${logTag}] /fork --create panel refresh failed: `
@@ -8735,7 +8755,7 @@ export async function handleCommand(
           await replyNoSession(replyHere, loc, 'cmd.fork.no_session');
           break;
         }
-        await upsertForkPanelCard(ds, loc, { allowEmpty: true, preferredReplyToMessageId: message.messageId });
+        await upsertForkPanelCard(ds, loc, { allowEmpty: true, preferredReplyToMessageId: message.messageId, dmTopicRootId: invocationThreadRoot(deps) });
         break;
       }
 
@@ -8873,15 +8893,18 @@ export async function handleCommand(
         // early empty return here and skip filesystem discovery (the runner
         // protocols reject raw input; ebsd requires its service-user envelope).
         const noPassthrough = cliHasNoRawPassthroughSurface(effectiveCliId);
+        const narrowFramed = noPassthrough ? narrowFramedPassthroughCommands(effectiveCliId) : [];
         // Transport must match the live session's frozen spawn env (then the bot
         // config): an Antigravity ACP session has no TUI modal lists to show.
         const listTransport = effectiveCliId === 'antigravity'
           ? guardTransportFromEnv(ds?.initConfig?.env ?? botCfg?.env)
           : undefined;
         const adapterExcluded = noPassthrough ? new Set<string>() : new Set(resolveAdapterExcludedPassthroughCommands(larkAppId, effectiveCliId, listTransport));
-        const botDisabled = noPassthrough ? new Set<string>() : resolveBotDisabledPassthroughCommands(larkAppId);
+        const botDisabled = noPassthrough && narrowFramed.length === 0
+          ? new Set<string>()
+          : resolveBotDisabledPassthroughCommands(larkAppId);
         const builtin = noPassthrough
-          ? []
+          ? narrowFramed.filter(c => !botDisabled.has(c))
           : [...PASSTHROUGH_COMMANDS].filter(c => !adapterExcluded.has(c) && !botDisabled.has(c));
         const adapterDefaults = noPassthrough
           ? []
@@ -8895,18 +8918,36 @@ export async function handleCommand(
             .map(normalizePassthroughCommand)
             .filter((c): c is string => !!c && !botDisabled.has(c)),
         )];
-        const disabled = noPassthrough ? [] : [...botDisabled];
+        const disabled = noPassthrough
+          ? narrowFramed.filter(c => botDisabled.has(c))
+          : [...botDisabled];
         const excluded = noPassthrough ? [] : [...adapterExcluded].filter(c => !custom.includes(c) && !botDisabled.has(c));
         // 文件发现按有效会话 CLI 解析；跨 CLI（冻结 ≠ 当前配置）时不套用当前配置的
         // cliPathOverride（它属于另一个 CLI）。Codex App 直接跳过发现。
         const adapterPathOverride = effectiveCliId === botCfg?.cliId ? botCfg?.cliPathOverride : undefined;
+        // Skill/command discovery must read the same frozen/configured profile
+        // root as the launch and recovery paths; otherwise a per-Bot Codex Home
+        // (or Claude config dir) lists the default account's commands.
+        const adapterConfigDir = resolveSessionCliConfigDir({
+          cliId: effectiveCliId,
+          agentFrozen: ds?.session.agentFrozen,
+          sessionCliConfigDir: ds?.session.cliConfigDir,
+          codexProfileHome: ds?.session.codexProfileHome,
+          botCliConfigDir: botCfg?.cliConfigDir,
+          adoptedFrom: ds?.session.adoptedFrom,
+          cliLaunchSnapshot: ds?.session.cliLaunchSnapshot,
+          cliInstanceBinding: ds?.session.cliInstanceBinding,
+        });
         let cliAdapter;
         if (!noPassthrough) {
           try {
             cliAdapter = createCliAdapterSync(
               effectiveCliId,
               adapterPathOverride,
-              effectiveCliId === 'antigravity' && listTransport ? { antigravityTransport: listTransport } : undefined,
+              {
+                ...(adapterConfigDir ? { configDir: adapterConfigDir } : {}),
+                ...(effectiveCliId === 'antigravity' && listTransport ? { antigravityTransport: listTransport } : {}),
+              },
             );
           } catch (err) {
             logger.warn(`[${logTag}] /list-slash-command could not create adapter for ${effectiveCliId}: ${err instanceof Error ? err.message : String(err)}`);
@@ -9253,6 +9294,7 @@ export async function startCodexAppThreadSession(
       delete current.session.cliLaunchMode;
       delete current.session.model;
       delete current.session.reasoningEffort;
+      delete current.session.qoderEffortIntent;
       current.session.serviceTier = 'inherit';
       delete current.session.agentFrozen;
     } else {
@@ -10055,13 +10097,21 @@ export async function startForkSubtopicSession(
   }
 }
 
+function invocationThreadRoot(deps: CommandHandlerDeps): string | undefined {
+  return deps.invocationReplyTarget?.mode === 'thread' ? deps.invocationReplyTarget.rootMessageId : undefined;
+}
+
 /** Re-post the parent session's fork panel at the bottom of the topic. Reading
  *  each child row from the store keeps `/forklist` status current without
  *  coupling child lifecycle to its parent. */
 async function upsertForkPanelCard(
   parentDs: DaemonSession,
   loc: Locale,
-  opts?: { allowEmpty?: boolean; preferredReplyToMessageId?: string; sourceOptions?: OutboundMessageOptions },
+  opts?: {
+    allowEmpty?: boolean; preferredReplyToMessageId?: string; sourceOptions?: OutboundMessageOptions;
+    /** Flat DM only: root of the native DM topic the command was sent in. */
+    dmTopicRootId?: string;
+  },
 ): Promise<void> {
   const appId = parentDs.larkAppId;
   const chatId = parentDs.chatId;
@@ -10092,12 +10142,18 @@ async function upsertForkPanelCard(
   const rootId = parentDs.session.rootMessageId?.startsWith('oc_')
     ? undefined : parentDs.session.rootMessageId;
   // 扁平私聊（p2pMode=chat）的 /forklist：命令消息是 DM 顶层消息，对它
-  // reply_in_thread 会凭空开一个把面板装进去的新话题。父会话 root 又是
-  // chatId（oc_，无法 reply）。直接平坦发到 DM，与 /fork 成功时的面板同形。
+  // reply_in_thread 会凭空开一个把面板装进去的新话题。父会话 root 是 chatId
+  // （oc_，无法 reply），或这段 DM 的第一条消息（om_）——回复它同样会在那条
+  // 旧消息下开话题，把面板藏进去。顶层命令直接平坦发到 DM；在 DM 原生话题里
+  // 发的命令回到那个话题。
   const flatP2pParent = parentDs.chatType === 'p2p' && parentDs.scope === 'chat';
   const replyTargets: string[] = [];
-  if (!flatP2pParent && opts?.preferredReplyToMessageId) replyTargets.push(opts?.preferredReplyToMessageId);
-  if (rootId && rootId !== opts?.preferredReplyToMessageId) replyTargets.push(rootId);
+  if (flatP2pParent) {
+    if (opts?.dmTopicRootId) replyTargets.push(opts.dmTopicRootId);
+  } else {
+    if (opts?.preferredReplyToMessageId) replyTargets.push(opts?.preferredReplyToMessageId);
+    if (rootId && rootId !== opts?.preferredReplyToMessageId) replyTargets.push(rootId);
+  }
   let cardId: string | undefined;
   for (const target of replyTargets) {
     try {
@@ -10114,7 +10170,7 @@ async function upsertForkPanelCard(
     }
   }
   if (!cardId) {
-    logger.warn('[fork-panel] all reply targets failed; falling back to a flat chat message');
+    if (replyTargets.length) logger.warn('[fork-panel] all reply targets failed; falling back to a flat chat message');
     try {
       cardId = sourceOptions
         ? await sendMessage(appId, chatId, cardBody, 'interactive', undefined, undefined, sourceOptions)
@@ -10122,7 +10178,7 @@ async function upsertForkPanelCard(
     } catch (sendErr) {
       if (stopOnFailure) throw sendErr;
       logger.warn(
-        `[fork-panel] failed to post panel card via both reply and flat send: `
+        `[fork-panel] failed to post panel card via ${replyTargets.length ? 'both reply and flat send' : 'flat send'}: `
         + `${sendErr instanceof Error ? sendErr.message : sendErr}`,
       );
     }

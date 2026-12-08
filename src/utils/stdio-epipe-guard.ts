@@ -19,8 +19,8 @@
  *  - {@link isIgnorableStreamError} — the broken-pipe / destroyed-stream family.
  *    These codes are safe to ignore for ANY stream error that reaches a process
  *    backstop (the worker uncaughtException handler, the unhandledRejection
- *    guard, the atomcode runner's stdio listeners), which is why those call
- *    sites keep using this narrow set unchanged.
+ *    guard, the atomcode and qoder runner stdio listeners), which is why those
+ *    call sites keep using this narrow set unchanged.
  *  - {@link isStdioSinkWriteError} — the process's own stdout/stderr LOG SINK
  *    family: the pipe family plus ENOSPC / EDQUOT / EROFS / EIO, i.e. "the
  *    log sink is unwritable and retrying cannot help until the environment

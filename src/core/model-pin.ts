@@ -3,6 +3,7 @@ import type { BackendType } from '../adapters/backend/types.js';
 import type { SessionCliLaunchSnapshotV1 } from '../types.js';
 import { botAcceptsLaunchModel } from './launch-model-capability.js';
 import { cliModelMayKeepReasoningEffort, cliModelSupportsReasoningEffort, isCodexReasoningEffort, type CodexReasoningEffort, type ReasoningCatalog } from '../services/codex-reasoning-effort.js';
+import type { QoderReasoningEffort } from '../services/qoder-model-catalog.js';
 
 export interface ModelPin {
   model: string;
@@ -57,7 +58,7 @@ export function retainPinEffort(pin: ModelPin, previous: ModelPin | undefined, c
 export function modelPinView(
   session: PinSessionCli & { modelPin?: ModelPin; dispatchLaunchSpec?: { effective: { model: string } }; adoptedFrom?: unknown; existingAppServerEndpoint?: string },
   bot?: { cliId?: string },
-  launch: { spawnModelOverride?: string; model?: string; effort?: CodexReasoningEffort; currentModel?: string; currentEffort?: string; adopted?: boolean } = {},
+  launch: { spawnModelOverride?: string; model?: string; effort?: CodexReasoningEffort | QoderReasoningEffort; currentModel?: string; currentEffort?: string; adopted?: boolean } = {},
 ) {
   const pin = session.modelPin;
   if (!pin) return undefined;
@@ -112,9 +113,10 @@ export function modelPinClearErrorText(body: { error?: string; busySessions?: { 
 }
 
 /** App thread takeover owns its native model; no BotMux source may leak in. */
-export function clearTakeoverModelSources(ds: { session: { model?: string; modelPin?: ModelPin }; spawnModelOverride?: string; codexCapacityOverride?: unknown }): void {
+export function clearTakeoverModelSources(ds: { session: { model?: string; modelPin?: ModelPin; qoderEffortIntent?: unknown }; spawnModelOverride?: string; codexCapacityOverride?: unknown }): void {
   delete ds.session.model;
   delete ds.session.modelPin;
+  delete ds.session.qoderEffortIntent;
   delete ds.spawnModelOverride;
   delete ds.codexCapacityOverride;
 }

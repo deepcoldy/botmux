@@ -1,0 +1,355 @@
+import './helpers/require-fenced-data-dir.js';
+import { rmSync } from 'node:fs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { BindCommandDependencies } from '../src/platform/bind.js';
+import {
+  clearPlatformBinding,
+  PLATFORM_BINDING_PATH,
+  PLATFORM_BINDING_REVISION_PATH,
+  readPlatformBinding,
+  readPlatformBindings,
+  upsertPlatformBinding,
+} from '../src/platform/binding.js';
+import { cmdBind, cmdUnbind } from '../src/platform/bind.js';
+import { writeSecureHostFileSync } from '../src/platform/secure-host-file.js';
+
+const h = {
+  post: vi.fn(),
+  poke: vi.fn(),
+  open: vi.fn(),
+  get bindings() { return readPlatformBindings(); },
+  get primary() { return readPlatformBinding()?.platformUrl ?? null; },
+};
+
+const A = 'https://platform.example.com';
+const B = 'https://staging.example.com';
+const MACHINE_A = '0123456789abcdef';
+const MACHINE_B = 'fedcba9876543210';
+
+function seed(platformUrl: string, machineId: string, token = `token-${machineId}`): void {
+  upsertPlatformBinding({ platformUrl, machineId, machineToken: token, name: `machine-${machineId}`, teams: [] });
+}
+
+function created(overrides: Record<string, unknown> = {}): { status: number; json: unknown } {
+  return {
+    status: 200,
+    json: {
+      sessionId: 'session-1',
+      pollToken: 'poll-secret',
+      userCode: 'ABCD-2345',
+      verifyUrl: `${A}/verify?session=session-1`,
+      expiresInSec: 60,
+      intervalSec: 1,
+      ...overrides,
+    },
+  };
+}
+
+function approved(token = 'approved-token'): { status: number; json: unknown } {
+  return { status: 200, json: { status: 'approved', machineId: MACHINE_A, machineToken: token } };
+}
+
+function deps(overrides: BindCommandDependencies = {}): BindCommandDependencies {
+  return {
+    isAgentContext: () => false,
+    postJson: (...args: unknown[]) => h.post(...args),
+    openBrowser: (...args: unknown[]) => h.open(...args),
+    env: {},
+    platform: 'linux',
+    hostname: () => 'test-machine',
+    newMachineId: () => MACHINE_A,
+    sleep: async () => {},
+    callDashboard: (...args: unknown[]) => h.poke(...args),
+    readGlobalConfig: () => ({ remoteAccess: true }),
+    mergeGlobalConfig: vi.fn(),
+    ...overrides,
+  };
+}
+
+beforeEach(() => {
+  clearPlatformBinding();
+  h.post.mockReset();
+  h.poke.mockReset().mockResolvedValue({ ok: false });
+  h.open.mockReset();
+  process.exitCode = 0;
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+});
+
+afterEach(() => {
+  clearPlatformBinding();
+  process.exitCode = 0;
+  vi.mocked(console.log).mockRestore();
+  vi.mocked(console.error).mockRestore();
+});
+
+describe('botmux bind <platform-url>', () => {
+  it('runs create → pending → approved and persists exactly once', async () => {
+    h.post
+      .mockResolvedValueOnce(created())
+      .mockResolvedValueOnce({ status: 200, json: { status: 'pending' } })
+      .mockResolvedValueOnce(approved());
+
+    await cmdBind([`${A}/`, '--no-open'], deps());
+
+    expect(process.exitCode).toBe(0);
+    expect(h.post).toHaveBeenCalledTimes(3);
+    expect(h.post.mock.calls[0][0]).toBe(`${A}/api/bind-sessions`);
+    expect(h.post.mock.calls[0][1]).toEqual({ machineId: MACHINE_A, hostname: 'test-machine' });
+    expect(h.post.mock.calls[1][0]).toBe(`${A}/api/bind-sessions/session-1/poll`);
+    expect(h.post.mock.calls[1][1]).toEqual({ pollToken: 'poll-secret', machineId: MACHINE_A });
+    expect(h.bindings).toHaveLength(1);
+    expect(h.bindings[0]).toMatchObject({ platformUrl: A, machineId: MACHINE_A, machineToken: 'approved-token' });
+    expect(h.primary).toBe(A);
+    expect(h.open).not.toHaveBeenCalled();
+    expect(h.poke).toHaveBeenCalledWith(expect.objectContaining({ path: '/__cli/platform-rebind' }));
+    const output = vi.mocked(console.log).mock.calls.map(call => String(call[0])).join('\n');
+    expect(output).toContain('ABCD-2345');
+    expect(output).toContain(`${A}/verify?session=session-1`);
+    expect(output).toContain('[主平台]');
+  });
+
+  it('reuses the same-platform machine ID and supports --name / --primary', async () => {
+    seed(A, 'existing-machine');
+    seed(B, MACHINE_B);
+    h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(approved());
+    await cmdBind([A, '--name', 'named-machine', '--primary'], deps());
+
+    expect(h.post.mock.calls[0][1]).toEqual({ machineId: 'existing-machine', hostname: 'named-machine' });
+    expect(h.bindings.find(item => item.platformUrl === A)).toMatchObject({
+      machineId: 'existing-machine',
+      name: 'named-machine',
+    });
+    expect(h.bindings.find(item => item.platformUrl === B)?.machineId).toBe(MACHINE_B);
+    expect(h.primary).toBe(A);
+  });
+
+  it.each([
+    ['denied', { status: 200, json: { status: 'denied' } }, /拒绝/],
+    ['expired', { status: 200, json: { status: 'expired' } }, /过期/],
+    ['consumed', { status: 410, json: {} }, /410/],
+    ['approved without a token', { status: 200, json: { status: 'approved', machineId: MACHINE_A } }, /machineToken/],
+  ])('does not write on %s', async (_name, terminal, message) => {
+    h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(terminal);
+    await cmdBind([A], deps());
+    expect(process.exitCode).toBe(1);
+    expect(h.bindings).toEqual([]);
+    expect(vi.mocked(console.error).mock.calls.map(call => String(call[0])).join('\n')).toMatch(message);
+  });
+
+  it('explains the legacy-credential fallback when bind-sessions is unavailable', async () => {
+    h.post.mockResolvedValueOnce({ status: 404, json: {} });
+    await cmdBind([A], deps());
+    expect(process.exitCode).toBe(1);
+    expect(h.post).toHaveBeenCalledTimes(1);
+    expect(h.bindings).toEqual([]);
+    expect(vi.mocked(console.error).mock.calls.map(call => String(call[0])).join('\n'))
+      .toContain('请改用平台网页生成的 botmux bind <绑定凭证> 命令');
+  });
+
+  it('rejects invalid/non-root/credentialed URLs before network or storage', async () => {
+    for (const url of [`${A}/path`, 'https://user:password@platform.example.com', 'http://platform.example.com']) {
+      process.exitCode = 0;
+      await cmdBind([url], deps());
+      expect(process.exitCode).toBe(1);
+    }
+    expect(h.post).not.toHaveBeenCalled();
+    expect(h.bindings).toEqual([]);
+  });
+
+  it('does not open a browser in SSH even with a display', async () => {
+    h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(approved());
+    await cmdBind([A], deps({ env: { DISPLAY: ':0', SSH_CONNECTION: '192.0.2.1 22' } }));
+    expect(h.open).not.toHaveBeenCalled();
+  });
+
+  it('opens a desktop browser when allowed and still succeeds if opening throws', async () => {
+    h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(approved());
+    h.open.mockImplementation(() => { throw new Error('no browser'); });
+    await cmdBind([A], deps({ env: { WAYLAND_DISPLAY: 'wayland-0' } }));
+    expect(h.open).toHaveBeenCalledWith(`${A}/verify?session=session-1`);
+    expect(process.exitCode).toBe(0);
+    expect(h.bindings).toHaveLength(1);
+  });
+
+  it('cancels on SIGINT without writing and exits non-zero', async () => {
+    h.post.mockResolvedValueOnce(created());
+    await cmdBind([A], deps({
+      sleep: async () => { process.emit('SIGINT'); },
+    }));
+    expect(process.exitCode).toBe(130);
+    expect(h.bindings).toEqual([]);
+  });
+
+  it('times out without writing', async () => {
+    let now = 0;
+    h.post.mockResolvedValueOnce(created({ expiresInSec: 1 }));
+    await cmdBind([A], deps({
+      now: () => now,
+      sleep: async () => { now += 1_001; },
+    }));
+    expect(process.exitCode).toBe(1);
+    expect(h.bindings).toEqual([]);
+  });
+
+  it('rejects a final approval that arrives after the session deadline', async () => {
+    let now = 0;
+    h.post.mockResolvedValueOnce(created({ expiresInSec: 1 })).mockImplementationOnce(async () => {
+      now = 1_001;
+      return approved();
+    });
+    await cmdBind([A], deps({ now: () => now }));
+    expect(process.exitCode).toBe(1);
+    expect(h.bindings).toEqual([]);
+  });
+
+  it('rejects a final approval that races with SIGINT', async () => {
+    let resolvePoll: ((value: ReturnType<typeof approved>) => void) | undefined;
+    h.post.mockResolvedValueOnce(created()).mockImplementationOnce(() => new Promise(resolve => { resolvePoll = resolve; }));
+    const pending = cmdBind([A], deps());
+    for (let i = 0; i < 10 && !resolvePoll; i++) await Promise.resolve();
+    expect(resolvePoll).toBeDefined();
+    process.emit('SIGINT');
+    resolvePoll!(approved());
+    await pending;
+    expect(process.exitCode).toBe(130);
+    expect(h.bindings).toEqual([]);
+  });
+
+  it('does not resurrect a platform unbound while polling was in flight', async () => {
+    seed(A, MACHINE_A, 'old-token');
+    let resolvePoll: ((value: ReturnType<typeof approved>) => void) | undefined;
+    h.post.mockResolvedValueOnce(created()).mockImplementationOnce(() => new Promise(resolve => { resolvePoll = resolve; }));
+    const pending = cmdBind([A], deps());
+    for (let i = 0; i < 10 && !resolvePoll; i++) await Promise.resolve();
+    expect(resolvePoll).toBeDefined();
+    await cmdUnbind([A], deps());
+    expect(h.bindings).toEqual([]);
+    resolvePoll!(approved('new-token'));
+    await pending;
+    expect(process.exitCode).toBe(1);
+    expect(h.bindings).toEqual([]);
+  });
+
+  it('v1 zero-generation bindings cannot be resurrected after the file is deleted', async () => {
+    rmSync(PLATFORM_BINDING_REVISION_PATH, { force: true });
+    writeSecureHostFileSync(PLATFORM_BINDING_PATH, JSON.stringify({
+      platformUrl: A,
+      machineId: MACHINE_A,
+      machineToken: 'old-token',
+    }));
+    let resolvePoll: ((value: ReturnType<typeof approved>) => void) | undefined;
+    h.post.mockResolvedValueOnce(created()).mockImplementationOnce(() => new Promise(resolve => { resolvePoll = resolve; }));
+    const pending = cmdBind([A], deps());
+    for (let i = 0; i < 10 && !resolvePoll; i++) await Promise.resolve();
+    await cmdUnbind([A], deps());
+    resolvePoll!(approved('new-token'));
+    await pending;
+    expect(process.exitCode).toBe(1);
+    expect(h.bindings).toEqual([]);
+  });
+
+  it('explicit unbind --all on an empty store cancels a first bind in flight', async () => {
+    rmSync(PLATFORM_BINDING_REVISION_PATH, { force: true });
+    let resolvePoll: ((value: ReturnType<typeof approved>) => void) | undefined;
+    h.post.mockResolvedValueOnce(created()).mockImplementationOnce(() => new Promise(resolve => { resolvePoll = resolve; }));
+    const pending = cmdBind([A], deps());
+    for (let i = 0; i < 10 && !resolvePoll; i++) await Promise.resolve();
+    await cmdUnbind(['--all'], deps());
+    resolvePoll!(approved());
+    await pending;
+    expect(process.exitCode).toBe(1);
+    expect(h.bindings).toEqual([]);
+  });
+
+  it('rejects managed-agent execution before any network or binding read', async () => {
+    await cmdBind([A], deps({ isAgentContext: () => true }));
+    expect(process.exitCode).toBe(2);
+    expect(h.post).not.toHaveBeenCalled();
+    expect(h.poke).not.toHaveBeenCalled();
+  });
+});
+
+describe('legacy blob and multi-platform subcommands', () => {
+  it('keeps existing platforms when binding a legacy blob', async () => {
+    seed(A, MACHINE_A);
+    h.post.mockResolvedValueOnce({ status: 200, json: { machineId: MACHINE_B, machineToken: 'token-b-new' } });
+    const blob = Buffer.from(JSON.stringify({ u: B, t: 'one-time-code' })).toString('base64url');
+    await cmdBind([blob], deps({ newMachineId: () => MACHINE_B }));
+
+    expect(h.bindings.map(item => item.platformUrl)).toEqual([A, B]);
+    expect(h.bindings[0]?.machineToken).toBe(`token-${MACHINE_A}`);
+    expect(h.bindings[1]).toMatchObject({ machineId: MACHINE_B, machineToken: 'token-b-new' });
+    expect(h.primary).toBe(A);
+  });
+
+  it('lists bindings as JSON without leaking machine tokens', async () => {
+    seed(A, MACHINE_A);
+    seed(B, MACHINE_B);
+    await cmdBind(['list', '--json'], deps());
+    const raw = vi.mocked(console.log).mock.calls[0]?.[0] as string;
+    const parsed = JSON.parse(raw) as { primary: string; bindings: Array<Record<string, unknown>> };
+    expect(parsed.primary).toBe(A);
+    expect(parsed.bindings.map(item => item.platformUrl)).toEqual([A, B]);
+    expect(raw).not.toContain(`token-${MACHINE_A}`);
+  });
+
+  it('switches the default platform and hot-reconciles the daemon', async () => {
+    seed(A, MACHINE_A);
+    seed(B, MACHINE_B);
+    await cmdBind(['default', B], deps());
+    expect(h.primary).toBe(B);
+    expect(h.poke).toHaveBeenCalledWith(expect.objectContaining({ path: '/__cli/platform-rebind' }));
+  });
+
+  it('unbinds one URL without touching the other platform', async () => {
+    seed(A, MACHINE_A);
+    seed(B, MACHINE_B);
+    await cmdUnbind([A], deps());
+    expect(h.bindings.map(item => item.platformUrl)).toEqual([B]);
+    expect(h.primary).toBe(B);
+  });
+
+  it('fails closed for no-arg unbind with multiple bindings', async () => {
+    seed(A, MACHINE_A);
+    seed(B, MACHINE_B);
+    await cmdUnbind([], deps());
+    expect(process.exitCode).toBe(1);
+    expect(h.bindings).toHaveLength(2);
+    expect(h.poke).not.toHaveBeenCalled();
+  });
+
+  it('reports a hard daemon notification failure without hiding the committed unbind', async () => {
+    seed(A, MACHINE_A);
+    seed(B, MACHINE_B);
+    h.poke.mockResolvedValue({ ok: false, reason: 'http-error', detail: 'HTTP 500' });
+    await cmdUnbind([A], deps());
+    expect(process.exitCode).toBe(1);
+    expect(h.bindings.map(item => item.platformUrl)).toEqual([B]);
+    expect(vi.mocked(console.error).mock.calls.map(call => String(call[0])).join('\n'))
+      .toContain('本地绑定已解除');
+  });
+
+  it('unbind --all removes every platform', async () => {
+    seed(A, MACHINE_A);
+    seed(B, MACHINE_B);
+    await cmdUnbind(['--all'], deps());
+    expect(h.bindings).toEqual([]);
+    expect(h.primary).toBeNull();
+  });
+
+  it.each([
+    ['implicit single-platform target', [] as string[]],
+    ['explicit legacy URL', ['http://platform.internal.example.com']],
+  ])('unbinds a persisted non-loopback HTTP v1 binding with an %s', async (_name, args) => {
+    writeSecureHostFileSync(PLATFORM_BINDING_PATH, JSON.stringify({
+      platformUrl: 'http://platform.internal.example.com',
+      machineId: 'legacy-http-machine',
+      machineToken: 'legacy-http-token',
+    }));
+    await cmdUnbind(args, deps());
+    expect(process.exitCode).toBe(0);
+    expect(h.bindings).toEqual([]);
+    expect(h.poke).toHaveBeenCalledWith(expect.objectContaining({ path: '/__cli/platform-rebind' }));
+  });
+});

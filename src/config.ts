@@ -370,6 +370,17 @@ export const config = {
      *  permanently takes precedence over this env var（UI 接管后改 env 不再生效；
      *  要回到 env 控制需删掉 config.json 里的 dashboard.publicReadOnly）. */
     publicReadOnly: (process.env.BOTMUX_DASHBOARD_PUBLIC_READONLY ?? 'true').toLowerCase() !== 'false',
+    /**
+     * 本机直连免 token：请求的 TCP 对端与原始 Host 都明确指向本机（loopback
+     * 整段 127/8、::1、localhost 或本机网卡字面量）时，即使没有管理 cookie
+     * 也合成 legacy owner。公网域名和转发 Host 不参与免 token 判定。
+     *
+     * 这是信任面扩张（本机任何进程/脚本/浏览器、同机其他用户都能成为 owner；
+     * 本机反向代理/隧道若同时改写成本机 Host，也会获得同一信任），所以**默认关闭**，必须在
+     * Dashboard「全局设置 → 访问」显式开启；`~/.botmux/config.json` 的
+     * `dashboard.trustLocalPeer`（设置页写入）优先于这里的环境变量默认值。
+     */
+    trustLocalPeer: (process.env.BOTMUX_DASHBOARD_TRUST_LOCAL_PEER ?? 'false').toLowerCase() === 'true',
   },
   // A local companion process consumes this typed handoff. Keep it separate
   // from dashboard/daemon HMAC configuration: there is intentionally no

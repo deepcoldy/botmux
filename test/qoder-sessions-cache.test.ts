@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import {
   appendFileSync,
+  closeSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   promises as fsPromises,
   renameSync,
   rmSync,
@@ -13,11 +15,13 @@ import {
   unlinkSync,
   utimesSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   __getQoderSessionsCacheStatsForTest,
+  __setQoderSessionsReadHookForTest,
   clearQoderSessionsCache,
   discoverQoderSessions,
   findQoderSessionJsonlPath,
@@ -52,6 +56,7 @@ function writeJsonl(
 }
 
 beforeEach(() => {
+  __setQoderSessionsReadHookForTest(undefined);
   clearQoderSessionsCache();
   prevQoderConfigDir = process.env.QODER_CONFIG_DIR;
   root = mkdtempSync(join(tmpdir(), 'botmux-qoder-sessions-cache-'));
@@ -65,6 +70,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  __setQoderSessionsReadHookForTest(undefined);
   vi.restoreAllMocks();
   clearQoderSessionsCache();
   if (prevQoderConfigDir === undefined) delete process.env.QODER_CONFIG_DIR;
@@ -426,4 +432,278 @@ describe('qoder-sessions stat-cache', () => {
     }
     expect(__getQoderSessionsCacheStatsForTest().resumeSize).toBe(maxResumeEntries);
   }, 30_000);
+
+  it('invalidates both discoverMetaCache and resumeInspectCache via ctimeNs on same-inode, same-size, same-mtime in-place overwrite', async () => {
+    const slug = qoderProjectSlug(workDir);
+    const dir = join(configDir, 'projects', slug);
+    mkdirSync(dir, { recursive: true });
+    const filePath = join(dir, `${UUID_1}.jsonl`);
+
+    // workspace-a and workspace-b have identical byte lengths so both payloads match byte-for-byte.
+    expect(Buffer.byteLength(workDir, 'utf8')).toBe(Buffer.byteLength(otherDir, 'utf8'));
+    const bodyA = [
+      JSON.stringify({ type: 'workspace-directories', directories: [workDir] }),
+      JSON.stringify({
+        type: 'user',
+        cwd: workDir,
+        message: { role: 'user', content: 'InPlace-Title-AAA' },
+        timestamp: '2026-12-01T00:00:00.000Z',
+      }),
+    ].join('\n') + '\n';
+    const bodyB = [
+      JSON.stringify({ type: 'workspace-directories', directories: [otherDir] }),
+      JSON.stringify({
+        type: 'user',
+        cwd: otherDir,
+        message: { role: 'user', content: 'InPlace-Title-BBB' },
+        timestamp: '2026-12-01T00:00:00.000Z',
+      }),
+    ].join('\n') + '\n';
+    expect(Buffer.byteLength(bodyA, 'utf8')).toBe(Buffer.byteLength(bodyB, 'utf8'));
+
+    const pinnedTime = new Date('2026-12-01T12:00:00.000Z');
+    writeFileSync(filePath, bodyA, 'utf8');
+    utimesSync(filePath, pinnedTime, pinnedTime);
+    const beforeStat = lstatSync(filePath, { bigint: true });
+
+    // Warm both discoverMetaCache and resumeInspectCache, then confirm cache hits.
+    const coldDiscover = await discoverQoderSessions({ configDir, targetId: UUID_1 });
+    expect(coldDiscover).toHaveLength(1);
+    expect(coldDiscover[0]).toMatchObject({
+      cliSessionId: UUID_1,
+      cwd: workDir,
+      title: 'InPlace-Title-AAA',
+    });
+    expect(qoderResumeTargetExists({ sessionId: UUID_1, workingDir: workDir, configDir })).toBe(true);
+
+    const warmDiscover = await discoverQoderSessions({ configDir, targetId: UUID_1 });
+    expect(warmDiscover).toEqual(coldDiscover);
+    expect(qoderResumeTargetExists({ sessionId: UUID_1, workingDir: workDir, configDir })).toBe(true);
+
+    const statsBefore = __getQoderSessionsCacheStatsForTest();
+    expect(statsBefore).toMatchObject({
+      discoverSize: 1,
+      discoverHits: 1,
+      discoverMisses: 1,
+      resumeSize: 1,
+      resumeHits: 1,
+      resumeMisses: 1,
+    });
+
+    // Wait past coarse filesystem clock granularity so ctimeNs strictly advances.
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 15));
+
+    // Overwrite in place at offset 0 (preserving inode and exact byte size), then pin atime/mtime back.
+    const fd = openSync(filePath, 'r+');
+    try {
+      const replacementBuf = Buffer.from(bodyB, 'utf8');
+      let offset = 0;
+      while (offset < replacementBuf.length) {
+        offset += writeSync(fd, replacementBuf, offset, replacementBuf.length - offset, offset);
+      }
+    } finally {
+      closeSync(fd);
+    }
+    utimesSync(filePath, pinnedTime, pinnedTime);
+
+    let afterStat = lstatSync(filePath, { bigint: true });
+    for (let attempt = 0; attempt < 3 && afterStat.ctimeNs === beforeStat.ctimeNs; attempt++) {
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 25));
+      utimesSync(filePath, pinnedTime, pinnedTime);
+      afterStat = lstatSync(filePath, { bigint: true });
+    }
+
+    expect(afterStat.dev).toBe(beforeStat.dev);
+    expect(afterStat.ino).toBe(beforeStat.ino);
+    expect(afterStat.size).toBe(beforeStat.size);
+    expect(afterStat.mtimeNs).toBe(beforeStat.mtimeNs);
+    if (afterStat.ctimeNs === beforeStat.ctimeNs) {
+      // Gracefully skip on filesystems that do not advance ctimeNs on in-place write/utimes.
+      return;
+    }
+
+    // discoverMetaCache must miss via ctimeNs, re-read, and surface the overwritten title & cwd.
+    const refreshedDiscover = await discoverQoderSessions({ configDir, targetId: UUID_1 });
+    expect(refreshedDiscover).toHaveLength(1);
+    expect(refreshedDiscover[0]).toMatchObject({
+      cliSessionId: UUID_1,
+      cwd: otherDir,
+      title: 'InPlace-Title-BBB',
+    });
+    expect(__getQoderSessionsCacheStatsForTest()).toMatchObject({
+      discoverSize: 1,
+      discoverHits: statsBefore.discoverHits,
+      discoverMisses: statsBefore.discoverMisses + 1,
+    });
+
+    // resumeInspectCache must also miss via ctimeNs, re-inspect, and reflect the overwritten cwd.
+    expect(qoderResumeTargetExists({ sessionId: UUID_1, workingDir: workDir, configDir })).toBe(false);
+    expect(__getQoderSessionsCacheStatsForTest()).toMatchObject({
+      resumeSize: 1,
+      resumeHits: statsBefore.resumeHits,
+      resumeMisses: statsBefore.resumeMisses + 1,
+    });
+    expect(qoderResumeTargetExists({ sessionId: UUID_1, workingDir: otherDir, configDir })).toBe(true);
+    expect(__getQoderSessionsCacheStatsForTest()).toMatchObject({
+      resumeSize: 1,
+      resumeHits: statsBefore.resumeHits + 1,
+      resumeMisses: statsBefore.resumeMisses + 1,
+    });
+  });
+
+  it('does not cache torn summaries (and evicts stale entries) when concurrent appends occur between sigBefore and sigAfter', async () => {
+    const slug = qoderProjectSlug(workDir);
+    const discoverFile = writeJsonl(configDir, slug, UUID_1, [
+      { type: 'workspace-directories', directories: [workDir] },
+      {
+        type: 'user',
+        cwd: workDir,
+        message: { role: 'user', content: 'Title Before Concurrent Append' },
+        timestamp: '2026-12-01T10:00:00.000Z',
+      },
+    ]);
+
+    try {
+      // 1a. Cold async discover read interrupted by a concurrent append -> must NOT cache torn summary.
+      let discoverHookArmed = true;
+      let discoverHookCalls = 0;
+      __setQoderSessionsReadHookForTest((kind, hookPath) => {
+        if (kind !== 'discover' || hookPath !== discoverFile || !discoverHookArmed) return;
+        discoverHookArmed = false;
+        discoverHookCalls += 1;
+        appendFileSync(
+          hookPath,
+          `${JSON.stringify({ type: 'ai-title', aiTitle: 'Title Appended Mid-Read' })}\n${JSON.stringify({ type: 'runtime-config', model: 'ultimate' })}\n`,
+        );
+      });
+
+      const tornDiscover = await discoverQoderSessions({ configDir, workingDir: workDir, targetId: UUID_1 });
+      expect(discoverHookCalls).toBe(1);
+      expect(tornDiscover).toHaveLength(1);
+      expect(tornDiscover[0]).toMatchObject({
+        cliSessionId: UUID_1,
+        title: 'Title Before Concurrent Append',
+      });
+      expect(__getQoderSessionsCacheStatsForTest()).toMatchObject({
+        discoverSize: 0,
+        discoverHits: 0,
+        discoverMisses: 1,
+      });
+
+      // Next call re-reads cleanly, sees the complete appended data, and populates the cache.
+      const settledDiscover = await discoverQoderSessions({ configDir, workingDir: workDir, targetId: UUID_1 });
+      expect(settledDiscover).toHaveLength(1);
+      expect(settledDiscover[0]).toMatchObject({
+        cliSessionId: UUID_1,
+        title: 'Title Appended Mid-Read',
+        model: 'ultimate',
+      });
+      expect(__getQoderSessionsCacheStatsForTest()).toMatchObject({
+        discoverSize: 1,
+        discoverHits: 0,
+        discoverMisses: 2,
+      });
+
+      // Subsequent call hits the clean cache entry.
+      const cachedDiscover = await discoverQoderSessions({ configDir, workingDir: workDir, targetId: UUID_1 });
+      expect(cachedDiscover).toEqual(settledDiscover);
+      expect(__getQoderSessionsCacheStatsForTest()).toMatchObject({
+        discoverSize: 1,
+        discoverHits: 1,
+        discoverMisses: 2,
+      });
+
+      // 1b. Warm discover entry is evicted (not left stale) if a re-read hits sigBefore !== sigAfter.
+      appendFileSync(discoverFile, `${JSON.stringify({ type: 'ai-title', aiTitle: 'Interim Title V2' })}\n`);
+      let discoverEvictHookArmed = true;
+      __setQoderSessionsReadHookForTest((kind, hookPath) => {
+        if (kind !== 'discover' || hookPath !== discoverFile || !discoverEvictHookArmed) return;
+        discoverEvictHookArmed = false;
+        appendFileSync(hookPath, `${JSON.stringify({ type: 'ai-title', aiTitle: 'Concurrent Title V3' })}\n`);
+      });
+
+      const tornRediscover = await discoverQoderSessions({ configDir, workingDir: workDir, targetId: UUID_1 });
+      expect(tornRediscover[0]!.title).toBe('Interim Title V2');
+      expect(__getQoderSessionsCacheStatsForTest()).toMatchObject({
+        discoverSize: 0,
+        discoverHits: 1,
+        discoverMisses: 3,
+      });
+
+      const finalDiscover = await discoverQoderSessions({ configDir, workingDir: workDir, targetId: UUID_1 });
+      expect(finalDiscover[0]!.title).toBe('Concurrent Title V3');
+      expect(__getQoderSessionsCacheStatsForTest()).toMatchObject({
+        discoverSize: 1,
+        discoverHits: 1,
+        discoverMisses: 4,
+      });
+
+      // 2a. Cold sync resume preflight interrupted by a concurrent append adding workDir -> must NOT cache torn false.
+      clearQoderSessionsCache();
+      const resumeFile = writeJsonl(configDir, slug, UUID_2, [
+        { type: 'workspace-directories', directories: [otherDir] },
+      ]);
+
+      let resumeHookArmed = true;
+      let resumeHookCalls = 0;
+      __setQoderSessionsReadHookForTest((kind, hookPath) => {
+        if (kind !== 'resume' || hookPath !== resumeFile || !resumeHookArmed) return;
+        resumeHookArmed = false;
+        resumeHookCalls += 1;
+        appendFileSync(
+          hookPath,
+          `${JSON.stringify({ type: 'user', cwd: workDir, message: { role: 'user', content: 'Appended workDir mid-read' } })}\n`,
+        );
+      });
+
+      expect(qoderResumeTargetExists({ sessionId: UUID_2, workingDir: workDir, configDir })).toBe(false);
+      expect(resumeHookCalls).toBe(1);
+      expect(__getQoderSessionsCacheStatsForTest()).toMatchObject({
+        resumeSize: 0,
+        resumeHits: 0,
+        resumeMisses: 1,
+      });
+
+      // Subsequent call re-reads cleanly, sees the appended workDir, returns true, and caches cleanly.
+      expect(qoderResumeTargetExists({ sessionId: UUID_2, workingDir: workDir, configDir })).toBe(true);
+      expect(__getQoderSessionsCacheStatsForTest()).toMatchObject({
+        resumeSize: 1,
+        resumeHits: 0,
+        resumeMisses: 2,
+      });
+
+      // Third call hits the clean cache entry.
+      expect(qoderResumeTargetExists({ sessionId: UUID_2, workingDir: workDir, configDir })).toBe(true);
+      expect(__getQoderSessionsCacheStatsForTest()).toMatchObject({
+        resumeSize: 1,
+        resumeHits: 1,
+        resumeMisses: 2,
+      });
+
+      // 2b. Warm resume entry is evicted if a subsequent re-read hits sigBefore !== sigAfter.
+      appendFileSync(resumeFile, `${JSON.stringify({ type: 'runtime-config', model: 'efficient' })}\n`);
+      let resumeEvictHookArmed = true;
+      __setQoderSessionsReadHookForTest((kind, hookPath) => {
+        if (kind !== 'resume' || hookPath !== resumeFile || !resumeEvictHookArmed) return;
+        resumeEvictHookArmed = false;
+        appendFileSync(hookPath, `${JSON.stringify({ type: 'runtime-config', model: 'ultimate' })}\n`);
+      });
+
+      expect(qoderResumeTargetExists({ sessionId: UUID_2, workingDir: workDir, configDir })).toBe(true);
+      expect(__getQoderSessionsCacheStatsForTest()).toMatchObject({
+        resumeSize: 0,
+        resumeHits: 1,
+        resumeMisses: 3,
+      });
+
+      expect(qoderResumeTargetExists({ sessionId: UUID_2, workingDir: workDir, configDir })).toBe(true);
+      expect(__getQoderSessionsCacheStatsForTest()).toMatchObject({
+        resumeSize: 1,
+        resumeHits: 1,
+        resumeMisses: 4,
+      });
+    } finally {
+      __setQoderSessionsReadHookForTest(undefined);
+    }
+  });
 });

@@ -130,12 +130,15 @@ import {
   policyOffTombstoneValid,
   provenancePendingContent,
   provenancePendingNonce,
-  sendCredFilePath,
-  sendCredUpdateLockTarget,
-  writeSendCredFile,
+  writeWorkerSendCred,
   botHomePath,
   shouldRedirectCliData,
   buildCliExecutableReadCarveOuts,
+  assertAtomcodeReadIsolationLayout,
+  resolveAtomcodeSpawnIsolationRoots,
+  filterLinuxBwrapMaskPaths,
+  filterUserAllowPathsUnderSealRoots,
+  resolvePathThroughSymlinksOrNearest,
   assertQoderReadIsolationLayout,
   qoderReadIsolationRedirectSupported,
   resolveQoderSpawnIsolationRoots,
@@ -143,7 +146,7 @@ import {
   isolationPanePolicyDigest,
   type IsolationCapability,
 } from './adapters/cli/read-isolation.js';
-import { qoderConfigDir } from './adapters/cli/qodercli.js';
+import { qoderConfigDir, resolveLaunchAdditionalDirs } from './adapters/cli/qodercli.js';
 import {
   UnsafeQoderIsolatedHomeError,
   hostQoderConfigDir,
@@ -161,7 +164,7 @@ import {
   wrapperSandboxExitHint,
   type SandboxWrapperLaunch,
 } from './core/sandbox-wrapper-launch.js';
-import { buildFsPolicy, cleanPosixAbsPath, compileToSeatbelt, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, larkCliChildDataRoot, FsPolicyConfigError, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
+import { buildFsPolicy, accessForPath, cleanPosixAbsPath, compileToSeatbelt, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, larkCliChildDataRoot, FsPolicyConfigError, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
 import { botmuxInstallRootMaskPaths } from './adapters/cli/install-root-masks.js';
 import { plausibleConfiguredBotmuxHome } from './core/skills/snapshot.js';
 import { skillStoreDir } from './core/skills/registry-paths.js';
@@ -170,7 +173,7 @@ import { buildCloseResultMessage, normalizeDestroyResult, mayRestoreWriteAdmissi
 import { isRemoteBackendType, killOwnedPersistentBackendTarget, killPersistentBackendTarget, killPersistentSession, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentSession, resolvePersistentBackendTarget, shouldRejectPersistentPostKillProbe, type PersistentBackendType } from './core/persistent-backend.js';
 import { finalizeRawCommandDelivery, typeRawCommandLine, writeRawCommandLine } from './core/raw-command-writer.js';
 import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from './core/local-passthrough-turn.js';
-import { isLocalCliCommand } from './core/passthrough-commands.js';
+import { isCompactCommandContent, isLocalCliCommand } from './core/passthrough-commands.js';
 import {
   decodeTerminalWriteFrameSource,
   terminalWriteFrame,
@@ -310,7 +313,7 @@ import { CodexModelMigrationDialogGuard, codexModelMigrationSafeKeys, isCodexMod
 import { ClaudeSwitchConfirmGuard, claudeSwitchKindForCommand, type ClaudeSwitchKind } from './utils/claude-switch-confirm.js';
 import { applyCodexEffortMenu, hasEmptyCodexComposer, parseCodexEffortMenu } from './utils/codex-effort-menu.js';
 import { detectCodexChoiceModal } from './utils/codex-choice-modal.js';
-import { sandboxBoolValue, resolveSpawnNetworkShape } from './adapters/cli/sandbox-mode.js';
+import { sandboxBoolValue, resolveSpawnNetworkShape, envSandboxMode } from './adapters/cli/sandbox-mode.js';
 import {
   ClaudeBtwCaptureGuard,
   claudeBtwOverlayVisible,
@@ -376,6 +379,7 @@ import {
 } from './core/startup-command-recovery.js';
 import { RETIRED_RUNTIME_EXIT_GRACE_MS, WORKER_EXIT_RUNTIME_RETIRED } from './core/retired-runtime-exit.js';
 import { spawnHasStartupWork } from './core/initial-native-rename.js';
+import { validateCodexConfigHome } from './services/codex-config-home.js';
 import { botInjectedEnv, buildSessionChildEnv } from './core/env-policy.js';
 import { planChildSpawnEnv } from './core/child-spawn-env.js';
 import { DSH_TUI_RESUME_ENV_KEYS, dshTuiResumeScope } from './core/dsh-tui-env.js';
@@ -383,6 +387,7 @@ import { envPolicyRequiresColdStart, readEnvPolicyStamp, writeEnvPolicyStamp } f
 import { writeSessionEnvStamp } from './services/session-env-stamp.js';
 import { resumeFallbackNotice } from './services/resume-fallback-notice.js';
 import { cliModelSupportsReasoningEffort, codexAppResumeRestoresReasoningEffort, codexReasoningEffortDroppedNotice, isCodexReasoningEffort, resolveCodexLaunchReasoningEffort } from './services/codex-reasoning-effort.js';
+import { isQoderReasoningEffort } from './services/qoder-model-catalog.js';
 import { normalizeExistingAppServerEndpoint } from './core/existing-app-server.js';
 import { resolveChildBotsConfig } from './core/config-dir.js';
 import {
@@ -616,7 +621,7 @@ import {
   type TraexRuntimeLease,
 } from './services/traex-runtime-gate.js';
 import { releaseDirForExecutable } from './services/traex-runtime-snapshot.js';
-import { drainTraexRollout, traexResumeTargetLeftInDefaultHome, resolveTraexResumeSessionId, findTraexRolloutBySessionId, findTraexRolloutByPid, findTraexRolloutSetByPid, readLatestTraexRuntime, traexHistorySidIsOwned, traexSessionIdFromRolloutPath, traexProcessFileSource, type TraexDrainResult, type TraexRuntimeSnapshot } from './services/traex-transcript.js';
+import { TRAEX_CAPACITY_ERROR_CODE, drainTraexRollout, traexResumeTargetLeftInDefaultHome, resolveTraexResumeSessionId, findTraexRolloutBySessionId, findTraexRolloutByPid, findTraexRolloutSetByPid, readLatestTraexRuntime, traexHistorySidIsOwned, traexSessionIdFromRolloutPath, traexProcessFileSource, type TraexDrainResult, type TraexRuntimeSnapshot } from './services/traex-transcript.js';
 import { bridgeCodexUserInput, postCodexAsk } from './services/codex-user-input.js';
 import { TraexQuestionBridge } from './core/traex-question-bridge.js';
 import { TraexTurnCompletionTracker } from './services/traex-turn-completion.js';
@@ -628,6 +633,7 @@ import { doubaoTrajectoryPathForSession, doubaoLiveUser } from './services/douba
 import { commitDoubaoExportMode, doubaoExportOwnsTerminals, DoubaoExportRecovery, exportDoubaoSession, type DoubaoRecoveryView } from './services/doubao-export-recovery.js';
 import { currentHermesStateOffset, drainHermesStateDb, resolveHermesStateDbPath, restoreFilteredHermesUserEvents } from './services/hermes-transcript.js';
 import { filterHermesEventsForBotmuxSession } from './services/hermes-session-filter.js';
+import { currentOpenCode2Offset, drainOpenCode2Session, openCode2TranscriptSource, type OpenCode2TranscriptSource } from './services/opencode2-transcript.js';
 import { currentMtrSessionOffset, drainMtrSession, findLatestMtrSessionByDirectory, findMtrSessionById, type MtrTranscriptSource } from './services/mtr-transcript.js';
 import type { OmpTranscriptState } from './services/omp-transcript.js';
 import {
@@ -637,6 +643,7 @@ import {
 import { resolveFileBridgePath } from './services/file-bridge-path.js';
 import {
   STRUCTURED_BRIDGE_ALWAYS_CLI_IDS,
+  STRUCTURED_BRIDGE_SPAWN_ONLY_CLI_IDS,
   STRUCTURED_BRIDGE_ZERO_PROMPT_CLI_IDS,
   isStructuredBridgeAdoptIdleCli,
   isStructuredBridgeAdoptInputCli,
@@ -739,6 +746,7 @@ import {
   resolveRenderDimensions,
 } from './utils/render-dimensions.js';
 import { bridgeSpecFor, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveCommandReal, resolveEffectiveCliId } from './adapters/cli/registry.js';
+import { resolveOpenCode2ResumeSessionId } from './adapters/cli/opencode2.js';
 import { parsePiInstallUpdatedNotice, readPiInstallVersion } from './adapters/cli/pi.js';
 import { appendCursorInputMarker, applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, CURSOR_FOLLOW_UPS_PANEL, cursorOpeningBridgeMarkInput, cursorStopLeftParkedFollowUp, prepareCursorManagedWrite } from './adapters/cli/cursor.js';
 import { cliAdapterBindsOwnershipPid } from './adapters/cli/ownership-pid.js';
@@ -789,7 +797,7 @@ import { cliProcessAliveFromBackend } from './adapters/cli/backend-liveness.js';
 import { clearStatuslineSnapshot, statuslineDir } from './services/statusline-snapshot.js';
 import { ClaudeEffortObserver } from './services/claude-effort-observer.js';
 import { TerminalEffortChoiceTracker, terminalEffortPreferenceKey, readClaudeEffortCommandReceipt, type TerminalEffortBinding, type TerminalEffortChoice } from './services/terminal-effort-choice.js';
-import { isNativeReasoningEffort, type NativeReasoningObservation, type AppliedReasoningSelection } from './services/native-reasoning-observation.js';
+import { isNativeReasoningEffort, isNativeReasoningEffortForCli, type NativeReasoningObservation, type AppliedReasoningSelection } from './services/native-reasoning-observation.js';
 import { readGrokRuntimeObservation } from './services/grok-runtime-observer.js';
 import { readNativeReasoningFooter } from './utils/native-reasoning-footer.js';
 import { turnSendLedgerSessionDir } from './services/turn-send-ledger.js';
@@ -987,7 +995,8 @@ import {
   type TraexNativeContinuationObservation,
 } from './core/traex-native-continuation.js';
 import { busyProbeRegion } from './utils/busy-probe.js';
-import { BusyReadyFallbackGate } from './utils/busy-ready-fallback.js';
+import { BusyReadyFallbackGate, FrozenCliEscalationTracker } from './utils/busy-ready-fallback.js';
+import { hasAcceptedFrozenWriteEvidence, trackAcceptedPtyWrites } from './utils/input-write-evidence.js';
 import {
   BusyReadyDeferralTracker,
   BusyReadyLogThrottle,
@@ -1059,7 +1068,7 @@ import { CodexSubagentLimitTracker } from './services/codex-subagent-limit-track
 import { bridgeTurnOutcome, createUsageLimitTracker } from './utils/usage-limit-tracker.js';
 import { DirectSubmitBindingTracker } from './services/direct-submit-binding.js';
 import { uploadImageBuffer } from './utils/lark-upload.js';
-import { applySessionOwnerEnv, isManagedBotHomeQoderPath, redactChildEnv, scrubClaudeSessionMarkerEnv, scrubSessionCliHomeEnv } from './utils/child-env.js';
+import { applyOncallTraceDirEnv, applySessionOwnerEnv, isManagedBotHomeQoderPath, redactChildEnv, scrubClaudeSessionMarkerEnv, scrubSessionCliHomeEnv } from './utils/child-env.js';
 import {
   combineSubmitCurrentFences,
   decideSubmitConfirmationAction,
@@ -1132,6 +1141,12 @@ import {
   readTraexModelLoadSnapshot,
   type TraexModelLoadSnapshot,
 } from './services/traex-model-load.js';
+import {
+  deserializeTraexModelLoadSnapshot,
+  type TraexModelLoadCacheReadResult,
+  type TraexModelLoadPurpose,
+  type TraexModelLoadSource,
+} from './services/traex-model-load-cache.js';
 import { readTraexCatalogWithRetry } from './services/traex-model-catalog-retry.js';
 import { traexAutoModelPolicyKey } from './services/traex-auto-model.js';
 import type { TraexModelPoolPruneResult } from './services/traex-model-pool-prune.js';
@@ -2316,6 +2331,8 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     applySessionTagPathEnv(engineEnv, cfg.sessionTag);
     if (cfg.promptInjection === 'none') clearBotmuxPromptEnv(engineEnv);
     applyCodexInstanceEnv(engineEnv, cfg.cliInstanceBinding);
+    const configuredHome = validateCodexConfigHome(cfg);
+    if (configuredHome) engineEnv.CODEX_HOME = configuredHome;
     if (cfg.cliId === 'codex') {
       const home = prepareIsolatedCodexRpcHome(cfg);
       if (home) engineEnv.CODEX_HOME = home;
@@ -2323,6 +2340,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     // Session identity is host-owned. Pin it after the config-controlled merge,
     // matching every other backend and preventing stale owner resurrection.
     applySessionOwnerEnv(engineEnv, cfg.ownerOpenId);
+    applyOncallTraceDirEnv(engineEnv, cfg.oncallTraceDir);
     // RPC shell tools execute here, before the viewer CLI is even spawned.
     const boundLark = !!process.env.SESSION_DATA_DIR && usesLarkToolBinding(cfg, process.env.SESSION_DATA_DIR, isWorkflowWorker());
     if (!boundLark && process.env.SESSION_DATA_DIR) {
@@ -2855,11 +2873,16 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
   // ran. Keeping the launcher's retired binding strands the live runtime and
   // its crash recovery while the worker itself remains alive. The same-process
   // proof still leaves delayed exits from a replaced backend in history.
+  const sameProcessRuntimeObservation = msg.type === 'active_runtime'
+    || msg.type === 'native_reasoning'
+    || msg.type === 'claude_effort'
+    || msg.type === 'model_fallback'
+    || msg.type === 'codex_service_tier';
   const liveProcessOrigin = msg.type === 'claude_exit'
     ? workerSessionEventScope.physicalExitOrigin()
     : msg.type === 'restart_result'
       ? workerSessionEventScope.liveProcessOrigin()
-      : msg.type === 'user_notify' && !isStructuredNoticeProtocolMessage(msg)
+      : sameProcessRuntimeObservation || msg.type === 'cli_frozen' || (msg.type === 'user_notify' && !isStructuredNoticeProtocolMessage(msg))
         ? workerSessionEventScope.sameProcessAssignedOrigin?.(
             'turnId' in msg ? msg.turnId : undefined,
             'dispatchAttempt' in msg ? msg.dispatchAttempt : undefined,
@@ -2878,7 +2901,9 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
   // Keep its frozen runtime, without claiming execution acceptance.
   // The native conversation ID is also learned before the first input runs;
   // its turnId is display context, not proof that this attempt was accepted.
-  if (msg.type === 'claude_exit' || msg.type === 'local_process_attestation' || msg.type === 'bytedcli_containment' || msg.type === 'cli_session_id') delete context.scope.execution;
+  // Frozen-CLI evidence and turnless runtime observations concern the physical
+  // process even when armed inside an earlier turn's async context.
+  if (sameProcessRuntimeObservation || msg.type === 'claude_exit' || msg.type === 'cli_frozen' || msg.type === 'local_process_attestation' || msg.type === 'bytedcli_containment' || msg.type === 'cli_session_id') delete context.scope.execution;
   // Queue observations belong to this worker process, not to a turn or a
   // runtime: they span turns (including admissions not yet bound to the
   // runtime) and runtimes too. Whatever callback publishes one, it reports the
@@ -4239,9 +4264,23 @@ const TRAEX_AUTO_MODEL_CONTINUATION_GRANT_TIMEOUT_MS = parseTestMsEnv('BOTMUX_TE
  */
 const BUSY_READY_FALLBACK_MS = Number(process.env.BOTMUX_TEST_BUSY_READY_FALLBACK_MS) || 17_500;
 const BUSY_STABLE_SCREEN_MS = Number(process.env.BOTMUX_TEST_BUSY_STABLE_SCREEN_MS) || 7_000;
+/**
+ * Extra post-write quiet bound for the frozen-CLI escalation. A healthy CLI
+ * turn can leave the PTY screen unchanged for tens of seconds during a long
+ * model/tool pause with a static TUI (real Claude 2.1.319 turns measured
+ * 12–35s with zero PTY bytes, see the bounded-fallback integration fixture).
+ * Escalation waits this long after the last ACCEPTED write at the frozen
+ * revision; any screen revision resets the episode immediately. The env
+ * override exists only for deterministic worker tests.
+ */
+const FROZEN_CLI_WRITE_QUIET_MS = parseTestMsEnv('BOTMUX_TEST_FROZEN_CLI_WRITE_QUIET_MS') ?? 45_000;
 const busyReadyFallbackGate = new BusyReadyFallbackGate(() => ({
   fallbackMs: BUSY_READY_FALLBACK_MS,
   stableScreenMs: BUSY_STABLE_SCREEN_MS,
+}));
+const frozenCliEscalation = new FrozenCliEscalationTracker(() => ({
+  cooldownMs: 120_000,
+  writeQuietMs: FROZEN_CLI_WRITE_QUIET_MS,
 }));
 let busyPatternIdleProbeTimer: ReturnType<typeof setTimeout> | null = null;
 let cursorIdleProbeConfirmTimer: ReturnType<typeof setTimeout> | null = null;
@@ -5147,6 +5186,7 @@ function observeAuthoritativeClaudeTurnStart(
 function observeAuthoritativeStructuredTurnStart(
   turn: {
     turnId: string;
+    userUuid?: string;
     dispatchAttempt?: number;
     started?: boolean;
     provisionalTaskStartedAtMs?: number;
@@ -5189,6 +5229,22 @@ function observeAuthoritativeStructuredTurnStart(
       },
       { source: 'structured-transcript', ...(cliSessionId ? { cliSessionId } : {}) },
     );
+    // The native transcript consumed this exact queued input even when an
+    // earlier turn still owns the terminal capture. Adapter write receipts
+    // alone cannot prove dequeue; this full-content match can.
+    const userUuid = turn.userUuid;
+    const belongsToBoundAntigravityTranscript = !!codexBridgeRolloutPath && !!userUuid
+      && (userUuid.startsWith(`${codexBridgeRolloutPath}:`)
+        || (userUuid.startsWith(`${codexBridgeRolloutPath}#antigravity-generation-`)
+          && /:\d+$/.test(userUuid)));
+    if (lastInitConfig?.cliId === 'antigravity' && !lastInitConfig.adoptMode
+      && antigravityBridgeReceiptBindingIsAuthoritative()
+      && belongsToBoundAntigravityTranscript) {
+      const nativeSessionId = cliSessionId ?? inputDeliveryObservedCliSessionId;
+      if (nativeSessionId) acknowledgeNativeInputConsumed(
+        turn.turnId, 'antigravity_transcript_user_input', nativeSessionId, turn.userUuid, turn.dispatchAttempt,
+      );
+    }
   }
 }
 
@@ -5204,8 +5260,16 @@ const deferredTerminalTurnStarts = new WeakSet<object>();
 const sentTerminalTurnStarts = new WeakSet<object>();
 const directSubmitBindingTracker = new DirectSubmitBindingTracker();
 
-function sendTerminalTurnStarted(turn: { turnId: string; markTimeMs?: number; replyContextTurnId?: string }): void {
-  if (!zeroPromptTerminalSync()) return;
+function sendTerminalTurnStarted(turn: {
+  turnId: string; markTimeMs?: number; replyContextTurnId?: string;
+  isLocal?: boolean; isScheduled?: boolean; isBackgroundWake?: boolean; backgroundWakeUnrouted?: boolean;
+}): void {
+  const userTypedLocal = turn.isLocal === true && !turn.isScheduled && !turn.isBackgroundWake
+    && !turn.backgroundWakeUnrouted && turn.turnId.startsWith('local-') && !turn.turnId.startsWith('local-headless-');
+  // Zero-prompt sessions already use this frame for reply context. Other
+  // sessions still need the same deterministic start for permission-card
+  // turn binding; the daemon's reply-context branch remains mode-gated.
+  if (!zeroPromptTerminalSync() && !userTypedLocal) return;
   sentTerminalTurnStarts.add(turn);
   send({ type: 'terminal_turn_started', turnId: turn.turnId, startedAtMs: turn.markTimeMs ?? Date.now(),
     ...(turn.replyContextTurnId ? { replyContextTurnId: turn.replyContextTurnId } : {}) });
@@ -5252,7 +5316,15 @@ function notifyTerminalTurnStarted(
       supersedeBackgroundAuthorityHold('superseded_by_local_turn');
     }
   }
-  if (!zeroPromptTerminalSync()) return;
+  // Default prompt-injection mode does not sync reply context from these
+  // frames, but permission-card origin binding still needs the deterministic
+  // start of a genuine user-typed local turn (the daemon only tracks
+  // activeTerminalLocalTurn from this frame). Everything else keeps the
+  // zero-prompt-only behaviour below. The predicate mirrors
+  // sendTerminalTurnStarted's userTypedLocal gate.
+  const userTypedLocalStart = turn.isLocal === true && !turn.isScheduled && !turn.isBackgroundWake
+    && !turn.backgroundWakeUnrouted && turn.turnId.startsWith('local-') && !turn.turnId.startsWith('local-headless-');
+  if (!zeroPromptTerminalSync() && !userTypedLocalStart) return;
   if (suppressedMonitorWake) {
     deferredTerminalTurnStarts.add(turn);
     return;
@@ -5509,7 +5581,7 @@ async function autoUpgradeCodex(target: CodexExecutable, running: CodexProcess[]
     adoptPendingLaunchConvergence();
     let pluginGenerationPrepared = false;
     if (codexRpcEligible(restartCfg, { sandboxForced: sandboxEnabled() })) {
-      await prepareCliPluginGenerationAndGateway(restartCfg, createCliAdapterSync(restartCfg.cliId as CliId, upgradeContext.executable), false, true);
+      await prepareCliPluginGenerationAndGateway(restartCfg, createCliAdapterSync(restartCfg.cliId as CliId, upgradeContext.executable, { configDir: restartCfg.cliConfigDir }), false, true);
       pluginGenerationPrepared = true;
       const outcome = await engageCodexRpc(restartCfg);
       if (outcome !== 'resumed' || remoteThreadId !== upgradeContext.threadId) {
@@ -5958,11 +6030,37 @@ const CLI_HELD_INPUT_PROBE_INTERVAL_MS = 750;
 /** A write that settled at least this long before a screen showing the CLI
  *  free (nothing running, nothing queued) had time to be drawn as taken. */
 const CLI_HELD_INPUT_SETTLE_MS = 2_000;
-let cliHeldInputProbe: { atMs: number; generation: number; held: boolean; freeSinceMs?: number; settleAnchorMs?: number } | undefined;
+let cliHeldInputProbe: {
+  atMs: number;
+  generation: number;
+  held: boolean;
+  freeSinceMs?: number;
+  settleAnchorMs?: number;
+  /** Cursor-only: sole unstarted turn released by the 2s free-composer settle
+   *  gate (e.g. while beforeSubmitPrompt hooks ran >2s before `ctrl+c to stop`
+   *  painted), plus the input/interrupt generations at release. */
+  cursorFreeReleasedSoleTurn?: {
+    turn: CodexPendingTurn;
+    webInputGeneration: number;
+    rawInputGeneration: number;
+    interruptGeneration: number;
+  };
+  /** Cursor-only: turn already rescued once from cursorFreeReleasedSoleTurn so
+   *  repeated free->held cycles cannot keep a lost turn alive indefinitely. */
+  cursorRescuedTurn?: CodexPendingTurn;
+} | undefined;
 /** Heads the CLI was seen holding nothing pending at all after their write
  *  settled (screenShowsNoPendingInput). A later busy screen belongs to other
  *  work (e.g. a successor) and must not keep them. */
 let cliHeldInputReleased = new WeakSet<CodexPendingTurn>();
+/** Input/interrupt generation snapshot captured when each pending turn was
+ *  marked in codexBridgeQueue, so Cursor's free->held rescue proves no external
+ *  input or interrupt occurred anywhere between write and busy onset. */
+const cliHeldInputWriteGenerations = new WeakMap<CodexPendingTurn, {
+  webInputGeneration: number;
+  rawInputGeneration: number;
+  interruptGeneration: number;
+}>();
 
 /** An input the CLI took while busy (Doubao: into its own send queue) gets
  *  its native user record only when the running work ends — possibly minutes
@@ -5975,7 +6073,8 @@ function holdStructuredStartLeasesWhileCliHoldsInput(): void {
   const be = backend;
   const holds = cliAdapter?.screenHoldsSubmittedInput;
   if (!be || !holds || lastInitConfig?.adoptMode) return;
-  if (!codexBridgeQueue.peek().some(turn => !turn.started && turn.finalText === undefined)) return;
+  const turns = codexBridgeQueue.peek();
+  if (!turns.some(turn => !turn.started && turn.finalText === undefined)) return;
   const now = Date.now();
   if (!cliHeldInputProbe || cliHeldInputProbe.generation !== cliSpawnGeneration
     || now - cliHeldInputProbe.atMs >= CLI_HELD_INPUT_PROBE_INTERVAL_MS) {
@@ -5999,7 +6098,7 @@ function holdStructuredStartLeasesWhileCliHoldsInput(): void {
     // make the 2s Cursor settle gate pass on the new turn's FIRST transient
     // empty-composer sample, permanently adding it to cliHeldInputReleased
     // even when the follow-ups panel appears a second later (R2 #4390 P1).
-    const latestSettleMs = codexBridgeQueue.peek().reduce(
+    const latestSettleMs = turns.reduce(
       (max, turn) => Math.max(max, turn.writeSettledAtMs ?? 0), 0,
     );
     const newWriteEpisode = sameGeneration
@@ -6008,23 +6107,79 @@ function holdStructuredStartLeasesWhileCliHoldsInput(): void {
       ? cliHeldInputProbe?.freeSinceMs
       : undefined;
     const freeSinceMs = free ? inheritedFreeSinceMs ?? now : undefined;
+    const isCursor = cliAdapter?.id === 'cursor';
+    const currentWebInputGeneration = typeof webTerminalInputGeneration === 'number'
+      ? webTerminalInputGeneration : 0;
+    const currentRawInputGeneration = typeof rawInputWriteGeneration === 'number'
+      ? rawInputWriteGeneration : 0;
+    const currentInterruptGeneration = typeof cliInterruptGeneration === 'number'
+      ? cliInterruptGeneration : 0;
+    const writeGenerations = typeof cliHeldInputWriteGenerations === 'object'
+      && cliHeldInputWriteGenerations !== null
+      ? cliHeldInputWriteGenerations : undefined;
+    const activeTurns = turns.filter(turn => turn.finalText === undefined);
+    const soleUnstartedTurn = activeTurns.length === 1 && !activeTurns[0].started
+      ? activeTurns[0] : undefined;
+    let cursorRescuedTurn = sameGeneration && cliHeldInputProbe?.cursorRescuedTurn
+      && activeTurns.includes(cliHeldInputProbe.cursorRescuedTurn)
+      ? cliHeldInputProbe.cursorRescuedTurn : undefined;
+    let cursorFreeReleasedSoleTurn = isCursor && sameGeneration && !newWriteEpisode
+      && cliHeldInputProbe?.cursorFreeReleasedSoleTurn
+      && cliHeldInputProbe.cursorFreeReleasedSoleTurn.turn === soleUnstartedTurn
+      && cliHeldInputProbe.cursorFreeReleasedSoleTurn.webInputGeneration === currentWebInputGeneration
+      && cliHeldInputProbe.cursorFreeReleasedSoleTurn.rawInputGeneration === currentRawInputGeneration
+      && cliHeldInputProbe.cursorFreeReleasedSoleTurn.interruptGeneration === currentInterruptGeneration
+      ? cliHeldInputProbe.cursorFreeReleasedSoleTurn
+      : undefined;
+    // Cursor runs beforeSubmitPrompt hooks (often 3-15s) AFTER painting an
+    // empty composer and BEFORE rendering `ctrl+c to stop`. That hook window
+    // can exceed CLI_HELD_INPUT_SETTLE_MS (2s), prematurely adding the sole
+    // unstarted turn to cliHeldInputReleased. When Cursor then transitions to
+    // `held` with the exact same sole unstarted turn and no intervening write,
+    // Web Terminal / raw input, or interrupt, that busy screen proves the turn
+    // itself started — rescue it once so its pre-start lease can keep renewing
+    // while the model thinks before flushing its first transcript checkpoint.
+    if (isCursor && held && cursorFreeReleasedSoleTurn) {
+      cliHeldInputReleased.delete(cursorFreeReleasedSoleTurn.turn);
+      cursorRescuedTurn = cursorFreeReleasedSoleTurn.turn;
+      cursorFreeReleasedSoleTurn = undefined;
+    }
+    // Cursor can redraw the empty composer before it renders busy or the
+    // follow-ups box. A single such sample must not permanently disqualify
+    // the write from later queue evidence.
+    if (freeSinceMs !== undefined
+      && (!isCursor || now - freeSinceMs >= CLI_HELD_INPUT_SETTLE_MS)) {
+      for (const turn of turns) {
+        if (!turn.started && turn.writeSettledAtMs !== undefined
+          && now - turn.writeSettledAtMs >= CLI_HELD_INPUT_SETTLE_MS) {
+          const wasAlreadyReleased = cliHeldInputReleased.has(turn);
+          cliHeldInputReleased.add(turn);
+          const writeBaseline = writeGenerations?.get(turn);
+          if (isCursor && !wasAlreadyReleased && turn === soleUnstartedTurn
+            && cursorRescuedTurn !== turn
+            && writeBaseline
+            && writeBaseline.webInputGeneration === currentWebInputGeneration
+            && writeBaseline.rawInputGeneration === currentRawInputGeneration
+            && writeBaseline.interruptGeneration === currentInterruptGeneration) {
+            cursorFreeReleasedSoleTurn = {
+              turn,
+              webInputGeneration: writeBaseline.webInputGeneration,
+              rawInputGeneration: writeBaseline.rawInputGeneration,
+              interruptGeneration: writeBaseline.interruptGeneration,
+            };
+          }
+        }
+      }
+    }
     cliHeldInputProbe = {
       atMs: now,
       generation: cliSpawnGeneration,
       held,
       freeSinceMs,
       settleAnchorMs: latestSettleMs,
+      cursorFreeReleasedSoleTurn,
+      cursorRescuedTurn,
     };
-    // Cursor can redraw the empty composer before it renders busy or the
-    // follow-ups box. A single such sample must not permanently disqualify
-    // the write from later queue evidence.
-    if (freeSinceMs !== undefined
-      && (cliAdapter?.id !== 'cursor' || now - freeSinceMs >= CLI_HELD_INPUT_SETTLE_MS)) {
-      for (const turn of codexBridgeQueue.peek()) {
-        if (!turn.started && turn.writeSettledAtMs !== undefined
-          && now - turn.writeSettledAtMs >= CLI_HELD_INPUT_SETTLE_MS) cliHeldInputReleased.add(turn);
-      }
-    }
   }
   if (cliHeldInputProbe.held) {
     codexBridgeQueue.refreshUnstartedHeadAttributionLease(now, CLI_HELD_INPUT_MAX_MS,
@@ -6150,6 +6305,10 @@ function expireHeldInputBeforeReceivedTurn(turnId: string, dispatchAttempt?: num
     turn => turn === driverParked);
   if (expired.length === 0) return;
   for (const turn of expired) cliHeldInputReleased.add(turn);
+  if (cliHeldInputProbe?.cursorFreeReleasedSoleTurn
+    && expired.includes(cliHeldInputProbe.cursorFreeReleasedSoleTurn.turn)) {
+    cliHeldInputProbe.cursorFreeReleasedSoleTurn = undefined;
+  }
   log(`Later input ${turnId.slice(0, 12)} was received; expiring ${expired.length} earlier unstarted head(s) the CLI no longer holds`);
   pruneExpiredStructuredHeadsAndEmit('later input received');
 }
@@ -9417,7 +9576,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
   // Daemon/card readiness can lag behind a committed ordinary input. MiniMax
   // queues native turns, so changing capture ownership while it is busy would
   // discard that ordinary turn's final. Keep ownership until the real prompt.
-  if ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') && msg.content.trim() === '/compact'
+  if ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') && isCompactCommandContent(msg.content)
     && (!isPromptReady || commandLineWritesPending > 0)) {
     pendingRawInputs.push(msg);
     return;
@@ -9555,7 +9714,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
       // (the notice below says so), and reannouncing ready would invite the
       // very input that backend now refuses.
       const untouchedCompact = (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli')
-        && msg.content.trim() === '/compact'
+        && isCompactCommandContent(msg.content)
         && err instanceof SubmissionWriteError && !err.submissionStarted
         && !recoveryFailureReason
         && !!msg.turnId && currentBotmuxTurnId === msg.turnId
@@ -10130,7 +10289,24 @@ const pendingTraexModelPoolPrunes = new Map<string, {
   resolve: (result: TraexModelPoolPruneResult) => void;
   timeout: ReturnType<typeof setTimeout>;
 }>();
-let traexCatalogReadInFlight: { generation: number; abort: AbortController; promise: Promise<TraexModelLoadSnapshot | null> } | undefined;
+type CurrentTraexModelLoadResult = TraexModelLoadCacheReadResult & { readContextKey?: string };
+type CurrentTraexModelLoadRaw = CurrentTraexModelLoadResult | TraexModelLoadSnapshot | null;
+
+function unwrapTraexModelLoadRead(raw: CurrentTraexModelLoadRaw): CurrentTraexModelLoadResult {
+  if (raw === null) return { snapshot: null, source: 'unavailable' };
+  if ('source' in raw) return raw;
+  return { snapshot: raw, source: 'live' };
+}
+
+const pendingTraexModelLoadReads = new Map<string, {
+  resolve: (result: { snapshot: TraexModelLoadSnapshot | null; source?: TraexModelLoadSource; unavailableReason?: string; readContextKey?: string }) => void;
+  timeout: ReturnType<typeof setTimeout>;
+}>();
+const traexCatalogReadInFlight = new Map<TraexModelLoadPurpose, {
+  generation: number;
+  abort: AbortController;
+  promise: Promise<CurrentTraexModelLoadRaw>;
+}>();
 let traexCatalogRetryPending: { controller: TraexAutoModelController; generation: number; turnId?: string } | undefined;
 const traexCatalogEmptyNoticeTurns = new WeakMap<TraexAutoModelController, Set<string>>();
 
@@ -10156,9 +10332,15 @@ async function reconcileTraexModelCatalog(
   isCurrent: () => boolean,
   turnId?: string,
   dispatchAttempt?: number,
+  readMeta: { source?: TraexModelLoadSource; readContextKey?: string } = {},
 ): Promise<boolean> {
   const available = snapshot?.catalogModels;
   if (!isCurrent()) return false;
+  // SWR staleness is suitable for fail-open launch only. A formerly complete
+  // catalog is not current authority for irreversible bots.json pruning or a
+  // catalog-empty launch block; the host's background live refresh supplies
+  // the next authoritative result instead.
+  if (readMeta.source === 'stale_cache') return true;
   if (!available?.size) return true;
   if (controller.config.models.every(model => available.has(model.toLowerCase()))) {
     controller.observeModelCatalog(available);
@@ -10176,6 +10358,10 @@ async function reconcileTraexModelCatalog(
       expectedPolicyKey: traexAutoModelPolicyKey(cfg.traexAutoModel ?? controller.config),
       availableModels: [...available], ...(turnId ? { turnId } : {}),
       ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+      ...(readMeta.readContextKey && cliAdapter?.resolvedBin ? {
+        expectedReadContextKey: readMeta.readContextKey,
+        readCliBin: cliAdapter.resolvedBin,
+      } : {}),
     } satisfies WorkerToDaemon);
   });
   if (!isCurrent()) return false;
@@ -10364,6 +10550,7 @@ async function preflightTraexAutoModelBeforeSpawn(
     || !cliAdapter) return;
 
   const startedAtMs = Date.now();
+  let readResult: CurrentTraexModelLoadResult = { snapshot: null, source: 'unavailable' };
   let snapshot: TraexModelLoadSnapshot | null = null;
   // Fresh init 的 prompt/turnId 属于新回合；恢复运行时可能仍带旧 recovery turn，
   // 且 beginTurn 的重选动作可能尚未提交，不能让旧回合接管目录归属。
@@ -10379,11 +10566,14 @@ async function preflightTraexAutoModelBeforeSpawn(
   const current = () => options.spawnGeneration === cliSpawnGeneration && controller === traexAutoModelController
     && (!ownerTurnId || !controller.recoveryStopped(ownerTurnId))
     && (controller.currentTurnId() === ownerTurnId || (ownerTurnId !== undefined && controller.currentTurnId() === undefined));
-  const read = () => currentTraexLoadSnapshot(
-    controller.config.preflightTimeoutMs ?? TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS, cfg,
+  const read = () => currentTraexLoadRead(
+    traexPreflightTimeoutMs(controller),
+    cfg,
+    traexAutoModelPreflightEnabled(controller.config) ? 'load' : 'catalog',
   );
   try {
-    snapshot = await read();
+    readResult = unwrapTraexModelLoadRead(await read());
+    snapshot = readResult.snapshot;
   } catch (error) {
     log(`TraeX preflight load query failed before spawn: ${String(error)}`);
   }
@@ -10397,17 +10587,44 @@ async function preflightTraexAutoModelBeforeSpawn(
         || controller.awaitingModelActivity() || controller.capacityCurrentlyBlocking());
     const token = { controller, generation: options.spawnGeneration, turnId: ownerTurnId };
     traexCatalogRetryPending = token;
-    send({ type: 'user_notify', ...(ownerTurnId ? { turnId: ownerTurnId } : {}),
-      message: t('worker.traex_auto_model.catalog_query_retry') });
-    void readTraexCatalogWithRetry({ read, isCurrent: stillNeeded, firstReadFailed: true })
-      .then(async result => {
+    log(
+      `TraeX initial model catalog read unavailable before spawn; keeping ${controller.currentModel()} `
+      + `and retrying in background while startup or selection remains unresolved`
+      + (ownerTurnId ? ` (turn=${ownerTurnId.slice(0, 12)})` : ''),
+    );
+    void readTraexCatalogWithRetry({
+      read,
+      isSuccess: raw => Boolean(unwrapTraexModelLoadRead(raw).snapshot),
+      isCurrent: stillNeeded, firstReadFailed: true,
+    })
+      .then(async raw => {
         if (!stillNeeded()) return;
-        if (result) {
-          if (!await reconcileTraexModelCatalog(result, controller, cfg, stillNeeded, ownerTurnId, ownerDispatchAttempt)) return;
-          rememberTraexModelLoadSnapshot(result);
+        const result = raw === null ? null : unwrapTraexModelLoadRead(raw);
+        if (result?.snapshot) {
+          if (!await reconcileTraexModelCatalog(
+            result.snapshot, controller, cfg, stillNeeded, ownerTurnId, ownerDispatchAttempt,
+            { source: result.source, readContextKey: result.readContextKey },
+          )) return;
+          rememberTraexModelLoadSnapshot(result.snapshot);
           if (ownerTurnId && controller.capacityCurrentlyBlocking()) {
-            const choice = controller.resolveModelLoads(ownerTurnId, result.loads);
+            const choice = controller.resolveModelLoads(ownerTurnId, result.snapshot?.loads ?? null);
             if (choice.kind === 'switch') executeTraexAutoModelSwitch(choice, { resumeCurrentTurn: true });
+            else if (choice.kind === 'exhausted') {
+              publishActiveRuntime({ model: controller.currentModel(), reasoningEffort: lastInitConfig?.reasoningEffort });
+              send({
+                type: 'user_notify',
+                turnId: choice.turnId,
+                message: t(choice.restrictionRecovery
+                  ? 'worker.traex_auto_model.access_wait'
+                  : choice.loadPercent !== undefined
+                    ? 'worker.traex_auto_model.exhausted_with_load'
+                    : 'worker.traex_auto_model.exhausted', {
+                  count: choice.modelCount,
+                  model: choice.model,
+                  load: choice.loadPercent ?? '?',
+                }),
+              });
+            }
           }
         } else {
           if (ownerTurnId) controller.catalogQueryFailed(ownerTurnId);
@@ -10421,7 +10638,10 @@ async function preflightTraexAutoModelBeforeSpawn(
       });
     return;
   }
-  if (!await reconcileTraexModelCatalog(snapshot, controller, cfg, current, ownerTurnId, ownerDispatchAttempt)) {
+  if (!await reconcileTraexModelCatalog(
+    snapshot, controller, cfg, current, ownerTurnId, ownerDispatchAttempt,
+    { source: readResult.source, readContextKey: readResult.readContextKey },
+  )) {
     if (cfg.traexAutoModel?.catalogUnavailable) throw new Error(t('worker.traex_auto_model.catalog_empty'));
     throw new CliSpawnSupersededError();
   }
@@ -10595,7 +10815,13 @@ function executeTraexAutoModelSwitch(
     || action.reason === 'preflight_lowest_load'
     ? action as Extract<TraexAutoModelPreflightDecision, { kind: 'switch' }>
     : undefined;
-  if (action.restrictionRecovery) {
+  if (action.capacityFailure) {
+    send({ type: 'user_notify', turnId: action.turnId,
+      message: t('card.model_fallback.unavailable', {
+        originalModel: action.fromModel, fallbackModel: action.toModel,
+        reason: t('card.model_fallback.reason', { reason: '3004' }),
+      }) });
+  } else if (action.restrictionRecovery) {
     traexModelAccessSwitchNotice = { action, nativeSessionId };
     send({ type: 'user_notify', turnId: action.turnId, message: t('worker.traex_auto_model.access_search', {
       fromModel: action.fromModel, toModel: action.toModel,
@@ -10616,16 +10842,14 @@ function executeTraexAutoModelSwitch(
           : action.reason === 'preflight_lowest_load'
             ? 'worker.traex_auto_model.preflight_lowest_load'
         : action.reason === 'capacity_timeout'
-        ? 'worker.traex_auto_model.capacity_switch'
+          ? action.loadPercent !== undefined
+            ? 'worker.traex_auto_model.capacity_switch_with_load'
+            : 'worker.traex_auto_model.capacity_switch'
         : action.reason === 'queued_backup'
-          ? 'worker.traex_auto_model.queued_backup'
-        : action.reason === 'available_model'
-          ? 'worker.traex_auto_model.available_model'
-        : action.reason === 'shortest_queue'
-          ? 'worker.traex_auto_model.shortest_queue'
-          : action.reason === 'lowest_load'
-            ? 'worker.traex_auto_model.lowest_load'
-            : 'worker.traex_auto_model.new_turn_switch',
+          ? action.loadPercent !== undefined
+            ? 'worker.traex_auto_model.queued_backup_with_load'
+            : 'worker.traex_auto_model.queued_backup'
+        : 'worker.traex_auto_model.new_turn_switch',
       {
         fromModel: action.fromModel,
         toModel: action.toModel,
@@ -10737,8 +10961,11 @@ function observeTraexAutoModelCapacity(screen: string): void {
       && !controller.recoveryStopped(action.turnId) && controller.capacityCurrentlyBlocking();
     void readTraexCatalogWithRetry({
       isCurrent: current,
-      read: () => currentTraexLoadSnapshot(TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS, config),
-    }).then(async snapshot => {
+      read: () => currentTraexLoadRead(traexPreflightTimeoutMs(controller), config),
+      isSuccess: raw => Boolean(unwrapTraexModelLoadRead(raw).snapshot),
+    }).then(async raw => {
+      const readResult = raw === null ? null : unwrapTraexModelLoadRead(raw);
+      const snapshot = readResult?.snapshot ?? null;
       const active = activeTurnAuthority.snapshot();
       if (backend !== target || generation !== cliSpawnGeneration
         || controller !== traexAutoModelController || cliRestartInProgress
@@ -10769,7 +10996,10 @@ function observeTraexAutoModelCapacity(screen: string): void {
           message: t('worker.traex_auto_model.catalog_query_failed') });
         return;
       }
-      if (!await reconcileTraexModelCatalog(snapshot, controller, config, current, action.turnId)) {
+      if (!await reconcileTraexModelCatalog(
+        snapshot, controller, config, current, action.turnId, undefined,
+        { source: readResult?.source, readContextKey: readResult?.readContextKey },
+      )) {
         controller.resolveModelLoads(action.turnId, null);
         return;
       }
@@ -10779,10 +11009,21 @@ function observeTraexAutoModelCapacity(screen: string): void {
       else if (choice.kind === 'exhausted') {
         publishActiveRuntime({ model: controller.currentModel(), reasoningEffort: lastInitConfig?.reasoningEffort });
         send({ type: 'user_notify', turnId: choice.turnId,
-          message: t(choice.restrictionRecovery ? 'worker.traex_auto_model.access_wait'
-            : 'worker.traex_auto_model.lowest_load_hold', {
-            model: choice.model, load: choice.loadPercent ?? '?',
+          message: t(choice.restrictionRecovery
+            ? 'worker.traex_auto_model.access_wait'
+            : choice.loadPercent !== undefined
+              ? 'worker.traex_auto_model.exhausted_with_load'
+              : 'worker.traex_auto_model.exhausted', {
+            count: choice.modelCount,
+            model: choice.model,
+            load: choice.loadPercent ?? '?',
           }) });
+        log(
+          `TraeX auto-model pool exhausted at ${choice.model} `
+          + `(turn=${choice.turnId.slice(0, 12)}, count=${choice.modelCount}`
+          + (choice.loadPercent !== undefined ? `, load=${choice.loadPercent}%` : '')
+          + ')',
+        );
       } else {
         log('TraeX model load incomplete or queue ended; using bounded ordered fallback');
       }
@@ -10810,28 +11051,120 @@ function observeTraexAutoModelCapacity(screen: string): void {
   }
 }
 
-function currentTraexLoadSnapshot(timeoutMs: number, cfg = lastInitConfig): Promise<TraexModelLoadSnapshot | null> {
-  if (!cliAdapter || !lastInitConfig) return Promise.resolve(null);
-  if (traexCatalogReadInFlight?.generation === cliSpawnGeneration) return traexCatalogReadInFlight.promise;
-  traexCatalogReadInFlight?.abort.abort();
+function traexPreflightTimeoutMs(controller: TraexAutoModelController): number {
+  return controller.config.preflightTimeoutMs ?? TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS;
+}
+
+function requestHostTraexLoadSnapshot(
+  timeoutMs: number,
+  purpose: TraexModelLoadPurpose,
+  cliBin: string,
+  signal: AbortSignal,
+): Promise<CurrentTraexModelLoadResult> {
+  if (signal.aborted || typeof process.send !== 'function') {
+    return Promise.resolve({
+      snapshot: null, source: 'unavailable',
+      unavailableReason: signal.aborted ? 'aborted' : 'host IPC unavailable',
+    });
+  }
+  const requestId = randomUUID();
+  return new Promise<CurrentTraexModelLoadResult>(resolve => {
+    let settled = false;
+    const finish = (result: TraexModelLoadCacheReadResult) => {
+      if (settled) return;
+      settled = true;
+      pendingTraexModelLoadReads.delete(requestId);
+      clearTimeout(timeout);
+      signal.removeEventListener('abort', onAbort);
+      if (!result.snapshot && result.unavailableReason) {
+        log(`TraeX model load read unavailable: ${result.unavailableReason}`);
+      }
+      resolve(result);
+    };
+    const onAbort = () => {
+      try {
+        process.send?.({ type: 'traex_model_load_abort', requestId } satisfies WorkerToDaemon);
+      } catch { /* best-effort cancel */ }
+      finish({ snapshot: null, source: 'unavailable', unavailableReason: 'aborted' });
+    };
+    const timeout = setTimeout(() => {
+      try {
+        process.send?.({ type: 'traex_model_load_abort', requestId } satisfies WorkerToDaemon);
+      } catch { /* best-effort cancel */ }
+      finish({
+        snapshot: null, source: 'unavailable',
+        unavailableReason: `host cache read timed out after ${timeoutMs}ms`,
+      });
+    }, Math.max(1, timeoutMs) + 2_000);
+    timeout.unref?.();
+    pendingTraexModelLoadReads.set(requestId, {
+      timeout,
+      resolve: result => finish({
+        ...result,
+        source: result.source ?? (result.snapshot ? 'live' : 'unavailable'),
+      }),
+    });
+    signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      process.send?.({
+        type: 'traex_model_load_read',
+        requestId,
+        purpose,
+        timeoutMs,
+        cliBin,
+      } satisfies WorkerToDaemon);
+    } catch {
+      finish({ snapshot: null, source: 'unavailable', unavailableReason: 'host cache IPC send failed' });
+    }
+  });
+}
+
+function currentTraexLoadRead(
+  timeoutMs: number,
+  cfg = lastInitConfig,
+  purpose: TraexModelLoadPurpose = 'load',
+): Promise<CurrentTraexModelLoadRaw> {
+  if (!cliAdapter || !lastInitConfig) {
+    return Promise.resolve({ snapshot: null, source: 'unavailable' });
+  }
+  const existing = traexCatalogReadInFlight.get(purpose);
+  if (existing?.generation === cliSpawnGeneration) return existing.promise;
+  for (const [otherPurpose, token] of traexCatalogReadInFlight) {
+    if (token.generation === cliSpawnGeneration) continue;
+    token.abort.abort();
+    traexCatalogReadInFlight.delete(otherPurpose);
+  }
   const config = cfg!;
   const abort = new AbortController();
-  const token = { generation: cliSpawnGeneration, abort, promise: readTraexModelLoadSnapshot({
-    cliBin: cliAdapter.resolvedBin,
-    cwd: config.workingDir,
-    timeoutMs,
-    signal: abort.signal,
-    onUnavailable: reason => log(`TraeX model load read unavailable: ${reason}`),
-    env: {
-      ...buildSessionChildEnv(process.env, config.envPolicy, config.envUnset, config.protectedMcpPolicy),
-      ...botInjectedEnv(config.env, config.envPolicy, config.protectedMcpPolicy),
-    },
-  }) };
-  traexCatalogReadInFlight = token;
+  const promise: Promise<CurrentTraexModelLoadRaw> =
+    config.traexModelLoadCache === true && typeof process.send === 'function'
+      && isAbsolute(cliAdapter.resolvedBin)
+      ? requestHostTraexLoadSnapshot(timeoutMs, purpose, cliAdapter.resolvedBin, abort.signal)
+      : readTraexModelLoadSnapshot({
+        cliBin: cliAdapter.resolvedBin,
+        cwd: config.workingDir,
+        timeoutMs,
+        signal: abort.signal,
+        onUnavailable: reason => log(`TraeX model load read unavailable: ${reason}`),
+        env: {
+          ...buildSessionChildEnv(process.env, config.envPolicy, config.envUnset, config.protectedMcpPolicy),
+          ...botInjectedEnv(config.env, config.envPolicy, config.protectedMcpPolicy),
+        },
+      });
+  const token = { generation: cliSpawnGeneration, abort, promise };
+  traexCatalogReadInFlight.set(purpose, token);
   void token.promise.finally(() => {
-    if (traexCatalogReadInFlight === token) traexCatalogReadInFlight = undefined;
+    if (traexCatalogReadInFlight.get(purpose) === token) traexCatalogReadInFlight.delete(purpose);
   }).catch(() => {});
   return token.promise;
+}
+
+function currentTraexLoadSnapshot(
+  timeoutMs: number,
+  cfg = lastInitConfig,
+  purpose: TraexModelLoadPurpose = 'load',
+): Promise<TraexModelLoadSnapshot | null> {
+  return currentTraexLoadRead(timeoutMs, cfg, purpose).then(raw => unwrapTraexModelLoadRead(raw).snapshot);
 }
 
 function selectTraexCapacityModelBeforeTurn(head: PendingCliInput): boolean {
@@ -10839,13 +11172,14 @@ function selectTraexCapacityModelBeforeTurn(head: PendingCliInput): boolean {
   if (!controller || !head.turnId || head.traexAutoModelPreflightDone) return false;
   const token = { item: head, generation: cliSpawnGeneration, startedAtMs: Date.now() };
   traexAutoModelPreflightPending = token;
-  void currentTraexLoadSnapshot(controller.config.preflightTimeoutMs
-    ?? TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS)
+  void currentTraexLoadRead(traexPreflightTimeoutMs(controller))
     .catch(error => {
       log(`TraeX preflight load query failed before idle turn: ${String(error)}`);
-      return null;
+      return { snapshot: null, source: 'unavailable' as const, readContextKey: undefined };
     })
-    .then(async snapshot => {
+    .then(async raw => {
+      const readResult = unwrapTraexModelLoadRead(raw);
+      const snapshot = readResult.snapshot;
       if (traexAutoModelPreflightPending !== token) return;
       if (controller !== traexAutoModelController
         || token.generation !== cliSpawnGeneration
@@ -10861,7 +11195,10 @@ function selectTraexCapacityModelBeforeTurn(head: PendingCliInput): boolean {
         && controller === traexAutoModelController && token.generation === cliSpawnGeneration
         && pendingMessages[0] === head && isPromptReady && !cliRestartInProgress
         && !activeTurnAuthority.snapshot()?.started;
-      if (!await reconcileTraexModelCatalog(snapshot, controller, lastInitConfig!, current, head.turnId, head.dispatchAttempt)) {
+      if (!await reconcileTraexModelCatalog(
+        snapshot, controller, lastInitConfig!, current, head.turnId, head.dispatchAttempt,
+        { source: readResult.source, readContextKey: readResult.readContextKey },
+      )) {
         if (traexAutoModelPreflightPending === token) {
           traexAutoModelPreflightPending = undefined;
           head.traexAutoModelPreflightDone = true;
@@ -11003,13 +11340,14 @@ function selectTraexQuotaModelBeforeTurn(head: PendingCliInput): boolean {
   return true;
 }
 
-/** Hold only confirmed quota/access failures before settlement. The same
+/** Hold only confirmed quota/access/capacity failures before settlement. The same
  * native session and ordinary turn must still own recovery after async IO. */
 function recoverTraexQuotaTurn(turn: CodexPendingTurn): boolean {
   const controller = traexAutoModelController;
   const active = activeTurnAuthority.snapshot();
   const accessFailure = turn.terminalErrorCode === TRAEX_MODEL_ACCESS_ERROR_CODE;
-  const capacityRecovery = accessFailure || (turn.terminalErrorCode === TRAEX_QUOTA_ERROR_CODE
+  const capacityFailure = turn.terminalErrorCode === TRAEX_CAPACITY_ERROR_CODE;
+  const capacityRecovery = capacityFailure || accessFailure || (turn.terminalErrorCode === TRAEX_QUOTA_ERROR_CODE
     && controller?.modelAccessRecoveryActive() === true);
   if (!controller || !traexAutoModelRuntimeEligible()
     || (!capacityRecovery && (controller.config.trigger !== 'quota' || turn.terminalErrorCode !== TRAEX_QUOTA_ERROR_CODE))
@@ -11038,7 +11376,7 @@ function recoverTraexQuotaTurn(turn: CodexPendingTurn): boolean {
     if (traexModelAccessSwitchNotice?.action.turnId === turn.turnId) traexModelAccessSwitchNotice = undefined;
   }
   const evidence = capacityRecovery
-    ? currentTraexLoadSnapshot(TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS).catch(() => null)
+    ? currentTraexLoadSnapshot(traexPreflightTimeoutMs(controller)).catch(() => null)
       .then(snapshot => ({ kind: 'access' as const, snapshot }))
     : currentTraexQuotas().catch(() => null).then(quotas => ({ kind: 'quota' as const, quotas }));
   void evidence.then(result => {
@@ -11051,11 +11389,13 @@ function recoverTraexQuotaTurn(turn: CodexPendingTurn): boolean {
       && !traexAutoModelTurnReplayForbidden && !cliRestartInProgress && !traexAutoModelSwitching) {
       if (result.kind === 'access') rememberTraexModelLoadSnapshot(result.snapshot);
       const action = result.kind === 'access'
-        ? controller.observeModelAccessFailure(turn.turnId, result.snapshot?.loads ?? null)
+        ? capacityFailure
+          ? controller.observeCapacityFailure(turn.turnId, result.snapshot?.loads ?? null)
+          : controller.observeModelAccessFailure(turn.turnId, result.snapshot?.loads ?? null)
         : controller.observeQuotaFailure(turn.turnId, result.quotas);
       publishActiveRuntime({ model: controller.currentModel(), reasoningEffort: lastInitConfig?.reasoningEffort });
       if (action.kind === 'switch' && executeTraexAutoModelSwitch(action, { resumeCurrentTurn: true })) return;
-      if (action.kind === 'exhausted') turn.terminalErrorSummary = t(capacityRecovery
+      if (action.kind === 'exhausted' && !capacityFailure) turn.terminalErrorSummary = t(capacityRecovery
         ? 'worker.traex_auto_model.access_exhausted' : 'worker.traex_auto_model.quota_exhausted');
     }
     emitReadyCodexTurns([turn]);
@@ -15955,7 +16295,7 @@ function publishNativeReasoningObservation(observed: NativeReasoningObservation)
     if (nativeReasoningClock?.owner === owner && observed.observedAtMs < nativeReasoningClock.atMs) return;
     nativeReasoningClock = { owner, atMs: observed.observedAtMs };
   }
-  const userSelection = confirmedTerminalEffortChoice({ cliId: observed.cliId, nativeSessionId: observed.nativeSessionId, cliSpawnGeneration },
+  const userSelection = observed.cliId === 'qodercli' ? undefined : confirmedTerminalEffortChoice({ cliId: observed.cliId, nativeSessionId: observed.nativeSessionId, cliSpawnGeneration },
     observed.reasoningEffort, observed.observedAtMs, observed.source as 'native-settings' | 'native-footer' | 'native-summary', observed.model);
   if (userSelection) observed = { ...observed, userSelection };
   const { observedAtMs: _time, ...value } = observed;
@@ -16722,7 +17062,15 @@ function publishAntigravityBackgroundReply(turn: CodexPendingTurn, candidate: Co
 }
 
 function observeCodexMidTurnReply(ev: CodexBridgeEvent, turn: CodexPendingTurn): void {
-  if (structuredBridgeIs('antigravity') && ev.antigravityBackgroundProgress && ev.assistantMessage) {
+  if (structuredBridgeIs('antigravity')
+    && (ev.antigravityBackgroundProgress || ev.antigravityProgress) && ev.assistantMessage) {
+    // Ordinary tool-call narration follows the bot's live followUpReply switch
+    // (off by default); background waiting replies remain automatic.
+    if (ev.antigravityProgress && !foldReplyEnabled()) return;
+    // A restored pending turn may replay its earlier planner records. Only
+    // new ordinary progress is useful; background replies retain their own
+    // recovery and final-send suppression contract.
+    if (ev.antigravityProgress && ev.timestampMs < WORKER_STARTED_AT_MS - 1_000) return;
     publishAntigravityBackgroundReply(turn, { ...ev, text: ev.assistantMessage });
     return;
   }
@@ -16872,6 +17220,8 @@ let hermesBridgeSourceSessionId: string | undefined;
 let mtrBridgeSource: MtrTranscriptSource | undefined;
 let mtrBridgeOffset = 0;
 let mtrBridgeBaselineDone = false;
+let openCode2BridgeSource: OpenCode2TranscriptSource | undefined;
+let openCode2BridgeOffset = -1;
 /** Codex sessionId we received via writeInput but haven't yet resolved a
  *  rollout file for. The poller keeps retrying — the file appears on
  *  Codex's first user submit, but with some race delay after our submit
@@ -16880,6 +17230,10 @@ let codexBridgePendingSessionId: string | undefined;
 /** Antigravity-only: the pending authoritative id corrects an early misbind,
  *  so its eventual ticker rotation must preserve (not retire) the live owner. */
 let antigravityPendingRebind = false;
+/** Current-generation native conversation accepted through the authoritative
+ *  AGY entry point. A path discovered from an early PID/compact-log candidate
+ *  is not consumption-proof authority until it matches this conversation. */
+let antigravityAuthoritativeSession: { generation: number; sessionId: string } | undefined;
 /** Codex session id whose history line matched our submit before the pid
  *  held its rollout open (the rollout is created lazily at that same submit).
  *  Only a candidate: the poller binds it once the observed pid holds that
@@ -17244,7 +17598,31 @@ function checkpointStructuredBridgeRecovery(strict = false): void {
   if (traexQuotaPending?.failedTurn) return;
   const path = structuredBridgeJournalPath();
   if (!path || !codexBridgeRolloutPath || !structuredBridgeRecoveryAttempted) return;
-  try { checkpointCodexAdoptTurns(path, codexBridgeRolloutPath, codexBridgeQueue, codexBridgeOffset, structuredBridgeIs('doubao')); }
+  const driverState = structuredBridgeDriverState as AntigravityTranscriptState | undefined;
+  const antigravityCursor = structuredBridgeIs('antigravity')
+    && driverState?.transcriptPath && driverState.transcriptFileIdentity
+    ? {
+      transcriptPath: driverState.transcriptPath,
+      transcriptFileIdentity: driverState.transcriptFileIdentity,
+      ...(driverState.transcriptMaxStepIndex !== undefined
+        ? { transcriptMaxStepIndex: driverState.transcriptMaxStepIndex } : {}),
+      ...(driverState.transcriptConsumedSteps
+        ? { transcriptConsumedSteps: driverState.transcriptConsumedSteps } : {}),
+      ...(driverState.transcriptConsumedRecordIds
+        ? { transcriptConsumedRecordIds: driverState.transcriptConsumedRecordIds } : {}),
+      ...(driverState.transcriptTail ? { transcriptTail: driverState.transcriptTail } : {}),
+      ...(driverState.transcriptCursorComplete !== undefined
+        ? { transcriptCursorComplete: driverState.transcriptCursorComplete } : {}),
+      ...(driverState.transcriptGeneration !== undefined
+        ? { transcriptGeneration: driverState.transcriptGeneration } : {}),
+    }
+    : undefined;
+  try {
+    checkpointCodexAdoptTurns(
+      path, codexBridgeRolloutPath, codexBridgeQueue, codexBridgeOffset,
+      structuredBridgeIs('doubao'), antigravityCursor,
+    );
+  }
   catch (error: unknown) {
     if (strict) throw error;
     log(`Structured bridge checkpoint failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -17548,6 +17926,14 @@ function notifyExplicitRepliesObserved(
       ...(marker.replyCardResponseKind ? { replyCardResponseKind: marker.replyCardResponseKind } : {}),
       ...(marker.responseKind ? { responseKind: marker.responseKind } : {}),
       ...(marker.terminalCarrier ? { terminalCarrier: marker.terminalCarrier } : {}),
+      // A blocker or result speaks only for its exact turn and retry. Legacy
+      // markers without an attempt remain compatible with the observing turn.
+      ...(marker.taskDelivery && marker.turnId === turnId
+        && (marker.dispatchAttempt === undefined || marker.dispatchAttempt === resultDispatchAttempt) ? {
+        taskDelivery: marker.taskDelivery,
+        sentAtMs: marker.sentAtMs,
+        ...(marker.previewText ? { previewText: marker.previewText } : {}),
+      } : {}),
     });
   }
 }
@@ -21852,6 +22238,7 @@ function hasStructuredLifecycleBlock(): boolean {
  *  services/structured-bridge-clis.ts 的清单，拼错会编译失败。 */
 type StructuredBridgeCliId =
   | (typeof STRUCTURED_BRIDGE_ALWAYS_CLI_IDS)[number]
+  | (typeof STRUCTURED_BRIDGE_SPAWN_ONLY_CLI_IDS)[number]
   | (typeof STRUCTURED_BRIDGE_ZERO_PROMPT_CLI_IDS)[number];
 
 function structuredBridgeIs(cliId: StructuredBridgeCliId): boolean {
@@ -21917,9 +22304,9 @@ function rebindAntigravityBridgeTurn(nextPath: string): boolean {
   for (const event of replay.events) {
     if (event.kind !== 'user') continue;
     const prefix = `${nextPath}:`;
-    if (!event.uuid.startsWith(prefix)) continue;
-    const offset = Number(event.uuid.slice(prefix.length));
-    if (!Number.isSafeInteger(offset) || offset < 0) continue;
+    if (event.rolloutPath !== undefined ? event.rolloutPath !== nextPath : !event.uuid.startsWith(prefix)) continue;
+    const offset = event.rolloutOffset ?? Number(event.uuid.slice(event.uuid.lastIndexOf(':') + 1));
+    if (offset === undefined || !Number.isSafeInteger(offset) || offset < 0) continue;
     for (const turn of started) {
       if (!codexBridgeQueue.rebindStartedTurnToUser(turn.turnId, event, false)) continue;
       const matches = startedMatches.get(turn.turnId) ?? [];
@@ -21951,6 +22338,9 @@ function rebindAntigravityBridgeTurn(nextPath: string): boolean {
   codexBridgeDetachFile();
   codexBridgeAttach(nextPath, attachMode);
   if (firstLiveOffset !== undefined) codexBridgeOffset = firstLiveOffset;
+  if (typeof acknowledgeAuthoritativeAntigravityInputConsumed === 'function') {
+    acknowledgeAuthoritativeAntigravityInputConsumed();
+  }
   return true;
 }
 
@@ -21990,6 +22380,23 @@ function resolveAcceptedCurrentAntigravitySessionId(pty: {
     adoptMode: lastInitConfig?.adoptMode === true,
   })) return undefined;
   return discoveredSessionId.toLowerCase();
+}
+
+/** Independent native-log proof for consumption authority. Process discovery
+ *  may guide attachment, but the same weak candidate must never promote itself
+ *  into the authority that validates its own transcript user record. */
+function antigravityNativeLogReceiptAuthority(
+  pty: { cliPid?: number; cliCwd?: string },
+  expectedCid: string | undefined,
+): boolean {
+  if (!expectedCid || !cliAdapter?.resolveActiveSessionIdObservation) return false;
+  try {
+    const observation = cliAdapter.resolveActiveSessionIdObservation(pty);
+    return observation?.source === 'native-log'
+      && observation.sessionId.toLowerCase() === expectedCid.toLowerCase();
+  } catch {
+    return false;
+  }
 }
 
 /** Resolve the live Antigravity transcript path even when the structured bridge
@@ -22052,9 +22459,11 @@ function reanchorAntigravityTurnBaseline(
     if (matches.length !== 1) return false;
     const prefix = `${transcriptPath}:`;
     const uuid = matches[0]!.uuid;
-    if (!uuid.startsWith(prefix)) return false;
-    const offset = Number(uuid.slice(prefix.length));
-    if (!Number.isSafeInteger(offset) || offset < 0) return false;
+    if (matches[0]!.rolloutPath !== undefined
+      ? matches[0]!.rolloutPath !== transcriptPath
+      : !uuid.startsWith(prefix)) return false;
+    const offset = matches[0]!.rolloutOffset ?? Number(uuid.slice(uuid.lastIndexOf(':') + 1));
+    if (offset === undefined || !Number.isSafeInteger(offset) || offset < 0) return false;
     baseline.transcriptOffset = offset;
     baseline.transcriptDev = stat.dev;
     baseline.transcriptIno = stat.ino;
@@ -22478,6 +22887,11 @@ function codexBridgeStartTimer(): void {
   // before late-attach could leave a bare fingerprint at the head forever.
   codexBridgeTimer = setInterval(() => {
     try {
+      if (structuredBridgeIs('opencode2')) {
+        openCode2BridgeIngest();
+        if (isPromptReady) emitReadyCodexTurns();
+        return;
+      }
       if (structuredBridgeIs('hermes')) {
         // Use lastSpawnEffectiveResume (written by spawnCli AFTER the
         // two-tier fallback), NOT lastInitConfig.resume. Otherwise a
@@ -22802,6 +23216,28 @@ function settleDoubaoExportTurn(turn: CodexPendingTurn, answer: string | undefin
   redriveRejectedStructuredReady();
 }
 
+function openCode2BridgeAttach(nativeSessionId: string, baselineExisting = false): void {
+  if (openCode2BridgeSource?.sessionId === nativeSessionId) return;
+  if (openCode2BridgeSource) openCode2BridgeIngest();
+  openCode2BridgeSource = openCode2TranscriptSource(nativeSessionId);
+  openCode2BridgeOffset = baselineExisting ? currentOpenCode2Offset(openCode2BridgeSource) : -1;
+  log(`OpenCode 2 bridge attached: ${nativeSessionId} offset=${openCode2BridgeOffset}`);
+  codexBridgeStartTimer();
+}
+
+function openCode2BridgeIngest(): void {
+  if (!openCode2BridgeSource) return;
+  const result = drainOpenCode2Session(openCode2BridgeSource, openCode2BridgeOffset);
+  openCode2BridgeOffset = result.newOffset;
+  if (result.events.length > 0) lastStructuredBridgeActivityAtMs = Date.now();
+  codexBridgeQueue.ingest(result.events);
+  pruneExpiredStructuredHeadsAndEmit('OpenCode 2 ingest');
+  if (result.events.some(event => event.kind === 'assistant_final')) {
+    emitReadyCodexTurns();
+    idleDetector?.fireIdle();
+  }
+}
+
 function hermesBridgeAttach(mode: 'baseline-existing' | 'fresh-empty'): void {
   const dbPath = currentHermesBridgeDbPath();
   hermesBridgeOffset = currentHermesStateOffset(dbPath);
@@ -23114,11 +23550,57 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     // timestamp-cutoff replay cannot partition Cursor history, so Cursor stays on the offset EOF baseline.
     const canRecover = journalPath && !structuredBridgeRecoveryAttempted && !structuredBridgeIs('cursor');
     const restorable = canRecover ? selectRestorableBridgeTurns(readBridgeTurnJournal(journalPath), { currentJsonlPath: rolloutPath }) : [];
+    const cursorCandidates = structuredBridgeIs('antigravity')
+      ? restorable.flatMap(entry => entry.antigravityCursor?.transcriptPath === rolloutPath
+        ? [entry.antigravityCursor] : [])
+      : [];
+    const completeCursorCandidates = cursorCandidates.length === restorable.length && restorable.length > 0;
+    const cursorGenerations = new Set(cursorCandidates.map(cursor => cursor.transcriptGeneration ?? 0));
+    const cursorIdentities = new Set(cursorCandidates.map(cursor =>
+      `${cursor.transcriptPath}\n${cursor.transcriptFileIdentity}`));
+    // Every ordinary pending entry retains its mark-time cursor. The earliest
+    // frontier is the only single filter that can replay ALL pending starts;
+    // choosing the newest would consume an earlier pending USER_INPUT again.
+    const earliestCursorOffset = Math.min(...cursorCandidates.map(cursor => cursor.transcriptTail?.endOffset ?? 0));
+    const frontierCursors = cursorCandidates.filter(cursor =>
+      (cursor.transcriptTail?.endOffset ?? 0) === earliestCursorOffset);
+    const cursorVariants = new Set(frontierCursors.map(cursor => JSON.stringify(cursor)));
+    const earliestCursor = frontierCursors[0];
+    const persistedAntigravityCursor: AntigravityTranscriptState | undefined = earliestCursor
+      && completeCursorCandidates && cursorGenerations.size === 1
+      && cursorIdentities.size === 1 && cursorVariants.size === 1
+      ? {
+        transcriptPath: earliestCursor.transcriptPath,
+        transcriptFileIdentity: earliestCursor.transcriptFileIdentity,
+        ...(earliestCursor.transcriptMaxStepIndex !== undefined
+          ? { transcriptMaxStepIndex: earliestCursor.transcriptMaxStepIndex } : {}),
+        ...(earliestCursor.transcriptConsumedSteps
+          ? { transcriptConsumedSteps: earliestCursor.transcriptConsumedSteps } : {}),
+        ...(earliestCursor.transcriptConsumedRecordIds
+          ? { transcriptConsumedRecordIds: earliestCursor.transcriptConsumedRecordIds } : {}),
+        ...(earliestCursor.transcriptTail ? { transcriptTail: earliestCursor.transcriptTail } : {}),
+        ...(earliestCursor.transcriptCursorComplete !== undefined
+          ? { transcriptCursorComplete: earliestCursor.transcriptCursorComplete } : {}),
+        ...(earliestCursor.transcriptGeneration !== undefined
+          ? { transcriptGeneration: earliestCursor.transcriptGeneration } : {}),
+      }
+      : undefined;
     if (journalPath) structuredBridgeRecoveryAttempted = true;
     if (restorable.length > 0 && journalPath) {
       let rolloutSize = Number.NaN;
       try { rolloutSize = statSync(rolloutPath).size; } catch { /* plan fails closed below */ }
-      const recoveryPlan = planBridgeTurnRecovery(restorable, rolloutSize);
+      const offsets = restorable.map(entry => entry.offsetAtMark);
+      const maxPersistedOffset = Math.max(...offsets);
+      const canReanchorShrunkTranscript = persistedAntigravityCursor?.transcriptCursorComplete === true
+        && Number.isSafeInteger(rolloutSize) && rolloutSize >= 0
+        && offsets.every(offset => Number.isSafeInteger(offset) && offset >= 0)
+        && offsets.some(offset => offset > rolloutSize);
+      // Use an offset beyond EOF so the drainer observes the shrink even when
+      // an older turn's smaller mark would still fit. A proven re-anchor scans
+      // from zero and applies the persisted exact consumed identities.
+      const recoveryPlan: ReturnType<typeof planBridgeTurnRecovery> = canReanchorShrunkTranscript
+        ? { kind: 'recover', fromOffset: maxPersistedOffset, recoveryBytes: 0 }
+        : planBridgeTurnRecovery(restorable, rolloutSize);
       const skipRecovery = (reason: string): void => {
         const cursor = baselineJsonlCursor(rolloutPath);
         codexBridgeOffset = cursor.newOffset;
@@ -23133,6 +23615,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
       if (recoveryPlan.kind === 'skip') {
         skipRecovery(`${recoveryPlan.reason} range=${recoveryPlan.recoveryBytes} max=${recoveryPlan.maxBytes}`);
       } else {
+        if (persistedAntigravityCursor) structuredBridgeDriverState = persistedAntigravityCursor;
         try {
           // On a cold resume where the previous Antigravity process already
           // exited cleanly (e.g. manual_suspend before the 2-tick quiet flush),
@@ -23151,6 +23634,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
               rolloutPath,
               recoveryPlan.fromOffset,
               preRestartBeforeMs,
+              persistedAntigravityCursor ?? {},
             );
             if (!antigravityRestartTurnOpen(scan, preRestartBeforeMs)) {
               verifiedColdResumeFinal = scan.flushedTrailingFinal;
@@ -23166,7 +23650,10 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
           );
           const minMarkTime = Math.min(...restorable.map(e => e.markTimeMs));
           const cutoff = minMarkTime - 5_000;
-          const { history, live, restored } = restoreCodexAdoptTurns(journalPath, rolloutPath, codexBridgeQueue, result.events, cutoff);
+          const { history, live, restored } = restoreCodexAdoptTurns(
+            journalPath, rolloutPath, codexBridgeQueue, result.events, cutoff, undefined,
+            { transcriptReanchored: result.reanchored === true },
+          );
           codexBridgeQueue.absorb(history);
           codexBridgeQueue.ingest(live);
           // agy's last reply is held as a provisional final in driver state
@@ -23463,19 +23950,49 @@ function shouldPreserveAntigravitySubmittedTurn(submittedTurnId: string | undefi
   );
 }
 
+function noteAntigravityAuthoritativeSession(cliSessionId: string): void {
+  antigravityAuthoritativeSession = { generation: cliSpawnGeneration, sessionId: cliSessionId.toLowerCase() };
+}
+
+/** Path attachment alone is insufficient: early PID discovery can name a
+ *  sibling. Accept transcript consumption only while the current compact/full
+ *  binding belongs to the authoritative conversation for this CLI generation. */
+function antigravityBridgeReceiptBindingIsAuthoritative(): boolean {
+  const authoritative = antigravityAuthoritativeSession;
+  if (!authoritative || authoritative.generation !== cliSpawnGeneration || !codexBridgeRolloutPath) return false;
+  const agyNativeDir = typeof bridgeNativeSessionDir === 'function' ? bridgeNativeSessionDir('antigravity') : undefined;
+  const authoritativePath = resolveFileBridgePath('antigravity', {
+    sessionId: authoritative.sessionId,
+    ...(agyNativeDir ? { nativeSessionDir: agyNativeDir } : {}),
+  });
+  return !!authoritativePath && isSameAntigravityConversation(authoritativePath, codexBridgeRolloutPath);
+}
+
+/** Replay exact started marks after authority arrives or a rebind commits.
+ *  The observer repeats all ordinary ownership checks; the AGY receipt's
+ *  generation/turn/attempt set makes repeated scans delivery-idempotent. */
+function acknowledgeAuthoritativeAntigravityInputConsumed(): void {
+  if (!codexBridgeFallbackActive() || !antigravityBridgeReceiptBindingIsAuthoritative()) return;
+  for (const turn of codexBridgeQueue.peek()) {
+    if (!turn.started || turn.finalText !== undefined || turn.exactUserInputMatch !== true) continue;
+    observeAuthoritativeStructuredTurnStart(turn, { exactUserInputMatch: true });
+  }
+}
+
 /** Single authoritative entry point for committing a verified Antigravity
  *  conversation ID: persists to daemon, switches/starts the CoT reader, and
  *  notifies the structured bridge (when active) in one place so CoT and
  *  Structured Bridge can never drift onto different conversations. */
 function applyAuthoritativeAntigravitySessionId(
   cliSessionId: string,
-  options: { preserveLiveTurn?: boolean; tryRebindLiveTurn?: boolean; adoptRotationStartMs?: number } = {},
+  options: { preserveLiveTurn?: boolean; tryRebindLiveTurn?: boolean; adoptRotationStartMs?: number; receiptAuthority?: boolean } = {},
 ): void {
   if (!cliSessionId) return;
   if (cliAdapter?.runnerFramedInput) return;
   if (lastInitConfig?.cliId !== 'antigravity') return;
   if (nativeSessionForkPending()) return;
   cliSessionId = cliSessionId.toLowerCase();
+  const { receiptAuthority = true, ...notifyOptions } = options;
   // Admit stale bound IDs as a whole before ANY identity write. A late report
   // for A must not move daemon/CoT back while a different REAL_B rotation is
   // pending, whether or not that pending uses the sticky rebind freeze. A
@@ -23486,12 +24003,18 @@ function applyAuthoritativeAntigravitySessionId(
     const reportedPath = resolveFileBridgePath('antigravity', { sessionId: cliSessionId, ...(agyNativeDir ? { nativeSessionDir: agyNativeDir } : {}) });
     if (decideAntigravityNotifyAction(codexBridgeRolloutPath, reportedPath).kind === 'same') return;
   }
+  if (receiptAuthority && typeof noteAntigravityAuthoritativeSession === 'function') {
+    noteAntigravityAuthoritativeSession(cliSessionId);
+  }
   persistCliSessionId(cliSessionId);
   if (typeof ensureAntigravityCotReader === 'function') {
     ensureAntigravityCotReader(cliSessionId);
   }
   if (typeof codexBridgeFallbackActive === 'function' && codexBridgeFallbackActive()) {
-    codexBridgeNotifyCliSessionId(cliSessionId, options);
+    codexBridgeNotifyCliSessionId(cliSessionId, notifyOptions);
+  }
+  if (typeof acknowledgeAuthoritativeAntigravityInputConsumed === 'function') {
+    acknowledgeAuthoritativeAntigravityInputConsumed();
   }
 }
 
@@ -23504,6 +24027,10 @@ function armAntigravityCotForTurn(): void {
     cliPid: effectivePid,
     cliCwd: lastInitConfig.workingDir,
   });
+  const nativeLogReceiptAuthority = antigravityNativeLogReceiptAuthority({
+    cliPid: effectivePid,
+    cliCwd: lastInitConfig.workingDir,
+  }, discoveredCid);
   const observedCid = typeof inputDeliveryObservedCliSessionId === 'string'
     ? inputDeliveryObservedCliSessionId
     : undefined;
@@ -23518,7 +24045,10 @@ function armAntigravityCotForTurn(): void {
   // Try a synchronous non-sticky rebind if an already-started turn is already
   // present in cid's transcript, without arming a sticky pending-rebind freeze
   // that would poison or deadlock an ordinary pre-write `/new` rotation.
-  applyAuthoritativeAntigravitySessionId(cid, { tryRebindLiveTurn: true });
+  applyAuthoritativeAntigravitySessionId(cid, {
+    tryRebindLiveTurn: true,
+    receiptAuthority: nativeLogReceiptAuthority,
+  });
 }
 
 // ─── Kimi activity observer (read-only) ─────────────────────────────────
@@ -23984,6 +24514,16 @@ function codexBridgeNotifyCliSessionId(
   if (lastInitConfig?.cliId === 'cursor' && cursorHcLaunch) return;
   if (structuredBridgeIs('antigravity')) cliSessionId = cliSessionId.toLowerCase();
   if (!codexBridgeFallbackActive()) return;
+  if (structuredBridgeIs('opencode2')) {
+    if (openCode2BridgeSource && openCode2BridgeSource.sessionId !== cliSessionId) {
+      log(`Keeping current OpenCode 2 bridge ${openCode2BridgeSource.sessionId} — ignoring unverified rebind to ${cliSessionId}`);
+      openCode2BridgeIngest();
+      return;
+    }
+    openCode2BridgeAttach(cliSessionId);
+    openCode2BridgeIngest();
+    return;
+  }
   // A reported (proven) id supersedes any not-yet-owned history candidate.
   codexBridgeUnprovenSession = undefined;
   if (codexBridgeRolloutPath) {
@@ -24613,6 +25153,10 @@ function codexBridgeIngest(opts: {
     rpcTurnsAwaitingActivation.keys(),
     opts.hydrationOwnerKey,
   )) return false;
+  if (structuredBridgeIs('opencode2')) {
+    openCode2BridgeIngest();
+    return true;
+  }
   if (structuredBridgeIs('hermes')) {
     hermesBridgeIngest();
     return true;
@@ -25025,8 +25569,28 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
       antigravityInterruptedFallbackWatchdog.observe(undefined);
     }
     if (!owner || !sameViewportOwner || !maySettle) return;
-    const { ignoredDaemonTaskIds } = state;
-    structuredBridgeDriverState = ignoredDaemonTaskIds ? { ignoredDaemonTaskIds } : {};
+    const {
+      ignoredDaemonTaskIds,
+      transcriptPath: cursorPath,
+      transcriptFileIdentity,
+      transcriptMaxStepIndex,
+      transcriptConsumedSteps,
+      transcriptConsumedRecordIds,
+      transcriptTail,
+      transcriptCursorComplete,
+      transcriptGeneration,
+    } = state;
+    structuredBridgeDriverState = {
+      ...(ignoredDaemonTaskIds ? { ignoredDaemonTaskIds } : {}),
+      ...(cursorPath ? { transcriptPath: cursorPath } : {}),
+      ...(transcriptFileIdentity ? { transcriptFileIdentity } : {}),
+      ...(transcriptMaxStepIndex !== undefined ? { transcriptMaxStepIndex } : {}),
+      ...(transcriptConsumedSteps ? { transcriptConsumedSteps } : {}),
+      ...(transcriptConsumedRecordIds ? { transcriptConsumedRecordIds } : {}),
+      ...(transcriptTail ? { transcriptTail } : {}),
+      ...(transcriptCursorComplete !== undefined ? { transcriptCursorComplete } : {}),
+      ...(transcriptGeneration !== undefined ? { transcriptGeneration } : {}),
+    };
     antigravityObservedWorkingOwner = undefined;
     antigravityInterruptedFallbackWatchdog.observe(undefined);
     // The explicit interrupted terminal ends this subagent episode. Do not let
@@ -25308,6 +25872,17 @@ function codexBridgeMarkPendingTurn(
     submittedMessage,
     cursorInputMarker,
   );
+  if (typeof cliHeldInputWriteGenerations === 'object' && cliHeldInputWriteGenerations !== null) {
+    const markedTurns = codexBridgeQueue.peek();
+    const markedTurn = markedTurns[markedTurns.length - 1];
+    if (markedTurn && markedTurn.turnId === turnId && markedTurn.dispatchAttempt === dispatchAttempt) {
+      cliHeldInputWriteGenerations.set(markedTurn, {
+        webInputGeneration: typeof webTerminalInputGeneration === 'number' ? webTerminalInputGeneration : 0,
+        rawInputGeneration: typeof rawInputWriteGeneration === 'number' ? rawInputWriteGeneration : 0,
+        interruptGeneration: typeof cliInterruptGeneration === 'number' ? cliInterruptGeneration : 0,
+      });
+    }
+  }
   checkpointCodexAdoptRecovery();
   checkpointStructuredBridgeRecovery();
   return turnId;
@@ -26687,6 +27262,8 @@ function stopCodexBridge(): void {
   mtrBridgeSource = undefined;
   mtrBridgeOffset = 0;
   mtrBridgeBaselineDone = false;
+  openCode2BridgeSource = undefined;
+  openCode2BridgeOffset = -1;
   structuredMissingFinalWatchdog?.observe(undefined);
   codexBridgeQueue.clearPending();
   codexBridgeQueue.setLocalTurns(false);
@@ -26700,6 +27277,7 @@ function stopCodexBridge(): void {
   stopKimiActivityObserver();
   codexBridgePendingSessionId = undefined;
   antigravityPendingRebind = false;
+  antigravityAuthoritativeSession = undefined;
   codexBridgeUnprovenSession = undefined;
   codexAdoptPendingPid = undefined;
   codexAdoptStartMs = undefined;
@@ -32061,12 +32639,19 @@ async function handleTrustedCodexAppMarker(
     ? lastInitConfig.cliId
     : undefined;
   if (kind === 'reasoning_observed' && acpRuntimeCliId) {
-    if (typeof payload.nativeSessionId !== 'string'
-      || ((acpRuntimeCliId === 'atomcode' || acpRuntimeCliId === 'qodercli')
-        && (!lastInitConfig?.cliSessionId || payload.nativeSessionId !== lastInitConfig.cliSessionId))
-      || (payload.reasoningEffort !== null && !isNativeReasoningEffort(payload.reasoningEffort))) return false;
+    if (typeof payload.nativeSessionId !== 'string') return false;
+    const reasoningEffort = payload.reasoningEffort;
+    if (acpRuntimeCliId === 'qodercli') {
+      if (!lastInitConfig?.cliSessionId || payload.nativeSessionId !== lastInitConfig.cliSessionId
+        || (reasoningEffort !== null && !isQoderReasoningEffort(reasoningEffort))) return false;
+      publishNativeReasoningObservation({ cliId: 'qodercli', nativeSessionId: payload.nativeSessionId,
+        reasoningEffort, source: 'acp-config' });
+      return true;
+    }
+    if ((acpRuntimeCliId === 'atomcode' && (!lastInitConfig?.cliSessionId || payload.nativeSessionId !== lastInitConfig.cliSessionId))
+      || (reasoningEffort !== null && !isNativeReasoningEffort(reasoningEffort))) return false;
     publishNativeReasoningObservation({ cliId: acpRuntimeCliId, nativeSessionId: payload.nativeSessionId,
-      reasoningEffort: payload.reasoningEffort, source: 'acp-config' });
+      reasoningEffort, source: 'acp-config' });
     return true;
   }
   if (kind === 'interrupt_target' && control && isCodexAppCliId(lastInitConfig?.cliId)) {
@@ -32117,7 +32702,7 @@ async function handleTrustedCodexAppMarker(
       || (payload.reasoningEffort !== undefined && (
         typeof payload.reasoningEffort !== 'string'
         || payload.reasoningEffort.length > 32
-        || ((acpRuntimeCliId === 'atomcode' || acpRuntimeCliId === 'qodercli') && !isNativeReasoningEffort(payload.reasoningEffort))
+        || ((acpRuntimeCliId === 'atomcode' || acpRuntimeCliId === 'qodercli') && !isNativeReasoningEffortForCli(acpRuntimeCliId, payload.reasoningEffort))
       ))) return false;
     publishActiveRuntime({
       ...(typeof payload.model === 'string' ? { model: payload.model } : {}),
@@ -32180,14 +32765,23 @@ async function handleTrustedCodexAppMarker(
     if (!pendingQoderEffort.has(payload.requestId)) return false;
     pendingQoderEffort.delete(payload.requestId);
     if (payload.status === 'future_only') pendingQoderDeferred.add(payload.requestId);
-    if ((payload.status === 'applied' || payload.status === 'future_only')
-      && lastInitConfig && isCodexReasoningEffort(requestedEffort)) {
-      lastInitConfig.reasoningEffort = requestedEffort;
+    if ((payload.status === 'applied' || payload.status === 'future_only') && lastInitConfig) {
+      if (isCodexReasoningEffort(requestedEffort)) {
+        lastInitConfig.reasoningEffort = requestedEffort;
+        delete lastInitConfig.qoderReasoningEffort;
+      } else if (isQoderReasoningEffort(requestedEffort)) {
+        delete lastInitConfig.reasoningEffort;
+        lastInitConfig.qoderReasoningEffort = requestedEffort;
+      }
     }
     if (payload.rollback === 'failed' && lastInitConfig) {
       if (payload.observedReasoningEffort === null) delete lastInitConfig.reasoningEffort;
       else if (isCodexReasoningEffort(payload.observedReasoningEffort)) {
         lastInitConfig.reasoningEffort = payload.observedReasoningEffort;
+        delete lastInitConfig.qoderReasoningEffort;
+      } else if (payload.observedReasoningEffort === requestedEffort && isQoderReasoningEffort(payload.observedReasoningEffort)) {
+        delete lastInitConfig.reasoningEffort;
+        lastInitConfig.qoderReasoningEffort = payload.observedReasoningEffort;
       }
     }
     send({
@@ -32232,8 +32826,14 @@ async function handleTrustedCodexAppMarker(
       }
       if (payload.reasoningEffort === null) {
         delete lastInitConfig.reasoningEffort;
+        delete lastInitConfig.qoderReasoningEffort;
       } else if (typeof payload.reasoningEffort === 'string' && isCodexReasoningEffort(payload.reasoningEffort)) {
         lastInitConfig.reasoningEffort = payload.reasoningEffort;
+        delete lastInitConfig.qoderReasoningEffort;
+      } else if (typeof payload.reasoningEffort === 'string' && isQoderReasoningEffort(payload.reasoningEffort)) {
+        // qoder_config admission clears the old intent; /effort establishes its
+        // own via effort_result. A passive config observation creates neither.
+        delete lastInitConfig.reasoningEffort;
       }
     }
     if (payload.rollback === 'failed' && lastInitConfig) {
@@ -32243,6 +32843,9 @@ async function handleTrustedCodexAppMarker(
       if (payload.observedReasoningEffort === null) delete lastInitConfig.reasoningEffort;
       else if (isCodexReasoningEffort(payload.observedReasoningEffort)) {
         lastInitConfig.reasoningEffort = payload.observedReasoningEffort;
+        delete lastInitConfig.qoderReasoningEffort;
+      } else if (isQoderReasoningEffort(payload.observedReasoningEffort)) {
+        delete lastInitConfig.reasoningEffort;
       }
     }
     send({
@@ -32258,6 +32861,93 @@ async function handleTrustedCodexAppMarker(
       ...(typeof payload.observedModel === 'string' ? { observedModel: payload.observedModel } : {}),
       ...(payload.observedReasoningEffort !== undefined
         ? { observedReasoningEffort: payload.observedReasoningEffort as string | null } : {}),
+    });
+    return true;
+  }
+  if (kind === 'usage_update' && acpRuntimeCliId === 'qodercli') {
+    if (typeof payload.threadId !== 'string' || !lastInitConfig?.cliSessionId || payload.threadId !== lastInitConfig.cliSessionId) {
+      return false;
+    }
+    const isNonNegInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+    const isNonNegFinite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+    const hasUsed = payload.used !== undefined;
+    const hasSize = payload.size !== undefined;
+    if (hasUsed !== hasSize) return false;
+    if (hasUsed && (!isNonNegInt(payload.used) || !isNonNegInt(payload.size))) return false;
+    if (payload.percentUsed !== undefined && (typeof payload.percentUsed !== 'number' || !Number.isFinite(payload.percentUsed) || payload.percentUsed < 0 || payload.percentUsed > 100)) {
+      return false;
+    }
+    const hasCostAmount = payload.costAmount !== undefined;
+    const hasCostCurrency = payload.costCurrency !== undefined;
+    if (hasCostAmount !== hasCostCurrency) return false;
+    if (hasCostAmount && (
+      !isNonNegFinite(payload.costAmount)
+      || typeof payload.costCurrency !== 'string'
+      || !payload.costCurrency.trim()
+      || payload.costCurrency.trim().length > 16
+      || /[\x00-\x1f\x7f-\x9f]/.test(payload.costCurrency)
+    )) return false;
+    if (payload.credits !== undefined && !isNonNegFinite(payload.credits)) return false;
+    if (payload.inputTokens !== undefined && !isNonNegInt(payload.inputTokens)) return false;
+    if (payload.outputTokens !== undefined && !isNonNegInt(payload.outputTokens)) return false;
+    if (payload.cacheReadTokens !== undefined && !isNonNegInt(payload.cacheReadTokens)) return false;
+    if (payload.cacheWriteTokens !== undefined && !isNonNegInt(payload.cacheWriteTokens)) return false;
+    const usage: import('./services/qoder-acp.js').QoderAcpUsageUpdate = {
+      ...(hasUsed ? { used: payload.used as number, size: payload.size as number } : {}),
+      ...(typeof payload.percentUsed === 'number' ? { percentUsed: payload.percentUsed } : {}),
+      ...(hasCostAmount ? { costAmount: payload.costAmount as number, costCurrency: (payload.costCurrency as string).trim() } : {}),
+      ...(typeof payload.credits === 'number' ? { credits: payload.credits } : {}),
+      ...(typeof payload.inputTokens === 'number' ? { inputTokens: payload.inputTokens } : {}),
+      ...(typeof payload.outputTokens === 'number' ? { outputTokens: payload.outputTokens } : {}),
+      ...(typeof payload.cacheReadTokens === 'number' ? { cacheReadTokens: payload.cacheReadTokens } : {}),
+      ...(typeof payload.cacheWriteTokens === 'number' ? { cacheWriteTokens: payload.cacheWriteTokens } : {}),
+    };
+    if (Object.keys(usage).length === 0) return false;
+    send({
+      type: 'qoder_usage_update',
+      nativeSessionId: payload.threadId,
+      usage,
+    });
+    return true;
+  }
+  if (kind === 'session_info' && acpRuntimeCliId === 'qodercli') {
+    if (typeof payload.threadId !== 'string' || !lastInitConfig?.cliSessionId || payload.threadId !== lastInitConfig.cliSessionId) {
+      return false;
+    }
+    const info: import('./services/qoder-acp.js').QoderAcpSessionInfo = {};
+    if (Object.hasOwn(payload, 'title') && payload.title !== undefined) {
+      if (payload.title === null) {
+        info.title = null;
+      } else if (
+        typeof payload.title === 'string'
+        && payload.title.trim().length > 0
+        && payload.title.length <= 512
+        && !/[\x00-\x1f\x7f-\x9f]/.test(payload.title)
+      ) {
+        info.title = payload.title.trim();
+      } else {
+        return false;
+      }
+    }
+    if (Object.hasOwn(payload, 'updatedAt') && payload.updatedAt !== undefined) {
+      if (payload.updatedAt === null) {
+        info.updatedAt = null;
+      } else if (
+        typeof payload.updatedAt === 'string'
+        && payload.updatedAt.trim().length > 0
+        && payload.updatedAt.length <= 128
+        && !/[\x00-\x1f\x7f-\x9f]/.test(payload.updatedAt)
+      ) {
+        info.updatedAt = payload.updatedAt.trim();
+      } else {
+        return false;
+      }
+    }
+    if (Object.keys(info).length === 0) return false;
+    send({
+      type: 'qoder_session_info',
+      nativeSessionId: payload.threadId,
+      info,
     });
     return true;
   }
@@ -33880,6 +34570,7 @@ function handlePtyDataChunk(data: string): void {
   const colorQueryOnly = lastInitConfig?.cliId === 'traex' && isTerminalColorQueryOnly(data);
   if (!colorQueryOnly) {
     backendScreenRevision += 1;
+    if (typeof frozenCliEscalation !== 'undefined') frozenCliEscalation.observeScreenRevision(backendScreenRevision);
     if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
   }
   lastPtyActivityAtMs = Date.now();
@@ -33994,6 +34685,7 @@ function handlePtyDataChunk(data: string): void {
  */
 async function onBackendScreenResync(snapshot: string): Promise<void> {
   const revision = ++backendScreenRevision;
+  if (typeof frozenCliEscalation !== 'undefined') frozenCliEscalation.observeScreenRevision(backendScreenRevision);
   if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
   const observedScreenBackend = backend;
   const now = Date.now();
@@ -34992,7 +35684,12 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
         && !!currentBotmuxTurnId
         && q.absorbedIntoTurnId === currentBotmuxTurnId
         && q.absorbedIntoDispatchAttempt === currentBotmuxDispatchAttempt))
-    && pendingMessages.length === 0
+    // A serial successor has not entered the CLI yet. An idle composer while
+    // the current AGY tool is in the background is not its turn boundary:
+    // releasing here lets the queued input replace the old send/report origin.
+    // Ordinary type-ahead interruptions retain their existing behavior.
+    && (pendingMessages.length === 0
+      || (antigravityPendingTasks && pendingMessages[0]?.queueAfterActiveTurn === true))
     && pendingRawInputs.length === 0
     && pendingSessionRename === null
     && !isFlushing;
@@ -35539,9 +36236,13 @@ function observeAntigravityCliSessionId(pid: number, label = 'spawn'): void {
       // A surviving pane's different native ID may be a genuine offline `/new`.
       // Try an atomic live-owner rebind, but allow normal retirement when the
       // new transcript disproves ownership instead of freezing it forever.
+      const receiptAuthority = antigravityNativeLogReceiptAuthority({
+        cliPid: realPid,
+        cliCwd: lastInitConfig?.workingDir,
+      }, cid);
       const options = lastSpawnPersistentReattach || lastInitConfig?.adoptMode === true
-        ? { tryRebindLiveTurn: true } as const
-        : { preserveLiveTurn: true } as const;
+        ? { tryRebindLiveTurn: true, receiptAuthority } as const
+        : { preserveLiveTurn: true, receiptAuthority } as const;
       applyAuthoritativeAntigravitySessionId(cid, options);
       return;
     }
@@ -36983,6 +37684,29 @@ function traexPersistentReattachSteeringFence(item?: PendingCliInput):
   return physical ? { ...physical, item } : undefined;
 }
 
+/**
+ * Descriptor for the most recent flush-start promotion of an interactive input
+ * (a human follow-up or an authorized foreign-bot `@steer`) past a held
+ * bot/schedule prefix, plus the prefix length it crossed. The reorder is only
+ * valid while the turn it targets is still alive: flushPending awaits several
+ * async admission checks (settleInputBox, the TraeX question page, scheduled
+ * admission) after promoting, and a turn terminal can land inside that window.
+ * The pre-dequeue re-validation rolls a STALE BOT @steer reorder back so the
+ * earlier held bot inputs keep FIFO order instead of the late steer opening
+ * its own turn out of order (PR #4771 R2 P2). Human/schedule promotions keep
+ * their existing boundary semantics and are recorded but never rolled back by
+ * this guard. Module state in production; the worker-function harness resolves
+ * this free variable through its scope proxy.
+ */
+let pendingInterruptionPromotion: {
+  targetTurnId?: string;
+  movedTurnId?: string;
+  prefixLength: number;
+  /** Only the new foreign-bot @steer crossing gets the stale-reorder rollback;
+   *  human/schedule promotions keep their existing boundary semantics. */
+  steeredBot: boolean;
+} | null = null;
+
 /** Reorder only an authorized interactive steer, never settle its host turn. */
 function promotePendingHumanInterruption(): boolean {
   if (!backend || !cliAdapter || cliRestartInProgress || currentInputDeliveryQuarantine()) return false;
@@ -37028,9 +37752,21 @@ function promotePendingHumanInterruption(): boolean {
     // Held bot→bot inputs may sit in the same prefix: a bot-only prefix admits
     // the human exactly when the ordinary type-ahead gate would (it must not
     // change a human's delivery); any schedule in it keeps the principal gate.
+    // A Codex RPC native turn takes only a human steer (hybridRpcInputMaySteer),
+    // so a bot's @steer moved to the head there would only overtake the held bots.
+    const promotionTarget = activeTurnAuthority.snapshot();
     return promoteInteractiveInputPastSchedules(pendingMessages, input =>
       !activeTurnAuthority.blocks(turnAuthorityIdentity(input)),
-    input => !activeTurnBlocks(input));
+    input => !activeTurnBlocks(input), !codexRpcEngine,
+    info => {
+      pendingInterruptionPromotion = {
+        targetTurnId: promotionTarget?.turnId,
+        // The pure function has already unshifted the moved item to the head.
+        movedTurnId: pendingMessages[0]?.turnId,
+        prefixLength: info.prefixLength,
+        steeredBot: pendingMessages[0]?.steeredBotInput === true,
+      };
+    });
   }
   return false;
 }
@@ -37326,16 +38062,19 @@ async function flushPending(): Promise<void> {
         runtimeSupportsTypeAhead,
       )
     : runtimeSupportsTypeAhead;
-  // Read before an idle hold is superseded below: the supersede itself ends
-  // the hold, and the held bot input must still see the boundary it met.
-  const heldBotTurnClosed = pendingMessages.length > 0 && isHeldBotInput(pendingMessages[0]!)
+  // Boundary observation for the held-admissibility gate. The entry decision
+  // captures the boundary the head met before an idle-hold supersede below:
+  // the supersede itself ends the hold, and the held bot must still see the
+  // boundary it met. The stale-steer rollback path refreshes this for the
+  // restored FIFO head before re-entering the loop gates (R3 P2).
+  let heldBotBoundaryClosed = pendingMessages.length > 0 && isHeldBotInput(pendingMessages[0]!)
     && heldBotVisibleTurnClosed();
   const heldBotMayTypeAhead = (candidate: PendingCliInput | undefined): boolean => heldBotInputAllowsTypeAhead(
     effectiveSupportsTypeAhead,
     durableTurnInFlight,
     candidate,
     directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
-    heldBotTurnClosed,
+    heldBotBoundaryClosed,
   );
   const canSupersedeIdleHoldFor = (candidate: PendingCliInput): boolean => (
     typeof backgroundAuthorityHold !== 'undefined'
@@ -37438,7 +38177,11 @@ async function flushPending(): Promise<void> {
   // rejected them as submit_impossible and dropped the dequeued items (#3484).
   const serialRemoteTurns = effectiveBackendType === 'remote-runner';
   isFlushing = true;
-  const promptReadyAtFlushStart = isPromptReady;
+  // Mutable: the stale-steer rollback path re-enters the head gates after an
+  // async await and refreshes this to the readiness observed then (a
+  // prompt-ready edge accepted during settle may have been swallowed by the
+  // active flush mutex).
+  let promptReadyAtFlushStart = isPromptReady;
   let itemsWrittenInThisFlush = 0;
   let itemsDroppedInThisFlush = 0;
   let stopFlushBatchForCodexCaller = false;
@@ -37905,6 +38648,37 @@ async function flushPending(): Promise<void> {
         keepPromptReadyAfterHold();
         break;
       }
+      // Re-validate the flush-start promotion after every async admission await
+      // above (settleInputBox / question page / scheduled admission). If the
+      // active turn the promoted interactive input was meant to steer has
+      // already closed or been replaced (a turn transition landed mid-await),
+      // the reorder is stale: move the promoted head back behind the prefix it
+      // crossed and re-enter the loop's per-head selection/gates for the
+      // restored FIFO head with fresh authority and visible-turn state. Falling
+      // through to takeNormal here would dequeue the restored held bot through
+      // gates already evaluated for the old promoted head (R3 P2).
+      const stalePromotion = pendingInterruptionPromotion;
+      pendingInterruptionPromotion = null;
+      if (stalePromotion
+        && stalePromotion.steeredBot
+        && stalePromotion.prefixLength > 0
+        && pendingMessages[0]?.turnId === stalePromotion.movedTurnId
+        && activeTurnAuthority.snapshot()?.turnId !== stalePromotion.targetTurnId) {
+        const promotedHead = pendingMessages.shift()!;
+        const restoreAt = Math.min(stalePromotion.prefixLength, pendingMessages.length);
+        pendingMessages.splice(restoreAt, 0, promotedHead);
+        // The captured boundary state was computed against the promoted steer
+        // head (not a held bot); recompute it for the restored FIFO head so the
+        // re-entered serial/type-ahead gate judges the current terminal /
+        // background-hold state instead of the stale capture.
+        heldBotBoundaryClosed = heldBotVisibleTurnClosed();
+        // Likewise refresh the frozen entry readiness: a prompt-ready edge that
+        // landed during the await may have had its nested flush swallowed by
+        // isFlushing; the re-entered gates must see readiness as it is now so a
+        // ready restored held head drains in this same flush.
+        promptReadyAtFlushStart = isPromptReady;
+        continue;
+      }
       const item = freshnessInputQueue.takeNormal();
       if (!item) break;
       // A follow-up turn must never be written onto a degraded model while the
@@ -38010,6 +38784,10 @@ async function flushPending(): Promise<void> {
       const writeBackend = backend;
       const writeAdapter = cliAdapter;
       const writeRpcEngine = codexRpcEngine;
+      let acceptedFrozenWriteBytes = 0;
+      const frozenInputHandle = trackAcceptedPtyWrites(adapterInputHandle(writeBackend), bytes => {
+        acceptedFrozenWriteBytes += bytes;
+      });
       const writeInterruptGeneration = cliInterruptGeneration;
       const writeWebInputGeneration = webTerminalInputGeneration;
       const writeContinuationIsCurrent = (): boolean => (
@@ -38406,6 +39184,10 @@ async function flushPending(): Promise<void> {
             ? () => deferClaudePtyReadyWhileStarting(start) : undefined);
         }
         resetFinalTransitionRetryBackoff();
+        // NOTE: the frozen-escalation write evidence is recorded AFTER the
+        // adapter write is accepted (near the post-submit probe re-arm below),
+        // not in this pre-write hook: a sanitized-empty or refused write must
+        // not count as an unanswered input.
         if (isCodexAppCliId(lastInitConfig?.cliId)) {
           log(
             `Writing Codex App input to PTY (flush): `
@@ -38697,7 +39479,7 @@ async function flushPending(): Promise<void> {
             () => runScheduledCliInputWrite(item, scheduledWriteIsCurrent,
               isScheduledWrite ? prepareNormalWrite : () => {},
               () => writeAdapter.writeStructuredInput!(
-              adapterInputHandle(writeBackend),
+              frozenInputHandle,
               msg,
               item.codexAppInput!,
               {
@@ -38770,7 +39552,7 @@ async function flushPending(): Promise<void> {
                 if (!deferredQueueOwned) prepareNormalWrite();
               } : () => {},
               () => writeAdapter.writeInput(
-              adapterInputHandle(writeBackend),
+              frozenInputHandle,
               msg,
               {
                 turnId: item.turnId,
@@ -38876,7 +39658,14 @@ async function flushPending(): Promise<void> {
                 : { channel: 'adapter-write' };
           send({ type: 'type_ahead_delivered', turnId: item.turnId, writeId: typeAheadWriteId, delivery });
         }
-        // Transcript-backed CLIs (Grok/Codex/… reliableTurnTerminal) own idle via
+        // Record frozen-escalation evidence only at the actual backend write
+        // boundary. Adapter results (including recheck) cannot prove that any
+        // byte was dispatched: submit guards and sanitizers may refuse first.
+        const writeDispatchedForFrozen = hasAcceptedFrozenWriteEvidence(writeRpcEngine, acceptedFrozenWriteBytes);
+        if (writeDispatchedForFrozen && typeof frozenCliEscalation !== 'undefined') {
+          frozenCliEscalation.recordInputWrite(backendScreenRevision, Date.now());
+        }
+        // Transcript-backed CLIs (Grok/Codex/Claude/… reliableTurnTerminal) own idle via
         // assistant_final → fireIdle. Their busyPattern is often missing for
         // several seconds after submit (or never matches the current TUI chrome),
         // so a post-submit "busy marker absent" probe falsely marks prompt ready
@@ -38885,6 +39674,15 @@ async function flushPending(): Promise<void> {
         // deferred recheck still saw active PTY output).
         if (cliAdapter.reliableTurnTerminal !== true) {
           scheduleBusyPatternIdleProbe(`${cliName()} post-submit`);
+        } else if (writeDispatchedForFrozen && typeof frozenCliEscalation !== 'undefined' && frozenCliEscalation.hasArmedEpisode()) {
+          // Narrow exception: the stale-busy fallback already force-released one
+          // episode on this frozen screen and the accepted write above stays at
+          // the same revision. Re-arm the bounded fallback/escalation chain for
+          // reliable-terminal CLIs as well; without this their post-submit chain
+          // is never scheduled and a wedged CLI cannot reach cli_frozen. The
+          // re-armed tick keeps every authoritative veto (transcript turn open,
+          // structured session busy, composer evidence, Cursor quiet gates).
+          scheduleBusyPatternIdleProbe(`${cliName()} frozen-escalation post-write`);
         }
       } catch (err: any) {
         if ((lateScheduledHold || retiredAfterAdmission) && !normalWritePrepared) {
@@ -39827,6 +40625,7 @@ function sendToPty(
     scheduledRun?: import('./types.js').Session['scheduledRun'];
     queueAfterActiveTurn?: true;
     foreignBotInput?: true;
+    steeredBotInput?: true;
     codexAppInput?: CodexAppTurnInput;
     dispatchAttempt?: number;
     durablePrimaryInbox?: true;
@@ -39878,6 +40677,7 @@ function sendToPty(
       && traexAutoModelController?.capacityCurrentlyBlocking()))
       ? { queueAfterActiveTurn: true } : {}),
     ...(opts.foreignBotInput ? { foreignBotInput: true } : {}),
+    ...(opts.steeredBotInput ? { steeredBotInput: true } : {}),
     ...(opts.replyTurnId ? { replyTurnId: opts.replyTurnId } : {}),
     ...(opts.codexAppDispatchId ? { codexAppDispatchId: opts.codexAppDispatchId } : {}),
     ...(opts.codexAppSteerable ? { codexAppSteerable: true } : {}),
@@ -40018,7 +40818,7 @@ function sendToPty(
       if (activeTurnBlocks(next)) {
         log(`Queued message (${pendingMessages.length} pending): "${content.substring(0, 80)}" — waiting for active turn ${activeTurnAuthority.snapshot()?.turnId?.slice(0, 12) ?? '-'}`);
       } else {
-        log(`Writing to PTY: "${content.substring(0, 80)}"`);
+        log(`Flush requested for queued message (${pendingMessages.length} pending): "${content.substring(0, 80)}"`);
       }
     }
     flushPending();  // fire-and-forget async; no-op if already flushing
@@ -41653,7 +42453,10 @@ function scheduleBusyPatternIdleProbe(source: string): void {
  * Bounded release for a viewport busy marker that outlives the turn it
  * describes. Called only from the busy-pattern re-probe loop after
  * probeBusyPatternIdle() still deferred. Returns true when it forced
- * prompt-ready (and stopped the loop). It never overrides structured
+ * prompt-ready or reported an unresponsive CLI (and stopped the loop);
+ * returns false when the tick should keep rescheduling, including the
+ * post-write quiet-confirmation wait before a frozen escalation. It never
+ * overrides structured
  * session-state busy or a transcript that still holds the turn open, and only
  * acts on positive composer evidence while the screen is frozen, so a
  * genuinely working CLI keeps deferring. */
@@ -41712,6 +42515,34 @@ function maybeForceReadyOnStaleBusyMarker(source: string, be: SessionBackend): b
   };
   busyReadyFallbackGate.observe(observation);
   if (!busyReadyFallbackGate.shouldForceReady(observation)) return false;
+  const escalation = typeof frozenCliEscalation !== 'undefined' ? frozenCliEscalation : undefined;
+  const structuredTurnActive = hasStructuredLifecycleBlock()
+    || (codexBridgeFallbackActive() && codexBridgeQueue.hasBlockingTurn());
+  const escalationDecision = escalation?.escalationDecision(backendScreenRevision, observation.now, {
+    activeTurn: structuredTurnActive,
+    activityAtMs: lastStructuredBridgeActivityAtMs,
+  }) ?? 'none';
+  if (escalationDecision === 'escalate') {
+    const autoRestartEligible = !!bridgeJsonlPath || codexBridgeFallbackActive()
+      || typeof cliAdapter.isSessionBusy === 'function';
+    log(`${source}: CLI remained frozen at screenRevision=${backendScreenRevision} after input write(s) `
+      + `and repeated stale-busy fallback; reporting cli_frozen (autoRestartEligible=${autoRestartEligible})`);
+    busyReadyFallbackGate.reset();
+    if (typeof send === 'function') send({
+      type: 'cli_frozen', reason: 'stale_busy_unresponsive', screenRevision: backendScreenRevision,
+      autoRestartEligible,
+      turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt,
+    });
+    return true;
+  }
+  if (escalationDecision === 'wait') {
+    // Quiet time is only a lower bound. A structured turn/pre-start lease holds
+    // escalation without releasing ready; newer bridge activity resets it above.
+    log(`${source}: frozen escalation held (structuredTurnActive=${structuredTurnActive}) `
+      + `at screenRevision=${backendScreenRevision}`);
+    return false;
+  }
+  escalation?.recordForcedReady(backendScreenRevision, observation.now);
   log(`${source}: busy marker lingered past the bounded fallback window with the composer visible `
     + 'and the screen frozen; releasing prompt ready');
   busyReadyFallbackGate.reset();
@@ -41719,7 +42550,10 @@ function maybeForceReadyOnStaleBusyMarker(source: string, be: SessionBackend): b
   // The bounded fallback only fires on positive composer evidence; if an
   // input-safety gate still refuses, keep the probe chain alive and preserve
   // the "taken over" return contract for the tick / timeout callers.
-  if (!isPromptReady && busyReadyDeferral.active) scheduleBusyPatternIdleProbe(source);
+  if (!isPromptReady) {
+    escalation?.reset();
+    if (busyReadyDeferral.active) scheduleBusyPatternIdleProbe(source);
+  }
   return true;
 }
 
@@ -41831,6 +42665,12 @@ async function spawnCli(
       throw error;
     }
   }
+  // RPC learns its native thread before this runtime is reserved. That early
+  // notification cannot pass the host's runtime gate, so publish it again once
+  // this exact engine's viewer has a binding. Never borrow a replacement's ID.
+  const rpcSpawnScope = workerSessionEventScope;
+  const rpcSpawnEngine = codexRpcEngine;
+  const rpcSpawnThreadId = remoteThreadId;
   const firstBinding = !workerSessionEventScope.currentBinding();
   if (cfg.prompt && !workerSessionEventScope.canSubmit(cfg.turnId, cfg.dispatchAttempt, cfg.sessionCommand?.execution)) {
     const submissionGate = workerSessionEventScope.inspectSubmissionGate?.(
@@ -41924,6 +42764,12 @@ async function spawnCli(
       throw error;
     }
     await publishRuntimeContract(binding);
+    if (rpcSpawnEngine && rpcSpawnThreadId && !closeRequested
+      && codexRpcEngine === rpcSpawnEngine && remoteThreadId === rpcSpawnThreadId
+      && workerSessionEventScope === rpcSpawnScope
+      && rpcSpawnScope.bindingSharesCurrentProcess(binding.bindingId)) {
+      persistCliSessionId(rpcSpawnThreadId);
+    }
     return spawnOutcome;
   }, execution);
 }
@@ -42039,6 +42885,12 @@ async function spawnCliBody(
   // Probed once at the early gate and reused at the final child-env gate so a
   // launch runs --version/--help only once; profile FILES are re-read at both
   // gates (the late scan still catches a deletion mid-setup).
+  // This worker owns one session. Pin its observers before profile probes,
+  // transcript discovery and any child spawn use the frozen directory.
+  const configuredCodexHome = cfg.cliId === 'codex' && cfg.cliConfigDir ? validateCodexConfigHome({
+    ...cfg, sandbox: envSandboxMode(process.env.BOTMUX_SANDBOX) === 'off' ? cfg.sandbox : 'oncall',
+  }) : undefined;
+  if (configuredCodexHome) process.env.CODEX_HOME = configuredCodexHome;
   let codexProfileReady: { home: string; capability: CodexProfileCapability } | undefined;
   if (cfg.codexProfile) {
     if (cfg.adoptMode || cfg.existingAppServerEndpoint || isWorkflowWorker() || !cfg.codexProfileHome) {
@@ -42075,6 +42927,7 @@ async function spawnCliBody(
   });
   if (proxyError) throw new Error(proxyError + FROZEN_NETWORK_POLICY_HINT);
   const spawnGeneration = ++cliSpawnGeneration;
+  if (typeof frozenCliEscalation !== 'undefined') frozenCliEscalation.reset(true);
   cursorSpawnDiscovery = undefined;
   bytedcliColdSandboxGeneration = undefined;
   localProtectedMcpContainmentActiveCapabilityIds = [];
@@ -43045,6 +43898,8 @@ async function spawnCliBody(
     // merge so a stale or user-supplied backend env cannot impersonate another
     // owner (or resurrect an owner on an ownerless session).
     applySessionOwnerEnv(mergedEnv, cfg.ownerOpenId);
+    // Riff executes remotely. Only locally executed host tools can use this path.
+    applyOncallTraceDirEnv(mergedEnv, undefined);
     // Session attribution path is likewise host-owned: project the nonce-free
     // JSON path after the raw riff env merge so a stale/forged backendConfig.env
     // cannot drop or forge BOTMUX_SESSION_TAG_PATH in the remote sandbox.
@@ -43085,6 +43940,7 @@ async function spawnCliBody(
           BOTMUX_ROOT_MESSAGE_ID: cfg.rootMessageId, BOTMUX_SESSION_SCOPE: rootIsMessage || silentListener ? 'thread' : 'chat',
           BOTMUX_LINK_REF_TURN_MODE: currentBotmuxLinkRefMode };
         delete env.BOTMUX_LARK_TOOL_BINDING;
+        applyOncallTraceDirEnv(env, cfg.oncallTraceDir);
         if (cfg.larkToolBinding !== false) {
           prepareLarkToolEnv({ env, dataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
             sessionId, appId: cfg.larkAppId, brand: cfg.brand, userNative: larkUserNative(cfg.triggerUserAuth) });
@@ -43339,6 +44195,16 @@ async function spawnCliBody(
     if (!path) return '';
     try { return realpathSync(path); } catch { return path; }
   };
+  // The configured artifact directory is opt-in. Bind only this session's
+  // directory into a local sandbox, and retain all mandatory deny rules.
+  const sandboxOncallTraceDir = (() => {
+    const path = cfg.oncallTraceDir;
+    if (!sandboxRequested || !path || isRemoteBackendType(effectiveBackendType)) return undefined;
+    try {
+      if (realpathSync(path) === path && statSync(path).isDirectory()) return path;
+    } catch { /* The optional artifact directory must not gate CLI startup. */ }
+    return undefined;
+  })();
   const botmuxInstallRoot = canonicalPolicyPath(dirname(dirname(fileURLToPath(import.meta.url))));
   const nativeHookProtocolToken = cfg.cliId === 'traex' && !remoteWsUrl
     ? 'native-subagent-runtime-hook.v1'
@@ -43353,7 +44219,7 @@ async function spawnCliBody(
         ].map(canonicalPolicyPath),
         readOnlyExtraPaths: (cfg.sandboxPaths?.readOnly ?? []).map(canonicalPolicyPath),
         readWriteExtraPaths: (cfg.sandboxPaths?.readWrite ?? []).map(canonicalPolicyPath),
-        writeAllowExtraPaths: [canonicalPolicyPath(sessionScratchDir)],
+        writeAllowExtraPaths: [canonicalPolicyPath(sessionScratchDir), ...(sandboxOncallTraceDir ? [sandboxOncallTraceDir] : [])],
         workingDir: canonicalPolicyPath(cfg.workingDir),
         homeDir: canonicalPolicyPath(homedir()),
         osUserHomeDir: canonicalPolicyPath(userInfo().homedir),
@@ -43673,15 +44539,45 @@ async function spawnCliBody(
         ...botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy),
       });
       const botsRoot = ownBotHome ? canonicalPathNearest(dirname(ownBotHome)) : undefined;
-      const canonicalCandidate = canonicalPathNearest(candidateSource);
+      // Dangling-aware resolution: a planted `~/.atomcode -> <botsRoot>/<other-bot>/atomcode`
+      // symlink must be seen as INSIDE the managed bots root even when its target does not
+      // exist yet — canonicalPathNearest walks the missing leaf and returns the alias,
+      // missing the link target entirely (R3 P1 cross-bot credential copy).
+      const canonicalCandidate = resolvePathThroughSymlinksOrNearest(candidateSource, 'AtomCode provisioning source')
+        ?? canonicalPathNearest(candidateSource);
       const insideBotsRoot = botsRoot !== undefined && (
         canonicalCandidate === botsRoot || canonicalCandidate.startsWith(`${botsRoot}/`)
       );
       if (insideBotsRoot) {
+        const fallback = join(homedir(), '.atomcode');
+        const canonicalFallback = resolvePathThroughSymlinksOrNearest(fallback, 'AtomCode provisioning fallback')
+          ?? canonicalPathNearest(fallback);
+        if (botsRoot !== undefined && (canonicalFallback === botsRoot || canonicalFallback.startsWith(`${botsRoot}/`))) {
+          throw new Error('[read-isolation] refusing AtomCode provisioning: host ~/.atomcode resolves inside managed bots root');
+        }
         log(`[atomcode-home] WARN refusing to seed from agent-writable bot home ${candidateSource}; falling back to ~/.atomcode`);
-        atomcodeHostSourceDir = join(homedir(), '.atomcode');
+        atomcodeHostSourceDir = fallback;
       } else {
         atomcodeHostSourceDir = candidateSource;
+      }
+      const layoutWorkingDir = cfg.workingDir === '~'
+        ? homedir()
+        : cfg.workingDir.startsWith('~/')
+          ? join(homedir(), cfg.workingDir.slice(2))
+          : cfg.workingDir;
+      const expectedIsolatedAtomcode = join(isolationBotHome, 'atomcode');
+      assertAtomcodeReadIsolationLayout({
+        hostAtomcodeDir: atomcodeHostSourceDir,
+        workingDir: layoutWorkingDir,
+        isolatedAtomcodeDir: expectedIsolatedAtomcode,
+      });
+      const defaultHostAtomcode = join(homedir(), '.atomcode');
+      if (defaultHostAtomcode !== atomcodeHostSourceDir) {
+        assertAtomcodeReadIsolationLayout({
+          hostAtomcodeDir: defaultHostAtomcode,
+          workingDir: layoutWorkingDir,
+          isolatedAtomcodeDir: expectedIsolatedAtomcode,
+        });
       }
     }
     // Captured before the redirect below: with a config profile the adapter's
@@ -44895,6 +45791,16 @@ async function spawnCliBody(
     // its result authoritative BEFORE deciding whether this launch is fresh.
     effectiveCliSessionId = resolveTraexResumeSessionId(effectiveAdapterSessionId, effectiveCliSessionId);
   }
+  if (effectiveCliId === 'opencode2' && effectiveResume && !willReattachPersistent && !effectiveCliSessionId) {
+    // 在预检、buildArgs 与 bridge 挂接前锁定同一原生目标；持久 pane 重 attach 不改绑既有身份。
+    const resolved = resolveOpenCode2ResumeSessionId(cfg.sessionId, effectiveCliSessionId);
+    if (resolved) {
+      effectiveCliSessionId = resolved;
+      log(`Resolved OpenCode 2 resume target before spawn: ${resolved}`);
+    }
+    // 候选须先经 tier-1 与真实提交确认。此处不调用 persistCliSessionId：
+    // 它会提前设置 inputDeliveryObservedCliSessionId，并把候选 ID 归入当前 turn。
+  }
   // Claude-family transcripts are scoped by cwd. `/cd` keeps the same Botmux /
   // CLI session id, so mirror the newest native transcript into the new cwd's
   // project directory before the adapter probes or launches `--resume`.
@@ -45335,15 +46241,11 @@ async function spawnCliBody(
   // The worker itself runs on the host (NOT sandboxed) and keeps full access.
   if (sandboxRequested && process.env.SESSION_DATA_DIR) {
     try {
-      const credPath = sendCredFilePath(process.env.SESSION_DATA_DIR, cfg.larkAppId);
-      mkdirSync(dirname(credPath), { recursive: true });
       // In place on purpose (see writeSendCredFile): a rename would defeat the
       // running Linux mask and leave a readable temp sibling in BOT_HOME.
-      writeSendCredFile(
-        credPath,
-        JSON.stringify({ larkAppId: cfg.larkAppId, larkAppSecret: cfg.larkAppSecret, brand: cfg.brand, apiOnly: cfg.apiOnly, feedback: cfg.feedback }),
-        sendCredUpdateLockTarget(process.env.SESSION_DATA_DIR, credPath),
-      );
+      writeWorkerSendCred(process.env.SESSION_DATA_DIR, {
+        larkAppId: cfg.larkAppId, larkAppSecret: cfg.larkAppSecret, brand: cfg.brand, apiOnly: cfg.apiOnly, feedback: cfg.feedback,
+      });
     } catch (e) {
       log(`[sandbox] WARN could not write send-cred file: ${(e as Error).message}`);
     }
@@ -45485,6 +46387,7 @@ async function spawnCliBody(
     BOTMUX_LARK_APP_ID: cfg.larkAppId,
     BOTMUX_SESSION_SCOPE: cfg.rootMessageId?.startsWith('om_') || isMessageListenerTaskAnchor(cfg.rootMessageId) ? 'thread' : 'chat',
   };
+  applyOncallTraceDirEnv(identityShellEnv, cfg.oncallTraceDir);
   if (cfg.chatType) identityShellEnv.BOTMUX_CHAT_TYPE = cfg.chatType;
   if (cfg.rootMessageId?.startsWith('om_') || isMessageListenerTaskAnchor(cfg.rootMessageId)) identityShellEnv.BOTMUX_ROOT_MESSAGE_ID = cfg.rootMessageId;
   if ((cfg.triggerUserAuth?.enabled || cfg.bytedcliContainment || boundLark) && process.env.SESSION_DATA_DIR) {
@@ -45613,6 +46516,63 @@ async function spawnCliBody(
     : isolatedQoderHome
       ? cfg.envUnset?.filter(key => key !== 'QODER_CONFIG_DIR')
       : cfg.envUnset;
+  const buildArgsBaseEnv = buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy);
+  const launchAdditionalDirs = (() => {
+    if (scratchRequested) return [];
+    const legacyMapped = migrateLegacySandboxFields({
+      sandbox: cfg.sandbox,
+      readIsolation: cfg.readIsolation,
+      sandboxReadonlyPaths: cfg.sandboxReadonlyPaths,
+      sandboxHidePaths: cfg.sandboxHidePaths,
+      readDenyExtraPaths: cfg.readDenyExtraPaths,
+      sandboxPaths: cfg.sandboxPaths,
+    });
+    const effectiveSandboxPaths = cfg.sandboxPaths ?? legacyMapped?.sandboxPaths;
+    if (!effectiveSandboxPaths) return [];
+    const effectiveEnv: NodeJS.ProcessEnv = { ...buildArgsBaseEnv };
+    for (const key of buildArgsEnvUnset ?? []) delete effectiveEnv[key];
+    Object.assign(effectiveEnv, buildArgsEnv);
+    const activeQoderConfigDir = isolatedQoderHome ?? qoderConfigDir(effectiveEnv);
+    const qoderIsolationRoots = isolatedQoderHome && isolationBotHome
+      ? resolveQoderSpawnIsolationRoots({
+          botHome: isolationBotHome,
+          hostQoderDir: qoderHostConfigDir ?? hostQoderConfigDir(hostHomeDir),
+          defaultHostQoderDir: hostQoderConfigDir(hostHomeDir),
+          rawQoderBin: cliAdapter.sandboxExtraExecPaths?.()[0] ?? cliAdapter.versionCommand?.()?.bin,
+        })
+      : null;
+    const sensitiveRoots = [
+      defaultBotmuxHome,
+      configuredBotmuxHome,
+      ...(qoderHostConfigDir ? [qoderHostConfigDir] : []),
+      ...(qoderIsolationRoots?.denyPaths ?? []),
+    ];
+    const denyPaths = [
+      ...(cfg.readDenyExtraPaths ?? []),
+      ...(cfg.sandboxHidePaths ?? []),
+      ...(credentialBoundaryActive
+        ? [
+            ...protectedPathsForHome(hostHomeDir),
+            ...buildCredentialIsolationRules({
+              homeDir: hostHomeDir,
+              botmuxHome: canonicalPathNearest(configuredBotmuxHome),
+              defaultBotmuxHome: canonicalPathNearest(defaultBotmuxHome),
+            }, protectedPathsForHome(hostHomeDir)).denyPaths,
+          ]
+        : []),
+    ];
+    return resolveLaunchAdditionalDirs({
+      sandboxPaths: effectiveSandboxPaths,
+      scratchRequested,
+      home: hostHomeDir,
+      protectedRoots: defaultProtectedRoots(),
+      workingDir: buildArgsWorkingDir,
+      configDir: activeQoderConfigDir,
+      nativeEnv: effectiveEnv,
+      sensitiveRoots,
+      denyPaths,
+    });
+  })();
   const args = cliAdapter.buildArgs({
     sessionId: effectiveAdapterSessionId,
     resume: effectiveResume,
@@ -45624,10 +46584,11 @@ async function spawnCliBody(
     resumeSessionId: effectiveCliSessionId,
     onResumeTarget: target => { nativeResumeTarget = target; },
     quietResume: codexAutoUpgrade?.stage === 'restoring',
-    baseEnv: buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy),
+    baseEnv: buildArgsBaseEnv,
     env: buildArgsEnv,
     envUnset: buildArgsEnvUnset,
     extraArgs: cliExtraArgs,
+    ...(launchAdditionalDirs.length ? { additionalDirs: launchAdditionalDirs } : {}),
     // Native session fork (Claude --fork-session / codex fork): resume the
     // source transcript but branch into a fresh CLI-minted id. Only on the
     // child's first spawn (cfg.forkSession) AND only when we actually resume —
@@ -45676,6 +46637,7 @@ async function spawnCliBody(
     // dsh runner only; other adapters ignore the field.
     dshProfile: cfg.dshProfile,
     reasoningEffort: launchReasoningEffort,
+    qoderReasoningEffort: cfg.qoderReasoningEffort,
     reasoningEffortOptional: cfg.reasoningEffortOptional,
     ...(isCodexAppCliId(cfg.cliId) ? {
       // The runner needs this only for a missing-thread fresh fallback. Match
@@ -46019,6 +46981,7 @@ async function spawnCliBody(
   // Ask/browser approval require this anchor for both thread and chat sessions.
   childEnv.BOTMUX_ROOT_MESSAGE_ID = cfg.rootMessageId;
   applySessionOwnerEnv(childEnv, cfg.ownerOpenId);
+  applyOncallTraceDirEnv(childEnv, cfg.oncallTraceDir);
   // SessionStart local ready channel (workflow worker, Claude family, no
   // sandbox / credential boundary: an isolated CLI cannot write the worker's
   // private directory, so it keeps the daemon route and the gate's fallback).
@@ -46616,6 +47579,14 @@ async function spawnCliBody(
     // resolvers (e.g. CodeM's per-call shell probe) or a version-manager switch
     // between the two calls (grant A / links B → ENOENT).
     const adapterExtraExecPaths = cliAdapter.sandboxExtraExecPaths?.() ?? [];
+    const atomcodeIsolationPlan = isolatedAtomcodeHome && isolationBotHome
+      ? resolveAtomcodeSpawnIsolationRoots({
+          botHome: isolationBotHome,
+          hostAtomcodeDir: atomcodeHostSourceDir ?? join(lexicalHome, '.atomcode'),
+          defaultHostAtomcodeDir: join(lexicalHome, '.atomcode'),
+          workingDir: expandTildeLexical(cfg.workingDir),
+        })
+      : null;
     const qoderIsolationPlan = isolatedQoderHome && isolationBotHome
       ? resolveQoderSpawnIsolationRoots({
           botHome: isolationBotHome,
@@ -46624,15 +47595,36 @@ async function spawnCliBody(
           rawQoderBin: adapterExtraExecPaths[0] ?? cliAdapter.versionCommand?.()?.bin,
         })
       : null;
+    // Mandatory AtomCode host-root seals are ceilings over USER sandboxPaths
+    // grants: a deeper explicit readWrite/readOnly entry inside a sealed host
+    // root (the exact auth.toml, a sessions/ subtree, …) must not pierce the
+    // root deny through a nested bind (policy rules resolve deepest-prefix
+    // wins). Ancestor grants stay — the deeper seal deny still wins for the
+    // sealed root itself. Dropped entries are logged so the suppression is
+    // diagnosable rather than silent.
+    const atomcodeSealRoots = atomcodeIsolationPlan?.denyPaths ?? [];
+    const filterUserAllowsAgainstAtomcodeSeal = (paths: string[], tier: 'readWrite' | 'readOnly'): string[] => {
+      const kept = filterUserAllowPathsUnderSealRoots(paths, atomcodeSealRoots);
+      for (const dropped of paths.filter(p => !kept.includes(p))) {
+        log(`[sandbox] sandboxPaths ${tier} entry inside mandatory AtomCode host-root deny root ignored: ${dropped}`);
+      }
+      return kept;
+    };
+    userPaths.readWrite = filterUserAllowsAgainstAtomcodeSeal(userPaths.readWrite, 'readWrite');
+    userPaths.readOnly = filterUserAllowsAgainstAtomcodeSeal(userPaths.readOnly, 'readOnly');
     const execDirs = [cliAdapter.resolvedBin, process.execPath, ...adapterExtraExecPaths]
       .filter((p): p is string => typeof p === 'string' && !!p)
       .map(p => dirname(canonical(p)))
       .filter(dir => {
-        // Under Qoder read isolation, host ~/.qoder (and any symlinked alias) is masked;
-        // only the verified ~/.qoder/bin carve-out (added via qoderIsolationPlan below) may pierce it.
-        const deniedQoderRoots = qoderIsolationPlan?.denyPaths;
-        if (!deniedQoderRoots?.length) return true;
-        return !deniedQoderRoots.some(root => dir === root || dir.startsWith(`${root}/`));
+        // Under Qoder / AtomCode read isolation, host ~/.qoder and host ~/.atomcode
+        // (and any custom/symlinked alias) are masked; for Qoder only the verified
+        // ~/.qoder/bin carve-out (added via qoderIsolationPlan below) may pierce it.
+        const deniedHostCliRoots = [
+          ...(qoderIsolationPlan?.denyPaths ?? []),
+          ...(atomcodeIsolationPlan?.denyPaths ?? []),
+        ];
+        if (!deniedHostCliRoots.length) return true;
+        return !deniedHostCliRoots.some(root => dir === root || dir.startsWith(`${root}/`));
       });
     const execCarve = [
       ...buildCliExecutableReadCarveOuts({
@@ -46739,6 +47731,7 @@ async function spawnCliBody(
           atomcodeHostSourceDir ? canonical(atomcodeHostSourceDir) : undefined,
           `${lexicalHome}/.atomcode`,
           `${sandboxHome}/.atomcode`,
+          ...(atomcodeIsolationPlan?.denyPaths ?? []),
           isolatedAtomcodeHome,
         ].filter((r): r is string => !!r)
       : [];
@@ -46801,6 +47794,21 @@ async function spawnCliBody(
     // the child can't see them.
     if (process.platform === 'linux') {
       mandatoryDenyPaths.push(join(canonical(dataDir), 'sandboxes', cfg.sessionId));
+    }
+    if (atomcodeIsolationPlan?.denyPaths.length) {
+      // Mask host ~/.atomcode (and any custom host ATOMCODE_HOME / symlink alias)
+      // under both Linux bwrap and macOS Seatbelt so host auth.toml (including
+      // refresh_token), sessions/, mcp.json, and logs/ stay invisible even when
+      // workingDir covers $HOME or sandboxPaths grants a parent of ATOMCODE_HOME.
+      // On Linux a deny leaf that is itself a symlink cannot take a bind mask
+      // (bwrap resolves the link while creating the mountpoint and fails ENOENT
+      // when the target is not a mountpoint in the fresh root); the canonical
+      // target deny seals the content, so symlink-alias entries are excluded
+      // from the bwrap mount set only. macOS keeps the full string-rule set.
+      const atomcodeDenyMountPaths = process.platform === 'linux'
+        ? filterLinuxBwrapMaskPaths(atomcodeIsolationPlan.denyPaths)
+        : atomcodeIsolationPlan.denyPaths;
+      mandatoryDenyPaths.push(...atomcodeDenyMountPaths);
     }
     if (qoderIsolationPlan?.denyPaths.length) {
       // Mask host ~/.qoder (and its symlink path if ~/.qoder is itself a symlink)
@@ -47025,6 +48033,8 @@ async function spawnCliBody(
         existingRealpath: p => { try { return realpathSync(p); } catch { return undefined; } },
       },
     );
+    const traceWritePaths = sandboxOncallTraceDir && canonicalPolicyPath(sandboxOncallTraceDir) === sandboxOncallTraceDir
+      && existsSync(sandboxOncallTraceDir) ? [sandboxOncallTraceDir] : [];
     const fsPolicyCtx = {
       platform: process.platform as 'darwin' | 'linux',
       homeDir: sandboxHome,
@@ -47175,7 +48185,7 @@ async function spawnCliBody(
       botmuxInstallRootMaskPaths: installRootMasks.paths,
       outbox,
       withholdSendCredential: cfg.sandboxWithholdBotSecret === true,
-      extraWritePaths: keepExisting([sessionScratchDir, canonicalManagedSessionDir]),
+      extraWritePaths: [...keepExisting([sessionScratchDir, canonicalManagedSessionDir]), ...traceWritePaths],
       userPaths,
       serviceCredentialReadOnlyPaths,
       mandatoryDenyPaths,
@@ -47226,6 +48236,30 @@ async function spawnCliBody(
       if (r.access === 'deny') return true;
       try { return existsSync(r.path); } catch { return false; }
     });
+    // R3 alias-integrity gate (Linux): a deny leaf that is itself a symlink
+    // cannot be covered by a bwrap bind (the mount follows the link), so the
+    // bwrap mount set omits that alias. When the alias's PARENT is exposed
+    // readWrite (the common `workingDir=$HOME` + dotfiles-symlink layout),
+    // the sandboxed process can unlink/replace the HOST symlink through the
+    // rw parent bind — the canonical target staying sealed does not preserve
+    // the host entry. A readOnly or absent parent cannot be unlinked through
+    // the sandbox. Fail closed with an actionable error instead of silently
+    // losing the host alias; macOS Seatbelt denies the alias path directly.
+    if (process.platform === 'linux' && atomcodeIsolationPlan?.denyPaths.length) {
+      for (const aliasPath of atomcodeIsolationPlan.denyPaths) {
+        let aliasIsSymlink = false;
+        try { aliasIsSymlink = lstatSync(aliasPath).isSymbolicLink(); } catch { continue; }
+        if (!aliasIsSymlink) continue;
+        const parentAccess = accessForPath(policy.rules, dirname(aliasPath)).access;
+        if (parentAccess === 'readWrite') {
+          throw new Error(
+            `[read-isolation] refusing AtomCode session ${cfg.sessionId}: host AtomCode root ${aliasPath} is a symlink alias inside a writable sandbox tree; `
+            + 'Linux bwrap cannot mask the alias itself, so the sandbox could delete or replace the host symlink. '
+            + 'Point ATOMCODE_HOME at a real directory, or move the symlink outside the writable working directory, then retry.',
+          );
+        }
+      }
+    }
     // The wrapper runs inside this policy. Name what it cannot reach instead
     // of letting the pane die with a bare ENOENT. Only for a fresh launch: a
     // warm reattach keeps the live pane as it is (it may predate wrappers
@@ -49822,7 +50856,10 @@ async function spawnCliBody(
     }
   }
   const spawnBridge = bridgeSpecFor(cfg.cliId)?.spawn;
-  if (cfg.cliId === 'hermes') {
+  if (cfg.cliId === 'opencode2' && codexBridgeFallbackActive()) {
+    if (effectiveResume && effectiveCliSessionId) openCode2BridgeAttach(effectiveCliSessionId, true);
+    codexBridgeStartTimer();
+  } else if (cfg.cliId === 'hermes') {
     hermesBridgeAttach(effectiveResume ? 'baseline-existing' : 'fresh-empty');
   } else if (spawnBridge && codexBridgeFallbackActive()) {
     // File-backed CLIs that declare a spawn policy: codex / traex / cursor /
@@ -51373,6 +52410,30 @@ async function spawnCliBody(
     }
     markPromptReady();
   };
+  // Composer 页脚可能分多段绘制，需同时满足首轮静默窗口与当前屏幕就绪，再补充就绪证据。
+  if (cfg.cliId === 'opencode2') {
+    const quietMs = parseTestMsEnv('BOTMUX_TEST_IDLE_QUIESCENCE_MS')
+      ?? cliAdapter?.firstPromptQuiescenceMs
+      ?? 2_000;
+    const probeComposer = (): void => {
+      if (!awaitingFirstPrompt || backend !== firstPromptBackend || cliSpawnGeneration !== firstPromptGeneration) return;
+      if (Date.now() - lastPtyOutputAtMs >= quietMs) {
+        let composerVisible = false;
+        try {
+          composerVisible = cliAdapter?.readyPattern?.test(stripAnsiScreenText(captureBackendScreen(firstPromptBackend))) === true;
+        } catch { /* 屏幕不可读时继续等待。 */ }
+        if (composerVisible && !probeStartupBlocker('OpenCode 2 Composer probe')) {
+          if (idleDetector?.seedReadyEvidence(true)) log('OpenCode 2 Composer verified from backend viewport');
+        }
+      }
+      if (awaitingFirstPrompt && backend === firstPromptBackend && cliSpawnGeneration === firstPromptGeneration) {
+        const timer = setTimeout(probeComposer, 1_000);
+        timer.unref?.();
+      }
+    };
+    const timer = setTimeout(probeComposer, 1_000);
+    timer.unref?.();
+  }
   setTimeout(() => releaseFirstPromptTimeout(FIRST_PROMPT_TIMEOUT_MS, false), FIRST_PROMPT_TIMEOUT_MS);
   scheduleTraexFirstPromptReadiness(firstPromptBackend);
 
@@ -51551,6 +52612,7 @@ function killCli(opts: {
   stopBusyPatternIdleProbe();
   cancelTurnTerminalReadyRecovery();
   busyReadyDeferral.reset();
+  if (typeof frozenCliEscalation !== 'undefined') frozenCliEscalation.reset(true);
   stopStructuredStartGraceRecheck();
   stopSpawnArgvTurnStartFailOpen();
   spawnArgvTurnStartBusyScanTail = '';
@@ -51961,7 +53023,7 @@ async function restartCliProcess(
             // remote* on success, else spawnCli falls back to paste.
             let rpcPluginGenerationPrepared = false;
             if (codexRpcEligible(restartCfg, { sandboxForced: sandboxEnabled() })) {
-              const adapter = createCliAdapterSync(restartCfg.cliId as CliId, restartCfg.cliPathOverride);
+              const adapter = createCliAdapterSync(restartCfg.cliId as CliId, restartCfg.cliPathOverride, { configDir: restartCfg.cliConfigDir });
               await prepareCliPluginGenerationAndGateway(restartCfg, adapter, false, true);
               if (restartEpoch !== cliRestartEpoch) { settleRespawn('superseded'); return; }
               rpcPluginGenerationPrepared = true;
@@ -57213,21 +58275,25 @@ function unattendedRawInputRefusal(
 ): { refusal: PromptCacheKeepaliveRefusal; screen: UnattendedComposerScreen | undefined } | undefined {
   if (!msg.requireSafeComposer) return undefined;
   if (deferAutoCompactForAwaySummary(msg)) return { refusal: 'away_summary_pending', screen: undefined };
+  const isFramedRunner = cliAdapter?.runnerFramedInput === true;
   const isCodex = lastInitConfig?.cliId === 'codex';
-  const screen = isCodex ? undefined : unattendedComposerScreen();
+  const screen = isFramedRunner || isCodex ? undefined : unattendedComposerScreen();
   let codexInputState: ReturnType<NonNullable<PtyHandle['captureInputState']>> | undefined;
-  if (isCodex && backend && backendScreenEvidenceIsAuthoritativeForMutation()) {
+  if (!isFramedRunner && isCodex && backend && backendScreenEvidenceIsAuthoritativeForMutation()) {
     try { codexInputState = backend.captureInputState?.(); } catch { codexInputState = undefined; }
   }
   const refusal = promptCacheKeepaliveRefusal({
-    hasBackend: !!backend && !!cliAdapter,
+    hasBackend: !!backend && !!cliAdapter && !(typeof closeRequested === 'boolean' && closeRequested),
     restarting: cliRestartInProgress,
     promptReady: isPromptReady,
     tuiPromptOpen: tuiPromptBlocking,
     bareShell: bareShellLaunchBlocked,
     inputPending: isFlushing || injectionFlushing || pendingMessages.length > 0
       || pendingRawInputs.length > 0 || pendingInjections.length > 0
-      || pendingSessionRename !== null,
+      || pendingSessionRename !== null
+      || (typeof commandLineWritesPending === 'number' && commandLineWritesPending > 0)
+      || (typeof cliSubmissionInFlight !== 'undefined' && !!cliSubmissionInFlight),
+    ...(isFramedRunner ? { runnerFramedInput: true } : {}),
     screen: screen?.rows,
     readyPattern: cliAdapter?.readyPattern,
     cliId: lastInitConfig?.cliId,
@@ -57321,6 +58387,19 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       pendingTraexModelPoolPrunes.delete(msg.requestId);
       clearTimeout(pending.timeout);
       pending.resolve(msg.result);
+      break;
+    }
+    case 'traex_model_load_result': {
+      const pending = pendingTraexModelLoadReads.get(msg.requestId);
+      if (!pending) break;
+      pendingTraexModelLoadReads.delete(msg.requestId);
+      clearTimeout(pending.timeout);
+      pending.resolve({
+        snapshot: deserializeTraexModelLoadSnapshot(msg.snapshot),
+        source: msg.source,
+        unavailableReason: msg.unavailableReason,
+        ...(msg.readContextKey !== undefined ? { readContextKey: msg.readContextKey } : {}),
+      });
       break;
     }
     case 'protected_mcp_secret_channel_result': {
@@ -57461,6 +58540,12 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         throw new Error('Codex instance binding is incompatible with this worker init');
       }
       applyCodexInstanceEnv(process.env, msg.cliInstanceBinding);
+      // RPC can own the first turn before spawnCliBody starts its viewer. Pin
+      // the shared observers and plugin paths before either launch path runs.
+      const configuredCodexHome = validateCodexConfigHome({
+        ...msg, sandbox: envSandboxMode(process.env.BOTMUX_SANDBOX) === 'off' ? msg.sandbox : 'oncall',
+      });
+      if (configuredCodexHome) process.env.CODEX_HOME = configuredCodexHome;
       if (!codexUpgradeTimer && isCodexFamilyCliId(msg.cliId)
           && !msg.adoptMode && !msg.existingAppServerEndpoint) {
         codexUpgradeTimer = setInterval(() => { void codexUpgradeMonitor.tick(); }, 60 * 60_000);
@@ -57633,7 +58718,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           paneInfo: (sid) => persistentPaneInfo(rpcBackendType, sid, rpcPersistentTarget()),
           paneIsRemote: (name) => paneRunsRemoteTui(name, rpcPaneProbes(), msg.cliRuntime?.executable),
           prepare: async () => {
-            const adapter = createCliAdapterSync(msg.cliId as CliId, msg.cliPathOverride);
+            const adapter = createCliAdapterSync(msg.cliId as CliId, msg.cliPathOverride, { configDir: msg.cliConfigDir });
             await prepareCliPluginGenerationAndGateway(msg, adapter, false, true);
             rpcPluginGenerationPrepared = true;
           },
@@ -58711,6 +59796,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             scheduledRun: msg.scheduledRun,
             ...(effectiveQueueAfterActiveTurn ? { queueAfterActiveTurn: true } : {}),
             ...(msg.foreignBotInput ? { foreignBotInput: true } : {}),
+            ...(msg.steeredBotInput ? { steeredBotInput: true } : {}),
             codexAppInput,
             dispatchAttempt: msg.dispatchAttempt,
             durablePrimaryInbox: msg.durablePrimaryInbox,
@@ -59008,6 +60094,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             }
           }
           pendingQoderConfig.add(msg.requestId);
+          if (lastInitConfig) delete lastInitConfig.qoderReasoningEffort;
         }
       } catch {
         send({ type: 'qoder_config_result', requestId: msg.requestId, status: 'error' });
@@ -59218,7 +60305,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         || injectionFlushing || shouldDeferUserFlush(pendingInjections)
         || bareShellCheckInProgress || bareShellLaunchBlocked
         || startupInputGateHolds
-        || ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') && msg.content.trim() === '/compact'
+        || ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli') && isCompactCommandContent(msg.content)
           && isFlushing)
         || hookReviewInputHold || traexQuestionDraftWaiting || codexModelMigrationHoldsRawInput()) {
         freshnessInputQueue.enqueueRaw(msg);

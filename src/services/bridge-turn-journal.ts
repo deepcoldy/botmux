@@ -39,6 +39,18 @@ import { canHandoffFinalOutput, type FinalOutputSnapshot } from './final-output-
 
 export interface BridgeTurnJournalEntry {
   turnId: string;
+  /** Optional Antigravity file-generation cursor captured with the pending
+   *  turn. Older journals omit it and retain byte-offset-only recovery. */
+  antigravityCursor?: {
+    transcriptPath: string;
+    transcriptFileIdentity: string;
+    transcriptMaxStepIndex?: number;
+    transcriptConsumedSteps?: { type: string; ranges: { start: number; end: number }[] }[];
+    transcriptConsumedRecordIds?: Record<string, number>;
+    transcriptTail?: { start: number; endOffset: number; sha256: string; mtimeMs?: number; ctimeMs?: number };
+    transcriptCursorComplete?: boolean;
+    transcriptGeneration?: number;
+  };
   /** Exact native user record already attributed before a persistent reattach. */
   nativeUserProof?: { uuid: string; hash: string; timestampMs: number; trajectoryOffset: number };
   /** Only newly admitted turns under the negotiated protocol opt in. */
@@ -210,9 +222,66 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
         || !Number.isFinite(entry.pendingNotice.createdAtMs))) {
         throw new Error('Invalid pending bridge notice journal');
       }
-      const { mergedExecution, claimedAtMs, inputTextHash, wholeInputHash, ...rest } = entry;
+      const { mergedExecution, claimedAtMs, inputTextHash, wholeInputHash, antigravityCursor, ...rest } = entry;
+      const cursorStepsValid = antigravityCursor?.transcriptConsumedSteps === undefined
+        || (Array.isArray(antigravityCursor.transcriptConsumedSteps)
+          && antigravityCursor.transcriptConsumedSteps.every((item: any) => typeof item?.type === 'string'
+            && Array.isArray(item.ranges) && item.ranges.every((range: any) =>
+              Number.isSafeInteger(range?.start) && Number.isSafeInteger(range?.end)
+              && range.start >= 0 && range.end >= range.start)));
+      const cursorIdsValid = antigravityCursor?.transcriptConsumedRecordIds === undefined
+        || (isJsonObject(antigravityCursor.transcriptConsumedRecordIds)
+          && Object.entries(antigravityCursor.transcriptConsumedRecordIds).every(([id, count]) =>
+            /^[a-f0-9]{64}$/.test(id) && Number.isSafeInteger(count) && (count as number) > 0));
+      const cursorTail = antigravityCursor?.transcriptTail;
+      const cursorTailValid = cursorTail === undefined || (isJsonObject(cursorTail)
+        && Number.isSafeInteger(cursorTail.start) && Number.isSafeInteger(cursorTail.endOffset)
+        && cursorTail.start >= 0 && cursorTail.endOffset >= cursorTail.start
+        && typeof cursorTail.sha256 === 'string' && /^[a-f0-9]{64}$/.test(cursorTail.sha256)
+        && (cursorTail.mtimeMs === undefined || Number.isFinite(cursorTail.mtimeMs))
+        && (cursorTail.ctimeMs === undefined || Number.isFinite(cursorTail.ctimeMs)));
+      const validCursor = isJsonObject(antigravityCursor)
+        && typeof antigravityCursor.transcriptPath === 'string' && !!antigravityCursor.transcriptPath
+        && typeof antigravityCursor.transcriptFileIdentity === 'string' && !!antigravityCursor.transcriptFileIdentity
+        && (antigravityCursor.transcriptMaxStepIndex === undefined
+          || (Number.isSafeInteger(antigravityCursor.transcriptMaxStepIndex)
+            && antigravityCursor.transcriptMaxStepIndex >= 0))
+        && (antigravityCursor.transcriptGeneration === undefined
+          || (Number.isSafeInteger(antigravityCursor.transcriptGeneration)
+            && antigravityCursor.transcriptGeneration >= 0))
+        && (antigravityCursor.transcriptCursorComplete === undefined
+          || typeof antigravityCursor.transcriptCursorComplete === 'boolean')
+        && cursorStepsValid && cursorIdsValid && cursorTailValid;
+      const cursor = validCursor ? {
+        transcriptPath: antigravityCursor.transcriptPath as string,
+        transcriptFileIdentity: antigravityCursor.transcriptFileIdentity as string,
+        ...(typeof antigravityCursor.transcriptMaxStepIndex === 'number'
+          ? { transcriptMaxStepIndex: antigravityCursor.transcriptMaxStepIndex } : {}),
+        ...(Array.isArray(antigravityCursor.transcriptConsumedSteps)
+          ? { transcriptConsumedSteps: antigravityCursor.transcriptConsumedSteps.map((item: any) => ({
+            type: item.type as string,
+            ranges: item.ranges.map((range: any) => ({ start: range.start as number, end: range.end as number })),
+          })) } : {}),
+        ...(isJsonObject(antigravityCursor.transcriptConsumedRecordIds)
+          ? { transcriptConsumedRecordIds: Object.fromEntries(
+            Object.entries(antigravityCursor.transcriptConsumedRecordIds)
+              .filter(([, count]) => Number.isSafeInteger(count) && (count as number) > 0)
+              .map(([id, count]) => [id, count as number]),
+          ) } : {}),
+        ...(isJsonObject(cursorTail) ? { transcriptTail: {
+          start: cursorTail.start as number, endOffset: cursorTail.endOffset as number,
+          sha256: cursorTail.sha256 as string,
+          ...(typeof cursorTail.mtimeMs === 'number' ? { mtimeMs: cursorTail.mtimeMs as number } : {}),
+          ...(typeof cursorTail.ctimeMs === 'number' ? { ctimeMs: cursorTail.ctimeMs as number } : {}),
+        } } : {}),
+        ...(typeof antigravityCursor.transcriptCursorComplete === 'boolean'
+          ? { transcriptCursorComplete: antigravityCursor.transcriptCursorComplete } : {}),
+        ...(typeof antigravityCursor.transcriptGeneration === 'number'
+          ? { transcriptGeneration: antigravityCursor.transcriptGeneration } : {}),
+      } : undefined;
       const plain = {
         ...rest,
+        ...(cursor ? { antigravityCursor: cursor } : {}),
         ...(typeof inputTextHash === 'string' && /^[a-f0-9]{64}$/.test(inputTextHash) ? { inputTextHash } : {}),
         ...(typeof wholeInputHash === 'string' && /^[a-f0-9]{64}$/.test(wholeInputHash) ? { wholeInputHash } : {}),
         ...(typeof claimedAtMs === 'number' && Number.isFinite(claimedAtMs) ? { claimedAtMs } : {}),

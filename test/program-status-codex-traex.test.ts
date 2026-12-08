@@ -6,6 +6,7 @@ import { createCodexAdapter } from '../src/adapters/cli/codex.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 import { cliVersionAtLeast, programStatusBlockHoldsTypeAhead, programStatusEnabledForLaunch, startupIdleReportScreenAdmits } from '../src/core/program-status-gate.js';
+import { traexStartupInputReady } from '../src/core/traex-startup-input.js';
 import { TerminalRenderer } from '../src/utils/terminal-renderer.js';
 import type { CliAdapter } from '../src/adapters/cli/types.js';
 
@@ -278,6 +279,20 @@ describe('transcript terminal vs a held working report', () => {
       expect(idle).toEqual(['external']);
       expect(detector.programStatusActive()).toBe(false);
 
+      // A subsequent inputCycle reset (e.g. post-turn /rename, which emits no
+      // OSC 7501 reports) must NOT resurrect the superseded Turn-1 working
+      // report from lastRootReport into authoritative busy.
+      detector.reset({ inputCycle: true });
+      expect(detector.programStatusActive()).toBe(false);
+      expect(detector.programStatusHeldBusy()).toBe(false);
+      expect(detector.programStatusHeldWorking()).toBe(false);
+      // A late Turn-1 done arriving while awaiting the new cycle's busy report
+      // is ignored instead of firing a premature program-status idle.
+      detector.observeProgramStatus(report('done'));
+      expect(idle).toEqual(['external']);
+      detector.adoptPromptReady();
+      expect(detector.isIdleNow()).toBe(true);
+
       detector.reset({ inputCycle: true });
       detector.observeProgramStatus(report('working'));
       detector.observeProgramStatus(report('blocked', { kind: 'permission' }));
@@ -288,7 +303,90 @@ describe('transcript terminal vs a held working report', () => {
       expect(idle).toEqual(['external', 'program-status']);
       detector.dispose();
     });
+
+    it(`${cli}: releaseStaleProgramStatus and releaseStaleQuestionStatus retire lastRootReport across the next inputCycle reset`, () => {
+      vi.useFakeTimers({ now: 0 });
+      const detector = new IdleDetector(adapterFor(cli));
+      detector.fireIdle(); // retire startup
+      detector.reset({ inputCycle: true });
+      detector.observeProgramStatus(report('working'));
+      expect(detector.releaseStaleProgramStatus()).toBe(true);
+      detector.reset({ inputCycle: true });
+      expect(detector.programStatusActive()).toBe(false);
+      expect(detector.programStatusHeldBusy()).toBe(false);
+
+      // Stale question block retired after transcript terminal must also stay retired.
+      detector.observeProgramStatus(report('blocked', { kind: 'question' }));
+      detector.noteTranscriptTerminal();
+      vi.advanceTimersByTime(5_000);
+      expect(detector.releaseStaleQuestionStatus()).toBe(true);
+      detector.reset({ inputCycle: true });
+      expect(detector.programStatusActive()).toBe(false);
+      expect(detector.programStatusHeldBusy()).toBe(false);
+      detector.dispose();
+    });
+
+    it(`${cli}: releaseStaleStartupProgramStatus retires the startup busy report across the next inputCycle reset`, () => {
+      vi.useFakeTimers({ now: 0 });
+      const detector = new IdleDetector(adapterFor(cli));
+      // The first write cycle opens the followsInputCycle phase; the CLI's
+      // startup/turn working report is accepted into authority.
+      detector.reset({ inputCycle: true });
+      detector.observeProgramStatus(report('working'));
+      expect(detector.programStatusHeldWorking()).toBe(true);
+      // The first-prompt hard-cap fallback path releases the startup hold
+      // after a verified clean composer.
+      expect(detector.releaseStaleStartupProgramStatus()).toBe(true);
+      // The next write cycle (queued first message or a following report-less
+      // command such as /rename) must not resurrect the retired working report.
+      detector.reset({ inputCycle: true });
+      expect(detector.programStatusActive()).toBe(false);
+      expect(detector.programStatusHeldBusy()).toBe(false);
+      detector.dispose();
+    });
   }
+
+  it('traex: stale question release preserves a root done needed by first-input admission', () => {
+    vi.useFakeTimers({ now: 0 });
+    const detector = new IdleDetector(createTraexAdapter('/bin/traex'));
+    const unknownFooter = [
+      '  █ ◆ ◆ █  TRAE CLI (v0.214.1)',
+      '  /tmp/native-control', '  permissions: YOLO mode',
+      '──────────────────────────────────────────────────────────',
+      '❯ Ask TRAE CLI to do anything',
+      '──────────────────────────────────────────────────────────',
+      '  ⓘ Plan mode · new footer layout',
+    ].join('\n');
+    const admission = () => traexStartupInputReady({
+      screen: unknownFooter,
+      readyPattern: createTraexAdapter('/bin/traex').readyPattern,
+      nativeState: detector.lastProgramStatusReport(),
+      webInputUnchanged: true,
+      blockingOwner: false,
+    });
+    try {
+      detector.reset({ inputCycle: true });
+      detector.observeProgramStatus({ state: 'working', app: 'traecli' });
+      detector.observeProgramStatus({ state: 'blocked', id: 'ask', kind: 'question', app: 'traecli' });
+      detector.observeProgramStatus({ state: 'done', app: 'traecli' });
+      expect(detector.lastProgramStatusReport()).toBe('done');
+      expect(admission()).toBe(true);
+
+      detector.noteTranscriptTerminal();
+      vi.advanceTimersByTime(5_000);
+      expect(detector.releaseStaleQuestionStatus()).toBe(true);
+
+      // Only busy roots can be resurrected by the next input cycle. Retire the
+      // stale question without erasing terminal native readiness evidence.
+      expect(admission()).toBe(true);
+      expect(detector.lastProgramStatusReport()).toBe('done');
+      detector.reset({ inputCycle: true });
+      expect(detector.programStatusActive()).toBe(false);
+      expect(detector.programStatusHeldBusy()).toBe(false);
+    } finally {
+      detector.dispose();
+    }
+  });
 
   it('other CLIs keep the held working over a transcript terminal', () => {
     const detector = new IdleDetector(createClaudeCodeAdapter('/bin/claude'));

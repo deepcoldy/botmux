@@ -154,6 +154,71 @@ describe('unwrapAntigravityUserInput', () => {
 });
 
 describe('drainAntigravityTranscript', () => {
+  it('retains same-turn out-of-order and step-less tool progress above the explicit-input floor', () => {
+    writeFileSync(path, [
+      line({ ...userRecord('current request'), step_index: 5 }),
+      line(plannerStep({ step: 7, content: 'STEP_SEVEN', toolCalls: [toolCall('read_file')] })),
+      line(plannerStep({ step: 6, content: 'STEP_SIX_AFTER_SEVEN', toolCalls: [toolCall('read_file')] })),
+      line(plannerStep({ step: 5, content: 'STEP_AT_INPUT_FLOOR', toolCalls: [toolCall('read_file')] })),
+      line({
+        source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-09-29T03:00:30Z',
+        content: 'STEPLESS_LEGACY', tool_calls: [toolCall('read_file')],
+      }),
+    ].join(''));
+    const r = drainAntigravityTranscript(path, 0);
+    expect(r.events.filter(event => event.antigravityProgress).map(event => event.assistantMessage))
+      .toEqual(['STEP_SEVEN', 'STEP_SIX_AFTER_SEVEN', 'STEP_AT_INPUT_FLOOR', 'STEPLESS_LEGACY']);
+    expect(r.state.currentUserInputStep).toBe(5);
+    expect(r.events.every(event => !('currentUserInputStep' in event))).toBe(true);
+  });
+
+  it('does not promote a pre-input content-only final to the successor', () => {
+    const queue = new CodexBridgeQueue(() => Date.now());
+    queue.mark('om_A', 'request A', 0);
+    queue.mark('om_B', 'request B', 0);
+    writeFileSync(path, [
+      line({ ...userRecord('request A'), step_index: 0 }),
+      line({ ...userRecord('request B'), step_index: 5 }),
+    ].join(''));
+    let drained = drainAntigravityTranscript(path, 0);
+    queue.ingest(drained.events);
+    queue.drainEmittable();
+
+    appendFileSync(path, line(plannerStep({ step: 4, content: 'LATE_A_FINAL' })));
+    drained = drainAntigravityTranscript(path, drained.newOffset, drained.state);
+    queue.ingest(drained.events);
+    const flushed = drainAntigravityTranscript(path, drained.newOffset, drained.state, { flushTrailingFinal: true });
+    queue.ingest(flushed.events);
+    expect(flushed.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+    expect(queue.drainEmittable()).toEqual([]);
+
+    appendFileSync(path, line(plannerStep({ step: 6, content: 'CURRENT_B_FINAL' })));
+    drained = drainAntigravityTranscript(path, drained.newOffset, flushed.state);
+    const currentFlush = drainAntigravityTranscript(path, drained.newOffset, drained.state, { flushTrailingFinal: true });
+    queue.ingest([...drained.events, ...currentFlush.events]);
+    expect(queue.drainEmittable()).toMatchObject([{ turnId: 'om_B', finalText: 'CURRENT_B_FINAL' }]);
+  });
+
+  it.each(['anonymous', 'named'] as const)('does not let a pre-input tool planner clear the successor %s background wait', kind => {
+    const runningRecord = kind === 'named'
+      ? { ...BG_RUNNING_RECORD, step_index: 6 }
+      : {
+        step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'RUNNING',
+        content: 'Created At: 2026-09-29T03:00:10-07:00\nTool is running as a background task',
+      };
+    writeFileSync(path, [
+      line({ ...userRecord('request B'), step_index: 5 }),
+      line(runningRecord),
+      line(plannerStep({ step: 4, content: 'LATE_A_TOOL', toolCalls: [toolCall('read_file')] })),
+      line(plannerStep({ step: 7, content: 'B_INTERIM_WHILE_COMMAND_RUNNING' })),
+    ].join(''));
+    const drained = drainAntigravityTranscript(path, 0);
+    expect(hasAntigravityPendingTasks(drained.state)).toBe(true);
+    const flushed = drainAntigravityTranscript(path, drained.newOffset, drained.state, { flushTrailingFinal: true });
+    expect(flushed.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+    expect(hasAntigravityPendingTasks(flushed.state)).toBe(true);
+  });
+
   it('holds the content-only terminal as provisional until the quiet-tick flush', () => {
     writeFileSync(path, [
       line(userRecord(USER_REQUEST)),
@@ -169,9 +234,10 @@ describe('drainAntigravityTranscript', () => {
     ].join(''));
 
     const r = drainAntigravityTranscript(path, 0);
-    // Only the user event is emitted; the final is held (CHECKPOINT does not
-    // cancel it).
-    expect(r.events.map(e => e.kind)).toEqual(['user']);
+    // Progress may be emitted, but the final is held (CHECKPOINT does not cancel it).
+    expect(r.events.filter(e => !e.antigravityProgress).map(e => e.kind)).toEqual(['user']);
+    expect(r.events.filter(e => e.antigravityProgress).map(e => e.assistantMessage))
+      .toEqual(['Wait for task to complete.', '报错原因是 X，已修复。']);
     expect(r.events[0].text).toBe(USER_REQUEST);
     expect(r.events[0].timestampMs).toBe(Date.parse('2026-09-29T03:00:00Z'));
     expect(r.state.provisionalFinal?.text).toBe('修好了，重跑即可。');
@@ -245,7 +311,7 @@ describe('drainAntigravityTranscript', () => {
     ].join(''));
 
     const r = drainAntigravityTranscript(path, 0);
-    expect(r.events.map(e => e.kind)).toEqual(['user']);
+    expect(r.events.filter(e => !e.antigravityProgress).map(e => e.kind)).toEqual(['user']);
     // The interim "Wait…" must NOT survive; only the real final is held.
     expect(r.state.provisionalFinal?.text).toBe('构建通过，产物已就绪。');
   });
@@ -290,7 +356,7 @@ describe('drainAntigravityTranscript', () => {
     ].join(''));
 
     let r = drainAntigravityTranscript(path, 0);
-    expect(r.events.map(e => e.kind)).toEqual(['user']);
+    expect(r.events.filter(e => !e.antigravityProgress).map(e => e.kind)).toEqual(['user']);
     expect(r.state.provisionalFinal?.text).toBe('Wait for task `b-1` to finish.');
     expect(r.state.hasPendingTask).toBe(true);
 
@@ -317,7 +383,7 @@ describe('drainAntigravityTranscript', () => {
       line(plannerStep({ content: '构建通过，产物已就绪。', step: 104, createdAt: '2026-09-29T03:01:40Z' })),
     ].join(''));
     r = drainAntigravityTranscript(path, r.newOffset, r.state);
-    expect(r.events).toHaveLength(0);
+    expect(r.events.filter(e => !e.antigravityProgress)).toHaveLength(0);
     expect(r.state.hasPendingTask).toBeUndefined();
     expect(r.state.provisionalFinal?.text).toBe('构建通过，产物已就绪。');
 
@@ -353,7 +419,7 @@ describe('drainAntigravityTranscript', () => {
       line(plannerStep({ content: '评估完成，今日无待发版提交。', step: 105, createdAt: '2026-09-29T03:01:40Z' })),
     ].join(''));
     let r = drainAntigravityTranscript(path, 0);
-    expect(r.events.map(e => e.kind)).toEqual(['user']);
+    expect(r.events.filter(e => !e.antigravityProgress).map(e => e.kind)).toEqual(['user']);
     expect(r.state.hasPendingTask).toBeUndefined();
     expect(r.state.provisionalFinal?.text).toBe('评估完成，今日无待发版提交。');
     r = drainAntigravityTranscript(path, r.newOffset, r.state, { flushTrailingFinal: true });
@@ -374,7 +440,7 @@ describe('drainAntigravityTranscript', () => {
       line(plannerStep({ content: 'Waiting for `bun run build` to finish.', step: 2, createdAt: '2026-09-29T03:00:11Z' })),
     ].join(''));
     let r = drainAntigravityTranscript(path, 0);
-    expect(r.events.map(e => e.kind)).toEqual(['user']);
+    expect(r.events.filter(e => !e.antigravityProgress).map(e => e.kind)).toEqual(['user']);
     expect(r.state.provisionalFinal?.text).toContain('bun run build');
     expect(r.state.hasPendingTask).toBe(true);
     // A neutral CHECKPOINT arriving later grows the file but must not clear
@@ -417,7 +483,7 @@ describe('drainAntigravityTranscript', () => {
       line(plannerStep({ content: '已完成发版评估：最新 Tag v3.30.0，待发版 2 个，建议 v3.31.0。', step: 54, createdAt: '2026-09-29T03:01:40Z' })),
     ].join(''));
     const r = drainAntigravityTranscript(path, 0);
-    expect(r.events.map(e => e.kind)).toEqual(['user']);
+    expect(r.events.filter(e => !e.antigravityProgress).map(e => e.kind)).toEqual(['user']);
     expect(r.state.hasPendingTask).toBeUndefined();
     expect(r.state.provisionalFinal?.text).toContain('v3.31.0');
     const flushed = drainAntigravityTranscript(path, r.newOffset, r.state, { flushTrailingFinal: true });
@@ -443,7 +509,7 @@ describe('drainAntigravityTranscript', () => {
       line(BG_SYSTEM_RECORD),
     ].join(''));
     const r = drainAntigravityTranscript(path, 0);
-    expect(r.events.map(e => e.kind)).toEqual(['user']);
+    expect(r.events.filter(e => !e.antigravityProgress).map(e => e.kind)).toEqual(['user']);
     expect(r.state.provisionalFinal).toBeUndefined();
     expect(r.state.hasPendingTask).toBeUndefined();
   });
@@ -455,7 +521,7 @@ describe('drainAntigravityTranscript', () => {
       line(plannerStep({ content: '修正后的结论', step: 2, createdAt: '2026-09-29T03:00:30Z' })),
     ].join(''));
     const r = drainAntigravityTranscript(path, 0);
-    expect(r.events.map(e => e.kind)).toEqual(['user']);
+    expect(r.events.filter(e => !e.antigravityProgress).map(e => e.kind)).toEqual(['user']);
     expect(r.state.provisionalFinal?.text).toBe('修正后的结论');
   });
 
@@ -468,7 +534,7 @@ describe('drainAntigravityTranscript', () => {
       line(plannerStep({ content: '最终答案', toolCalls: [], step: 2, createdAt: '2026-09-29T03:00:30Z' })),
     ].join(''));
     const r = drainAntigravityTranscript(path, 0);
-    expect(r.events.map(e => e.kind)).toEqual(['user']);
+    expect(r.events.filter(e => !e.antigravityProgress).map(e => e.kind)).toEqual(['user']);
     expect(r.state.provisionalFinal?.text).toBe('最终答案');
   });
 
@@ -813,7 +879,9 @@ describe('hasAntigravityTranscriptPendingTasks & multi-task/daemon tracking', ()
     ].join(''));
     expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
     const finalDrain = drainAntigravityTranscript(path, drained.newOffset, drained.state, { flushTrailingFinal: true });
-    expect(finalDrain.state).toEqual({});
+    expect(hasAntigravityPendingTasks(finalDrain.state)).toBe(false);
+    expect(finalDrain.state.provisionalFinal).toBeUndefined();
+    expect(finalDrain.state.pendingTaskIds).toBeUndefined();
     expect(finalDrain.events.map(e => e.text)).toEqual(['两个任务全部完成。']);
   });
 

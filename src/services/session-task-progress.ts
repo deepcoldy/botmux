@@ -352,6 +352,8 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
     return;
   }
 
+  if (state.kind !== 'antigravity') return;
+
   // Antigravity
   const type = entry?.type;
   if (type === 'PLANNER_RESPONSE' && Array.isArray(entry.tool_calls)) {
@@ -533,7 +535,7 @@ export function readSessionNativeSubagents(q: {
   fresh?: boolean;
 }): TaskProgressChildItem[] {
   const kind = todoKindForCli(q.cliId);
-  if (!kind) return [];
+  if (!kind || kind === 'qoder') return [];
   const resolved = resolveSessionTranscriptPath({
     cliId: q.cliId as CliId,
     sessionId: q.sessionId,

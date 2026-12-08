@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { isBunRuntime, spawnTsScript } from './helpers/ts-runner.js';
-import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
+import { useWorkerTestModulesCleanup, workerTestModules, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
 import { seedPersistedSessionRows, readPersistedSessionRows } from './helpers/session-store-disk.js';
 import { readRequestBodyJson } from './helpers/read-request-body.js';
 import { managedOriginCapabilityPath, replaceManagedOriginCapabilityFile } from '../src/core/managed-origin-capability.js';
@@ -28,7 +28,7 @@ let compiledModules: ReturnType<typeof workerTestModules> | undefined;
 useWorkerTestModulesCleanup();
 beforeAll(() => {
   if (!isBunRuntime()) compiledModules = workerTestModules();
-}, 60_000);
+}, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
 
 // Batch concurrent tests into pairs behind an afterAll hook barrier so bare
 // `bun test` (default --max-concurrency=20) never starts later batches'

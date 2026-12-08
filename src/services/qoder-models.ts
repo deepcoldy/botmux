@@ -1,13 +1,16 @@
 import { closeSync, constants as fsConstants, fstatSync, openSync, readSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import type { DebugModelCapabilities } from '../adapters/cli/model-catalog-json.js';
+import { qoderConfigDir, resolveQoderPathWithTilde } from './qoder-paths.js';
 
 export * from './qoder-model-catalog.js';
+export { qoderConfigDir };
 import {
   BUILTIN_BY_ID_LOWER,
   QODER_BUILTIN_MODELS,
+  QODER_STATIC_FALLBACK_MARKER,
   extractCustomProviderModels,
+  formatQoderModelDisplayName,
   isRecord,
   nonEmptyString,
   normalizeEffortList,
@@ -19,26 +22,6 @@ import {
 
 const MAX_SETTINGS_BYTES = 1024 * 1024;
 const READ_CHUNK_BYTES = 16 * 1024;
-
-function resolveHome(env: NodeJS.ProcessEnv = process.env): string {
-  return env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
-}
-
-function expandHomeDir(pathValue: string, env: NodeJS.ProcessEnv = process.env): string {
-  if (pathValue === '~') return resolveHome(env);
-  if (pathValue.startsWith('~/')) return resolve(resolveHome(env), pathValue.slice(2));
-  return resolve(pathValue);
-}
-
-/** Resolve Qoder CLI's user-level config root (`QODER_CONFIG_DIR` or `~/.qoder`),
- *  treating blank env values as unset so they never resolve to cwd. */
-export function qoderConfigDir(env: NodeJS.ProcessEnv = process.env): string {
-  const configured = env.QODER_CONFIG_DIR?.trim();
-  if (configured) {
-    return expandHomeDir(configured, env);
-  }
-  return join(resolveHome(env), '.qoder');
-}
 
 /** Safely read `<configDir>/settings.json` with `O_NOFOLLOW` + regular-file + bounded-read checks. */
 function readQoderSettingsJson(configDir: string): Record<string, unknown> | null {
@@ -90,7 +73,7 @@ function readQoderSettingsJson(configDir: string): Record<string, unknown> | nul
 export function readQoderConfiguredDefaultModel(configDir?: string): string | undefined {
   const rawDir = configDir !== undefined ? configDir.trim() : undefined;
   const dir = rawDir !== undefined
-    ? (rawDir ? expandHomeDir(rawDir) : '')
+    ? (rawDir ? resolveQoderPathWithTilde(rawDir) : '')
     : qoderConfigDir();
   if (!dir) return undefined;
   const settings = readQoderSettingsJson(dir);
@@ -130,7 +113,7 @@ export function buildQoderModelCapabilities(
   let configuredDefault: string | undefined;
   const explicitConfigDir = options?.configDir?.trim();
   if (explicitConfigDir) {
-    const settings = readQoderSettingsJson(expandHomeDir(explicitConfigDir));
+    const settings = readQoderSettingsJson(resolveQoderPathWithTilde(explicitConfigDir));
     if (settings) {
       customModels.push(...extractCustomProviderModels(settings));
       configuredDefault = isRecord(settings.model) ? nonEmptyString(settings.model.name) : undefined;
@@ -165,9 +148,10 @@ export function buildQoderModelCapabilities(
     }
   }
 
-  return orderedSlugs.map((slug): DebugModelCapabilities => {
+  const capabilities = orderedSlugs.map((slug): DebugModelCapabilities => {
     const key = slug.toLowerCase();
     const builtin = BUILTIN_BY_ID_LOWER.get(key);
+    const displayName = formatQoderModelDisplayName(slug, knownModels);
 
     let reasoningEfforts: string[] | undefined;
     if (dynamicEfforts.has(key)) {
@@ -192,9 +176,19 @@ export function buildQoderModelCapabilities(
 
     return {
       slug,
+      ...(displayName && displayName !== slug ? { displayName } : {}),
       serviceTiers: [],
       ...(reasoningEfforts ? { reasoningEfforts } : {}),
       ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
     };
   });
+
+  if (dynamic.length === 0) {
+    Object.defineProperty(capabilities, QODER_STATIC_FALLBACK_MARKER, {
+      value: true,
+      enumerable: false,
+    });
+  }
+
+  return capabilities;
 }

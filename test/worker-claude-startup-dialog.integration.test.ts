@@ -39,6 +39,7 @@ import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import { killProcessTree } from './helpers/process-tree.js';
 import { readJsonLines } from './helpers/read-json-lines.js';
+import { createBracketedPasteDecoder } from './helpers/bracketed-paste-collector.js';
 
 const tmuxAvailable = probeTmuxFunctional().ok;
 
@@ -81,7 +82,8 @@ const onData = buf => {
   composer += s;
   renderComposer();
 };
-process.stdin.on('data', onData);
+const decodeBracketedPaste = (${createBracketedPasteDecoder.toString()})(text => onData(Buffer.from(text)));
+process.stdin.on('data', decodeBracketedPaste);
 ask();
 setInterval(() => {
   if (phase >= questions.length || !fs.existsSync(questions[phase].answer)) return;

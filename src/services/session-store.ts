@@ -2230,6 +2230,15 @@ function persistRow(session: Session, options: {
     else delete session.entryAgentHit;
     if (durable.bytecloudBrokerStrict) session = { ...session, bytecloudBrokerStrict: true };
     if (durable.bytecloudBrokerColdStart) session = { ...session, bytecloudBrokerColdStart: true };
+    // A worker may have allocated the trace after another writer read this row.
+    if (durable.oncallTraceDir) {
+      session = {
+        ...session,
+        oncallTraceDir: durable.oncallTraceDir,
+        oncallTraceRoot: durable.oncallTraceRoot
+          ?? (session.oncallTraceDir === durable.oncallTraceDir ? session.oncallTraceRoot : undefined),
+      };
+    }
     // Late metadata must not rewind creation or erase a received identity.
     const opening = durable.sharedThreadOpening;
     if (opening?.phase && !sharedThreadOpeningWrite) {
@@ -2269,6 +2278,19 @@ function persistRow(session: Session, options: {
     }
     if (durable.codexProfile !== undefined) {
       session = { ...session, codexProfile: durable.codexProfile, codexProfileHome: durable.codexProfileHome };
+    }
+    if (durable.cliId === 'codex' && durable.agentFrozen
+      && (session.cliId === undefined || session.cliId === 'codex')
+      && !session.existingAppServerEndpoint) {
+      if (session.cliConfigDir !== undefined && session.cliConfigDir !== durable.cliConfigDir) {
+        throw new Error('Codex config home is immutable');
+      }
+      // Metadata captured before the first launch must not erase the Home or
+      // unfreeze the launch identity and send a resumed CLI to another root.
+      session = { ...session, cliConfigDir: durable.cliConfigDir,
+        cliId: durable.cliId, cliRuntime: durable.cliRuntime ?? session.cliRuntime,
+        cliPathOverride: durable.cliPathOverride ?? session.cliPathOverride,
+        wrapperCli: durable.wrapperCli, cliLaunchMode: durable.cliLaunchMode, agentFrozen: true };
     }
     if (session.serviceTier === undefined && durable.serviceTier !== undefined) {
       session = { ...session, serviceTier: durable.serviceTier };
@@ -4607,7 +4629,7 @@ function shadowRoutingAnchor(sourceSessionId: string, laneId: string): string {
 
 const PRINCIPAL_LANE_RUNTIME_KEYS = [
   'cliId', 'promptInjection', 'cliLaunchSnapshot', 'cliInstanceBinding', 'cliRuntime', 'cliPathOverride',
-  'codexProfile', 'codexProfileHome', 'cliConfigDir', 'wrapperCli', 'agentFrozen', 'model', 'modelPin', 'reasoningEffort', 'modelBackendVariant',
+  'codexProfile', 'codexProfileHome', 'cliConfigDir', 'wrapperCli', 'agentFrozen', 'model', 'modelPin', 'reasoningEffort', 'qoderEffortIntent', 'modelBackendVariant',
   'backendType', 'mojoIdentity', 'mojoIdentityHostDefault',
   'sandbox', 'sandboxPaths', 'sandboxHidePaths',
   'sandboxReadonlyPaths', 'sandboxNetwork', 'sandboxNetworkPolicy', 'sandboxWithholdBotSecret', 'protectedResults', 'protectedResultTools',

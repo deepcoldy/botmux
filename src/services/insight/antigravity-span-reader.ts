@@ -139,7 +139,7 @@ function matchingPendingIndex(pending: RawInsightSpan[], type: string): number {
 }
 
 export function parseAntigravityInsight(path: string, opts: InsightReaderOptions = {}): InsightParseResult {
-  const read = readCompleteJsonlObjects(path);
+  const read = readCompleteJsonlObjects(path, opts.maxTranscriptBytes);
   const spans: RawInsightSpan[] = [];
   const pending: RawInsightSpan[] = [];
   const turnPrompts: InsightParseResult['turnPrompts'] = [];

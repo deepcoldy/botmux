@@ -12,6 +12,7 @@ import { hasAskForm, parseAskFormValues } from './ask-form.js';
 import { randomUUID } from 'node:crypto';
 
 import { logger } from '../utils/logger.js';
+import { dashboardEventBus } from './dashboard-events.js';
 import { gateHumanDecisionAttempt } from './human-decision-store.js';
 import {
   askKeyFor,
@@ -86,6 +87,9 @@ interface InternalPending extends Omit<PendingAsk, 'selections'> {
    * reattachByRequest for the two sub-cases (awaiting click / stashed answer).
    */
   dormant?: boolean;
+  /** Runtime-only fence captured by the daemon for hook permission cards.
+   *  Restored dormant cards deliberately have no such live execution proof. */
+  permissionOriginIsCurrent?: () => boolean;
   /** Durable handoff: a terminal result that arrived while dormant, held until
    *  the reconnecting hook claims it. */
   answeredResult?: AskResult;
@@ -112,6 +116,27 @@ interface InternalPending extends Omit<PendingAsk, 'selections'> {
 
 const pending = new Map<string, InternalPending>();
 let dispatcher: AskCardDispatcher | null = null;
+
+/** The row predicate and the event payload deliberately use the same pending-set
+ *  derivation. Never toggle the boolean per ask: two permission cards can overlap
+ *  on one session, so settling one must not clear the other's needs-you signal. */
+function hasPendingHookPermissionAsk(larkAppId: string, sessionId: string): boolean {
+  return listPendingAsks().some(ask =>
+    ask.larkAppId === larkAppId && ask.sessionId === sessionId && isHookPermissionAsk(ask));
+}
+
+/** Publish only at a permission ask's actual pending-state edges. The bus catches
+ *  subscriber failures, so dashboard delivery cannot interrupt broker settlement. */
+function publishPermissionPromptActive(ask: InternalPending): void {
+  if (!isHookPermissionAsk(ask)) return;
+  dashboardEventBus.publish({
+    type: 'session.update',
+    body: {
+      sessionId: ask.sessionId,
+      patch: { permissionPromptActive: hasPendingHookPermissionAsk(ask.larkAppId, ask.sessionId) },
+    },
+  });
+}
 
 /** Injected durable store (codex P1-4: no global-dataDir reads from the broker).
  *  Wired once at daemon bootstrap via setAskPersistStore; null → persistence is
@@ -307,6 +332,35 @@ function expireAskAtDeadline(ask: InternalPending | undefined): void {
   }
 }
 
+function permissionOriginChanged(ask: InternalPending): boolean {
+  return isHookPermissionAsk(ask) && ask.permissionOriginIsCurrent?.() === false;
+}
+
+function restoredPermissionWithoutFence(ask: InternalPending): boolean {
+  return isHookPermissionAsk(ask) && ask.dormant === true && !ask.permissionOriginIsCurrent;
+}
+
+/** Card-side preflight for the one permission answer that writes persistent
+ *  config. The broker checks again after the async write; a lost race is undone
+ *  by preparePermissionAllowAlways's existing epoch-guarded rollback. */
+export function isPermissionAskOriginCurrent(askId: string): boolean {
+  const ask = pending.get(askId);
+  return !!ask && !ask.settled && isHookPermissionAsk(ask)
+    && !permissionOriginChanged(ask) && !restoredPermissionWithoutFence(ask);
+}
+
+function settlePermissionOriginChanged(ask: InternalPending): void {
+  settle(ask.askId, {
+    kind: 'invalidated', reason: 'permission origin changed', failureCode: 'permission_origin_changed',
+    selected: null, by: null, comment: null, timedOut: false,
+  });
+}
+
+function invalidateChangedPermissionOrigin(ask: InternalPending | undefined): void {
+  if (!ask || ask.settled || !permissionOriginChanged(ask)) return;
+  settlePermissionOriginChanged(ask);
+}
+
 function gateAskDecision(
   ask: InternalPending | undefined,
   input: { nonce?: string; by: string },
@@ -314,6 +368,7 @@ function gateAskDecision(
 ): Exclude<AskClickOutcome, 'accepted' | 'toggled' | 'needs_empty_confirm'> | 'ready' {
   invalidateClosedExplicitAsk(ask);
   expireAskAtDeadline(ask);
+  invalidateChangedPermissionOrigin(ask);
   const gate = gateHumanDecisionAttempt({
     exists: !!ask,
     nonceMatches: !!ask && (input.nonce === undefined || ask.nonce === input.nonce),
@@ -463,6 +518,8 @@ function registerAskInternal(input: CreateAskInput, hostManaged: boolean, signal
       requestId,
       originKind,
       resumable,
+      ...(input.permissionRequest !== undefined ? { permissionRequest: input.permissionRequest } : {}),
+      ...(input.permissionOriginIsCurrent ? { permissionOriginIsCurrent: input.permissionOriginIsCurrent } : {}),
       nonce,
       larkAppId: input.larkAppId,
       chatId: input.chatId,
@@ -488,6 +545,7 @@ function registerAskInternal(input: CreateAskInput, hostManaged: boolean, signal
     };
     if (!hostManaged) armAskTimeout(ask, input.timeoutMs, createdAt);
     pending.set(askId, ask);
+    publishPermissionPromptActive(ask);
     attachWaiter(ask, resolve, signal);
     // Persist ONLY durable asks: resumable origins (codex P1-4), never native
     // gateway asks. A restart before the card lands still leaves a resumable record;
@@ -555,6 +613,7 @@ function sameIdentity(ask: InternalPending, input: CreateAskInput): boolean {
     ask.answererOpenId === input.answererOpenId &&
     JSON.stringify(ask.deliveryTarget) === JSON.stringify(input.deliveryTarget) &&
     JSON.stringify(ask.nativeGatewayOrigin) === JSON.stringify(input.nativeGatewayOrigin) &&
+    isHookPermissionAsk(ask) === isHookPermissionAsk(input) &&
     questionsShape(ask.questions) === questionsShape(input.questions)
   );
 }
@@ -778,6 +837,7 @@ function persistFromInternal(ask: InternalPending, strict = false): void {
     askKey: ask.askKey,
     requestId: ask.requestId,
     originKind: ask.originKind,
+    ...(ask.permissionRequest !== undefined ? { permissionRequest: ask.permissionRequest } : {}),
     askId: ask.askId,
     nonce: ask.nonce,
     larkAppId: ask.larkAppId,
@@ -930,6 +990,15 @@ function submitAskWith(
       built.push([...sel]);
     }
     answers = built;
+  }
+
+  // A restored permission card has no live execution fence. Preserve ordinary
+  // answer handoff + CLI-outcome takeover, but never let its allow_always choice
+  // create a persistent approval side effect or a green answered settlement.
+  if (restoredPermissionWithoutFence(ask)
+    && answers[0]?.includes(PERMISSION_ALLOW_ALWAYS_KEY)) {
+    settlePermissionOriginChanged(ask);
+    return 'already_settled';
   }
 
   // 空提交二次确认（防手滑）：鉴权 + nonce + 单选约束都过了，若「每个问题都允许空集
@@ -1552,6 +1621,7 @@ export function restorePersistedAsks(now: number = Date.now(), larkAppId?: strin
       askKey: p.askKey,
       requestId: p.requestId,
       originKind: p.originKind,
+      ...(p.permissionRequest !== undefined ? { permissionRequest: p.permissionRequest } : {}),
       resumable: true, // only resumable origins were ever persisted
       nonce: p.nonce,
       larkAppId: p.larkAppId,
@@ -1589,6 +1659,9 @@ export function restorePersistedAsks(now: number = Date.now(), larkAppId?: strin
       legacyUnscopedChatText,
     };
     pending.set(p.askId, ask);
+    // A reconnecting dashboard may already have cached this session as false.
+    // Publish the restored pending edge too; a restored settled stash is not pending now.
+    if (!ask.settled) publishPermissionPromptActive(ask);
     // Re-arm the absolute handoff-expiry reaper for a restored stash (codex
     // P1-4): a SECOND restart before the hook claims must still reap memory +
     // disk at the ORIGINAL answeredAt + retention, not restart the clock.
@@ -1672,6 +1745,7 @@ function abandonUnclaimedHookAsk(askId: string): void {
   clearTimeout(ask.handoffExpiryHandle);
   clearTimeout(ask.reclaimHandle);
   pending.delete(askId);
+  publishPermissionPromptActive(ask);
   persistStore?.remove(ask.askKey);
   logger.info?.(
     `ask-broker: no hook re-attached to dormant ask ${askId} within ${Math.round(hookReclaimGraceMs / 1000)}s — ` +
@@ -1752,6 +1826,7 @@ function settle(askId: string, result: AskResult): void {
     ask.answeredResult = result;
     ask.terminalResult = result;
     clearTimeout(ask.timeoutHandle);
+    publishPermissionPromptActive(ask);
     persistFromInternal(ask); // re-persist WITH answeredResult + answeredAt (kept until claimed)
     // Arm the absolute handoff-expiry timer (codex P1-4): if the reconnecting
     // hook never claims this stash (CLI gone for good), reap memory + disk
@@ -1770,6 +1845,7 @@ function settle(askId: string, result: AskResult): void {
   // Terminal non-answers must replay directly instead of reattaching a waiter.
   // The answered-stash branch above keeps dormant until its answer is claimed.
   ask.dormant = false;
+  publishPermissionPromptActive(ask);
   clearTimeout(ask.timeoutHandle);
   clearTimeout(ask.reclaimHandle);
   // The durable record's job is done the moment the ask leaves the pending
@@ -1880,6 +1956,7 @@ function snapshot(ask: InternalPending): PendingAsk {
     timeoutMs: _tm, timeoutStartsAfterDelivery: _td, timeoutStartedAt: _ts,
     askKey: _ak, requestId: _rid, resumable: _rs,
     dormant: _dm, answeredResult: _ar, terminalResult: _tr,
+    permissionOriginIsCurrent: _po,
     legacyUnscopedChatText: _lu,
     ...rest
   } = ask;
