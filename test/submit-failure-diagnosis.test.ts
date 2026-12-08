@@ -404,6 +404,20 @@ describe('claudeComposerHoldsInput', () => {
       expect(diagnoseSubmitFailure({ screenText: screen, cliId: 'claude-code', nowMs: NOW }).reason).toBe('draft_parked');
     });
 
+    it('recognizes a parked draft whose only visible envelope tag is botmux_response_style', () => {
+      // PR #4850 added <botmux_response_style>; a long rule can scroll the user
+      // body out of the composer, leaving only the new tag visible.
+      const screen = [
+        '─── ↑ 18 more ───────────────────────────────────────────',
+        '  <botmux_response_style>Lead with the result. Number only multi-step work.</botmux_response_style>\\',
+        RULE,
+        '  ⏵⏵ bypass permissions on · 1 shell',
+      ].join('\n');
+      const diag = diagnoseSubmitFailure({ screenText: screen, cliId: 'claude-code', nowMs: NOW });
+      expect(diag.reason).toBe('draft_parked');
+      expect(diag.matched).toBe('draft_parked:claude_composer');
+    });
+
     it('matches by the user_message body when the envelope is shared', () => {
       const wrap = (body: string) => `<botmux_formatting>fmt</botmux_formatting>\n<user_message>\n${body}\n</user_message>\n<sender id="ou_1" />\n<mentions>\n  @bot\n</mentions>`;
       const bodyA = Array.from({ length: 20 }, (_, i) => `alpha row ${i} of the first draft`).join('\n');

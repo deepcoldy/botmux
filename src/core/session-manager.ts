@@ -1353,7 +1353,11 @@ function renderResponseStyleBlock(
 ): string {
   if (state.noTransport || state.zeroInjection) return '';
   const contract = resolveResponseStyleContract(locale ?? getDefaultLocale());
-  return contract ? `<botmux_response_style>${contract}</botmux_response_style>` : '';
+  // The contract is operator free text rendered into an XML-like envelope.
+  // Escape tag-like content so a rule that quotes <user_message> or a closing
+  // envelope tag cannot be parsed as envelope structure by Mir's extractor,
+  // TraeX's fixed-context block/budget logic, or the display stripers.
+  return contract ? `<botmux_response_style>${xmlEscape(contract)}</botmux_response_style>` : '';
 }
 
 function managedLarkToolAppIdForPrompt(
