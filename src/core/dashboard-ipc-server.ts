@@ -767,7 +767,7 @@ import { readPluginBytedcliOperationPresets } from './plugins/bytedcli-operation
 import { BytedcliCommandDiscoveryError } from './bytedcli-command-discovery.js';
 import { applyPluginBytedcliOperationPreset } from '../services/bytedcli-operation-preset-store.js';
 import { revokeTriggerUserAuth } from '../services/revoke-trigger-user-auth.js';
-import { tokenStoreProtection, triggerUserAuthApplies, larkUserNative, credentialSourceOf, capabilityOn, capabilitiesOf, IDENTITY_ROUTE_TOOLS, type IdentityRouteTool, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
+import { tokenStoreProtection, triggerUserAuthApplies, larkUserNative, credentialSourceOf, capabilityOn, capabilitiesOf, IDENTITY_ROUTE_TOOLS, TRIGGER_USER_AUTH_TOOLS, type IdentityRouteTool, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { platformCredentialsUrl } from '../platform/credential-grant-client.js';
 import { scanCredentialBearingMcpServers, credentialBearingMcpAdvisory } from '../services/credential-bearing-mcp.js';
 import { clampSessionTagName, defaultSessionTagName } from '../services/feed-group-tagger.js';
@@ -775,7 +775,7 @@ import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { getIdentity, resolveVerifiedUserIdentity } from '../im/lark/identity-cache.js';
 import { isValidLarkScopeSyntax } from '../utils/lark-scope-catalog.js';
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
-import { missingManagedToolsAdvisory, recallProvenIdentityContent, recallProvenIdentitySnapshot, refreshSessionIdentity, renderIdentityEnv, sessionIdentityMaterialPresent } from './cli-identity.js';
+import { missingManagedToolsAdvisory, clearSessionIdentity, recallProvenIdentityContent, recallProvenIdentitySnapshot, refreshSessionIdentity, renderIdentityEnv, sessionIdentityMaterialPresent } from './cli-identity.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
 import { renderWebhookToolCredential, webhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
 import { webhookCredentialProofHeader } from '../platform/webhook-user.js';
@@ -798,7 +798,9 @@ import {
 } from './lark-user-owner-fallback.js';
 import {
   botActorOwnerAuditLine,
+  hasConfiguredBotOwnerAttestation,
   resolveConfiguredBotOwnerActor,
+  sameVerifiedBotActorOwner,
   type VerifiedBotActorOwner,
 } from './bot-actor-owner-actor.js';
 import { pickTurnReplyTarget } from './reply-target.js';
@@ -2288,6 +2290,16 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
       return jsonRes(res, 403, blocked(modelRefusal));
     }
     const identityTurnId = document.identityTurnId ?? document.turnId;
+    const initialOrigin = ds.managedTurnOrigin;
+    const initialDelegation = currentLarkToolDelegation(config.session.dataDir, sessionId, identityTurnId);
+    const botActorOwnerRequired = requestedAs === undefined && !initialDelegation
+      && hasConfiguredBotOwnerAttestation(initialOrigin?.trustedCaller);
+    const botActorOwner = botActorOwnerRequired
+      ? liveBotActorOwnerForOrigin(ds, initialOrigin) : undefined;
+    if (botActorOwnerRequired && !botActorOwner) {
+      clearConfiguredBotOwnerTurnIdentity(sessionId, identityTurnId);
+      return jsonRes(res, 403, blocked('lineage_unproven'));
+    }
     // Without `BOTMUX_AS` the call runs as the turn principal; the speakers of the turn only validate a named one.
     let policy: TriggerUserAuthConfig | undefined;
     try { policy = getBot(ds.larkAppId).config.triggerUserAuth; } catch { /* bot missing: nothing is governed */ }
@@ -2296,8 +2308,10 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
       policy, tool, sessionDataDir: config.session.dataDir, sessionId,
       origin: { identityTurnId, speakers: ds.managedTurnOrigin?.speakers },
     });
-    const principal = ds.managedTurnOrigin?.callerOpenId
-      ? { openId: ds.managedTurnOrigin.callerOpenId, turnId: identityTurnId } : undefined;
+    const principal = botActorOwner
+      ? { openId: botActorOwner.openId, turnId: identityTurnId }
+      : initialOrigin?.callerOpenId
+        ? { openId: initialOrigin.callerOpenId, turnId: identityTurnId } : undefined;
     const choice = chooseTurnSpeaker(principal, governed, requestedAs);
     // No speakers here (capability off, unattended or delegated turn): nobody can be named; otherwise the name is not among them.
     if (!choice.ok) return refuseAs(governed ? 'as_not_speaker' : 'as_unavailable');
@@ -2305,7 +2319,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     // A workflow handoff's delegation is re-checked on every use: once its
     // attempt ended or it was withdrawn, this turn's tool refuses from now on
     // (even if the stop never reached this daemon).
-    const delegation = currentLarkToolDelegation(config.session.dataDir, sessionId, identityTurnId);
+    const delegation = initialDelegation;
     if (delegation?.workflowHandoff && delegation.denialReason === 'delegation_inactive') {
       publishDelegationRefusal({
         sessionDataDir: config.session.dataDir, sessionId, turnId: identityTurnId,
@@ -2326,7 +2340,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     const currentPolicy = () => getBot(liveAppId).config.triggerUserAuth;
     const worker = ds.worker;
     const originCapability = ds.managedTurnOrigin?.capability;
-    const callerOpenId = ds.managedTurnOrigin?.callerOpenId;
+    const callerOpenId = initialOrigin?.callerOpenId;
     const executionStillCurrent = () => {
       if (strictExport()) return false;
       const origin = ds.managedTurnOrigin;
@@ -2336,6 +2350,9 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
         || (origin.identityTurnId ?? origin.turnId) !== identityTurnId
         || origin.capability !== originCapability || origin.callerOpenId !== callerOpenId
         || origin.dispatchAttempt !== document.dispatchAttempt) return false;
+      if (botActorOwnerRequired && (currentLarkToolDelegation(dataDir, sessionId, identityTurnId)
+        || !hasConfiguredBotOwnerAttestation(origin.trustedCaller)
+        || !sameVerifiedBotActorOwner(liveBotActorOwnerForOrigin(ds, origin), botActorOwner))) return false;
       try {
         if (identityModelRefusalReason(ds)) return false;
         if (requestedAs === undefined) return true;
@@ -2406,7 +2423,10 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
       if (renewals[0] === 'untracked' && isBytedcliOverseasRegion(region)) {
         await retryMissingRegionalGrant({ ...refresh, region });
       }
-      if (!executionStillCurrent() || renewals.includes('superseded')) return jsonRes(res, 403, blocked('lineage_unproven'));
+      if (!executionStillCurrent() || renewals.includes('superseded')) {
+        if (botActorOwnerRequired) clearConfiguredBotOwnerTurnIdentity(sessionId, identityTurnId);
+        return jsonRes(res, 403, blocked('lineage_unproven'));
+      }
       if (renewals.includes('denied')) return jsonRes(res, 403, blocked('bytecloud_grant_denied'));
       if (renewals.includes('regional_authorization_required')) return jsonRes(res, 403, blocked('bytecloud_region_authorization_required'));
       if (renewals.includes('codebase_authorization_required')) return jsonRes(res, 403, blocked('codebase_grant_authorization_required'));
@@ -2429,6 +2449,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
         currentPolicy, executionStillCurrent, waitMs: grantDeadline - Date.now(),
       });
       if (renewed === 'superseded' || (renewed !== 'untracked' && !executionStillCurrent())) {
+        if (botActorOwnerRequired) clearConfiguredBotOwnerTurnIdentity(sessionId, identityTurnId);
         return jsonRes(res, 403, blocked('lineage_unproven'));
       }
       if (renewed === 'unavailable') return jsonRes(res, 503, blocked('lark_grant_unavailable'));
@@ -2443,7 +2464,11 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
           message: `${hint}\n${reasonTag(consent ? 'platform_consent_missing' : 'platform_not_authorized')}` });
       }
     }
-    if (strictExport() || !executionStillCurrent()) return jsonRes(res, 403, blocked('broker_export_disabled'));
+    if (strictExport()) return jsonRes(res, 403, blocked('broker_export_disabled'));
+    if (!executionStillCurrent()) {
+      if (botActorOwnerRequired) clearConfiguredBotOwnerTurnIdentity(sessionId, identityTurnId);
+      return jsonRes(res, 403, blocked(botActorOwnerRequired ? 'lineage_unproven' : 'broker_export_disabled'));
+    }
     if (env) {
       return jsonRes(res, 200, {
         schema: CURRENT_EXECUTION_IDENTITY_SCHEMA, status: 'verified',
@@ -5654,6 +5679,17 @@ function liveBotActorOwnerForOrigin(
   }
 }
 
+/** Revoke every personal-identity snapshot minted under a bot-owner promotion.
+ * Proven memory and the legacy single/turn files are both cleared so changing
+ * the worker identity model cannot resurrect an invalidated Owner grant. */
+function clearConfiguredBotOwnerTurnIdentity(sessionId: string, turnId: string): void {
+  for (const model of ['proven', 'single'] as const) {
+    for (const tool of TRIGGER_USER_AUTH_TOOLS) {
+      clearSessionIdentity(config.session.dataDir, sessionId, tool, turnId, model);
+    }
+  }
+}
+
 ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res, params) => {
   let body: Record<string, unknown>;
   let rawBody: Buffer;
@@ -6076,7 +6112,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     && stableAfterAwait()
     // The switch, the owner or the turn's speakers may have changed meanwhile.
     && ownerFallbackStillHolds(ds, ownerFallback)
-    && (!botActorOwner || liveBotActorOwnerForOrigin(ds, ds?.managedTurnOrigin)?.openId === botActorOwner.openId)
+    && (!botActorOwner || sameVerifiedBotActorOwner(liveBotActorOwnerForOrigin(ds, ds?.managedTurnOrigin), botActorOwner))
     && (!!detachedForUser || JSON.stringify(getLarkToolDelegation(config.session.dataDir, params.sessionId, identityTurnId ?? turnId)) === JSON.stringify(delegated));
   const refusalIfChanged = () => jsonRes(res, 409, { ok: false, error: 'The current requesting user changed; retry the command' });
   if (!requestingUserStillCurrent()) return refusalIfChanged();
@@ -6305,19 +6341,31 @@ async function handleProviderAuthRequest(
   if (provider === 'bytedcli' && source === 'platform' && !bound) {
     return refuse('platform_credentials', 'ByteCloud identity comes from the platform and this host is not bound to it');
   }
+  const worker = ds.worker;
+  const generation = ds.workerGeneration;
+  const { turnId: executionTurnId, capability, dispatchAttempt } = origin;
+  const dataDir = config.session.dataDir;
+  const currentPolicy = () => getBot(ds.larkAppId).config.triggerUserAuth;
+  const botActorOwnerExecutionStillCurrent = () => {
+    if (!botActorOwner) return true;
+    const live = ds.managedTurnOrigin;
+    return findActiveBySessionId(sessionId) === ds && ds.session.status === 'active' && ds.worker === worker
+      && !!worker && !worker.killed && worker.connected !== false && ds.workerGeneration === generation
+      && !!live && live.turnId === executionTurnId && (live.identityTurnId ?? live.turnId) === turnId
+      && live.capability === capability && live.dispatchAttempt === dispatchAttempt
+      && live.callerOpenId === originCallerOpenId
+      && !getLarkToolDelegation(dataDir, sessionId, turnId)
+      && sameVerifiedBotActorOwner(liveBotActorOwnerForOrigin(ds, live), botActorOwner);
+  };
   if (bound) {
-    const worker = ds.worker;
-    const generation = ds.workerGeneration;
-    const { turnId: executionTurnId, capability, dispatchAttempt } = origin;
-    const dataDir = config.session.dataDir;
-    const currentPolicy = () => getBot(ds.larkAppId).config.triggerUserAuth;
     const executionStillCurrent = () => {
       const live = ds.managedTurnOrigin;
       if (findActiveBySessionId(sessionId) !== ds || ds.session.status !== 'active' || ds.worker !== worker
         || !worker || worker.killed || worker.connected === false || ds.workerGeneration !== generation
         || !live || live.turnId !== executionTurnId || (live.identityTurnId ?? live.turnId) !== turnId
         || live.capability !== capability || live.dispatchAttempt !== dispatchAttempt || live.callerOpenId !== originCallerOpenId
-        || (!!botActorOwner && liveBotActorOwnerForOrigin(ds, live)?.openId !== botActorOwner.openId)
+        || (!!botActorOwner && (!!getLarkToolDelegation(dataDir, sessionId, turnId)
+          || !sameVerifiedBotActorOwner(liveBotActorOwnerForOrigin(ds, live), botActorOwner)))
         || identityStorageModelForDaemonSession(ds) !== 'proven') return false;
       if (as === undefined) return true;
       try {
@@ -6413,16 +6461,26 @@ async function handleProviderAuthRequest(
   }
   const localBytecloudPolicyCurrent = provider === 'bytedcli' ? () => {
     try {
-      const live = getBot(ds.larkAppId).config.triggerUserAuth;
-      return capabilityOn(live, 'bytecloud') && credentialSourceOf(live, 'bytecloud') === source
+      const live = currentPolicy();
+      return botActorOwnerExecutionStillCurrent()
+        && capabilityOn(live, 'bytecloud') && credentialSourceOf(live, 'bytecloud') === source
         && (source === 'local' || !platformAuthorizeUrl());
     } catch { return false; }
   } : undefined;
+  const providerAuthorizationStillCurrent = () => botActorOwnerExecutionStillCurrent()
+    && localBytecloudPolicyCurrent?.() !== false;
+  const supersededMeegoRequest = () => ({ state: 'unavailable' as const, detail: 'authorization context changed' });
   const result = await requestProviderAuth({
     provider: provider as AuthProvider, openId, locale: loc, chatId: ds.chatId,
     ...(tenant ? { tenant: tenant as MeegoTenant } : {}),
   }, {
-    requestMeegoLogin: (person, meegoTenant) => requestMeegoLogin(person, meegoTenant, ds.larkAppId),
+    requestMeegoLogin: async (person, meegoTenant) => {
+      // Cancellation before the provider call avoids creating a fresh private
+      // challenge after the promoted owner has already lost this authority.
+      if (!providerAuthorizationStillCurrent()) return supersededMeegoRequest();
+      const request = await requestMeegoLogin(person, meegoTenant, ds.larkAppId);
+      return providerAuthorizationStillCurrent() ? request : supersededMeegoRequest();
+    },
     meegoLinkDelivered: confirmMeegoLoginLinkDelivery,
     sharedLoginConsent: {
       granted: () => sharedLoginConsented(ds.larkAppId, openId),
@@ -6440,14 +6498,18 @@ async function handleProviderAuthRequest(
     adoptBytedcliForTurn: person => adoptLocalBytedcliAuthorization({
       sessionDataDir: config.session.dataDir, sessionId, turnId: publishedTurnId,
       botConfig: cfg, senderOpenId: person,
-      currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
+      // adoption checks this reader again after its async mint, immediately
+      // before writing; an invalidated promotion becomes `superseded` there.
+      currentPolicy: () => providerAuthorizationStillCurrent() ? currentPolicy() : undefined,
     }),
     deliver: (content, command) => authLinkDeliverer(ds, localBytecloudPolicyCurrent ? getBot(ds.larkAppId).config : cfg, openId,
-      provider as AuthProvider, published, localBytecloudPolicyCurrent)(content, command),
-    isCurrent: localBytecloudPolicyCurrent,
+      provider as AuthProvider, published, providerAuthorizationStillCurrent)(content, command),
+    isCurrent: providerAuthorizationStillCurrent,
   });
-  if (localBytecloudPolicyCurrent?.() === false) {
-    return refuse('auth_policy_changed', 'the ByteCloud credential route changed; retry under the current policy');
+  if (!providerAuthorizationStillCurrent()) {
+    return refuse('auth_policy_changed', provider === 'bytedcli'
+      ? 'the ByteCloud credential route changed; retry under the current policy'
+      : 'the current owner or turn changed; retry under the current policy');
   }
   return jsonRes(res, 200, { ok: true, provider, ...result });
 }
@@ -6719,11 +6781,13 @@ for (const action of ['auth-request', 'auth-status']) {
     if (!callerOpenId) return denyCurrentActor('caller_unavailable');
     // The owner's authorization for a turn nobody started: its entry always
     // goes to the owner privately, never into the conversation.
-    const actingAsOwner = !!ownerFallback && callerOpenId === ownerFallback.openId;
-    if (actingAsOwner && action === 'auth-request') {
+    const actingAsOwnerFallback = !!ownerFallback && callerOpenId === ownerFallback.openId;
+    const actingAsBotActorOwner = !!initialBotActorOwner && callerOpenId === initialBotActorOwner.openId;
+    const actingAsOwner = actingAsOwnerFallback || actingAsBotActorOwner;
+    if (actingAsOwnerFallback && action === 'auth-request') {
       logger.info(ownerFallbackAuditLine({ appId: ds.larkAppId, sessionId: params.sessionId, turnId: fallbackTurnId,
         decision: { use: 'owner', openId: ownerFallback!.openId, reason: ownerFallback!.reason }, result: 'auth_request' }));
-    } else if (initialBotActorOwner && callerOpenId === initialBotActorOwner.openId && action === 'auth-request') {
+    } else if (actingAsBotActorOwner && action === 'auth-request') {
       logger.info(botActorOwnerAuditLine({
         route: 'auth-request', appId: ds.larkAppId, sessionId: params.sessionId,
         turnId: fallbackTurnId, owner: initialBotActorOwner,

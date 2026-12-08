@@ -46,7 +46,8 @@ const { parseTriggerUserAuthConfig } = await import('../src/services/trigger-use
 const { isHumanInboundTurnId, pickTurnReplyTarget } = await import('../src/core/reply-target.js');
 const { allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, isUnattendedIdentityTurnId } = await import('../src/core/workflow-event-turn.js');
 const { parseScheduledTurnId } = await import('../src/core/scheduled-turn-provenance.js');
-const { resolveConfiguredBotOwnerActor, botActorOwnerAuditLine } = await import('../src/core/bot-actor-owner-actor.js');
+const { resolveConfiguredBotOwnerActor, botActorOwnerAuditLine, sameVerifiedBotActorOwner, hasConfiguredBotOwnerAttestation } = await import('../src/core/bot-actor-owner-actor.js');
+const { getLarkToolDelegation } = await import('../src/core/lark-tool-delegation.js');
 
 const OWNER = 'ou_old_owner';
 const OWNER_TURN = 'trg_owner_adversarial';
@@ -187,6 +188,9 @@ function world(opts: {
     // pure resolver/audit helpers so the extracted production function runs.
     resolveConfiguredBotOwnerActor,
     botActorOwnerAuditLine,
+    sameVerifiedBotActorOwner,
+    hasConfiguredBotOwnerAttestation,
+    getLarkToolDelegation,
   };
   const { restoreTurnCliIdentity, prepareTurnCliIdentity } = new Function('deps',
     `with (deps) { ${livenessFunction}; ${daemonFunctions}; return { restoreTurnCliIdentity, prepareTurnCliIdentity }; }`)(deps);
@@ -483,6 +487,50 @@ describe('botActorOwnerBindings promotion inside refreshTurnCliIdentity', () => 
     },
   };
 
+  async function expectRevokedDuringOwnerResolution(mutate: (w: ReturnType<typeof world>) => void): Promise<void> {
+    const entered = deferred<void>();
+    const release = deferred<string>();
+    resolveLarkCliHomeForTurn.mockImplementation(async () => {
+      entered.resolve();
+      return release.promise;
+    });
+    const w = world({
+      turn: 'om_bot_actor_turn',
+      allowBotActorOwner: true,
+      botReplyParticipant: true,
+      botActor: { trustedCaller: botCaller },
+    });
+    const restoring = w.restore();
+    await entered.promise;
+    mutate(w);
+    release.resolve('/home/ou_boundowner');
+    await restoring;
+    expect(w.material() ?? '').not.toContain('/home/ou_boundowner');
+    expect(w.material() ?? '').not.toContain("BOTMUX_IDENTITY_OPEN_ID='ou_boundowner'");
+  }
+
+  it.each(['policy', 'speaker', 'owner identity', 'worker generation'] as const)(
+    'revokes the promotion during credential resolution when %s changes', async kind => {
+      await expectRevokedDuringOwnerResolution(w => {
+        if (kind === 'policy') {
+          w.botConfig.triggerUserAuth = parseTriggerUserAuthConfig({
+            enabled: true, tools: ['lark-cli'], credentialSource: 'local',
+            allowOwnerActor: true, allowBotActorOwner: false,
+          });
+        } else if (kind === 'speaker') {
+          w.ds.managedTurnOrigin.speakers = [{ openId: 'ou_otherhuman', turnId: 'om_interject' }];
+        } else if (kind === 'owner identity') {
+          w.ds.managedTurnOrigin.trustedCaller = {
+            ...botCaller,
+            botOwner: { ...botCaller.botOwner, email: 'changed@example.com' },
+          };
+        } else {
+          w.ds.workerGeneration++;
+        }
+      });
+    },
+  );
+
   it('publishes the verified bound owner identity for an opted-in peer-bot turn', async () => {
     resolveLarkCliHomeForTurn.mockImplementation(async openId => `/home/${openId}`);
     const w = world({
@@ -494,6 +542,47 @@ describe('botActorOwnerBindings promotion inside refreshTurnCliIdentity', () => 
     await w.restore();
     expect(w.material()).toContain('/home/ou_boundowner');
     expect(w.material()).not.toContain('/home/ou_sourcebot');
+    expect(resolveLarkCliHomeForTurn).toHaveBeenCalledWith('ou_boundowner');
+  });
+
+  it('serializes bot-owner generations so stale cleanup cannot erase the replacement', async () => {
+    const oldEntered = deferred<void>();
+    const oldHome = deferred<string>();
+    resolveLarkCliHomeForTurn
+      .mockImplementationOnce(async () => { oldEntered.resolve(); return oldHome.promise; })
+      .mockImplementationOnce(async () => '/home/new-generation');
+    const w = world({
+      turn: 'om_bot_actor_turn',
+      allowBotActorOwner: true,
+      botReplyParticipant: true,
+      botActor: { trustedCaller: botCaller },
+    });
+    const oldPreparation = w.prepare();
+    await oldEntered.promise;
+    w.ds.workerGeneration++;
+    const newPreparation = w.prepare();
+    // Let an unserialized replacement publish while the old grant is held.
+    await new Promise<void>(resolve => setImmediate(resolve));
+    oldHome.resolve('/home/old-generation');
+    await Promise.all([oldPreparation, newPreparation]);
+    expect(resolveLarkCliHomeForTurn).toHaveBeenCalledTimes(2);
+    expect(w.material()).toContain('/home/new-generation');
+    expect(w.material()).not.toContain('/home/old-generation');
+  });
+
+  it('publishes from the exact interactive admission before a worker origin exists', async () => {
+    resolveLarkCliHomeForTurn.mockImplementation(async openId => `/home/${openId}`);
+    const w = world({
+      turn: 'om_bot_actor_turn',
+      allowBotActorOwner: true,
+      botReplyParticipant: true,
+      botActor: { trustedCaller: botCaller },
+    });
+    const caller = w.ds.managedTurnOrigin.trustedCaller;
+    delete w.ds.managedTurnOrigin;
+    w.ds.activeInteractiveTurn = { turnId: 'om_bot_actor_turn', caller };
+    await w.prepare();
+    expect(w.material()).toContain('/home/ou_boundowner');
     expect(resolveLarkCliHomeForTurn).toHaveBeenCalledWith('ou_boundowner');
   });
 

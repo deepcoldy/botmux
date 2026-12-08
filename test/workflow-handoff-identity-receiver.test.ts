@@ -62,7 +62,7 @@ const { validateDag } = await import('../src/workflows/v3/dag.js');
 const { getLarkToolDelegation, currentLarkToolDelegation, clearLarkToolDelegations } = await import('../src/core/lark-tool-delegation.js');
 const { parseScheduledTurnId } = await import('../src/core/scheduled-turn-provenance.js');
 const { prepareScheduledRecoveryRun } = await import('../src/core/scheduled-send.js');
-const { resolveConfiguredBotOwnerActor, botActorOwnerAuditLine } = await import('../src/core/bot-actor-owner-actor.js');
+const { resolveConfiguredBotOwnerActor, botActorOwnerAuditLine, sameVerifiedBotActorOwner, hasConfiguredBotOwnerAttestation } = await import('../src/core/bot-actor-owner-actor.js');
 
 const SESSION = 'sess-node';
 const MAIN_BOT_IN_A = 'ou_main_bot_in_a';
@@ -150,7 +150,7 @@ async function receiver(opts: { self?: boolean; alsoApproved?: string[]; main?: 
     // plain message id so recovery stays inert, but the free identifiers must resolve.
     parseScheduledTurnId, prepareScheduledRecoveryRun,
     // refreshTurnCliIdentity's bot-actor owner promotion binds the real helpers.
-    resolveConfiguredBotOwnerActor, botActorOwnerAuditLine,
+    resolveConfiguredBotOwnerActor, botActorOwnerAuditLine, sameVerifiedBotActorOwner, hasConfiguredBotOwnerAttestation,
   };
   const fns = daemonFunctions(scope);
   const identity = (turnId = handoff) => recallProvenIdentityContent(world.dataDir, SESSION, turnId, 'bytedcli') ?? '';

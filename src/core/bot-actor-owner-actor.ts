@@ -14,6 +14,27 @@ export interface VerifiedBotActorOwner {
   sourceBotUnionId?: string;
 }
 
+/** A host-minted annotation marks a turn whose stored personal identity can
+ * only be released while the live bot-owner promotion still resolves. */
+export function hasConfiguredBotOwnerAttestation(
+  trustedCaller: TrustedCaller | null | undefined,
+): boolean {
+  return trustedCaller?.senderType === 'bot' && trustedCaller.botOwner?.source === 'bot_config';
+}
+
+/** Compare every credential-relevant field, not just the target-app open_id. */
+export function sameVerifiedBotActorOwner(
+  left: VerifiedBotActorOwner | null | undefined,
+  right: VerifiedBotActorOwner | null | undefined,
+): boolean {
+  return !!left && !!right
+    && left.openId === right.openId
+    && left.unionId === right.unionId
+    && left.email === right.email
+    && left.sourceBotOpenId === right.sourceBotOpenId
+    && left.sourceBotUnionId === right.sourceBotUnionId;
+}
+
 export interface ResolveBotActorOwnerInput {
   policy: Pick<TriggerUserAuthConfig, 'enabled' | 'allowBotActorOwner'> | null | undefined;
   trustedCaller: TrustedCaller | null | undefined;
