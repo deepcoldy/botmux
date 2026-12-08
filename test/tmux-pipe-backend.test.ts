@@ -98,8 +98,10 @@ import {
   __testOnly_liveFifoReaderCount,
   resolveReportedExitCode,
   literalSendKeysArgs,
+  splitLiteralTextChunks,
 } from '../src/adapters/backend/tmux-pipe-backend.js';
 import { pipePaneShellCommand } from '../src/adapters/backend/tmux-pipe-relay.js';
+import { TMUX_COMMAND_MAX_BYTES, tmuxCommandBytes } from '../src/adapters/backend/pane-launch.js';
 import { resetTmuxVersionCacheForTests, getTmuxVersionCached } from '../src/setup/ensure-tmux.js';
 import { bufferSpawnResult } from './helpers/spawn-result.js';
 import { takePaneLaunchFile } from './helpers/pane-launch.js';
@@ -4046,5 +4048,81 @@ describe('TmuxPipeBackend anti-fork gate wiring', () => {
     } finally {
       errSpy.mockRestore();
     }
+  });
+});
+
+describe('TmuxPipeBackend long input (tmux sends one command as one 16 KiB imsg)', () => {
+  /** Rebuild what the pane receives from the recorded send-keys commands. */
+  function deliveredInput(calls: string[][]): string {
+    let out = '';
+    for (const argv of calls) {
+      const commands: string[][] = [[]];
+      for (const arg of argv) {
+        if (arg === ';') commands.push([]);
+        else commands[commands.length - 1]!.push(arg);
+      }
+      for (const command of commands) {
+        if (command[0] !== 'send-keys') continue;
+        const literal = command.indexOf('--');
+        if (command.includes('-l') && literal >= 0) out += command.slice(literal + 1).join('');
+        else if (command.includes('-H')) out += command.slice(command.indexOf('-H') + 1).map(hex => String.fromCharCode(parseInt(hex, 16))).join('');
+        else out += `<${command[command.length - 1]}>`;
+      }
+    }
+    return out;
+  }
+  const sendKeyCalls = () => getExecFileCalls()
+    .map(call => call[1] as string[])
+    .filter(argv => argv.includes('send-keys'));
+  // ~25 KiB of mixed CJK/ASCII group context in 40 lines, as an agy turn carries.
+  const lines = Array.from({ length: 40 }, (_, i) => `<msg seq="${i}">${'群聊上下文;'.repeat(60)}${'x'.repeat(40)}</msg>`);
+
+  it('never packs more than one tmux imsg and delivers every line and soft newline in order', () => {
+    expect(Buffer.byteLength(lines.join('\n'))).toBeGreaterThan(TMUX_COMMAND_MAX_BYTES);
+    const be = new TmuxPipeBackend('0:3.1');
+    be.spawn('', [], spawnOpts());
+    mockedExecFileSync.mockClear();
+    expect(be.sendLines(lines, 'M-Enter')).toBe(true);
+    const calls = sendKeyCalls();
+    expect(calls.length).toBeGreaterThan(1);
+    for (const argv of calls) expect(tmuxCommandBytes(argv)).toBeLessThanOrEqual(TMUX_COMMAND_MAX_BYTES);
+    expect(deliveredInput(calls)).toBe(lines.join('<M-Enter>'));
+  });
+
+  it('splits one oversized line across literal sends without losing a byte', () => {
+    const line = `${'长'.repeat(7_000)};tail;`;
+    const be = new TmuxPipeBackend('0:3.1');
+    be.spawn('', [], spawnOpts());
+    mockedExecFileSync.mockClear();
+    expect(be.sendText(line)).toBe(true);
+    const calls = sendKeyCalls();
+    for (const argv of calls) expect(tmuxCommandBytes(argv)).toBeLessThanOrEqual(TMUX_COMMAND_MAX_BYTES);
+    expect(deliveredInput(calls)).toBe(line);
+  });
+
+  it('stops at the first rejected batch: nothing after it reaches the pane', () => {
+    const be = new TmuxPipeBackend('0:3.1');
+    be.spawn('', [], spawnOpts());
+    mockedExecFileSync.mockClear();
+    let sends = 0;
+    mockedExecFileSync.mockImplementation(((_file: string, argv: readonly string[]) => {
+      if (argv.includes('send-keys') && ++sends === 2) throw new Error('failed to send command');
+      return '' as any;
+    }) as any);
+    expect(be.sendLines(lines, 'M-Enter')).toBe(false);
+    expect(sendKeyCalls()).toHaveLength(2);
+  });
+});
+
+describe('splitLiteralTextChunks', () => {
+  it('keeps code points whole, respects the byte budget and never ends a chunk in ";" mid-text', () => {
+    const text = `${'é'.repeat(5)};;${'𝄞'.repeat(3)}abc`;
+    const chunks = splitLiteralTextChunks(text, 6);
+    expect(chunks.join('')).toBe(text);
+    for (const chunk of chunks.slice(0, -1)) {
+      expect(Buffer.byteLength(chunk)).toBeLessThanOrEqual(6);
+      expect(chunk.endsWith(';')).toBe(false);
+    }
+    expect(chunks.every(chunk => !/[\uD800-\uDBFF]$/.test(chunk))).toBe(true);
   });
 });

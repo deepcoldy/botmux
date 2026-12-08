@@ -1,0 +1,154 @@
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { PtyHandle } from '../src/adapters/cli/types.js';
+
+// history.jsonl and the native log root derive from os.homedir(); redirect
+// HOME before importing the adapter. The time scale shrinks submit waits.
+const home = mkdtempSync(join(tmpdir(), 'agy-abort-home-'));
+const previousHome = process.env.HOME;
+const previousScale = process.env.BOTMUX_TIME_SCALE;
+process.env.HOME = home;
+process.env.BOTMUX_TIME_SCALE = '0.02';
+
+const { createAntigravityAdapter } = await import('../src/adapters/cli/antigravity.js');
+
+afterAll(() => {
+  if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+  if (previousScale === undefined) delete process.env.BOTMUX_TIME_SCALE; else process.env.BOTMUX_TIME_SCALE = previousScale;
+  rmSync(home, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  mkdirSync(join(home, '.gemini', 'antigravity-cli'), { recursive: true });
+  writeFileSync(join(home, '.gemini', 'antigravity-cli', 'history.jsonl'), '');
+});
+
+type Op = ['lines', string[], string] | ['text', string] | ['keys', string[]] | ['paste', string];
+
+function tmuxLikePty(opts: { rejectAt?: (op: Op, index: number) => boolean; lines?: boolean; cliPid?: number } = {}) {
+  const ops: Op[] = [];
+  const record = (op: Op): boolean => {
+    const index = ops.length;
+    ops.push(op);
+    return !opts.rejectAt?.(op, index);
+  };
+  const pty = {
+    write: () => true,
+    sendText: (text: string) => record(['text', text]),
+    sendSpecialKeys: (...keys: string[]) => record(['keys', keys]),
+    submitBracketedPaste: (text: string) => record(['paste', text]),
+    ...(opts.lines === false ? {} : { sendLines: (lines: string[], key: string) => record(['lines', lines, key]) }),
+    ...(opts.cliPid ? { cliPid: opts.cliPid } : {}),
+  } as unknown as PtyHandle;
+  return { pty, ops };
+}
+
+function legacyAdapter() {
+  const adapter = createAntigravityAdapter('/usr/local/bin/agy');
+  adapter.buildArgs({ sessionId: 'agy-abort-legacy', resume: false, reattach: false, cliVersion: '1.5.3' } as any);
+  return adapter;
+}
+
+const longInput = Array.from({ length: 120 }, (_, i) => `line ${i} ${'群'.repeat(80)}`).join('\n');
+const isEnter = (op: Op) => op[0] === 'keys' && op[1].includes('Enter');
+
+describe('Antigravity soft-newline input stops at the first rejected write', () => {
+  it('does not send later line batches or Enter once a batch was rejected', async () => {
+    const { pty, ops } = tmuxLikePty({ rejectAt: (op, index) => op[0] === 'lines' && index > 0 });
+    const result = await legacyAdapter().writeInput(pty, longInput);
+    expect(result).toMatchObject({ submitted: false });
+    expect((result as { recheck?: unknown }).recheck).toBeUndefined();
+    const rejected = ops.findIndex((op, index) => op[0] === 'lines' && index > 0);
+    expect(rejected).toBeGreaterThan(0);
+    expect(ops.slice(rejected + 1)).toEqual([]);
+    expect(ops.some(isEnter)).toBe(false);
+  });
+
+  it('does not continue after a rejected soft newline between batches', async () => {
+    const { pty, ops } = tmuxLikePty({ rejectAt: op => op[0] === 'keys' && op[1][0] === 'M-Enter' });
+    expect(await legacyAdapter().writeInput(pty, longInput)).toMatchObject({ submitted: false });
+    expect(ops.filter(op => op[0] === 'lines')).toHaveLength(1);
+    expect(ops.some(isEnter)).toBe(false);
+  });
+
+  it('stops the per-line path too when a line is rejected', async () => {
+    const { pty, ops } = tmuxLikePty({ lines: false, rejectAt: (op, index) => op[0] === 'text' && index > 2 });
+    expect(await legacyAdapter().writeInput(pty, longInput)).toMatchObject({ submitted: false });
+    expect(ops.at(-1)?.[0]).toBe('text');
+    expect(ops.some(isEnter)).toBe(false);
+  });
+
+  it('reports a rejected Enter as not submitted', async () => {
+    const { pty } = tmuxLikePty({ rejectAt: op => isEnter(op) });
+    const result = await legacyAdapter().writeInput(pty, 'short');
+    // Definitively not submitted: no deferred history recheck is armed.
+    expect(result).toEqual({ submitted: false });
+  });
+});
+
+// The live-process proof reads Linux procfs (/proc/<pid>/exe); a real child
+// running a copy of a system binary named `agy` stands in for the pane's CLI.
+const onLinux = process.platform === 'linux';
+const sleeperDir = mkdtempSync(join(tmpdir(), 'agy-live-'));
+const fakeAgy = join(sleeperDir, 'agy');
+let sleeper: ChildProcess | undefined;
+if (onLinux) {
+  copyFileSync('/bin/sleep', fakeAgy);
+  chmodSync(fakeAgy, 0o755);
+}
+afterEach(() => { sleeper?.kill('SIGKILL'); sleeper = undefined; });
+afterAll(() => rmSync(sleeperDir, { recursive: true, force: true }));
+function liveAgyPid(): number {
+  sleeper = spawn(fakeAgy, ['30'], { stdio: 'ignore' });
+  return sleeper.pid!;
+}
+
+describe('bracketed paste on a reattached pane without a persisted launch version', () => {
+  function reattached(cliVersion: string, reattachCliVersion?: string, bin = fakeAgy) {
+    const adapter = createAntigravityAdapter(bin);
+    adapter.buildArgs({
+      sessionId: 'agy-abort-reattach', resume: true, resumeSessionId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      reattach: true, cliVersion, ...(reattachCliVersion ? { reattachCliVersion } : {}),
+    } as any);
+    return adapter;
+  }
+
+  it.skipIf(!onLinux)('pastes when the live executable is proven to be the on-disk binary', async () => {
+    const { pty, ops } = tmuxLikePty({ cliPid: liveAgyPid() });
+    await reattached('1.5.12').writeInput(pty, longInput);
+    expect(ops[0]).toEqual(['paste', longInput]);
+  });
+
+  it('keeps the soft-newline path when the live process is not that binary', async () => {
+    // This test runner is not an `agy` executable: no positive proof.
+    const { pty, ops } = tmuxLikePty({ cliPid: process.pid });
+    await reattached('1.5.12', undefined, '/usr/local/bin/agy').writeInput(pty, 'a\nb');
+    expect(ops.some(op => op[0] === 'paste')).toBe(false);
+    expect(ops[0]).toEqual(['lines', ['a', 'b'], 'M-Enter']);
+  });
+
+  it.skipIf(!onLinux)('never pastes into a pre-1.5.4 binary, even a proven one', async () => {
+    const { pty, ops } = tmuxLikePty({ cliPid: liveAgyPid() });
+    await reattached('1.5.3').writeInput(pty, 'a\nb');
+    expect(ops.some(op => op[0] === 'paste')).toBe(false);
+  });
+
+  it.skipIf(!onLinux)('waits for the pane pid before deciding', async () => {
+    const adapter = reattached('1.5.12');
+    const first = tmuxLikePty();
+    await adapter.writeInput(first.pty, 'a\nb');
+    expect(first.ops.some(op => op[0] === 'paste')).toBe(false);
+    const second = tmuxLikePty({ cliPid: liveAgyPid() });
+    await adapter.writeInput(second.pty, 'c\nd');
+    expect(second.ops[0]).toEqual(['paste', 'c\nd']);
+  });
+
+  it('uses the persisted launch version without needing a process proof', async () => {
+    const { pty, ops } = tmuxLikePty();
+    await reattached('1.5.12', '1.5.12', '/usr/local/bin/agy').writeInput(pty, 'a\nb');
+    expect(ops[0]).toEqual(['paste', 'a\nb']);
+  });
+});

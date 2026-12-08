@@ -18,6 +18,7 @@ import type { CliAdapter, PtyHandle, SubmitRecheckResult, StructuredBridgeSpec }
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { discoverAntigravitySessions } from '../../services/resumable-session-discovery.js';
 import { findAntigravityConversationId, findAntigravityConversationIdByPid } from '../../services/antigravity-discovery.js';
+import { antigravityLiveBinaryIsOnDisk } from '../../services/antigravity-live-binary.js';
 import { AntigravitySessionLog, forkAntigravitySession } from '../../services/antigravity-session-fork.js';
 import {
   drainAntigravityTranscript,
@@ -953,6 +954,11 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
   let awaitNativeStreamLog = false;
   let writesSinceLaunch = 0;
   let bracketedPasteSupported = false;
+  // A true reattach whose pane predates the persisted launch-version record:
+  // the on-disk version applies only once the live executable is proven to be
+  // the on-disk binary (see antigravityLiveBinaryIsOnDisk). Undefined = no
+  // proof pending.
+  let reattachPasteProofVersion: string | undefined;
   let knownCliSessionId: string | undefined;
   let submitSeq = 0;
   let confirmedSubmitSeq = 0;
@@ -1071,6 +1077,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       preWriteCancelScreen = false;
       const effectivePasteVersion = reattach ? reattachCliVersion : cliVersion;
       bracketedPasteSupported = supportsAntigravityBracketedPaste(effectivePasteVersion);
+      reattachPasteProofVersion = reattach && !reattachCliVersion ? cliVersion : undefined;
       awaitNativeStreamLog = !reattach && !(resume && resumeSessionId);
       writesSinceLaunch = 0;
       lateLogGrace = undefined;
@@ -1143,6 +1150,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     applySpawnOutcome({ reattach, cliVersion, reattachCliVersion }) {
       const effectivePasteVersion = reattach ? reattachCliVersion : cliVersion;
       bracketedPasteSupported = supportsAntigravityBracketedPaste(effectivePasteVersion);
+      reattachPasteProofVersion = reattach && !reattachCliVersion ? cliVersion : undefined;
     },
 
     resolveActiveSessionId: activeSessionId,
@@ -1185,6 +1193,13 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     },
 
     async writeInput(pty: PtyHandle, content: string) {
+      if (!bracketedPasteSupported && reattachPasteProofVersion !== undefined && pty.cliPid) {
+        // One answer per launch: the surviving process tree does not change.
+        const diskVersion = reattachPasteProofVersion;
+        reattachPasteProofVersion = undefined;
+        bracketedPasteSupported = supportsAntigravityBracketedPaste(diskVersion)
+          && antigravityLiveBinaryIsOnDisk(pty.cliPid, (cachedBin ??= resolveCommand(rawBin)));
+      }
       if (bracketedPasteSupported) {
         // ESC can terminate a paste frame and turn payload into live keys.
         if (content.includes('\x1b')) return { submitted: false, failureReason: 'antigravity_paste_control_character' };
@@ -1287,8 +1302,8 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
 
       const trySendEnter = (): boolean => {
         try {
-          if (pty.sendSpecialKeys) pty.sendSpecialKeys('Enter');
-          else pty.write('\r');
+          if (pty.sendSpecialKeys) return pty.sendSpecialKeys('Enter') !== false;
+          pty.write('\r');
           return true;
         } catch {
           // tmux session gone (CLI exited mid-write) — bail cleanly rather
@@ -1303,6 +1318,11 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           else pty.write(wrapBracketedPaste(content) + '\r');
         } catch { /* The input may have landed; confirm it without replaying. */ }
       } else {
+        // A backend reports a rejected write as `false`. Once any piece is
+        // lost, stop: sending the rest and Enter would submit a truncated
+        // fragment to the model (it can neither match history nor the
+        // consumption proof, so the next turn resends everything again).
+        const rejected = (result: unknown): boolean => result === false;
         try {
           if (pty.sendText && pty.sendSpecialKeys) {
             const lines = content.split('\n');
@@ -1310,17 +1330,19 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
               const BATCH_SIZE = 40;
               for (let i = 0; i < lines.length; i += BATCH_SIZE) {
                 const chunk = lines.slice(i, i + BATCH_SIZE);
-                pty.sendLines(chunk, 'M-Enter');
+                if (rejected(pty.sendLines(chunk, 'M-Enter'))) return { submitted: false, failureReason: 'antigravity_input_write_rejected' };
                 if (i + BATCH_SIZE < lines.length) {
-                  pty.sendSpecialKeys('M-Enter');
+                  if (rejected(pty.sendSpecialKeys('M-Enter'))) return { submitted: false, failureReason: 'antigravity_input_write_rejected' };
                 }
                 await delay(10);
               }
             } else {
               for (let i = 0; i < lines.length; i++) {
-                if (lines[i].length > 0) pty.sendText(lines[i]);
+                if (lines[i].length > 0 && rejected(pty.sendText(lines[i]))) {
+                  return { submitted: false, failureReason: 'antigravity_input_write_rejected' };
+                }
                 if (i < lines.length - 1) {
-                  pty.sendSpecialKeys('M-Enter');
+                  if (rejected(pty.sendSpecialKeys('M-Enter'))) return { submitted: false, failureReason: 'antigravity_input_write_rejected' };
                 }
                 await delay(10);
               }

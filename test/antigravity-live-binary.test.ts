@@ -1,0 +1,74 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { antigravityLiveBinaryIsOnDisk } from '../src/services/antigravity-live-binary.js';
+
+// A fake procfs: /proc/<pid>/exe is a symlink to the executable (stat follows
+// it to that inode, as the kernel's magic link does), task/<tid>/children
+// lists child pids.
+let root: string;
+let proc: string;
+let bin: string;
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'agy-live-bin-'));
+  proc = join(root, 'proc');
+  mkdirSync(join(root, 'bin'));
+  bin = join(root, 'bin', 'agy');
+  writeFileSync(bin, 'agy 1.5.12');
+});
+afterEach(() => { rmSync(root, { recursive: true, force: true }); });
+
+function processAt(pid: number, exe: string, children: number[] = []): void {
+  mkdirSync(join(proc, String(pid), 'task', String(pid)), { recursive: true });
+  symlinkSync(exe, join(proc, String(pid), 'exe'));
+  writeFileSync(join(proc, String(pid), 'task', String(pid), 'children'), children.join(' '));
+}
+
+describe('antigravityLiveBinaryIsOnDisk', () => {
+  it('proves a pane whose agy process runs the installed binary (through its launcher shell)', () => {
+    processAt(10, '/bin/bash', [11]);
+    processAt(11, bin, [12]);
+    processAt(12, bin);
+    expect(antigravityLiveBinaryIsOnDisk(10, bin, proc)).toBe(true);
+  });
+
+  it('refuses a process still running a binary that was replaced on disk', () => {
+    const old = join(root, 'bin', 'agy.old');
+    copyFileSync(bin, old);
+    processAt(10, '/bin/bash', [11]);
+    // The kernel keeps the replaced inode; same name, different file.
+    processAt(11, join(root, 'old', 'agy'), []);
+    mkdirSync(join(root, 'old'));
+    copyFileSync(old, join(root, 'old', 'agy'));
+    expect(antigravityLiveBinaryIsOnDisk(10, bin, proc)).toBe(false);
+  });
+
+  it('refuses a deleted executable', () => {
+    processAt(11, `${join(root, 'gone', 'agy')} (deleted)`);
+    expect(antigravityLiveBinaryIsOnDisk(11, bin, proc)).toBe(false);
+  });
+
+  it('refuses when one agy in the tree matches and another does not', () => {
+    mkdirSync(join(root, 'other'));
+    copyFileSync(bin, join(root, 'other', 'agy'));
+    processAt(10, bin, [11]);
+    processAt(11, join(root, 'other', 'agy'));
+    expect(antigravityLiveBinaryIsOnDisk(10, bin, proc)).toBe(false);
+  });
+
+  it('gives no proof without any agy process, pid, or binary', () => {
+    processAt(10, '/bin/bash');
+    expect(antigravityLiveBinaryIsOnDisk(10, bin, proc)).toBe(false);
+    expect(antigravityLiveBinaryIsOnDisk(undefined, bin, proc)).toBe(false);
+    expect(antigravityLiveBinaryIsOnDisk(99, bin, proc)).toBe(false);
+    expect(antigravityLiveBinaryIsOnDisk(10, join(root, 'bin', 'missing'), proc)).toBe(false);
+  });
+
+  it('follows a symlinked install path to the same file', () => {
+    const link = join(root, 'bin', 'agy-link');
+    symlinkSync(bin, link);
+    processAt(11, bin);
+    expect(antigravityLiveBinaryIsOnDisk(11, link, proc)).toBe(true);
+  });
+});

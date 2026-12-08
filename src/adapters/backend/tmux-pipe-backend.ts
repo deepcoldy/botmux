@@ -95,6 +95,63 @@ export function literalSendKeysArgs(target: string, text: string, version = getT
   return body ? ['send-keys', '-t', target, '-l', '--', body, ';', ...hex] : hex;
 }
 
+/** Byte budget for one tmux input batch (everything after tmux's global
+ *  flags). Half of tmux's single-imsg cap leaves room for the target, flags,
+ *  `;` separators and, for an exact-pane guarded batch, its identity guard. */
+export const TMUX_INPUT_BATCH_MAX_BYTES = Math.floor(TMUX_COMMAND_MAX_BYTES / 2);
+/** Largest literal run in one `send-keys -l` argument. The exact-pane guard
+ *  re-encodes every non-ASCII-word byte as a 4-byte octal escape, so a run
+ *  this size still fits one batch with its guard. */
+export const TMUX_LITERAL_CHUNK_MAX_BYTES = 1024;
+
+/** Split `text` into runs of at most `maxBytes` UTF-8 bytes without cutting a
+ *  code point. A run never ends in `;` while text follows (tmux < 3.0 drops a
+ *  trailing `;` of a literal send-keys argument). Concatenating the runs gives
+ *  `text` back. */
+export function splitLiteralTextChunks(text: string, maxBytes = TMUX_LITERAL_CHUNK_MAX_BYTES): string[] {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return [text];
+  const chunks: string[] = [];
+  let current = '';
+  let currentBytes = 0;
+  for (const char of text) {
+    const bytes = Buffer.byteLength(char, 'utf8');
+    if (currentBytes + bytes > maxBytes && current) {
+      let cut = current.length;
+      while (cut > 1 && current[cut - 1] === ';') cut -= 1;
+      if (cut === 1 && current[0] === ';') cut = current.length; // all semicolons: nothing better
+      chunks.push(current.slice(0, cut));
+      current = current.slice(cut);
+      currentBytes = Buffer.byteLength(current, 'utf8');
+    }
+    current += char;
+    currentBytes += bytes;
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
+/** Pack single tmux commands into consecutive batches whose packed argv (as
+ *  measured by `sizeOf`) stays within `maxBytes`. A command that alone
+ *  exceeds the budget gets a batch of its own (the caller sizes commands so
+ *  this cannot reach tmux's hard cap). Order is preserved. */
+export function batchTmuxInputCommands(
+  commands: readonly (readonly string[])[],
+  sizeOf: (batch: readonly (readonly string[])[]) => number,
+  maxBytes = TMUX_INPUT_BATCH_MAX_BYTES,
+): (readonly string[])[][] {
+  const batches: (readonly string[])[][] = [];
+  let current: (readonly string[])[] = [];
+  for (const command of commands) {
+    if (current.length > 0 && sizeOf([...current, command]) > maxBytes) {
+      batches.push(current);
+      current = [];
+    }
+    current.push(command);
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+
 /** Quote one argument of a command string that tmux parses itself (an if-shell
  *  branch). tmux 2.x has no backslash escapes outside quotes, so the `'\''`
  *  form above splits there; every tmux unescapes `\\`, `\"`, `\$`, `\~` inside
@@ -1547,17 +1604,7 @@ export class TmuxPipeBackend implements SessionBackend {
 
   sendText(text: string): boolean {
     if (this.exited || !this.preparePaneForWrite()) return false;
-    return this.guardedSend('send-keys (text)', () => {
-      if (this.nativeStatusRelayWitness) {
-        this.runPinned(this.pinnedLiteralCommands(text));
-        return;
-      }
-      execFileSync('tmux', [...this.tmuxArgs, ...literalSendKeysArgs(this.paneTarget, text)], {
-        stdio: 'ignore',
-        timeout: 5000,
-        env: tmuxEnv(),
-      });
-    });
+    return this.runInputCommands('send-keys (text)', this.literalCommands(text));
   }
 
   sendSpecialKeys(...keys: string[]): boolean {
@@ -1575,34 +1622,65 @@ export class TmuxPipeBackend implements SessionBackend {
     });
   }
 
+  /** Lines joined by `softNewlineKey`. tmux takes one command as one imsg
+   * (16 KiB), so the lines travel in byte-bounded batches, a long line split
+   * across several literal sends. The first rejected batch stops the write:
+   * nothing after it — later lines, the caller's Enter — may reach the pane
+   * once part of the input is lost. */
   sendLines(lines: string[], softNewlineKey: string): boolean {
     if (this.exited || lines.length === 0 || !this.preparePaneForWrite()) return false;
-    if (this.nativeStatusRelayWitness) {
-      return this.guardedSend('send-lines', () => {
-        const commands: string[][] = [];
-        for (const [index, line] of lines.entries()) {
-          if (index > 0) commands.push(['send-keys', '-t', this.paneTarget, '--', softNewlineKey]);
-          commands.push(...this.pinnedLiteralCommands(line));
+    const commands: string[][] = [];
+    for (const [index, line] of lines.entries()) {
+      if (index > 0) commands.push(['send-keys', '-t', this.paneTarget, softNewlineKey]);
+      if (line.length > 0) commands.push(...this.literalCommands(line));
+    }
+    if (commands.length === 0) return true;
+    return this.runInputCommands('send-lines', commands);
+  }
+
+  /** Literal `send-keys` commands for `text`, chunked so no single argument
+   *  approaches tmux's command cap. */
+  private literalCommands(text: string): string[][] {
+    const commands: string[][] = [];
+    for (const chunk of splitLiteralTextChunks(text)) {
+      const args = literalSendKeysArgs(this.paneTarget, chunk);
+      const separator = args.indexOf(';');
+      if (separator < 0) commands.push(args);
+      else commands.push(args.slice(0, separator), args.slice(separator + 1));
+    }
+    return commands;
+  }
+
+  /** Packed argv bytes tmux would send for one batch of input commands. */
+  private inputBatchBytes(batch: readonly (readonly string[])[]): number {
+    const witness = this.nativeStatusRelayWitness;
+    if (witness) {
+      const args = guardedTmuxPaneArgs(witness, batch);
+      return args ? tmuxCommandBytes(args) : Number.POSITIVE_INFINITY;
+    }
+    return tmuxCommandBytes(batch.flatMap((command, index) => index > 0 ? [';', ...command] : [...command]));
+  }
+
+  /** Run input commands in byte-bounded batches, stopping at the first one
+   *  that fails (each runs behind guardedSend). */
+  private runInputCommands(op: string, commands: readonly (readonly string[])[]): boolean {
+    for (const batch of batchTmuxInputCommands(commands, cmds => this.inputBatchBytes(cmds))) {
+      const sent = this.guardedSend(op, () => {
+        if (this.nativeStatusRelayWitness) {
+          this.runPinned(batch);
+          return;
         }
-        this.runPinned(commands);
+        const argv = batch.flatMap((command, index) => index > 0 ? [';', ...command] : [...command]);
+        assertTmuxCommandFits(argv);
+        execFileSync('tmux', [...this.tmuxArgs, ...argv], {
+          stdio: 'ignore',
+          timeout: 5000,
+          env: tmuxEnv(),
+        });
       });
+      if (!sent) return false;
     }
-    const args: string[] = [];
-    for (let i = 0; i < lines.length; i++) {
-      if (i > 0) args.push(';');
-      args.push(...literalSendKeysArgs(this.paneTarget, lines[i]));
-      if (i < lines.length - 1) {
-        args.push(';');
-        args.push('send-keys', '-t', this.paneTarget, softNewlineKey);
-      }
-    }
-    return this.guardedSend('send-lines', () => {
-      execFileSync('tmux', [...this.tmuxArgs, ...args], {
-        stdio: 'ignore',
-        timeout: 5000,
-        env: tmuxEnv(),
-      });
-    });
+    return true;
   }
 
   /**
