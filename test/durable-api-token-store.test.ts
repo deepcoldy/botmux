@@ -810,11 +810,13 @@ describe('durable-api-token-store', () => {
     store.close();
   }, 30_000);
 
-  // Kimi R5 P2: the first in-flight verify for an id may have no prior mirror
-  // entry (first connection setup racing a terminal observation). The newer
-  // terminal verdict must still fence the delayed stale active read, while
-  // unauthenticated unknown-id traffic stays isolated by the flood test.
-  async function runEmptyMirrorRace(kind: 'revoked' | 'missing' | 'corrupt'): Promise<void> {
+  // The first in-flight verify for an id may have no prior mirror entry. A newer
+  // terminal verdict must fence the delayed stale active read, while unrelated
+  // unknown-id traffic must neither evict that fence nor allocate live entries.
+  async function runEmptyMirrorRace(
+    kind: 'revoked' | 'missing' | 'corrupt' | 'local-mark',
+    options: { floodUnknownIds?: number } = {},
+  ): Promise<void> {
     const clock = { value: 1_750_000_000_000 };
     const store = createTempStore(clock);
     const seeded = createDurableApiTokenStore({
@@ -858,7 +860,7 @@ describe('durable-api-token-store', () => {
       const deleted = await store.deleteAuxiliaryState!({ lease: lease.lease, expectedRevision: activeRow!.revision });
       expect(deleted.kind).toBe('deleted');
       await store.releaseSessionLease(lease.lease);
-    } else {
+    } else if (kind === 'corrupt') {
       const lease = await store.acquireSessionLease({ sessionKey: key, ownerId: 'corrupt-writer', leaseDurationMs: 10_000 });
       if (lease.kind !== 'acquired') throw new Error('expected lease');
       const written = await store.writeAuxiliaryState({
@@ -870,12 +872,27 @@ describe('durable-api-token-store', () => {
       await store.releaseSessionLease(lease.lease);
     }
 
-    const newerVerify = await victim.verify(created.token);
-    if (kind === 'revoked') {
-      expect(newerVerify).toEqual({ ok: false, reason: 'revoked' });
+    if (kind === 'local-mark') {
+      // No newer verify supplies a fence: the local teardown itself must protect
+      // this first pending authentication even though the live mirror is empty.
+      victim.markRevokedLocally(id);
     } else {
-      expect(newerVerify).toEqual({ ok: false, reason: 'invalid' });
+      const newerVerify = await victim.verify(created.token);
+      if (kind === 'revoked') {
+        expect(newerVerify).toEqual({ ok: false, reason: 'revoked' });
+      } else {
+        expect(newerVerify).toEqual({ ok: false, reason: 'invalid' });
+      }
     }
+
+    // Keep every unknown id in flight together: sequential negative verifies are
+    // cleaned on completion and intentionally never need to exercise the ceiling.
+    await Promise.all(Array.from({ length: options.floodUnknownIds ?? 0 }, async (_, i) => {
+      const fakeId = `tok_${i.toString(16).padStart(16, '0')}`;
+      const result = await victim.verify(`${API_TOKEN_PREFIX}${fakeId}_${'a'.repeat(32)}`);
+      expect(result).toEqual({ ok: false, reason: 'invalid' });
+    }));
+    expect(victim.isCachedTokenLive(id)).toBe(false);
 
     resolveStaleRead(activeRow);
     const staleResult = await staleVerify;
@@ -897,5 +914,13 @@ describe('durable-api-token-store', () => {
 
   it('R6-mirror-empty-corrupt: first in-flight stale read cannot build live after corruption', async () => {
     await runEmptyMirrorRace('corrupt');
+  });
+
+  it('R6-mirror-empty-revoked-flood: unknown-id traffic cannot evict the pending terminal fence', async () => {
+    await runEmptyMirrorRace('revoked', { floodUnknownIds: 4097 });
+  });
+
+  it('R6-mirror-empty-local-mark: local teardown fences the first pending verify without a newer verify', async () => {
+    await runEmptyMirrorRace('local-mark');
   });
 });

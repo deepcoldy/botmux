@@ -51,13 +51,7 @@ export const DURABLE_API_TOKEN_MAX_PAGES_DEFAULT = 1_024;
 
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 const MAX_MIRROR_ENTRIES = 1_000;
-/**
- * Separate bounded fence for terminal observations (revoked/missing/corrupt)
- * that arrive before any live mirror entry exists for an id (first in-flight
- * verify race). It is isolated from the connection LRU so unauthenticated
- * missing-id floods cannot evict bound-connection entries; only the fence map
- * itself churns.
- */
+/** Bounded retained fences; pending in-flight fences are pinned above this cap. */
 const MAX_TERMINAL_FENCES = 4_096;
 const MAX_LEASE_ATTEMPTS = 3;
 const LEASE_RETRY_DELAY_MS = 50;
@@ -278,19 +272,45 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
   const maxPages = input.maxPages ?? DURABLE_API_TOKEN_MAX_PAGES_DEFAULT;
 
   const liveMirror = new Map<string, LiveMirrorEntry>();
-  // Terminal fences for ids whose terminal observation lands while no live
-  // mirror entry exists yet (first in-flight verify race). Separate from
-  // liveMirror so negative traffic cannot evict bound-connection state.
+  // Pending terminal fences are pinned in their own set and never evicted by
+  // unrelated unknown-id traffic. Once the last verify finishes, a fence with no
+  // live entry is dropped; one backing a known connection moves to the bounded
+  // retained LRU. Temporary pending growth is bounded by actual in-flight requests,
+  // and retained eviction remains O(1) even during a large concurrent flood.
   const terminalFences = new Map<string, number>();
+  const pendingTerminalFences = new Set<string>();
+  const pendingVerifies = new Map<string, number>();
   let fenceSeq = 0;
-  function recordTerminalFence(tokenId: string): void {
-    if (!API_TOKEN_ID_PATTERN.test(tokenId)) return;
+  function hasTerminalFence(tokenId: string): boolean {
+    return pendingTerminalFences.has(tokenId) || terminalFences.has(tokenId);
+  }
+  function retainTerminalFence(tokenId: string): void {
     fenceSeq += 1;
     terminalFences.set(tokenId, fenceSeq);
     if (terminalFences.size > MAX_TERMINAL_FENCES) {
       const oldest = terminalFences.keys().next().value;
       if (oldest !== undefined) terminalFences.delete(oldest);
     }
+  }
+  function recordTerminalFence(tokenId: string): void {
+    if (!API_TOKEN_ID_PATTERN.test(tokenId)) return;
+    if (pendingVerifies.has(tokenId)) pendingTerminalFences.add(tokenId);
+    else retainTerminalFence(tokenId);
+  }
+  function beginVerify(tokenId: string): void {
+    pendingVerifies.set(tokenId, (pendingVerifies.get(tokenId) ?? 0) + 1);
+  }
+  function finishVerify(tokenId: string): void {
+    const pending = (pendingVerifies.get(tokenId) ?? 1) - 1;
+    if (pending > 0) {
+      pendingVerifies.set(tokenId, pending);
+      return;
+    }
+    pendingVerifies.delete(tokenId);
+    const wasPending = pendingTerminalFences.delete(tokenId);
+    // Unknown/negative-only ids retain nothing. Known live entries move their
+    // pending fence into the bounded retained LRU.
+    if (wasPending && liveMirror.has(tokenId)) retainTerminalFence(tokenId);
   }
   // Same-process create serialization. The coordination lease is re-entrant for an
   // unexpired lease owned by the SAME ownerId (the SQLite reference returns the same
@@ -355,13 +375,13 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
   function markRevokedLocally(tokenId: string, revision?: number): void {
     if (!API_TOKEN_ID_PATTERN.test(tokenId)) return;
     const existing = liveMirror.get(tokenId);
-    // Update-only: negative verify results for attacker-chosen well-formed but
-    // unknown ids must NOT allocate mirror entries, otherwise an unauthenticated
-    // flood of missing ids could evict the live/fence entries of real bound
-    // connections from the bounded LRU. Every legitimate teardown path
-    // (revoke commit, poll hit, peer tombstone -> endDashboardAuthSession) acts
-    // on an id whose authenticated verify already created the entry.
-    if (!existing) return;
+    // Unknown negative ids must not allocate connection-LRU entries. A local
+    // teardown can still race the first in-flight verify before any entry exists;
+    // record a temporary fence for that pending id instead of dropping the event.
+    if (!existing) {
+      if (pendingVerifies.has(tokenId)) recordTerminalFence(tokenId);
+      return;
+    }
     applyMirrorObservation(tokenId, {
       revision: revision ?? existing.revision,
       revoked: true,
@@ -682,6 +702,15 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
   async function verify(bearerToken: string): Promise<VerifyApiTokenResult> {
     const tokenId = parseTokenIdFromBearer(bearerToken);
     if (!tokenId) return { ok: false, reason: 'invalid' };
+    beginVerify(tokenId);
+    try {
+      return await verifyObserved(bearerToken, tokenId);
+    } finally {
+      finishVerify(tokenId);
+    }
+  }
+
+  async function verifyObserved(bearerToken: string, tokenId: string): Promise<VerifyApiTokenResult> {
     const stateKey = durableApiTokenKey(tokenId);
 
     let current: DurableAuxiliaryStateRecord | undefined;
@@ -730,7 +759,7 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
     // A newer terminal observation for this id may have landed while this stale
     // read was in flight (the terminal fence exists even without a prior live
     // entry). Do not let the old active snapshot recreate a live mirror entry.
-    if (!terminalFences.has(tokenId)) {
+    if (!hasTerminalFence(tokenId)) {
       applyMirrorObservation(tokenId, {
         revision: current.revision,
         revoked: false,
@@ -783,7 +812,7 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
 
   function isCachedTokenLive(tokenId: string): boolean {
     if (!API_TOKEN_ID_PATTERN.test(tokenId)) return false;
-    if (terminalFences.has(tokenId)) return false;
+    if (hasTerminalFence(tokenId)) return false;
     const entry = liveMirror.get(tokenId);
     if (!entry || entry.revoked) return false;
     const ts = now();
