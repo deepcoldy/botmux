@@ -3,8 +3,11 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  formatSupervisorStatusHeader,
+  isFleetStatusStoppedEmpty,
   projectFleetStatus,
   readFleetStatus,
+  readFleetStatusSnapshot,
   readFleetDaemonEnvFile,
   waitFleetOnline,
   resolveFleetDaemonEnv,
@@ -181,7 +184,100 @@ describe('readFleetStatus (path-injected)', () => {
     const status = readFleetStatus(join(tmp(), 'nope.json'));
     expect(status.supervisorPid).toBe(0);
     expect(status.supervisorAlive).toBe(false);
+    expect(status.supervisorVerification).toBe('stale');
     expect(status.rows).toEqual([]);
+  });
+
+  it('preserves unverifiable supervisor state instead of folding it into not-running', () => {
+    const p = join(tmp(), 'fleet.json');
+    writeFleetState(p, {
+      supervisorPid: process.pid,
+      supervisorStartedAt: '2026-12-07T00:00:00Z',
+      supervisorProcessStart: 'lstart-utc-v1:Mon Dec  7 00:00:00 2026',
+      supervisorCommand: '/opt/botmux __supervisor',
+      procs: [online('botmux-0', process.pid)],
+    });
+    const unverifiableRuntime = {
+      readIdentity: () => undefined,
+      readCommandLine: () => undefined,
+      readPidNamespace: () => undefined,
+      pidExists: () => true,
+    };
+
+    const { kind, status } = readFleetStatusSnapshot(p, unverifiableRuntime);
+    expect(kind).toBe('ready');
+    expect(status.supervisorAlive).toBe(false);
+    expect(status.supervisorVerification).toBe('unverifiable');
+    expect(isFleetStatusStoppedEmpty({ ...status, rows: [] })).toBe(false);
+
+    const header = formatSupervisorStatusHeader(status);
+    expect(header).toContain(`pid ${process.pid}`);
+    expect(header).not.toContain('未在运行');
+  });
+
+  it('threads the status retry option through the snapshot so a slow first probe recovers', () => {
+    const p = join(tmp(), 'fleet.json');
+    const identity = 'lstart-utc-v1:Tue Dec  8 07:27:50 2026';
+    writeFleetState(p, {
+      supervisorPid: 61,
+      supervisorStartedAt: '2026-12-07T00:00:00Z',
+      supervisorProcessStart: identity,
+      supervisorCommand: '/opt/botmux __supervisor',
+      procs: [],
+    });
+    let identityCalls = 0;
+    const flakyRuntime = {
+      // The first sample of the first round fails (simulating the 2s ps
+      // timeout); every identity read from the retry round onward succeeds.
+      readIdentity: () => {
+        identityCalls += 1;
+        return identityCalls === 1 ? undefined : identity;
+      },
+      readCommandLine: () => '/opt/botmux __supervisor',
+      readPidNamespace: () => undefined,
+      pidExists: () => true,
+    };
+
+    const retried = readFleetStatusSnapshot(p, flakyRuntime, { retryTimeoutMs: 5_000 });
+    expect(retried.status.supervisorVerification).toBe('exact');
+    expect(retried.status.supervisorAlive).toBe(true);
+
+    // Without the opt-in option the shared default stays a single inspection.
+    identityCalls = 0;
+    const single = readFleetStatusSnapshot(p, flakyRuntime);
+    expect(single.status.supervisorVerification).toBe('unverifiable');
+    expect(single.status.supervisorAlive).toBe(false);
+  });
+
+  it('formats distinct headers for exact, unverifiable, and stale supervisor states', () => {
+    expect(formatSupervisorStatusHeader({
+      supervisorPid: 72393,
+      supervisorAlive: true,
+      supervisorVerification: 'exact',
+      supervisorStartedAt: '2026-12-07T00:00:00Z',
+    })).toContain('pid 72393');
+
+    const unverifiable = formatSupervisorStatusHeader({
+      supervisorPid: 72393,
+      supervisorAlive: false,
+      supervisorVerification: 'unverifiable',
+      supervisorStartedAt: '2026-12-07T00:00:00Z',
+    });
+    expect(unverifiable).toContain('72393');
+    expect(unverifiable).not.toContain('未在运行');
+
+    const stale = formatSupervisorStatusHeader({
+      supervisorPid: 72393,
+      supervisorAlive: false,
+      supervisorVerification: 'stale',
+      supervisorStartedAt: '2026-12-07T00:00:00Z',
+    });
+    expect(stale).toContain('未在运行');
+    expect(isFleetStatusStoppedEmpty({
+      supervisorAlive: false,
+      supervisorVerification: 'stale',
+      rows: [],
+    })).toBe(true);
   });
 });
 

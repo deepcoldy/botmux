@@ -20,5 +20,5 @@ export function isClaudeNativeWakeHook(input: {
 
 /** The scoped environment bridge has been verified on these native releases. */
 export function supportsClaudeNativeWakeMod(version: string | undefined): boolean {
-  return /^2\.1\.(332|333|336)(?: \(Claude Code\))?$/.test(version?.trim() ?? '');
+  return /^2\.1\.(332|333|336|337)(?: \(Claude Code\))?$/.test(version?.trim() ?? '');
 }
