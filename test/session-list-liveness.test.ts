@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { isColdResumeDormant, isRealManagedSession, sessionListDisposition } from '../src/cli/session-list-liveness.js';
+import {
+  isColdResumeDormant,
+  isRealManagedSession,
+  isWithinScratchPruneGrace,
+  SCRATCH_PRUNE_GRACE_MS,
+  sessionListDisposition,
+} from '../src/cli/session-list-liveness.js';
 
 describe('botmux list session liveness', () => {
   it('keeps a deliberate cold-resume suspension without a pid or backing session', () => {
@@ -40,6 +46,67 @@ describe('botmux list session liveness', () => {
 
   it('still prunes a never-started scratch row (no real-CLI markers, no pid/backing) silently', () => {
     expect(sessionListDisposition({}, { hasPid: false, hasBackingSession: false })).toBe('prune_scratch');
+  });
+
+  it('keeps a freshly created session inside the cold-start grace window even before pid/cliId/lastCliInput are populated', () => {
+    const nowMs = Date.parse('2026-12-08T04:00:00.000Z');
+    const freshCreatedAt = new Date(nowMs - 3_000).toISOString();
+    expect(isWithinScratchPruneGrace({ createdAt: freshCreatedAt }, nowMs)).toBe(true);
+    expect(sessionListDisposition(
+      { createdAt: freshCreatedAt },
+      { hasPid: false, hasBackingSession: false },
+      nowMs,
+    )).toBe('keep');
+
+    // Recent inbound activity also extends the grace window even if createdAt is old.
+    expect(sessionListDisposition(
+      {
+        createdAt: new Date(nowMs - 10 * 60_000).toISOString(),
+        lastMessageAt: new Date(nowMs - 5_000).toISOString(),
+      },
+      { hasPid: false, hasBackingSession: false },
+      nowMs,
+    )).toBe('keep');
+
+    expect(sessionListDisposition(
+      {
+        createdAt: new Date(nowMs - 10 * 60_000).toISOString(),
+        lastActivityAt: nowMs - 2_000,
+      },
+      { hasPid: false, hasBackingSession: false },
+      nowMs,
+    )).toBe('keep');
+
+    // Slight clock skew (timestamp slightly ahead of nowMs) fails closed to keep.
+    expect(sessionListDisposition(
+      { createdAt: new Date(nowMs + 2_000).toISOString() },
+      { hasPid: false, hasBackingSession: false },
+      nowMs,
+    )).toBe('keep');
+  });
+
+  it('prunes a disposable scratch once its createdAt / activity is past the cold-start grace window', () => {
+    const nowMs = Date.parse('2026-12-08T04:00:00.000Z');
+    const atBoundary = new Date(nowMs - SCRATCH_PRUNE_GRACE_MS).toISOString();
+    const stale = new Date(nowMs - SCRATCH_PRUNE_GRACE_MS - 5_000).toISOString();
+
+    expect(isWithinScratchPruneGrace({ createdAt: atBoundary }, nowMs)).toBe(false);
+    expect(sessionListDisposition(
+      { createdAt: atBoundary },
+      { hasPid: false, hasBackingSession: false },
+      nowMs,
+    )).toBe('prune_scratch');
+    expect(sessionListDisposition(
+      { createdAt: stale, lastMessageAt: stale },
+      { hasPid: false, hasBackingSession: false },
+      nowMs,
+    )).toBe('prune_scratch');
+    // Unparseable timestamp falls back to non-grace so legacy/corrupt rows remain prunable.
+    expect(sessionListDisposition(
+      { createdAt: 'not-a-timestamp' },
+      { hasPid: false, hasBackingSession: false },
+      nowMs,
+    )).toBe('prune_scratch');
   });
 
   it('keeps live/backed sessions regardless of the real-vs-scratch markers', () => {

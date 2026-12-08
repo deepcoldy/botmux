@@ -7104,6 +7104,7 @@ async function cmdList(): Promise<void> {
   // and crashed, which is exactly the confusing output users hit after /adopt.
   const prunedScratch: SessionData[] = [];
   const live: SessionData[] = [];
+  const listNowMs = Date.now();
   for (const s of active) {
     if (isAdoptedSession(s)) {
       // A sandbox can deny signal-zero probes of the external CLI with EPERM.
@@ -7115,7 +7116,7 @@ async function cmdList(): Promise<void> {
 
     const hasPid = !!(s.pid && isProcessAlive(s.pid));
     const hasBackingSession = hasRecoverableBackingSession(s, probeSnapshot);
-    const disposition = sessionListDisposition(s, { hasPid, hasBackingSession });
+    const disposition = sessionListDisposition(s, { hasPid, hasBackingSession }, listNowMs);
     // Non-adopt sessions are only ever kept or pruned-as-scratch now: a real
     // managed session with a missing backing is dormant-recoverable, never
     // auto-closed by this read command (see sessionListDisposition).

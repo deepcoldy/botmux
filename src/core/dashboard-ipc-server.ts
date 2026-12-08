@@ -402,7 +402,8 @@ import { ensureBotChatGrantMatrix } from '../cli/exact-chat-grant-client.js';
 import { loadDaemonIpcSecret } from './daemon-ipc-auth.js';
 import { HOST_POST_MAX_BODY_BYTES, HOST_POST_PATH, hostPostContent, hostPostRequest } from './host-post-request.js';
 import type { DraftLaunchDeps } from '../workflows/v3/draft-launch.js';
-import { isSessionStopped } from './session-liveness.js';
+import { isProcessAlive, isSessionStopped } from './session-liveness.js';
+import { isWithinScratchPruneGrace, sessionListDisposition } from '../cli/session-list-liveness.js';
 import { isRemoteBackendType, isRemoteCliId, isSuspendableBackendType } from './persistent-backend.js';
 import { updateMessage, sendUserMessage, sendEphemeralCard, isCurrentBotInChat, lookupMessageChatId } from '../im/lark/client.js';
 import { deliverAuthLink, authLinkCard, AuthLinkWriteCancelledError, type AuthLinkDelivery } from './auth-link-delivery.js';
@@ -4246,18 +4247,81 @@ ipcRoute('POST', '/api/sessions/:sessionId/native-subagent-runtime', async (req,
   });
 });
 
+/**
+ * Decide whether the owning daemon must refuse a maintenance `/prune` request
+ * (HTTP 409) instead of closing the session.
+ *
+ * Refuses whenever the daemon still actively holds a live/booting/in-flight
+ * in-memory `DaemonSession`, whenever the session is still inside the
+ * cold-start grace window, or whenever the durable row no longer qualifies as a
+ * disposable scratch (e.g. `cliId` / `lastCliInput` / `pid` appeared after the
+ * CLI took its snapshot).
+ */
+export function __testOnly_sessionPruneRefusalReason(
+  current: Session,
+  ds: DaemonSession | undefined,
+  nowMs: number = Date.now(),
+): string | undefined {
+  if (current.status === 'closed') return undefined;
+  if (ds) {
+    if (ds.worker) return 'active_worker';
+    if (
+      ds.initialStartPending === true
+      || ds.workerReady === true
+      || ds.pendingRepo === true
+      || ds.pendingRepoCommitInFlight === true
+      || ds.worktreeCreating === true
+      || ds.pendingPrompt !== undefined
+      || ds.pendingRawInput !== undefined
+      || ds.pendingTurnId !== undefined
+      || ds.pendingAcceptedInput !== undefined
+      || ds.scheduledStagedInput !== undefined
+      || ds.currentTurnId !== undefined
+      || ds.activeInteractiveTurn !== undefined
+      || ds.startupAutoRetry !== undefined
+      || Boolean(ds.adoptedFrom)
+      || isSessionLifecycleInFlight(ds)
+      || isSessionRestartInFlight(ds)
+      || isSessionTransferring(ds)
+      || isSessionEffortChangeInFlight(ds)
+    ) {
+      return 'active_in_memory_session';
+    }
+    if (isWithinScratchPruneGrace({
+      createdAt: current.createdAt,
+      lastMessageAt: current.lastMessageAt,
+      lastActivityAt: ds.lastMessageAt,
+    }, nowMs)) {
+      return 'cold_start_grace';
+    }
+  }
+  if (isWithinScratchPruneGrace(current, nowMs)) return 'cold_start_grace';
+  if (current.cliLaunchSnapshot) return 'not_prunable_scratch';
+  const hasPid = !!(current.pid && isProcessAlive(current.pid));
+  if (sessionListDisposition(current, { hasPid, hasBackingSession: false }, nowMs) !== 'prune_scratch') {
+    return 'not_prunable_scratch';
+  }
+  return undefined;
+}
+
 // `botmux list` zombie pruning is maintenance, not explicit abandon. Serialize
 // against inbound admission and refuse if any backend-neutral durable owner
-// became unsettled after the CLI took its liveness snapshot.
+// became unsettled after the CLI took its liveness snapshot, or if the daemon
+// still holds a live/booting/in-grace/non-scratch session.
 ipcRoute('POST', '/api/sessions/:sessionId/prune', async (_req, res, params) => {
   const initial = findSessionRecord(params.sessionId);
   if (!initial) return jsonRes(res, 404, { ok: false, error: 'session_not_found' });
   const larkAppId = initial.larkAppId || cachedLarkAppId;
   if (!larkAppId) return jsonRes(res, 503, { ok: false, error: 'bot_not_found' });
   return withBotTurnMutation(larkAppId, async () => {
-    const current = findSessionRecord(params.sessionId);
+    const ds = findActiveBySessionId(params.sessionId);
+    const current = ds?.session ?? sessionStore.getSession(params.sessionId);
     if (!current) return jsonRes(res, 404, { ok: false, error: 'session_not_found' });
-    if (rejectProtectedSessionMutation(res, [current])) return;
+    if (rejectProtectedSessionMutation(res, [ds ?? current])) return;
+    const refusalReason = __testOnly_sessionPruneRefusalReason(current, ds);
+    if (refusalReason) {
+      return jsonRes(res, 409, { ok: false, error: refusalReason });
+    }
     const r = await closeSession(params.sessionId);
     jsonRes(res, r.ok ? 200 : 502, r);
   });
