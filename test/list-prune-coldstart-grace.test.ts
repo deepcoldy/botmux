@@ -191,6 +191,25 @@ describe('POST /api/sessions/:sessionId/prune defense-in-depth', () => {
     expect(closeSpy).not.toHaveBeenCalled();
   });
 
+  it('refuses with HTTP 409 when a pending CLI launch snapshot marks a deliberate /cli choice even past grace and without top-level cliId', async () => {
+    // `/cli <id>` on a fresh topic persists only `cliLaunchSnapshot` (state
+    // 'pending'); the top-level `cliId` is promoted at fork time. Past the
+    // 60s grace the shared disposition would still call this a scratch, so
+    // the route's explicit snapshot guard must refuse instead of closing the
+    // row and silently dropping the user's CLI selection.
+    const sid = 'sess-pending-launch-snapshot';
+    const session = makeStoredSession(sid, {
+      cliLaunchSnapshot: { state: 'pending', cliId: 'codex' } as unknown as NonNullable<Session['cliLaunchSnapshot']>,
+    });
+    const ds = makeDaemonSession(session);
+    const { closeSpy } = await startPruneIpc({ active: { [sid]: ds } });
+
+    const { status, body } = await postPrune(sid);
+    expect(status).toBe(409);
+    expect(body).toMatchObject({ ok: false, error: 'not_prunable_scratch' });
+    expect(closeSpy).not.toHaveBeenCalled();
+  });
+
   it('still closes a genuinely stale disposable scratch past the grace window', async () => {
     const sid = 'sess-old-scratch';
     const session = makeStoredSession(sid);
