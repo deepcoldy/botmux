@@ -255,6 +255,14 @@ async function emitProgressFrame(
     return;
   }
   const safeText = bridge.sanitize(text, policy);
+  // The model dispatch already wrote this tick's card frame, composed with the
+  // same fresh progress text (the preparation published it before dispatch).
+  // That merged frame is the single presentation of this tick's progress: do
+  // not emit it again through the legacy separate-message channel either (a
+  // unified→legacy policy switch within the tick must not double-deliver AUTO).
+  if (opts.suppressCardFrame) {
+    return;
+  }
   if (policy.replyCardMode === 'legacy') {
     for (const part of splitWecomText(clipWecomStream(safeText || '正在处理…'))) {
       if (task.revoked || !bridge.taskAllowed(task)) {
@@ -262,9 +270,6 @@ async function emitProgressFrame(
       }
       await bridge.options.transport.send(bridge.recipient(task), bridge.sanitize(part));
     }
-    return;
-  }
-  if (opts.suppressCardFrame) {
     return;
   }
   // The card also carries the progress the model sent itself (model-sends.ts);

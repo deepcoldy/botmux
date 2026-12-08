@@ -484,3 +484,29 @@ describe('R3 review fixes: card visibility invariant and parser syntax', () => {
     expect(h.frames().some(f => f.text.includes('CRITICAL_MODEL_MARKER_4851'))).toBe(false);
   });
 });
+
+describe('R4 review fix: unified→legacy hot-switch in one tick must not double-deliver AUTO', () => {
+  it('merges AUTO into the model card and suppresses the legacy separate copy when a model frame was written', async () => {
+    const pol: any = { disableStreamingCard: false, replyCardMode: 'unified' };
+    const h = harness(pol);
+    await h.start();
+    // Switch presentation mode before the tick that carries both the model send
+    // and the fresh gateway progress (the R4 double-delivery shape).
+    pol.replyCardMode = 'legacy';
+    (h.core as any).progress = vi.fn(async () => ({
+      turnId: 'turn', workerGeneration: 1, dispatchAttempt: 1,
+      entries: [{ kind: 'text', text: 'AUTO_LEGACY_SAME_TICK_4851' }],
+    }));
+    h.model('progress', 'MODEL_LEGACY_SAME_TICK_4851');
+    await h.bridge.tick();
+    const merged = h.frames().at(-1)!;
+    expect(merged.text).toContain('MODEL_LEGACY_SAME_TICK_4851');
+    expect(merged.text).toContain('AUTO_LEGACY_SAME_TICK_4851');
+    // The same AUTO must not also go out as a legacy separate message.
+    expect(h.sends().some(e => e.text.includes('AUTO_LEGACY_SAME_TICK_4851'))).toBe(false);
+    // The model progress was confirmed via the card channel.
+    const task = Object.values(h.bridge.state.tasks)[0];
+    const settled = Object.values(task.modelSends?.settled ?? {}) as any[];
+    expect(settled.some(e => e.kind === 'progress' && e.state === 'delivered' && e.via === 'card')).toBe(true);
+  });
+});
