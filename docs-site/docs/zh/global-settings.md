@@ -127,7 +127,7 @@ Botmux 用首条有效任务的正文给新建的 `codex-app` 会话命名。要
 - 优先级：会话里设过的（`/idlecompact on|off|分钟` 或卡片按钮，包括显式关）> Bot 的 `idleAutoCompact`（bots.json，逐字段覆盖这里）> 这里。
 - 会话的 worker 启动就绪时套用一次默认值；之后每分钟的闲置巡检再核对一次，所以改了配置一分钟内生效，不用重启。默认开的会话和手动开的会话处理完全一样。
 - 注意：`idleSuspendMinutes`（空闲超时休眠）和 `maxLiveWorkers`（常驻会话上限）不会等压缩。要先压再休眠，把 `minutes` 设得比 `idleSuspendMinutes` 小几分钟。反过来，开着闲置自动压缩（手动开或默认开）、跑过一轮的会话，会被运维批量挂起（`botmux maintenance suspend-idle`）、CPU 空转回收和内存压力回收跳过，直到它被休眠或 worker 重启；全局默认开启时这会覆盖所有支持的会话。
-- 只对支持 `/idlecompact` 的会话生效（Claude Code，以及 tmux 后端的 Codex）。
+- 只对支持 `/idlecompact` 的会话生效：Claude Code；tmux/hc 后端且未开启 RPC 输入的 Codex；以及 Qoder CLI（pty/tmux 后端，remote-runner、adopted 等会话除外）。
 
 ## 定时清理空闲会话
 
