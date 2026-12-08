@@ -6650,6 +6650,13 @@ function formatImprovementRunError(tr: ReturnType<typeof useT>, error?: string):
   return key ? tr(key) : tr('botDefaults.oncallImproveRunErrorFallback', { code });
 }
 
+function sameRunIdentity(a: ImprovementView['run'], b: ImprovementView['run']): boolean {
+  if (!a || !b) return false;
+  if (a.id && b.id) return a.id === b.id;
+  return !a.id && !b.id && a.state === b.state && a.error === b.error
+    && a.date === b.date && a.startedAt === b.startedAt;
+}
+
 interface ImprovementAuthorizationResponse {
   readiness: ImprovementReadiness;
   diagnostics?: AuthorizationDiagnostics;
@@ -6761,10 +6768,10 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
 
   useEffect(() => {
     if (pendingRun === null || !view?.run || view.run.state === 'running') return;
-    const matched = pendingRun.id
-      ? view.run.id === pendingRun.id || (!view.run.id && view.run !== pendingRun.baseline)
-      : view.run !== pendingRun.baseline;
-    if (matched) {
+    const settled = pendingRun.id && view.run.id === pendingRun.id
+      ? true
+      : !sameRunIdentity(view.run, pendingRun.baseline ?? null);
+    if (settled) {
       setPendingRun(null);
       setNotice(current => (current === tr('botDefaults.oncallImproveRunStatus.claimed') ? '' : current));
     }
@@ -6989,8 +6996,8 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     latestRun && (
       latestRun.state === 'failed'
       || latestRun.state === 'running'
+      || latestRun.state === 'superseded'
       || (latestRun.state === 'done' && (!activeProposal || (latestRun.id && activeProposal.id !== latestRun.id)))
-      || (latestRun.state === 'superseded' && !activeProposal)
     ),
   );
   const runTimeLabel = latestRun?.startedAt
