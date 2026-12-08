@@ -161,8 +161,10 @@ Dashboard 监控页（`#/monitoring`）的「多副本资源池」面板与本�
   - `GET /api/cluster/metrics[?format=prometheus|json]`：输出 Prometheus 0.0.4 文本指标（`botmux_cluster_replicas`、`botmux_cluster_active_sessions`、`botmux_cluster_active_turns`、`botmux_cluster_schedule_claims` 等）或 JSON 摘要。
   - `GET /api/cluster/schedule-claims[?larkAppId=<appId>&state=live_fence|reclaimable|settled_retained|gc_eligible|all]`：按生命周期状态分页检索定时任务认领记录。
 
-Kubernetes `readinessProbe` 最小示例（端口为 Dashboard 监听端口，默认 `7891`，
-可用 `BOTMUX_DASHBOARD_PORT` 覆盖；若 Dashboard 前有 Service/NodePort，填 Service 端口）：
+Kubernetes `readinessProbe` 最小示例。`httpGet.port` 必须填 Dashboard 容器内实际监听的
+端口（默认 `7891`，可用 `BOTMUX_DASHBOARD_PORT` 覆盖；也可填容器 `ports[].name` 对应的
+named port）。kubelet 直接探测 Pod IP 与该容器端口，不经过 Service/NodePort；即使 Service
+暴露的端口与容器端口不同，探针仍须填容器监听端口，否则 readiness 会持续失败。
 
 ```yaml
 readinessProbe:

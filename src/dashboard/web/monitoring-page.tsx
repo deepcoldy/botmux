@@ -622,6 +622,15 @@ export function MonitoringPage({
   useEffect(() => {
     if (!poll) return;
     let disposed = false;
+    // Re-entrancy guard for interval ticks. The cluster overview scan can take
+    // up to its 10s timeout (CLUSTER_OBSERVABILITY_TIMEOUT_DEFAULT_MS), equal to
+    // the 10s poll interval; without this guard a slow round overlaps the next
+    // tick, which bumps replicaLoadSeq and makes the slow round's bundled
+    // replica+overview commit fail the seq check and get discarded. Under
+    // sustained slow responses every round would be invalidated and the panel
+    // would freeze. The post-action refresh (ReplicaPoolPanel onMutated) runs
+    // outside this guard and still wins via the monotonic seq token.
+    let pollInFlight = false;
     async function load() {
       const replicaSeq = ++replicaLoadSeq.current;
       try {
@@ -654,8 +663,15 @@ export function MonitoringPage({
         }
       }
     }
-    void load();
-    const timer = window.setInterval(() => void load(), 10_000);
+    const tick = () => {
+      if (pollInFlight) return;
+      pollInFlight = true;
+      void load().finally(() => {
+        pollInFlight = false;
+      });
+    };
+    tick();
+    const timer = window.setInterval(tick, 10_000);
     return () => {
       disposed = true;
       window.clearInterval(timer);
