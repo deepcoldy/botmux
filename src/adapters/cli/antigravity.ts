@@ -1493,10 +1493,11 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           historyMatched = false;
         }
         if (!historyMatched) return false;
-        // The history record proves the ambiguous Enter submitted the full
-        // input; lift the fragment fence so a busy-turn type-ahead successor is
-        // not hard-refused by a stale "partial input" marker.
-        composerMayHoldPartialInput = false;
+        // Unattributed same-text history is NOT enough to lift the fragment
+        // fence: the shared history can hold a foreign window's record while
+        // THIS pane's composer still holds the fragment. The fence is lifted
+        // only by owned proof below (or by the fresh authoritative empty-
+        // composer screen at the top of the next writeInput).
         if (pendingUnconfirmedSubmit?.seq === mySeq) pendingUnconfirmedSubmit = undefined;
         // Do not re-arm the 10s post-confirm grace if isSessionBusy() already
         // promoted this exact submit (the turn may have already finished) or if
@@ -1506,7 +1507,12 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           : activeSessionId(pty);
         if (cliSessionId) knownCliSessionId = cliSessionId;
         const proofCid = cliSessionId ?? knownCliSessionId;
-        if (proveOwned(proofCid)) return confirmedResult(proofCid, true)!;
+        if (proveOwned(proofCid)) {
+          // Owned consumption proof: this pane's own transcript accepted the
+          // exact submit, so its composer no longer holds the fragment.
+          composerMayHoldPartialInput = false;
+          return confirmedResult(proofCid, true)!;
+        }
         return confirmedResult(cliSessionId, false) ?? true;
       };
       // An unconfirmed Enter may have left the whole input in the composer.
@@ -1588,6 +1594,10 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
             // lifecycle reader: an open step keeps the session busy, a terminal
             // record releases on this same probe (fast-turn timely release).
             pendingUnconfirmedSubmit = undefined;
+            // Owned ledger claim is strong proof this pane accepted the submit;
+            // lift the fragment fence so a busy-turn type-ahead is not refused.
+            // Unattributed history-marker resolution above must NOT clear it.
+            composerMayHoldPartialInput = false;
             if (pending.seq === submitSeq && confirmedSubmitSeq !== pending.seq) {
               confirmedSubmitSeq = pending.seq;
               recordConfirmedSubmit(pending.pty, pending.preSize, pending.transcriptCreatedAfter, undefined, pending.prePath, pending.lateLogBaseline);

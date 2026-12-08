@@ -4107,8 +4107,8 @@ describe('TmuxPipeBackend long input (tmux sends one command as one 16 KiB imsg)
     // the whole literal argv measures ~16226 — above the old 16108 atomic
     // threshold but under TMUX_COMMAND_MAX_BYTES (16364). It must stay one
     // atomic command so tmux < 3.0 never sees a chunk ending in ';'.
-    const boundary = `${';'.repeat(1025)}x${'g'.repeat(16_200 - 1025 - 1)}`;
-    expect(Buffer.byteLength(boundary)).toBe(16_200);
+    const boundary = `${';'.repeat(1025)}x${'g'.repeat(16_320 - 1025 - 1)}`;
+    expect(Buffer.byteLength(boundary)).toBe(16_320);
     const be = new TmuxPipeBackend('0:3.1');
     be.spawn('', [], spawnOpts());
     mockedExecFileSync.mockClear();
@@ -4128,17 +4128,26 @@ describe('TmuxPipeBackend long input (tmux sends one command as one 16 KiB imsg)
     expect(sendKeyCalls()).toEqual([['send-keys', '-t', '0:3.1', '-l', '--', text]]);
   });
 
-  it('does not split shared sendText into batches: an oversized write fails as one command (master semantics)', () => {
-    // R2 P2-3: byte chunking belongs to sendLines only. Splitting sendText
-    // would deliver an earlier prefix before a later batch fails, letting
-    // unchecked text→Enter callers submit the truncated prefix.
+  it('keeps shared sendText on master single-call semantics even for very long or semicolon-heavy text', () => {
+    // R4 P2-3: shared sendText must be one atomic guardedSend/exec (master
+    // shape), not re-batched through runInputCommands. Under the mocked exec
+    // the call is recorded once with the full argv; a real tmux rejects an
+    // over-cap command atomically (zero prefix), unlike a split batch.
     const big = 'g'.repeat(20_000);
     const be = new TmuxPipeBackend('0:3.1');
     be.spawn('', [], spawnOpts());
     mockedExecFileSync.mockClear();
-    expect(be.sendText(big)).toBe(false);
-    // The fit guard rejects the single oversized argv before any send-keys exec.
-    expect(sendKeyCalls()).toHaveLength(0);
+    expect(be.sendText(big)).toBe(true);
+    expect(sendKeyCalls()).toEqual([['send-keys', '-t', '0:3.1', '-l', '--', big]]);
+
+    // Trailing-semicolon-heavy text decomposes into the literal body plus the
+    // -H 3b hex separator but stays within ONE recorded tmux invocation.
+    const semi = `${'g'.repeat(1_000)}${';'.repeat(6_000)}`;
+    mockedExecFileSync.mockClear();
+    expect(be.sendText(semi)).toBe(true);
+    const calls = sendKeyCalls();
+    expect(calls).toHaveLength(1);
+    expect(deliveredInput(calls)).toBe(semi);
   });
 
   it('refuses before writing anything when a later batch could never be sent', () => {

@@ -97,7 +97,11 @@ describe('Antigravity soft-newline input stops at the first rejected write', () 
     expect(stale.ops).toEqual([]);
   });
 
-  it('clears the fragment flag when a late recheck confirms the ambiguous Enter, so busy type-ahead proceeds', async () => {
+  it('does not lift the fence on unattributed same-text history when the fresh screen still holds the fragment', async () => {
+    // R3 P2-1: a shared history record of the same text (e.g. a foreign agy
+    // window) confirms a submit in the weak receipt sense but does not prove
+    // THIS pane's composer is empty. The fence must survive until owned proof
+    // or a fresh authoritative empty-composer screen.
     const adapter = legacyAdapter();
     const content = 'typed but not submitted';
     const failing = tmuxLikePty({ rejectAt: op => isEnter(op) });
@@ -106,20 +110,41 @@ describe('Antigravity soft-newline input stops at the first rejected write', () 
     const recheck = (first as { recheck?: () => Promise<unknown> | boolean }).recheck;
     expect(typeof recheck).toBe('function');
 
-    // The Enter actually landed late: the history record is authoritative
-    // confirmation that the whole input was submitted.
+    // An unattributed same-text history line appears (no owned transcript claim
+    // is possible with the mock pane).
     appendFileSync(
       join(home, '.gemini', 'antigravity-cli', 'history.jsonl'),
       `${JSON.stringify({ display: content, timestamp: Date.now(), workspace: '/x' })}\n`,
     );
     expect(await recheck!()).toMatchObject({ submitted: true });
 
-    // The confirmed turn is still busy (esc to cancel) with a composer on
-    // screen. The confirmation must have cleared the fence, so the type-ahead
-    // successor is written instead of being hard-refused as a held fragment.
-    const busyScreen = 'output\n────────\n>\n────────\nesc to cancel\n? for shortcuts\n';
+    // The fresh authoritative viewport still shows the landed fragment: the next
+    // write must be refused with zero ops instead of appending the new text.
     const next = tmuxLikePty();
-    (next.pty as any).captureViewportAsync = async () => busyScreen;
+    (next.pty as any).captureViewportAsync = async () => IDLE_WITH_FRAGMENT;
+    const second = await adapter.writeInput(next.pty, 'next type-ahead');
+    expect(second).toMatchObject({
+      submitted: false, failureReason: 'antigravity_composer_holds_partial_input',
+    });
+    expect(next.ops).toEqual([]);
+  });
+
+  it('lifts the fence after the fresh authoritative screen shows an empty composer following a confirmed recheck', async () => {
+    // Companion positive: the same late confirmation, but the live viewport is
+    // now an empty composer (the ambiguous Enter did submit locally).
+    const adapter = legacyAdapter();
+    const content = 'typed but not submitted';
+    const failing = tmuxLikePty({ rejectAt: op => isEnter(op) });
+    const first = await adapter.writeInput(failing.pty, content);
+    const recheck = (first as { recheck?: () => Promise<unknown> | boolean }).recheck;
+    appendFileSync(
+      join(home, '.gemini', 'antigravity-cli', 'history.jsonl'),
+      `${JSON.stringify({ display: content, timestamp: Date.now(), workspace: '/x' })}\n`,
+    );
+    expect(await recheck!()).toMatchObject({ submitted: true });
+
+    const next = tmuxLikePty();
+    (next.pty as any).captureViewportAsync = async () => IDLE_EMPTY_COMPOSER;
     const second = await adapter.writeInput(next.pty, 'next type-ahead');
     expect((second as { failureReason?: string }).failureReason).toBeUndefined();
     expect(next.ops.some(op => op[0] === 'lines')).toBe(true);

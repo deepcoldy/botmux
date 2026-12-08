@@ -95,11 +95,13 @@ export function literalSendKeysArgs(target: string, text: string, version = getT
   return body ? ['send-keys', '-t', target, '-l', '--', body, ';', ...hex] : hex;
 }
 
-/** Byte budget for one tmux input batch. The hard backstop is
+/** Byte budget for one tmux input batch. The atomic whole-command decision and
+ *  the batch packing target both align with the hard backstop
  *  {@link TMUX_COMMAND_MAX_BYTES} (tmux's single-imsg cap with a small margin);
- *  this leaves headroom for argv/separator accounting. Input that fits one
- *  command travels as that one atomic command; only longer input is split. */
-export const TMUX_INPUT_BATCH_MAX_BYTES = TMUX_COMMAND_MAX_BYTES - 64;
+ *  runInputCommands additionally refuses any over-cap batch before the first
+ *  write. Input that fits one command travels as that one atomic command; only
+ *  longer input is split. */
+export const TMUX_INPUT_BATCH_MAX_BYTES = TMUX_COMMAND_MAX_BYTES;
 /** Largest literal run in one `send-keys -l` argument. The exact-pane guard
  *  re-encodes every non-ASCII-word byte as a 4-byte octal escape, so a run
  *  this size still fits one batch with its guard. */
@@ -1621,14 +1623,22 @@ export class TmuxPipeBackend implements SessionBackend {
 
   sendText(text: string): boolean {
     if (this.exited || !this.preparePaneForWrite()) return false;
-    // Shared sendText keeps master's single-command semantics: the whole text
-    // is one atomic send-keys invocation (literalChunkCommands only splits the
-    // trailing-semicolon hex separator into command arrays that runInputCommands
-    // rejoins with ';'). Byte chunking is reserved for sendLines — the antigravity
-    // soft-newline path whose lines can exceed the imsg cap. Splitting the shared
-    // sendText path would deliver an earlier prefix before a later batch fails,
-    // and unchecked text→Enter callers (Genius, OpenCode 2, …) could submit it.
-    return this.runInputCommands('send-keys (text)', this.literalChunkCommands(text));
+    // Shared sendText stays on master's single atomic invocation: the whole
+    // text goes through one guardedSend/exec (literalSendKeysArgs may carry
+    // the trailing-semicolon hex separator as one tmux command sequence).
+    // Byte batching with preflight lives only in sendLines (the antigravity
+    // soft-newline path whose lines can exceed the imsg cap).
+    return this.guardedSend('send-keys (text)', () => {
+      if (this.nativeStatusRelayWitness) {
+        this.runPinned(this.pinnedLiteralCommands(text));
+        return;
+      }
+      execFileSync('tmux', [...this.tmuxArgs, ...literalSendKeysArgs(this.paneTarget, text)], {
+        stdio: 'ignore',
+        timeout: 5000,
+        env: tmuxEnv(),
+      });
+    });
   }
 
   sendSpecialKeys(...keys: string[]): boolean {
@@ -1703,6 +1713,20 @@ export class TmuxPipeBackend implements SessionBackend {
     const batches = batchTmuxInputCommands(commands, cmds => this.inputBatchBytes(cmds));
     if (batches.some(batch => this.inputBatchBytes(batch) > TMUX_COMMAND_MAX_BYTES)) {
       process.stderr.write(`[tmux-pipe-backend] ${op} refused before writing: a batch exceeds tmux's command cap\n`);
+      return false;
+    }
+    // tmux < 3.0 drops a literal send-keys argument whose LAST character is
+    // ';' (literalSendKeysArgs only emits the -H 3b hex form on tmux >= 3.0).
+    // A chunk shape that would silently lose that semicolon is refused before
+    // the first batch is written instead of delivering a corrupted prefix.
+    const cachedTmuxVersion = getTmuxVersionCached();
+    if (cachedTmuxVersion !== null && !tmuxVersionAtLeast(cachedTmuxVersion, 3, 0)
+        && commands.some(command => {
+          const dashDash = command.indexOf('--');
+          return dashDash >= 0
+            && command.slice(dashDash + 1).some(arg => typeof arg === 'string' && arg.endsWith(';'));
+        })) {
+      process.stderr.write(`[tmux-pipe-backend] ${op} refused before writing: trailing ';' literal requires tmux >= 3.0\n`);
       return false;
     }
     for (const batch of batches) {
