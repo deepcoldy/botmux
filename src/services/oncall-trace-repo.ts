@@ -33,9 +33,20 @@ const runGit: Git = (cwd, args) => new Promise(resolve => {
   }, (error, stdout) => resolve(error ? undefined : stdout));
 });
 
-/** A clone URL can carry a token as user info; keep only host and path. */
-export function stripUrlCredentials(url: string): string {
-  return url.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^@/]*@/i, '$1');
+/** Keep only the transport, host and path. Unrecognized addresses stay out of the trace. */
+export function stripUrlCredentials(url: string): string | undefined {
+  if (!url || /[\u0000-\u001f\u007f]/.test(url)) return undefined;
+  if (url.includes('://')) {
+    try {
+      const remote = new URL(url);
+      if (!remote.hostname || !['http:', 'https:', 'ssh:', 'git:', 'git+ssh:', 'ftp:', 'ftps:'].includes(remote.protocol)) return undefined;
+      return `${remote.protocol}//${remote.host}${remote.pathname}`;
+    } catch { return undefined; }
+  }
+  // Git accepts scp-like SSH remotes as well as URLs. Their username is optional.
+  if (/^[a-z]:[/\\]/i.test(url)) return undefined;
+  const ssh = /^(?:[^@\s/:]+@)?(\[[a-f0-9:]+\]|[a-z0-9.-]+):([^?#\s]+)(?:[?#].*)?$/i.exec(url);
+  return ssh ? `${ssh[1]}:${ssh[2]}` : undefined;
 }
 
 const submoduleState: Record<string, TraceSubmoduleVersion['state']> = {
@@ -62,11 +73,12 @@ export async function traceRepoVersion(dir: string | undefined, git: Git = runGi
     subs.push({ path: match[3]!, commit: match[2]!, state: submoduleState[match[1]!]!,
       ...(changedPaths.has(match[3]!) ? { dirty: true as const } : {}) });
   }
+  const safeRemote = remote ? stripUrlCredentials(remote.trim()) : undefined;
   return {
     root,
     ...(head?.trim() ? { head: head.trim() } : {}),
     ...(branch?.trim() ? { branch: branch.trim() } : {}),
-    ...(remote?.trim() ? { remote: stripUrlCredentials(remote.trim()) } : {}),
+    ...(safeRemote ? { remote: safeRemote } : {}),
     dirty: changed.length > 0,
     changedFiles: changed.length,
     ...(subs.length ? { submodules: subs } : {}),

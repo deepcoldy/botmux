@@ -117,6 +117,15 @@ function artifact(path: string, leaf: string): Record<string, unknown> {
 
 describe('Oncall trace selection and path validation', () => {
   it.each([
+    ['https://user:fixture@secret@git.example.test/team/repo.git?access_token=fixture#marker', 'https://git.example.test/team/repo.git'],
+    ['ssh://operator@git.example.test:2222/repo.git#marker', 'ssh://git.example.test:2222/repo.git'],
+    ['git@git.example.test:team/repo.git', 'git.example.test:team/repo.git'],
+    ['https://%invalid/repo.git?credential=fixture', undefined],
+  ])('removes credentials and suffixes from a repository origin', (configured, expected) => {
+    expect(traceRepos.stripUrlCredentials(configured)).toBe(expected);
+  });
+
+  it.each([
     ['/data00/home/user/vca-knowledge', '/data00/home/user/vca-knowledge-oncall-trace'],
     ['/data00/home/user/vca-knowledge/', '/data00/home/user/vca-knowledge-oncall-trace'],
     ['~/vca-knowledge', '~/vca-knowledge-oncall-trace'],
