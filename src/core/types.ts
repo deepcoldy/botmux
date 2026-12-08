@@ -229,6 +229,12 @@ export interface DaemonSession {
     cliSpawnGeneration?: number;
     enginePid?: number;
     engineProcStart?: string;
+    /** Actual app-server image, distinct from the RPC viewer's `cliExe`. */
+    engineExe?: import('../services/cli-install-identity.js').ExecutableIdentity;
+    /** Mutable install entry selected for this app-server spawn. */
+    engineInstallEntry?: string;
+    /** `engineInstallEntry` resolved immediately before app-server start. */
+    engineInstallAtSpawn?: import('../services/cli-install-identity.js').ExecutableIdentity;
     workerGeneration?: number;
     /** Last applied private IPC observation; deferred startup frames may replay later. */
     ipcSequence?: number;
