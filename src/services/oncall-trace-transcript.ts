@@ -19,7 +19,6 @@ export type ArtifactCursor = {
 type NativeCall = { callId: string; toolName: string; input: unknown; output?: unknown; status: 'ok' | 'error' | 'pending' };
 type NativePrompt = { id?: string; text: string };
 type NativeTurn = { from: number; prompt?: NativePrompt; calls: NativeCall[]; truncated?: boolean };
-type TraceBoundary = { end: ArtifactCursor; mtimeMs: number; ctimeMs: number };
 type TraceSnapshot = { end: ArtifactCursor; from: number; bytes?: Buffer };
 export type TranscriptArtifacts = {
   cursor: ArtifactCursor;
@@ -51,14 +50,10 @@ export function withTraceTranscript<T>(
 }
 
 export function traceTranscriptEnd(path: string, fd: number): ArtifactCursor {
-  return traceTranscriptBoundary(path, fd).end;
-}
-
-export function traceTranscriptBoundary(path: string, fd: number): TraceBoundary {
-  const { dev, ino, size: offset, mtimeMs, ctimeMs } = fstatSync(fd);
+  const { dev, ino, size: offset } = fstatSync(fd);
   const previous = Buffer.allocUnsafe(1);
   const skipLine = offset > 0 && readSync(fd, previous, 0, 1, offset - 1) === 1 && previous[0] !== 10;
-  return { end: { path, dev, ino, offset, ...(skipLine ? { skipLine: true } : {}) }, mtimeMs, ctimeMs };
+  return { path, dev, ino, offset, ...(skipLine ? { skipLine: true } : {}) };
 }
 
 function continuesTranscript(previous: ArtifactCursor | undefined, end: ArtifactCursor): previous is ArtifactCursor {
@@ -66,9 +61,12 @@ function continuesTranscript(previous: ArtifactCursor | undefined, end: Artifact
     && previous.offset <= end.offset;
 }
 
-export function traceTranscriptSnapshot(fd: number, boundary: TraceBoundary, previous?: ArtifactCursor): TraceSnapshot {
-  const { end } = boundary;
-  const start = continuesTranscript(previous, end) ? previous.revisitFrom ?? previous.offset : 0;
+export function traceTranscriptSnapshot(path: string, fd: number, previous?: ArtifactCursor): TraceSnapshot {
+  const { dev, ino, size: offset, mtimeMs, ctimeMs } = fstatSync(fd);
+  const end = { path, dev, ino, offset };
+  // An invalid persisted cursor requires a fresh checkpoint before any scan.
+  if (previous && !continuesTranscript(previous, end)) return { end, from: offset };
+  const start = previous?.revisitFrom ?? previous?.offset ?? 0;
   const from = Math.max(start, end.offset - scanBytes);
   const bytes = Buffer.allocUnsafe(end.offset - from);
   for (let read = 0; read < bytes.length;) {
@@ -77,7 +75,7 @@ export function traceTranscriptSnapshot(fd: number, boundary: TraceBoundary, pre
     read += count;
   }
   const current = fstatSync(fd);
-  if (current.size !== end.offset || current.mtimeMs !== boundary.mtimeMs || current.ctimeMs !== boundary.ctimeMs) {
+  if (current.size !== end.offset || current.mtimeMs !== mtimeMs || current.ctimeMs !== ctimeMs) {
     return { end, from };
   }
   return { end, from, bytes };

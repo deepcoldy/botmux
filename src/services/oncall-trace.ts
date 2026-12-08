@@ -27,7 +27,7 @@ import {
 import { scrubTraceArtifactText } from './oncall-trace-scrub.js';
 import { hashTraceSkill, type SkillHash } from './oncall-trace-skills.js';
 import {
-  maxTraceTools, readTranscriptArtifacts, traceTranscriptBoundary, traceTranscriptEnd, traceTranscriptSnapshot, withTraceTranscript,
+  maxTraceTools, readTranscriptArtifacts, traceTranscriptEnd, traceTranscriptSnapshot, withTraceTranscript,
   type ArtifactCursor, type TranscriptArtifacts,
 } from './oncall-trace-transcript.js';
 import type { ProtectedResultStore } from './protected-result-store.js';
@@ -811,9 +811,12 @@ export async function recordOncallTraceTurn({
             : traceAttempt('resolve settled transcript', () => resolveSessionTranscriptPath(query)) ?? null;
           const native = redacted || alreadyRecorded ? undefined
             : traceAttempt('read transcript artifacts', () => withTraceTranscript(resolved, (path, kind, transcriptFd) => {
-              const observed = traceTranscriptBoundary(path, transcriptFd);
-              const { end } = observed;
               const boundary = meta.artifactCursor;
+              const canSample = !baselineRequired && (!gap || !!boundary) && (kind === 'claude' || kind === 'codex');
+              // Capture the bytes along with EOF; a separate EOF-only sample
+              // can become stale before the window is read.
+              const snapshot = canSample ? traceTranscriptSnapshot(path, transcriptFd, boundary) : undefined;
+              const end = snapshot?.end ?? traceTranscriptEnd(path, transcriptFd);
               // Every settlement must validate the persisted checkpoint against
               // the transcript actually read: a rotated/replaced file (new
               // dev/ino) or a shrunk offset must not reopen scan-zero
@@ -825,11 +828,9 @@ export async function recordOncallTraceTurn({
               const canRead = !baselineRequired && boundaryMatches
                 && (!gap || (!!boundary && sameArtifactFile(boundary, end) && boundary.offset <= end.offset));
               const captured = capturedInputs.get(captureKey);
-              const artifacts = canRead ? readTranscriptArtifacts(kind, transcriptFd,
-                kind === 'claude' || kind === 'codex'
-                  ? traceTranscriptSnapshot(transcriptFd, observed, boundary)
-                  : { end, from: end.offset },
-                boundary, turnId, captured) : undefined;
+              const artifacts = canRead
+                ? readTranscriptArtifacts(kind, transcriptFd, snapshot ?? { end, from: end.offset }, boundary, turnId, captured)
+                : undefined;
               const readValid = artifacts?.boundaryChanged !== true;
               return {
                 end, canRead: canRead && readValid, boundaryValid: boundaryMatches && readValid,

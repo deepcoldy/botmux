@@ -17,7 +17,7 @@ import {
 } from '../src/services/oncall-trace.js';
 import { scrubTraceArtifactText, isTraceSecretKey } from '../src/services/oncall-trace-scrub.js';
 import { encodeTraceArtifact } from '../src/services/oncall-trace-artifact.js';
-import { readTranscriptArtifacts, traceTranscriptBoundary, traceTranscriptEnd, traceTranscriptSnapshot } from '../src/services/oncall-trace-transcript.js';
+import { readTranscriptArtifacts, traceTranscriptEnd, traceTranscriptSnapshot } from '../src/services/oncall-trace-transcript.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { applyOncallTraceDirEnv, scrubSessionTurnMarkerEnv } from '../src/utils/child-env.js';
 import { acquireFileLockSync } from '../src/utils/file-lock.js';
@@ -846,9 +846,8 @@ describe('Oncall session trace files', () => {
     appendTranscript([user('original prompt'), ...claudeTool('original-call', {}, 'original result')]);
     const fd = openSync(transcript, 'r');
     try {
-      const boundary = traceTranscriptBoundary(transcript, fd);
-      const { end } = boundary;
-      const snapshot = traceTranscriptSnapshot(fd, boundary);
+      const snapshot = traceTranscriptSnapshot(transcript, fd);
+      const { end } = snapshot;
       truncateSync(transcript, 0);
       appendTranscript([
         user('replaced prompt'), ...claudeTool('replaced-call', {}, length === 'longer' ? 'replaced result plus padding' : 'replaced result'),
@@ -868,9 +867,8 @@ describe('Oncall session trace files', () => {
     appendTranscript([user('first prompt'), ...claudeTool('first-call', {}, 'first result')]);
     const fd = openSync(transcript, 'r');
     try {
-      const boundary = traceTranscriptBoundary(transcript, fd);
-      const { end } = boundary;
-      const snapshot = traceTranscriptSnapshot(fd, boundary);
+      const snapshot = traceTranscriptSnapshot(transcript, fd);
+      const { end } = snapshot;
       appendTranscript([user('later prompt'), ...claudeTool('later-call', {}, 'later result')]);
 
       const first = readTranscriptArtifacts('claude', fd, snapshot, undefined, 'om_first');
@@ -878,22 +876,28 @@ describe('Oncall session trace files', () => {
         prompt: 'first prompt', tools: [{ callId: 'first-call' }], truncated: false, cursor: { offset: end.offset },
       });
       expect(first.tools).toHaveLength(1);
-      const later = traceTranscriptSnapshot(fd, traceTranscriptBoundary(transcript, fd), first.cursor);
+      const later = traceTranscriptSnapshot(transcript, fd, first.cursor);
       const next = readTranscriptArtifacts('claude', fd, later, first.cursor, 'om_later');
       expect(next).toMatchObject({ prompt: 'later prompt', tools: [{ callId: 'later-call' }], truncated: false });
       expect(next.tools).toHaveLength(1);
     } finally { closeSync(fd); }
   });
 
-  it('rejects a rewrite between sampling the native EOF and acquiring its byte window', () => {
+  it('rejects a same-size rewrite even when the snapshot and replacement have the same mtime', () => {
     appendTranscript([user('original prompt'), ...claudeTool('original-call', {}, 'original result')]);
     utimesSync(transcript, 200, 200);
     const fd = openSync(transcript, 'r');
     try {
-      const boundary = traceTranscriptBoundary(transcript, fd);
+      const original = statSync(transcript);
+      const snapshot = traceTranscriptSnapshot(transcript, fd);
       truncateSync(transcript, 0);
       appendTranscript([user('replaced prompt'), ...claudeTool('replaced-call', {}, 'replaced result')]);
-      const snapshot = traceTranscriptSnapshot(fd, boundary);
+      utimesSync(transcript, 200, 200);
+      const replacement = statSync(transcript);
+      expect([replacement.ino, replacement.size, replacement.mtimeMs]).toEqual([
+        original.ino, original.size, original.mtimeMs,
+      ]);
+
       const artifacts = readTranscriptArtifacts('claude', fd, snapshot, undefined, 'om_snapshot_changed');
       expect(artifacts).toMatchObject({ boundaryChanged: true, truncated: true, tools: [] });
       expect(artifacts).not.toHaveProperty('prompt');
@@ -906,7 +910,7 @@ describe('Oncall session trace files', () => {
     try {
       const checkpoint = traceTranscriptEnd(transcript, fd);
       appendTranscript([user('previously readable turn')]);
-      const snapshot = traceTranscriptSnapshot(fd, traceTranscriptBoundary(transcript, fd), checkpoint);
+      const snapshot = traceTranscriptSnapshot(transcript, fd, checkpoint);
       truncateSync(transcript, 0);
       appendTranscript([user('replacement history'), ...claudeTool('replacement-call', {}, 'old')]);
 
@@ -920,7 +924,7 @@ describe('Oncall session trace files', () => {
     appendTranscript([user('old generation prompt'), ...claudeTool('old-generation-call', {}, 'old')]);
     const fd = openSync(transcript, 'r');
     try {
-      const snapshot = traceTranscriptSnapshot(fd, traceTranscriptBoundary(transcript, fd));
+      const snapshot = traceTranscriptSnapshot(transcript, fd);
       if (change === 'hardlinked') linkSync(transcript, transcript + '.duplicate');
       else {
         renameSync(transcript, transcript + '.rotated');
@@ -941,7 +945,7 @@ describe('Oncall session trace files', () => {
     ]);
     const fd = openSync(transcript, 'r');
     try {
-      const snapshot = traceTranscriptSnapshot(fd, traceTranscriptBoundary(transcript, fd));
+      const snapshot = traceTranscriptSnapshot(transcript, fd);
       const artifacts = readTranscriptArtifacts('codex', fd, snapshot, undefined, 'om_codex_recover');
       expect(artifacts.truncated).toBe(false);
       expect(artifacts.prompt).toBe('real incident prompt');
@@ -956,7 +960,7 @@ describe('Oncall session trace files', () => {
     ]);
     const fd = openSync(transcript, 'r');
     try {
-      const snapshot = traceTranscriptSnapshot(fd, traceTranscriptBoundary(transcript, fd));
+      const snapshot = traceTranscriptSnapshot(transcript, fd);
       const artifacts = readTranscriptArtifacts('codex', fd, snapshot, undefined, 'om_codex_prose');
       expect(artifacts.prompt).toContain('<environment_context>');
       expect(artifacts.tools.map(t => t.callId)).toEqual(['c1']);
@@ -973,7 +977,7 @@ describe('Oncall session trace files', () => {
     appendTranscript([input, { type: 'response_item', payload: { type: 'function_call', call_id: 'c1', name: 'shell', arguments: '{}' } }]);
     const fd = openSync(transcript, 'r');
     try {
-      const snapshot = traceTranscriptSnapshot(fd, traceTranscriptBoundary(transcript, fd));
+      const snapshot = traceTranscriptSnapshot(transcript, fd);
       expect(readTranscriptArtifacts('codex', fd, snapshot, undefined, 'om_confirmed')).toMatchObject({
         prompt, truncated: false, tools: [{ callId: 'c1' }],
       });
@@ -984,7 +988,7 @@ describe('Oncall session trace files', () => {
     appendTranscript([user('original prompt'), ...claudeTool('orig-call', {}, 'old')]);
     const fd = openSync(transcript, 'r');
     try {
-      const snapshot = traceTranscriptSnapshot(fd, traceTranscriptBoundary(transcript, fd));
+      const snapshot = traceTranscriptSnapshot(transcript, fd);
       truncateSync(transcript, 0);
       appendTranscript([user('replacement prompt ' + 'x'.repeat(2000)), ...claudeTool('replacement-call', {}, 'new')]);
       const artifacts = readTranscriptArtifacts('claude', fd, snapshot, undefined, 'om_rewrite');
