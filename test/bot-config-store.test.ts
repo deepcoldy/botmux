@@ -253,10 +253,11 @@ describe('bot-config store', () => {
   });
 
   it('does not apply the cliConfigDir generation gate to CLIs that do not support config dir', async () => {
-    const { store } = await loaded({ cliId: 'codex', model: 'opus' });
+    // Codex now honors cliConfigDir (CODEX_HOME); relay remains an unsupported CLI.
+    const { store } = await loaded({ cliId: 'relay', model: 'opus' });
     const model = store.findConfigField('model')!;
     const r = await store.applyConfigField('app_default', model, 'gpt-5', {
-      selectionKey: 'codex',
+      selectionKey: 'relay',
       cliConfigDir: '/profiles/whatever',
       requirePickerModelChoice: true,
     });
