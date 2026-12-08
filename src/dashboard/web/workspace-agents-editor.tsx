@@ -138,6 +138,12 @@ export function WorkspaceAgentsDialog(props: { appId: string; autoWorktree?: boo
   const scrollKey = useRef<{ context: SourceContext | null; start: number; end: number; direction: string; top: number; mayScroll: boolean } | null>(null);
   const restoredCaret = useRef<HTMLTextAreaElement | null>(null);
   const restoredCaretTimer = useRef<number | null>(null);
+  // An Escape that cancels an active IME composition arrives with
+  // isComposing=true and belongs to the input method. The same key's default
+  // action can still reach the native <dialog> cancel event, which
+  // ModalDialog routes to requestClose(); this one-shot guard suppresses that
+  // follow-up close/restore for the same key sequence.
+  const imeEscapeGuard = useRef(false);
   const url = `/api/bots/${encodeURIComponent(props.appId)}/workspace-agents`;
   const dirty = file !== null && draft !== editableText(file.content);
   const canSave = file !== null && (dirty || !file.exists);
@@ -503,6 +509,10 @@ export function WorkspaceAgentsDialog(props: { appId: string; autoWorktree?: boo
   }
 
   function requestClose(): void {
+    if (imeEscapeGuard.current) {
+      imeEscapeGuard.current = false;
+      return;
+    }
     if (fullscreen) toggleFullscreen();
     else if (!busy) void canDiscard().then(ok => { if (ok) props.onClose(); });
   }
@@ -545,6 +555,17 @@ export function WorkspaceAgentsDialog(props: { appId: string; autoWorktree?: boo
     onKeyDown={event => {
       if (event.key === 'Escape' || event.key === 'Tab') clearRestoredCaret();
       if (event.key !== 'Escape' || event.defaultPrevented) return;
+      // While an IME composition is active (Chinese/Japanese input), Escape
+      // cancels the candidate window and belongs to the input method: skip the
+      // restore/close action without touching the key's default processing.
+      // Arm the one-shot guard first, because the key's default action can
+      // still fire the native <dialog> cancel, which ModalDialog forwards to
+      // requestClose() on a separate path.
+      if (event.nativeEvent.isComposing) {
+        imeEscapeGuard.current = true;
+        window.setTimeout(() => { imeEscapeGuard.current = false; }, 0);
+        return;
+      }
       // Intercept before the native close watcher: repeated Esc can otherwise
       // produce a non-cancelable cancel event and bypass the draft/busy guard.
       event.preventDefault();

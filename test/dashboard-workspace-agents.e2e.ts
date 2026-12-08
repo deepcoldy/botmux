@@ -878,6 +878,53 @@ describe('workspace AGENTS.md editor', () => {
     } finally { await page.close(); }
   });
 
+  it('keeps fullscreen and draft when Escape cancels an active IME composition', async () => {
+    const page = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+    try {
+      await setup(page, { content: Array.from({ length: 60 }, (_, i) => `- rule ${i}`).join('\n') });
+      await page.locator('[data-action="open-workspace-agents"]').click();
+      await page.getByRole('button', { name: '编辑源码', exact: true }).click();
+      const source = page.locator('[data-workspace-agents-source]');
+      await source.waitFor();
+      await source.fill('draft before ime');
+      await page.getByRole('button', { name: '全屏', exact: true }).click();
+      const dialog = page.locator('dialog.workspace-agents-dialog');
+      await source.focus();
+      // Record the trusted Escape keydown while a CDP IME composition is active.
+      await page.evaluate(() => {
+        (window as any).__imeEscape = null;
+        window.addEventListener('keydown', event => {
+          if (event.key === 'Escape') {
+            (window as any).__imeEscape = { isComposing: (event as KeyboardEvent).isComposing, keyCode: event.keyCode };
+          }
+        }, true);
+      });
+      const cdp = await page.context().newCDPSession(page);
+      await cdp.send('Input.imeSetComposition', { text: 'nihao', selectionStart: 5, selectionEnd: 5 });
+      await page.keyboard.press('Escape');
+      // Positive control: the injected composition really marks this Escape as
+      // an IME composition-cancel (otherwise the assertions below would be vacuous).
+      const flag = await page.evaluate(() => (window as any).__imeEscape);
+      expect(flag).toMatchObject({ isComposing: true, keyCode: 27 });
+      // The IME-cancel Escape must only reach the input method: stay fullscreen,
+      // keep the dialog open, and never open the unsaved-changes guard.
+      expect(await page.getByRole('button', { name: '还原', exact: true }).isVisible()).toBe(true);
+      expect(await dialog.boundingBox()).toMatchObject({ x: 0, y: 0, width: 1100, height: 800 });
+      expect(await page.locator('#confirm-modal-message').count()).toBe(0);
+      expect(await page.locator('dialog.workspace-agents-dialog').count()).toBe(1);
+      // The CDP composition is simulated without a real IME service, so its
+      // composition string can linger in the raw DOM value; ending the
+      // simulated composition (as an IME cancel would settle it) leaves the
+      // committed draft exactly as it was before the composition.
+      expect(await source.inputValue()).toContain('draft before ime');
+      await cdp.send('Input.imeSetComposition', { text: '', selectionStart: 0, selectionEnd: 0 });
+      await page.waitForTimeout(100);
+      expect(await source.inputValue()).toBe('draft before ime');
+    } finally {
+      await page.close();
+    }
+  });
+
   it.each(['source', 'preview'] as const)('invalidates the old %s bookmark when reloading file contents', async view => {
     const page = await browser.newPage({ viewport: { width: 1100, height: 1400 } });
     try {
