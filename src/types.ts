@@ -3343,6 +3343,13 @@ export type WorkerToDaemonBase =
        * sibling rather than of the viewer CLI. */
       enginePid?: number;
       engineProcStart?: string;
+      /** Actual app-server image. RPC viewers attest separately and must not
+       *  hide an older engine that still executes model/tool work. */
+      engineExe?: import('./services/cli-install-identity.js').ExecutableIdentity;
+      /** Mutable install entry selected for this app-server spawn. */
+      engineInstallEntry?: string;
+      /** `engineInstallEntry` resolved immediately before app-server start. */
+      engineInstallAtSpawn?: import('./services/cli-install-identity.js').ExecutableIdentity;
     }
   | {
       type: 'queued_activation_submitted';
@@ -3486,23 +3493,6 @@ export type WorkerToDaemonBase =
    *  The daemon retires the worker once the current turn settles, so the next
    *  turn cold-starts on the new install. */
   | { type: 'cli_install_changed'; runningVersion: string; installedVersion: string }
-  /** A managed TRAE spawn is holding its input because another runtime with
-   *  incompatible content still occupies the shared physical skills cache.
-   *  The worker keeps waiting inside the gate; this is a status edge (the
-   *  daemon may surface it), never an input receipt. */
-  | {
-      type: 'traex_runtime_deferred';
-      /** RPC engages before spawnCli creates a pending runtime binding. Its
-       *  wait must not borrow the previous runtime's binding as episode proof. */
-      preBinding?: true;
-      blockers: Array<{ occupantId: string; comboKey: string; phase: 'starting' | 'running' | 'draining'; fixedPath?: boolean; pid?: number }>;
-      detail: string;
-      /** Turn this spawn is holding. Lets the daemon correct a scheduled run
-       *  that was already accounted as dispatched but whose worker is waiting
-       *  in the start gate (no input was accepted yet). */
-      turnId?: string;
-      dispatchAttempt?: number;
-    }
   | { type: 'antigravity_account'; accountId: string | null; attemptId?: string }
   | { type: 'runner_build_ready'; runnerBuildId: string }
   | {

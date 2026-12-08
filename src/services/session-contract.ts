@@ -120,7 +120,6 @@ export interface SessionEventContext {
   bindingId?: string;
   /** Pre-binding launch waits retain the runtime that was current when the
    * wait began, solely as an episode fence. It never grants runtime authority. */
-  runtimeWaitOrigin?: { runtime?: RuntimeRef };
 }
 export type ContractEvent =
   | { type: 'worker_bound'; worker: WorkerRef }

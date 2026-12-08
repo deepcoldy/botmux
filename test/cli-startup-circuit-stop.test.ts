@@ -86,11 +86,7 @@ function harness(cliId = 'pi', backendType = 'pty') {
     usageLimitTracker: { beginTurn: () => 0 },
     currentUsageLimitSnapshot: () => ({}),
     rememberTurnLinkRefMode: vi.fn(),
-    traexRuntimeLeaseContext: undefined, traexSpawnLeaseContext: undefined,
-    traexLeaseSettlements: new Set(),
     turnInputCommitDeferredForMaterialization: new WeakSet(),
-    pendingTraexSpawnAbandon: undefined, stopTraexLeaseHeartbeat: vi.fn(),
-    settleTraexLeasesForShutdown: vi.fn(async () => {}),
   };
   scope.killCli = vi.fn(() => { scope.backend = null; scope.isPromptReady = false; });
   scope.ordinaryImTurnDedupe = new InputTurnDeduper(256);
@@ -693,27 +689,5 @@ describe('pre-ready input receipts', () => {
     });
   });
 
-  it.each([false, true])('settles only the exiting backend lease when a replacement is current (running=%s)', running => {
-    const h = exitHarness('traex');
-    const oldLease = { release: vi.fn(async () => {}), abandon: vi.fn(async () => {}) };
-    const newLease = { release: vi.fn(async () => {}), abandon: vi.fn(async () => {}) };
-    const oldContext = { lease: oldLease, running, settled: false, heartbeat: undefined, abandon: vi.fn() };
-    const newContext = { lease: newLease, running: false, settled: false, heartbeat: undefined, abandon: vi.fn() };
-    h.scope.traexSpawnLeaseContext = oldContext;
-    h.scope.traexRuntimeLeaseContext = newContext;
-    h.scope.pendingTraexSpawnAbandon = newContext.abandon;
-    h.scope.settleTraexSpawnLease = loadWorkerFunction('settleTraexSpawnLease', h.scope);
-    const replacement = { name: 'replacement' };
-    h.scope.observedBackend = { name: 'old' };
-    h.scope.backend = replacement;
 
-    h.onExit(0);
-    expect(oldLease.release).toHaveBeenCalledTimes(running ? 1 : 0);
-    expect(oldLease.abandon).toHaveBeenCalledTimes(running ? 0 : 1);
-    expect(newLease.release).not.toHaveBeenCalled();
-    expect(newLease.abandon).not.toHaveBeenCalled();
-    expect(h.scope.traexRuntimeLeaseContext).toBe(newContext);
-    expect(h.scope.pendingTraexSpawnAbandon).toBe(newContext.abandon);
-    expect(h.scope.backend).toBe(replacement);
-  });
 });
