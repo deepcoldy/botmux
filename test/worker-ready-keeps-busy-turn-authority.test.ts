@@ -1669,11 +1669,13 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
     }
   });
 
-  // R7 regression (Kimi R6 review 6247329693 + strategy clarification): the
-  // same-batch late second daemon is attributed via the unambiguous all-daemon
-  // planner hint reservation BEFORE the ordinary floor latches; once both
-  // RUNNING records are proven the turn releases without any ID-only relaxation.
-  it('R7: same-batch late second daemon is reserved by batch hints and releases once both records land', () => {
+  // R8 regression (Kimi R7 review 6249183749 + strategy ruling): the
+  // all-daemon batch hint reserves the late d2 slot while its RUNNING is in
+  // flight (no ordinary floor yet). When the hint resolves on an UNCHANGED
+  // static footer (raw stays 2, no raw increment / new-frame evidence), the
+  // reserved slot must convert to the monotonic floor and repeated checks keep
+  // holding — ID/hint arrival alone is not settlement. Only raw-zero releases.
+  it('R8: resolved hint reservation converts to floor without footer evidence and holds until raw-zero', () => {
     const readyClean = '>\n────────\n? for shortcuts\n';
     const readyTwo = '>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
     let screen = readyClean;
@@ -1700,14 +1702,23 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
     expect(h.antigravityFooterTurnBaseline?.pendingExpectedDaemonSlots).toBe(1);
     expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor ?? 0).toBe(0);
 
-    // d2's RUNNING and the turn final land; replay now proves both daemon ids.
+    // d2's RUNNING and the turn final land on disk, but the static READY screen
+    // is unchanged (raw stays 2; no attributable raw increment or new-frame
+    // repaint evidence). The hint reservation releases and the saved previous
+    // reserved count converts into the monotonic floor; repeated checks hold.
     appendFileSync(transcriptPath, [
       { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${d2}\nTask Description: Cron: */10 * * * *, Prompt: cron2\n` },
       { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '两个定时任务已配置。' },
     ].map(r => JSON.stringify(r) + '\n').join(''));
-    expect(h.hasLiveAntigravityPendingTasks()).toBe(false);
-    expect(h.hasLiveAntigravityPendingTasks()).toBe(false);
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
     expect(h.antigravityFooterTurnBaseline?.pendingExpectedDaemonSlots ?? 0).toBe(0);
+    expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+    expect(h.antigravityFooterBackgroundTasks).toBe(1);
+
+    // Raw footer reaches zero (every task gone) -> floor clears and releases.
+    screen = readyClean;
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(false);
     expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor ?? 0).toBe(0);
     expect(h.antigravityFooterBackgroundTasks).toBe(0);
   });

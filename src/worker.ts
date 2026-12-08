@@ -15042,6 +15042,11 @@ interface AntigravityFooterTurnBaseline {
    *  (send-mode disk replay observation). These lagging slots are reserved
    *  before latching the ordinary-task excess floor. */
   pendingExpectedDaemonSlots?: number;
+  /** Previous observe frame's `pendingExpectedDaemonSlots`, used at the
+   *  reservation -> floor transition to conservatively fold released slots
+   *  (Kimi R8 arithmetic guard: use the saved previous-frame count, never the
+   *  current frame's maxUnexplained which may already credit the arrived daemon). */
+  prevExpectedDaemonSlots?: number;
 }
 let antigravityFooterTurnBaseline: AntigravityFooterTurnBaseline | undefined;
 let antigravityFooterBackgroundTasks = 0;
@@ -15408,6 +15413,26 @@ function accountedAntigravityFooterDaemons(
           untrackedExcess,
         );
       }
+      // Reservation -> conservative floor transition (R8). While an
+      // unambiguous all-daemon batch's RUNNING records are in flight, the
+      // reserved slots are a structural attribution bet that suppresses new
+      // ordinary-floor latches. When the reservation releases (expected daemon
+      // records arrived or the batch hint ended), the hint/ID arrival is NOT
+      // settlement evidence for the footer slot: fold the PREVIOUS frame's
+      // reserved count (saved on the baseline) into the monotonic floor. Using
+      // the saved transition count avoids the arithmetic trap where the current
+      // frame's maxUnexplained reads 0 because the arrived daemon is already
+      // credited against a static footer that never showed its slot. The floor
+      // then stays fail-closed until raw-zero or genuine new-frame evidence.
+      const prevReservedSlots = baseline.prevExpectedDaemonSlots ?? 0;
+      if (expectedDaemonLagSlots < prevReservedSlots) {
+        const releasedReservedSlots = prevReservedSlots - expectedDaemonLagSlots;
+        baseline.untrackedOrdinaryExcessFloor = Math.max(
+          baseline.untrackedOrdinaryExcessFloor ?? 0,
+          releasedReservedSlots,
+        );
+      }
+      baseline.prevExpectedDaemonSlots = expectedDaemonLagSlots;
     }
     const floor = baseline.untrackedOrdinaryExcessFloor ?? 0;
     return floor > 0
