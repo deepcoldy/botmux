@@ -10,10 +10,12 @@ import { scrubExternalMemberEnv } from './utils/child-env.js';
 import { scrubSessionTempEnv } from './core/session-temp.js';
 import { installStdioEpipeGuard } from './utils/stdio-epipe-guard.js';
 import { moveSupervisorIntoFleetScope } from './core/fleet-scope.js';
+import { resolvePluginServiceRuntime } from './core/plugins/service-runtime.js';
 import { botmuxHome } from './core/plugins/paths.js';
 import {
   pluginSupervisorDir, pluginSupervisorStatePath, pluginSupervisorResultPath,
   readPluginSupervisorDesired, readPluginSupervisorState, type PluginServiceSpec,
+  PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE, PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
 } from './core/plugins/supervisor-store.js';
 
 installStdioEpipeGuard();
@@ -84,6 +86,7 @@ async function main(): Promise<void> {
     const supervisor = new FleetSupervisor({
       statePath: pluginSupervisorStatePath(), distDir: '', cwd: botmuxHome(),
       daemonEnv: { ...process.env }, logDir: join(pluginSupervisorDir(), 'logs'),
+      resolveExternalSpec: spec => resolvePluginServiceRuntime(spec as PluginServiceSpec),
     });
     // The lifetime owner lock above already excludes a second live owner.
     if (!supervisor.start([])) throw new Error('plugin_supervisor_state_owned_by_live_supervisor');
@@ -95,7 +98,11 @@ async function main(): Promise<void> {
     const watches = new Map<string, { fingerprint: string; changedAt?: number }>();
     let revision = '';
     const acknowledge = (value: string, error?: string) => atomicWriteFileSync(pluginSupervisorResultPath(), JSON.stringify({
-      revision: value, pid: process.pid, processStart: readFleetDurableProcessIdentity(process.pid), ...(error ? { error } : {}),
+      revision: value, pid: process.pid, processStart: readFleetDurableProcessIdentity(process.pid),
+      capabilities: [
+        PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE,
+        PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
+      ], ...(error ? { error } : {}),
     }), { mode: 0o600, followTargetSymlink: false });
     acknowledge('');
     try {
