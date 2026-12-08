@@ -157,6 +157,10 @@ interface ReaperSeam {
    *  tests so the recovery-before-bootstrap branch is exercisable without a
    *  real tmux server. */
   listeningServerPids?: (socketPath: string, platform: NodeJS.Platform) => number[] | null;
+  /** Process start-time order used by the recovery branch (defaults to procStartTicks). */
+  startTicks?: (pid: number) => number | null;
+  /** Socket-file presence check used by the recovery branch (defaults to lstatSync). */
+  socketFilePresent?: () => boolean | null;
   /** SIGUSR1 send used by the recovery branch (defaults to process.kill). */
   recreateSocket?: (pid: number) => void;
   env?: NodeJS.ProcessEnv;
@@ -303,6 +307,27 @@ function defaultSocketBindings(platform: NodeJS.Platform): SocketBinding[] {
  * backlog can momentarily overflow into ECONNREFUSED, which must never be
  * read as "down".
  */
+/**
+ * Classify a failed `tmux display-message -p '#{pid}'` invocation for the
+ * reaper's owner probe. Only authoritative "no server running" / missing socket
+ * file stderr counts as `'down'`; timeouts, signals, and transient connection
+ * failures (e.g. ECONNREFUSED when a live server's accept backlog overflows)
+ * stay `'unknown'` so the reaper never bootstraps a competing server against a
+ * busy live owner.
+ */
+export function classifyReaperOwnerProbeError(err: unknown): OwnerProbe {
+  const e = err as { code?: string; signal?: string; killed?: boolean; status?: unknown; stderr?: unknown } | null;
+  if (!e || e.code === 'ETIMEDOUT' || e.signal || e.killed) return { kind: 'unknown' };
+  if (typeof e.status === 'number') {
+    const stderr = String(e.stderr ?? '');
+    if (/(?:no server running|no such file or directory)/i.test(stderr)) {
+      return { kind: 'down' };
+    }
+    return { kind: 'unknown' };
+  }
+  return { kind: 'unknown' };
+}
+
 function probeOwnerOnSocket(socketName: SocketName): OwnerProbe {
   try {
     const out = execFileSync('tmux', [...tmuxSocketArgs(socketName), 'display-message', '-p', '#{pid}'], {
@@ -313,10 +338,8 @@ function probeOwnerOnSocket(socketName: SocketName): OwnerProbe {
     });
     const pid = Number(out.trim());
     return Number.isInteger(pid) && pid > 0 ? { kind: 'reachable', pid } : { kind: 'unknown' };
-  } catch (e: any) {
-    if (e?.code === 'ETIMEDOUT' || e?.signal) return { kind: 'unknown' };
-    if (e && typeof e.status === 'number') return { kind: 'down' };
-    return { kind: 'unknown' };
+  } catch (e: unknown) {
+    return classifyReaperOwnerProbeError(e);
   }
 }
 
@@ -601,22 +624,32 @@ export function ensureServerThenReapOrphanTmuxServers(
     if (owner.kind === 'down') {
       // A listener exists but no reachable owner answers. Before booting a
       // bootstrap server (which forks yet another generation), try the
-      // non-forking recovery first: on Linux, if the socket FILE is gone but a
-      // botmux server still LISTENs on the pathname, SIGUSR1 makes it recreate
-      // the socket (same pid, sessions survive). Covers the multi-orphan
-      // shape: recover the NEWEST botmux listener; older displaced generations
-      // are reaped below against the recovered owner.
-      if (platform === 'linux') {
-        const censusPids = opts.listeningServerPids ?? listeningServersOnPath;
+      // non-forking recovery first: on Linux and macOS, if the socket FILE is
+      // gone (ENOENT) while a botmux server still holds the bound pathname,
+      // SIGUSR1 makes it recreate the socket (same pid, sessions survive).
+      // Covers the multi-orphan shape: recover the strictly newest botmux
+      // listener; older displaced generations are reaped below against the
+      // recovered owner.
+      if (platform === 'linux' || platform === 'darwin') {
+        const censusPids = opts.listeningServerPids
+          ?? (opts.socketBindings !== undefined ? () => listeners.map(b => b.pid) : listeningServersOnPath);
+        const startTicks = opts.startTicks ?? ((pid: number) => procStartTicks(pid, platform));
         const liveListeners = censusPids(socketPath, platform) ?? [];
         const isBotmux = (pid: number) => {
           const proc = procs.find(p => p.pid === pid);
           return proc ? argvCarriesBotmuxSession(proc.cmd) : false;
         };
-        const recoverPid = newestBotmuxListener(liveListeners, isBotmux, procStartTicks);
+        const recoverPid = newestBotmuxListener(liveListeners, isBotmux, startTicks);
         if (recoverPid !== null) {
+          const expectedStartTicks = startTicks(recoverPid);
           const recovered = recoverNewestBotmuxSocket(socketPath, platform, recoverPid, {
-            listeningServerPids: censusPids, isBotmuxListener: isBotmux, recreateSocket: opts.recreateSocket,
+            listeningServerPids: censusPids,
+            socketFilePresent: opts.socketFilePresent,
+            isBotmuxListener: isBotmux,
+            startTicks,
+            expectedStartTicks,
+            requireStartTicks: platform === 'darwin',
+            recreateSocket: opts.recreateSocket,
           });
           if (recovered) {
             // Give the server a beat to re-bind, then see if it now answers.
