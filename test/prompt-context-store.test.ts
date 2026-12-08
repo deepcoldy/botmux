@@ -281,6 +281,22 @@ describe('prompt-context-store', () => {
     expect(claimByPrompt('sess-1', 'turn-4', dispatched)).toBe('E4');
   });
 
+  it('claims when Claude Code hands the hook a <pasted_content>-wrapped multi-line paste', () => {
+    const typed = '<role context="team" chat_id="oc_x">\n规则正文\n</role>\n\n@bot 验证下数据';
+    const hookPrompt = `\n\n<pasted_content id="b8b1">\n${typed}\n</pasted_content id="b8b1">\n`;
+    expect(fingerprintPromptText(hookPrompt)).toBe(fingerprintPromptText(typed));
+    expect(prefixOf(hookPrompt)).toBe(prefixOf(typed));
+
+    writePromptContext('sess-paste', 'turn-paste', typed, '<mentions><mention name="bot" /></mentions>');
+    expect(claimByPrompt('sess-paste', 'turn-paste', hookPrompt)).toBe('<mentions><mention name="bot" /></mentions>');
+  });
+
+  it('keeps a mismatched <pasted_content> wrapper verbatim', () => {
+    const typed = 'hello';
+    const mismatched = '<pasted_content id="a">\nhello\n</pasted_content id="b">';
+    expect(fingerprintPromptText(mismatched)).not.toBe(fingerprintPromptText(typed));
+  });
+
   it('aligns fingerprinting with sanitizeClaudeInput when text starts with ZWJ emoji or ZWSP', () => {
     // Claude PTY write strips ZWJ/ZWSP/BOM before typing; without <user_message>
     // leading user text starts at index 0, so both sides must produce identical keys.

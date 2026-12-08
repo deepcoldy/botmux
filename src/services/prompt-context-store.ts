@@ -29,6 +29,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, unl
 import { join } from 'node:path';
 import { config } from '../config.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
+import { unwrapClaudePastedContent } from '../utils/prompt-display-strip.js';
 import { CLAUDE_STRIPPED_INVISIBLE_RE, normaliseForFingerprint } from './claude-transcript.js';
 
 /** sidecar 保留上限：超出按 mtime 淘汰最旧的。 */
@@ -38,8 +39,10 @@ const SIDECAR_TTL_MS = 24 * 60 * 60 * 1000;
 /** 前缀兜底匹配长度：与 makeSubmitFingerprint 一致，足以覆盖 paste 污染前的完好区。 */
 const PREFIX_FALLBACK_LEN = 30;
 
+/** Claude Code 把多行 paste 包成 `<pasted_content id="…">…</pasted_content id="…">`
+ *  再交给 UserPromptSubmit hook；PTY 侧写 sidecar 时没有这层壳，两侧都先解包再算键。 */
 function normalisePromptKeyText(text: string): string {
-  return normaliseForFingerprint(text.replace(CLAUDE_STRIPPED_INVISIBLE_RE, ''));
+  return normaliseForFingerprint(unwrapClaudePastedContent(text).replace(CLAUDE_STRIPPED_INVISIBLE_RE, ''));
 }
 
 function sessionDir(sessionId: string, dataDir = config.session.dataDir): string {
