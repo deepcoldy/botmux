@@ -70,6 +70,8 @@ export interface ResolvedDashboardSettingsView {
   /** User-owned per-brand OpenAPI origins; empty string means unset. */
   larkOpenApiBaseUrls?: { feishu: string; lark: string };
   publicReadOnly: boolean;
+  /** Default-OFF switch: local TCP peers auto-resolve as legacy owner. */
+  trustLocalPeer: boolean;
   openTerminalInFeishu: boolean;
   taskProgressInCard: boolean;
   taskProgressMinSteps: number;
@@ -322,6 +324,7 @@ export type ApplySettingsWriteError =
   | 'invalid_botToBotSerialInput'
   | 'invalid_worktreeRoot'
   | 'invalid_publicReadOnly'
+  | 'invalid_trustLocalPeer'
   | 'invalid_openTerminalInFeishu'
   | 'invalid_taskProgressInCard'
   | 'invalid_taskProgressMinSteps'
@@ -579,6 +582,12 @@ export async function applySettingsWrite(
       return { ok: false, error: 'invalid_publicReadOnly' };
     }
     patch.publicReadOnly = obj.publicReadOnly;
+  }
+  if ('trustLocalPeer' in obj) {
+    if (typeof obj.trustLocalPeer !== 'boolean') {
+      return { ok: false, error: 'invalid_trustLocalPeer' };
+    }
+    patch.trustLocalPeer = obj.trustLocalPeer;
   }
   if ('openTerminalInFeishu' in obj) {
     if (typeof obj.openTerminalInFeishu !== 'boolean') {
