@@ -1000,6 +1000,40 @@ function logIdleAutoCompactWait(
   }
 }
 
+/** The waits the info log above says nothing about (no stretch to time, a
+ *  busy CLI before the stretch is due, an already handled stretch), as a key
+ *  and a line for the debug log. Waits the info log does report return
+ *  undefined, so the two never say the same thing. */
+function silentIdleAutoCompactWait(
+  ds: IdleAutoCompactSessionState,
+  decision: IdleAutoCompactWaitDecision,
+): { key: string; text: string } | undefined {
+  switch (decision.reason) {
+    case 'not_idle':
+      if (decision.due) return undefined;
+      if (decision.stretch === undefined) {
+        return ds.lastScreenStatus === 'idle'
+          ? { key: 'no_stretch', text: 'no warm stretch to time (no botmux turn has gone busy and idle since the CLI started)' }
+          : { key: `no_stretch:${ds.lastScreenStatus}`, text: `no warm stretch to time; the CLI is ${ds.lastScreenStatus ?? 'unknown'}` };
+      }
+      return { key: `busy:${decision.stretch}`, text: `the CLI is ${ds.lastScreenStatus ?? 'unknown'} before this stretch is due` };
+    case 'handled':
+      return { key: `handled:${decision.stretch}`, text: 'this stretch was already compacted or skipped' };
+    default:
+      return undefined;
+  }
+}
+
+/** Last debug key per session: a reason is written when it changes, not on
+ *  every sweep. In-memory. */
+const idleAutoCompactDebugKey = new WeakMap<object, string>();
+
+function debugOnChange(ds: object, key: string, line: () => string, debug: ((message: string) => void) | undefined): void {
+  if (!debug || idleAutoCompactDebugKey.get(ds) === key) return;
+  idleAutoCompactDebugKey.set(ds, key);
+  debug(line());
+}
+
 export type IdleAutoCompactNotice =
   | { kind: 'compacted'; idleMinutes: number; tokens?: number }
   | { kind: 'refused'; idleMinutes: number; reason: IdleAutoCompactRefusalReason; attempts: number }
@@ -1097,6 +1131,9 @@ export interface IdleAutoCompactSweepDeps {
   compact(ds: DaemonSession, turnId: string): boolean;
   notify(ds: DaemonSession, notice: IdleAutoCompactNotice): void;
   log(message: string): void;
+  /** Why an opted-in session is waiting when the info log says nothing
+   *  (no stretch, handled, unsupported, unsettled compact); once per change. */
+  debug?(message: string): void;
   minContextTokens?: number;
 }
 
@@ -1112,7 +1149,11 @@ export function runIdleAutoCompactSweep(
     // Always read through ds.session: the store's updateSession re-assigns the
     // row's fields onto the session object, replacing this nested object.
     const current = (): IdleAutoCompactSetting | undefined => ds.session.idleAutoCompact;
-    if (!current()?.enabled) continue;
+    if (!current()?.enabled) {
+      // Turned off: a reason seen before is new again once it is back on.
+      idleAutoCompactDebugKey.delete(ds);
+      continue;
+    }
     const id = ds.session.sessionId.slice(0, 8);
     try {
       // An unsettled claim is a hard stop regardless of handled/stretch. If a
@@ -1123,6 +1164,7 @@ export function runIdleAutoCompactSweep(
         const idle = unsettled.idleBeforeSettled
           ?? (ds.lastScreenStatus === 'idle' ? ds.idleSinceAt : undefined);
         if (!hasCompleted(ds, unsettled)) {
+          debugOnChange(ds, `unsettled:${unsettled.turnId}`, () => `[idle-compact] ${id} waiting: /compact ${unsettled.turnId} not settled yet`, deps.debug);
           if (unsettled.idleBeforeSettled !== undefined
             && ds.idleAutoCompactDispatchedTurnId !== unsettled.turnId) {
             // This claim came from another process. Its idle edge is durable,
@@ -1135,7 +1177,10 @@ export function runIdleAutoCompactSweep(
           }
           continue;
         }
-        if (idle === undefined) continue;
+        if (idle === undefined) {
+          debugOnChange(ds, `settling:${unsettled.turnId}`, () => `[idle-compact] ${id} waiting: /compact ${unsettled.turnId} completed, waiting for its idle edge`, deps.debug);
+          continue;
+        }
         settleCompletedIdleCompact(ds, current()!, unsettled, idle);
         try { deps.persist(ds); }
         catch (error) {
@@ -1156,7 +1201,10 @@ export function runIdleAutoCompactSweep(
         deps.log(`[idle-compact] ${id} gave up retrying (refused ${abandoned.attempts}x, last: ${abandoned.reason}): `
           + 'the CLI went busy before the next try; this stretch is left alone');
       }
-      if (!deps.supported(ds)) continue;
+      if (!deps.supported(ds)) {
+        debugOnChange(ds, 'unsupported', () => `[idle-compact] ${id} skipped: this session does not support idle auto-compact`, deps.debug);
+        continue;
+      }
       // Turned on mid-stretch: mirror the live warm stretch onto the row so a
       // daemon restart continues it instead of seeing an unexplained stretch.
       const live = stretchStart(ds);
@@ -1171,9 +1219,14 @@ export function runIdleAutoCompactSweep(
         minContextTokens: minTokens,
       });
       if (decision.action === 'wait') {
+        const silent = silentIdleAutoCompactWait(ds, decision);
+        if (silent) debugOnChange(ds, silent.key, () => `[idle-compact] ${id} waiting: ${silent.text}`, deps.debug);
+        // The info log speaks for this wait; a silent reason seen again later is new.
+        else idleAutoCompactDebugKey.delete(ds);
         logIdleAutoCompactWait(ds, id, current()!, decision, now, deps.log);
         continue;
       }
+      idleAutoCompactDebugKey.delete(ds);
       const idleMinutes = Math.floor(decision.idleMs / 60_000);
       if (decision.action === 'cold') {
         const cold = current()!;

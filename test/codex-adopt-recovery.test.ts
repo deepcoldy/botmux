@@ -387,6 +387,44 @@ describe('adopted Codex recovery around a passed mark', () => {
     ]);
   });
 
+  it('drops the old byte floor after re-anchoring and uses the passed time floor', () => {
+    const atOffset = (kind: CodexBridgeEvent['kind'], timestampMs: number, text: string, offset: number): CodexBridgeEvent => ({
+      ...event(kind, timestampMs, text),
+      uuid: `${rollout}#antigravity-generation-1:${offset}`,
+      rolloutPath: rollout,
+      rolloutOffset: offset,
+    });
+    const queue = adoptQueue(12_000);
+    queue.mark('om_typo', typo, 10_000);
+    queue.mark('om_ask', ask, 10_500);
+    queue.ingest([
+      atOffset('user', 11_000, ask, 10),
+      atOffset('assistant_final', 12_000, 'answer B', 20),
+    ]);
+    expect(queue.drainEmittable()).toMatchObject([{ turnId: 'om_ask', finalText: 'answer B' }]);
+    checkpointCodexAdoptTurns(path, rollout, queue, 1_000_000);
+    const events = [
+      atOffset('user', 11_000, ask, 10),
+      atOffset('assistant_final', 12_000, 'answer B', 20),
+      atOffset('user', 21_000, typo, 30),
+      atOffset('assistant_final', 22_000, 'late answer A', 40),
+    ];
+
+    const control = adoptQueue(30_000);
+    const oldCoordinates = restoreCodexAdoptTurns(path, rollout, control, events, 25_000, 30_000);
+    control.absorb(oldCoordinates.history);
+    control.ingest(oldCoordinates.live);
+    expect(control.drainEmittable()).toEqual([]);
+
+    const restored = adoptQueue(30_000);
+    const recovery = restoreCodexAdoptTurns(
+      path, rollout, restored, events, 25_000, 30_000, { transcriptReanchored: true },
+    );
+    restored.absorb(recovery.history);
+    restored.ingest(recovery.live);
+    expect(restored.drainEmittable()).toMatchObject([{ turnId: 'om_typo', finalText: 'late answer A' }]);
+  });
+
   it('keeps a restored passed mark through attach-prune until its late record arrives', () => {
     const queue = adoptQueue(12_000);
     queue.mark('om_typo', typo, 10_000, undefined, { jsonlPath: rollout, offsetAtMark: 0 });

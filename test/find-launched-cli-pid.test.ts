@@ -272,7 +272,6 @@ function runWorkerWiring(late: boolean, options: {
     // The slice calls this closure (declared earlier in spawnCliBody, outside
     // the slice) after it resolves the real CLI leaf. PID resolution is what
     // this suite covers; the lease bookkeeping is exercised elsewhere.
-    attachTraexLeaseCli: vi.fn(),
     scopePayloadLauncherActive: options.scopeLaunched ?? options.scopePayloadPid !== undefined,
     lastSpawnOuterBwrapActive: false, lastSpawnTraexLauncherActive: false, lastSpawnCodexLauncherActive: false,
     lastSpawnCodexExecutable: undefined,
@@ -423,7 +422,6 @@ describe('worker wrapper PID wiring', () => {
         expect(scope.backend.cliPid).toBe(200);
         expect(scope.bridgeCliPid).toBe(200);
         scope.publishLocalProcessAttestation.mockClear();
-        scope.attachTraexLeaseCli.mockClear();
         options.comm = 'traex';
         options.childComms[200] = 'node';
       },
@@ -432,7 +430,6 @@ describe('worker wrapper PID wiring', () => {
     expect(result.backend.cliPid).toBe(100);
     expect(result.bridgeCliPid).toBe(100);
     expect(publicationPids(result)).toEqual([100]);
-    expect(result.attachTraexLeaseCli.mock.calls).toEqual([[100]]);
   });
 
   it.each([false, true])('discovers a delayed TRAE child without a sandbox or wrapperCli setting (late PID=%s)', late => {

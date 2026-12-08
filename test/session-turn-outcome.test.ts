@@ -126,7 +126,7 @@ describe('recordTurnOutcome', () => {
     expect(lastTurn).toEqual({ turnId: 't1', outcome: 'delivered', at: clock, summary: '已修好登录超时' });
     expect(ds.session.lastTurn).toEqual(lastTurn);
     expect(h.writes).toEqual([lastTurn]);
-    expect(patches).toEqual([{ sessionId: 's-drain', patch: { lastTurn } }]);
+    expect(patches).toEqual([{ sessionId: 's-drain', patch: { lastTurn, backgroundOnly: null } }]);
   });
 
   it('records no output when the final reply never lands within the wait', async () => {
@@ -332,7 +332,7 @@ describe('recordUnstartedTurnExpiry', () => {
     });
     expect(ds.session.lastTurn).toEqual(lastTurn);
     expect(h.writes).toEqual([lastTurn]);
-    expect(patches).toEqual([{ sessionId: 's-expiry', patch: { lastTurn } }]);
+    expect(patches).toEqual([{ sessionId: 's-expiry', patch: { lastTurn, backgroundOnly: null } }]);
     expect(taskEvents).toEqual([{ chatId: 'oc_a', sessionId: 's-expiry' }]);
     // 证据只有允许名单里的错误码：不持久化任何终端画面/摘要内容。
     expect(lastTurn).not.toHaveProperty('summary');
@@ -914,7 +914,7 @@ describe('holdLastTurnThrough', () => {
     expect(isMaintenanceTurnId('om_123')).toBe(false);
     const held = holdLastTurnThrough(ds, clock);
     expect(held).toEqual({ turnId: 't1', outcome: 'delivered', at: clock - 10, heldThrough: clock });
-    expect(patches).toEqual([{ sessionId: 's-hold', patch: { lastTurn: held } }]);
+    expect(patches).toEqual([{ sessionId: 's-hold', patch: { lastTurn: held, backgroundOnly: null } }]);
     // 续期不是新结果，不再通知管家。
     expect(taskEvents).toEqual([]);
     expect(deriveSessionTaskStatus({ status: 'idle', lastMessageAt: clock, lastTurn: held }).kind).toBe('delivered');

@@ -46,7 +46,7 @@ import { commandPrecedesMentions, isCommandTargetOnly } from './mention-targets.
 import { recordObservedBots, listObservedBots } from '../../services/observed-bots-store.js';
 import { isTeamBot, recordTeamBot } from '../../services/team-bots-store.js';
 import { isPlatformTeamBotTrustedBy, isPlatformHallChat, isPlatformTeamMember, isTeamGroupChatFor, isLegacyTeamGroupChat } from '../../services/platform-team-store.js';
-import { getBotUnionId, recordBotUnionId, recordBotUnionIdFromMentions } from '../../services/bot-union-ids-store.js';
+import { getBotUnionId, recordBotUnionIdSafely, recordBotUnionIdFromMentions } from '../../services/bot-union-ids-store.js';
 import { readBotAdminUnions } from '../../services/bot-admin-unions-store.js';
 import { trustsFederatedSameOwnerBot } from '../../services/federated-bot-trust.js';
 import { isStewardSilentJoin } from '../../services/steward-auto-join.js';
@@ -7161,7 +7161,7 @@ export function createLarkEventDispatcherRuntime(
         // on heartbeat for the team roster), then only echoed `/close` matters.
         if (isSelfMessage) {
           const selfUnionId = sender.sender_id?.union_id as string | undefined;
-          if (selfUnionId && recordBotUnionId(config.session.dataDir, larkAppId, selfUnionId)) {
+          if (selfUnionId && recordBotUnionIdSafely(config.session.dataDir, larkAppId, selfUnionId)) {
             logger.info(`[${larkAppId}] learned own bot union_id from self-message echo`);
           }
           try {

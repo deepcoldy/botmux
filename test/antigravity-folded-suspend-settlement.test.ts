@@ -46,6 +46,7 @@ import {
   readBridgeTurnJournal,
   selectRestorableBridgeTurns,
   writeBridgeTurnJournal,
+  type BridgeTurnJournalEntry,
 } from '../src/services/bridge-turn-journal.js';
 import { baselineJsonlCursor } from '../src/services/jsonl-cursor.js';
 import { shouldNotifyTurnFailure } from '../src/services/turn-failure-notice.js';
@@ -1003,6 +1004,9 @@ describe('Antigravity cold-resume restart interruption scan & journal recovery',
       opts: {
         preAttachTurn?: { turnId: string; body: string; markTimeMs: number };
         journalTurn?: { turnId: string; body: string; markTimeMs: number };
+        journalOffsetAtMark?: number;
+        journalCursor?: BridgeTurnJournalEntry['antigravityCursor'];
+        additionalJournalEntries?: BridgeTurnJournalEntry[];
       } = {},
     ) => {
       const journalTurn = opts.journalTurn ?? {
@@ -1018,10 +1022,11 @@ describe('Antigravity cold-resume restart interruption scan & journal recovery',
       writeBridgeTurnJournal(journalPath, [{
         turnId: journalTurn.turnId,
         jsonlPath: fullPath,
-        offsetAtMark: 0,
+        offsetAtMark: opts.journalOffsetAtMark ?? 0,
+        ...(opts.journalCursor ? { antigravityCursor: opts.journalCursor } : {}),
         markTimeMs: journalTurn.markTimeMs,
         fingerprint: larkEnvelope(journalTurn.turnId, journalTurn.body),
-      }]);
+      }, ...(opts.additionalJournalEntries ?? [])]);
       const queue = new CodexBridgeQueue();
       if (opts.preAttachTurn) {
         queue.mark(
@@ -1084,7 +1089,11 @@ describe('Antigravity cold-resume restart interruption scan & journal recovery',
           flushAntigravityTrailingFinal?: boolean;
           expectedAntigravityTrailingFinal?: { uuid: string; offset: number };
         }) => {
-          const result = drainAntigravityTranscript(p, off, {}, {
+          const result = drainAntigravityTranscript(
+            p,
+            off,
+            (scope.structuredBridgeDriverState as AntigravityTranscriptState | undefined) ?? {},
+            {
             adoptMode: false,
             flushTrailingFinal: opts?.flushAntigravityTrailingFinal === true,
             expectedTrailingFinal: opts?.expectedAntigravityTrailingFinal,
@@ -1150,6 +1159,114 @@ describe('Antigravity cold-resume restart interruption scan & journal recovery',
       expect(unfinished.scope.pendingRestartInterruption).toEqual({ turnOpen: true, tasks: [] });
       expect(unfinished.recovery.restored).toBeGreaterThan(0);
       expect(unfinished.emitBatches.flat()).toEqual([]);
+    });
+
+    it('re-anchors a persisted journal cursor when the transcript shrank while the worker was down', () => {
+      const body = 'Quick status check while task 1 runs?';
+      const result = runAttach([
+        userRecord(10, new Date(tHost).toISOString(), FOLDED_TURN_ID, body),
+        plannerRecord(11, new Date(tHost + 1_000).toISOString(), 'OLD_CONSUMED_REPLY'),
+        userRecord(20, new Date(tFolded).toISOString(), FOLDED_TURN_ID, body),
+        plannerRecord(21, new Date(tFinal).toISOString(), 'NEW_REPLY_AFTER_REBUILD'),
+      ], {
+        journalOffsetAtMark: 1_000_000,
+        journalCursor: {
+          transcriptPath: fullPath,
+          transcriptFileIdentity: '1:old-inode',
+          transcriptMaxStepIndex: 11,
+          transcriptConsumedSteps: [
+            { type: 'USER_INPUT', ranges: [{ start: 10, end: 10 }] },
+            { type: 'PLANNER_RESPONSE', ranges: [{ start: 11, end: 11 }] },
+          ],
+          transcriptCursorComplete: true,
+        },
+      });
+
+      expect(result.recovery.restored).toBeGreaterThan(0);
+      expect(result.drainedEvents).toContainEqual(expect.objectContaining({
+        kind: 'assistant_final', text: 'NEW_REPLY_AFTER_REBUILD',
+      }));
+      expect(result.drainedEvents).not.toContainEqual(expect.objectContaining({
+        text: 'OLD_CONSUMED_REPLY',
+      }));
+      expect(result.emitBatches.flat().filter(turn => turn.finalText === 'NEW_REPLY_AFTER_REBUILD'))
+        .toHaveLength(1);
+      expect(result.scope.codexBridgeOffset).toBeLessThan(1_000_000);
+      expect(result.scope.structuredBridgeDriverState.transcriptGeneration).toBe(1);
+    });
+
+    it('uses the earliest consistent cursor for pending marks at different offsets', () => {
+      const turnA = FOLDED_TURN_ID;
+      const turnB = 'om_pending_b_after_shrink';
+      const bodyA = 'Question A before shrink';
+      const bodyB = 'Question B before shrink';
+      const atA = tFolded;
+      const atB = tFolded + 10_000;
+      const earlyCursor: NonNullable<BridgeTurnJournalEntry['antigravityCursor']> = {
+        transcriptPath: fullPath,
+        transcriptFileIdentity: '1:shared-old-inode',
+        transcriptMaxStepIndex: 2,
+        transcriptConsumedSteps: [
+          { type: 'USER_INPUT', ranges: [{ start: 1, end: 1 }] },
+          { type: 'PLANNER_RESPONSE', ranges: [{ start: 2, end: 2 }] },
+        ],
+        transcriptTail: { start: 0, endOffset: 1000, sha256: '0'.repeat(64) },
+        transcriptCursorComplete: true,
+      };
+      const laterCursor: NonNullable<BridgeTurnJournalEntry['antigravityCursor']> = {
+        ...earlyCursor,
+        transcriptMaxStepIndex: 21,
+        transcriptConsumedSteps: [
+          { type: 'USER_INPUT', ranges: [{ start: 1, end: 1 }, { start: 20, end: 20 }] },
+          { type: 'PLANNER_RESPONSE', ranges: [{ start: 2, end: 2 }, { start: 21, end: 21 }] },
+        ],
+        transcriptTail: { start: 0, endOffset: 2000, sha256: '1'.repeat(64) },
+      };
+      const result = runAttach([
+        userRecord(1, new Date(tHost).toISOString(), 'om_old', 'Already consumed history'),
+        plannerRecord(2, new Date(tHost + 1000).toISOString(), 'OLD_CONSUMED_REPLY'),
+        userRecord(20, new Date(atA).toISOString(), turnA, bodyA),
+        plannerRecord(21, new Date(atA + 1000).toISOString(), 'PENDING_REPLY_A'),
+        userRecord(30, new Date(atB).toISOString(), turnB, bodyB),
+        plannerRecord(31, new Date(atB + 1000).toISOString(), 'PENDING_REPLY_B'),
+      ], {
+        journalTurn: { turnId: turnA, body: bodyA, markTimeMs: atA - 500 },
+        journalOffsetAtMark: 1_000_000,
+        journalCursor: earlyCursor,
+        additionalJournalEntries: [{
+          turnId: turnB,
+          jsonlPath: fullPath,
+          offsetAtMark: 1_100_000,
+          markTimeMs: atB - 500,
+          fingerprint: larkEnvelope(turnB, bodyB),
+          antigravityCursor: laterCursor,
+        }],
+      });
+
+      expect(result.recovery.restored).toBe(2);
+      const delivered = result.emitBatches.flat();
+      expect(delivered.filter(turn => turn.finalText === 'PENDING_REPLY_A')).toHaveLength(1);
+      expect(delivered.filter(turn => turn.finalText === 'PENDING_REPLY_B')).toHaveLength(1);
+      expect(result.drainedEvents).not.toContainEqual(expect.objectContaining({ text: 'OLD_CONSUMED_REPLY' }));
+      expect(delivered.filter(turn => turn.finalText !== undefined)).toHaveLength(2);
+    });
+
+    it('does not bypass invalid-offset recovery for an incomplete persisted cursor', () => {
+      const result = runAttach([
+        userRecord(20, new Date(tFolded).toISOString(), FOLDED_TURN_ID, 'Quick status check while task 1 runs?'),
+        plannerRecord(21, new Date(tFinal).toISOString(), 'MUST_NOT_USE_INCOMPLETE_CURSOR'),
+      ], {
+        journalOffsetAtMark: 1_000_000,
+        journalCursor: {
+          transcriptPath: fullPath,
+          transcriptFileIdentity: '1:old-inode',
+          transcriptMaxStepIndex: 11,
+          transcriptCursorComplete: false,
+        },
+      });
+      expect(result.recovery.restored).toBe(0);
+      expect(result.drainedEvents).toEqual([]);
+      expect(result.scope.codexBridgeOffset).toBe(statSync(fullPath).size);
     });
 
     it('does not let a verified pre-restart candidate flush a marked post-restart successor final', () => {

@@ -20,6 +20,8 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
+import { withFileLockSync, type FileLockOptions } from '../utils/file-lock.js';
+import { logger } from '../utils/logger.js';
 
 type FileEntry = { unionId: string; learnedAt: number };
 type FileShape = Record<string, FileEntry>;
@@ -49,21 +51,65 @@ export function getBotUnionId(dataDir: string, larkAppId: string): string | unde
  * Persist a bot's own union_id learned from its message echo. Returns true iff
  * the store changed (first learn or a corrected value), so callers can log
  * exactly once. No-op on empty ids.
+ *
+ * The identical-mapping case returns BEFORE taking the cross-process lock:
+ * learning runs on the hot message path (every self-@mention / self echo), and
+ * an idempotent re-learn must not queue behind another process's lock or turn a
+ * lock-timeout into a thrown error. The locked section re-reads and re-checks,
+ * so concurrent writers still serialize the read-modify-write.
+ *
+ * `lockOptions` defaults to the lock's bounded blocking wait (used by deliberate
+ * callers/tests). The event-path safe wrapper passes `maxWaitMs: 0` for a
+ * non-blocking try-lock: the synchronous lock wait parks the whole daemon event
+ * loop via Atomics.wait, so a contended first learn on the hot path must fail
+ * fast and let a later event retry instead of freezing every message/timer.
  */
 export function recordBotUnionId(
   dataDir: string,
   larkAppId: string,
   unionId: string,
   now: number = Date.now(),
+  lockOptions: FileLockOptions = {},
 ): boolean {
   const app = (larkAppId ?? '').trim();
   const uid = (unionId ?? '').trim();
   if (!app || !uid) return false;
-  const data = readFile(dataDir);
-  if (data[app]?.unionId === uid) return false;
-  data[app] = { unionId: uid, learnedAt: now };
-  atomicWriteFileSync(filePath(dataDir), JSON.stringify(data, null, 2) + '\n');
-  return true;
+  const fp = filePath(dataDir);
+  if (readFile(dataDir)[app]?.unionId === uid) return false;
+  return withFileLockSync(fp, () => {
+    const data = readFile(dataDir);
+    const current = data[app];
+    if (current?.unionId === uid || (current && current.learnedAt > now)) return false;
+    data[app] = { unionId: uid, learnedAt: now };
+    atomicWriteFileSync(fp, JSON.stringify(data, null, 2) + '\n');
+    return true;
+  }, lockOptions);
+}
+
+/**
+ * Best-effort variant for the event-ingest path: union-id learning is an
+ * identity cache write, never part of message routing. It uses a non-blocking
+ * try-lock (`maxWaitMs: 0`): the synchronous lock wait parks the whole daemon
+ * event loop, so under contention the call fails fast, logs, and reports "no
+ * change"; the next self-@mention / self echo retries the learn. Any disk
+ * error is contained the same way instead of propagating into
+ * processMessageEvent and aborting that message's routing.
+ */
+export function recordBotUnionIdSafely(
+  dataDir: string,
+  larkAppId: string,
+  unionId: string,
+  now: number = Date.now(),
+): boolean {
+  try {
+    return recordBotUnionId(dataDir, larkAppId, unionId, now, { maxWaitMs: 0 });
+  } catch (err) {
+    logger.warn(
+      `[bot-union-ids] failed to record union_id for app ${(larkAppId ?? '').trim()}: `
+      + `${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
 }
 
 /** A mention entry from a Lark message event (shape-tolerant subset). */
@@ -86,7 +132,7 @@ export function recordBotUnionIdFromMentions(
   for (const m of mentions) {
     const id = m && typeof m.id === 'object' ? m.id : undefined;
     if (id?.open_id === selfOpenId && typeof id.union_id === 'string' && id.union_id.trim()) {
-      return recordBotUnionId(dataDir, larkAppId, id.union_id, now);
+      return recordBotUnionIdSafely(dataDir, larkAppId, id.union_id, now);
     }
   }
   return false;

@@ -24,7 +24,6 @@ import { withFileLockSync } from '../src/utils/file-lock.js';
 import { TurnTerminalDeduper } from '../src/services/turn-terminal-deduper.js';
 import { buildSessionChildEnv } from '../src/core/env-policy.js';
 import { applySessionTagPathEnv } from '../src/core/session-tag-env.js';
-import { applyTraexRuntimeOwnershipEnv } from '../src/services/traex-runtime-gate.js';
 import { protectedHttpEgressPolicyDigest } from '../src/core/protected-http-egress.js';
 import {
   protectedHttpEgressAuthTokenPath,
@@ -356,7 +355,6 @@ describe('worker RPC shutdown barrier', () => {
       sandboxTreeOutlivesWorker: false,
       codexRpcEngine: engine,
       codexBridgeQueue: { peek: () => [], stopRpcActive: vi.fn(), dropPendingTurn: vi.fn() },
-      traexRpcLeaseContext: undefined,
       clearRpcEnginePidMarker: vi.fn(),
       stopStructuredStartGraceRecheck: vi.fn(),
       saveUnsentInputsForSuccessor: vi.fn(),
@@ -373,12 +371,6 @@ describe('worker RPC shutdown barrier', () => {
     );
     const close = loadWorkerMessageHandler('close', scope);
     return { scope, engine, release, shutdown, close };
-  }
-
-  function unprovenLease(scope: Record<string, any>) {
-    const markDeathUnproven = vi.fn(async () => {});
-    scope.traexRpcLeaseContext = { settled: false, lease: { markDeathUnproven } };
-    return markDeathUnproven;
   }
 
   it('keeps the worker alive until detached app-server cleanup finishes', async () => {
@@ -404,11 +396,9 @@ describe('worker RPC shutdown barrier', () => {
 
   it.each(['false', 'throw'] as const)('records unproven parent-exit teardown and still finishes remaining cleanup (%s)', async mode => {
     const h = shutdownHarness();
-    const markDeathUnproven = unprovenLease(h.scope);
     if (mode === 'throw') h.engine.stopAndWait.mockRejectedValue(new Error('unverified group'));
     else h.engine.stopAndWait.mockResolvedValue(false as any);
     await h.shutdown('disconnect', 0);
-    expect(markDeathUnproven).toHaveBeenCalledWith(4242);
     expect(h.scope.saveUnsentInputsForSuccessor).toHaveBeenCalledOnce();
     expect(h.scope.killCli).toHaveBeenCalledOnce();
     expect(h.scope.process.exit).toHaveBeenCalledWith(0);
@@ -416,11 +406,9 @@ describe('worker RPC shutdown barrier', () => {
 
   it.each(['false', 'throw'] as const)('marks unproven local-close teardown before failing the close (%s)', async mode => {
     const h = shutdownHarness();
-    const markDeathUnproven = unprovenLease(h.scope);
     if (mode === 'throw') h.engine.stopAndWait.mockRejectedValue(new Error('unverified group'));
     else h.engine.stopAndWait.mockResolvedValue(false as any);
     await h.close({ type: 'close' });
-    expect(markDeathUnproven).toHaveBeenCalledWith(4242);
     expect(h.scope.process.exit).toHaveBeenCalledWith(1);
     expect(h.scope.killCli).not.toHaveBeenCalled();
     expect(h.scope.clearSendMarkers).not.toHaveBeenCalled();
@@ -529,9 +517,6 @@ describe('worker protected egress observability', () => {
         BOTMUX_PROTECTED_EGRESS_PROTOCOL: 'stale-protocol', BOTMUX_PROTECTED_EGRESS_REQUIRED: '1', MIX_AUTH_TOKEN: 'local-business-fixture' } },
       cfg: {}, buildSessionChildEnv, PROTECTED_HTTP_EGRESS_SOCKET_ENV: 'BOTMUX_PROTECTED_EGRESS_SOCKET',
       PROTECTED_HTTP_EGRESS_PROTOCOL_ENV: 'BOTMUX_PROTECTED_EGRESS_PROTOCOL',
-      traexLaunchHelperPath: undefined,
-      traexSpawnLeaseContext: undefined,
-      applyTraexRuntimeOwnershipEnv,
       applySessionTagPathEnv,
     });
     expect(env.MIX_AUTH_TOKEN).toBe('local-business-fixture');

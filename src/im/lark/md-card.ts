@@ -27,6 +27,7 @@ import { randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
 import MarkdownIt from 'markdown-it';
 import { repairCardStrongPunctuation } from './card-strong-punctuation.js';
+import { protectCardMarkdownUrls } from './card-markdown-urls.js';
 import type Token from 'markdown-it/lib/token.mjs';
 import StateInline from 'markdown-it/lib/rules_inline/state_inline.mjs';
 import { t, type Locale } from '../../i18n/index.js';
@@ -1572,6 +1573,10 @@ export function buildCardBodyElements(
   // label like `**说明：**正文` shows raw asterisks. Move the punctuation
   // across the delimiter; already-renderable markdown stays byte-identical.
   input = repairCardStrongPunctuation(input);
+  // Protect HTTP(S) URLs with Markdown-special characters (both explicit
+  // `[title](url)` destinations and bare URLs) so Feishu does not truncate
+  // them or render underscores inside URLs as italics.
+  input = protectCardMarkdownUrls(input);
   // Pre-pass: a line that is nothing but 2+ images renders as a side-by-side
   // image row (column_set) instead of stacked full-width images. Everything
   // else flows through the markdown element builder unchanged. Fence-aware so

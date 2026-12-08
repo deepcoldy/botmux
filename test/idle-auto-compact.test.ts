@@ -50,6 +50,7 @@ import { idleAutoCompactCardState, stampIdleSinceAt } from '../src/core/worker-p
 import { autoCompactBlockers, isAutoCompactEligible, type AutoCompactBlocker, type AutoCompactEligibilitySnapshot } from '../src/core/auto-compact.js';
 import { AwaySummaryFocus, FOCUS_IN, FOCUS_OUT } from '../src/services/away-summary-focus.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { noteOpeningTurnStarted, noteReforkTurnStarted } from '../src/core/refork-turn-start.js';
 
 const MIN = 60_000;
 const T0 = Date.UTC(2026, 10, 2, 1, 0, 0);
@@ -1707,5 +1708,173 @@ describe('idleAutoCompact bot / global default', () => {
   ] as const)('notify=%s posts %j', (mode, posted) => {
     const kinds = ['compacted', 'refused', 'interrupted', 'skipped_small'] as const;
     expect(kinds.filter(kind => idleAutoCompactNoticeAllowed(kind, mode))).toEqual(posted);
+  });
+});
+
+describe('a session woken by a Lark message after an idle suspend', () => {
+  function suspended(id: string): DaemonSession {
+    const ds = makeDs(id, { enabled: true, minutes: 20 });
+    edge(ds, 'idle', T0);
+    // suspendWorker(): stretch, arm and screen state all dropped.
+    clearIdleAutoCompactStretch(ds);
+    ds.idleSinceAt = undefined;
+    ds.lastScreenStatus = undefined;
+    return ds;
+  }
+
+  it('the re-fork turn start opens a warm stretch that is compacted', () => {
+    const ds = suspended('c01d0001');
+    ds.silentIdleTurnId = 'om_old';
+    const r = T0 + 120 * MIN;
+    const persist = vi.fn();
+    noteReforkTurnStarted(ds, 'om_cold_resume', persist, r);
+    expect(ds.currentTurnId).toBe('om_cold_resume');
+    expect(ds.silentIdleTurnId).toBeUndefined();
+    expect(ds.idleAutoCompactArm).toEqual({ at: r, busy: false });
+    // --resume boot shows the prompt first, then the held message runs.
+    edge(ds, 'idle', r + 7_000);
+    edge(ds, 'working', r + 8_000);
+    edge(ds, 'idle', r + 50_000);
+    const h = harness();
+    expect(h.sweepAt([ds], r + 50_000 + 19 * MIN)).toBe(0);
+    expect(h.sweepAt([ds], r + 50_000 + 20 * MIN)).toBe(1);
+  });
+
+  it('also when the daemon sees no idle between the CLI becoming ready and the turn', () => {
+    // The worker sends no frame while it waits for the first prompt and
+    // flushes the held message right at it: undefined -> working -> idle.
+    const ds = suspended('c01d0002');
+    const r = T0 + 120 * MIN;
+    noteReforkTurnStarted(ds, 'om_cold_resume', vi.fn(), r);
+    edge(ds, 'working', r + 9_500);
+    edge(ds, 'idle', r + 49_500);
+    expect(ds.idleAutoCompactArm).toBeUndefined();
+    const h = harness();
+    expect(h.sweepAt([ds], r + 49_500 + 19 * MIN)).toBe(0);
+    expect(h.sweepAt([ds], r + 49_500 + 20 * MIN)).toBe(1);
+  });
+
+  it('a fork that is not accepted releases the arm, so a later bare cold start stays cold', () => {
+    const ds = suspended('c01d0003');
+    const r = T0 + 120 * MIN;
+    const start = noteReforkTurnStarted(ds, 'om_rejected', vi.fn(), r);
+    start.releaseIdleCompactArm();
+    expect(ds.idleAutoCompactArm).toBeUndefined();
+    // A message-less cold start five minutes later boots busy then idle.
+    edge(ds, 'working', r + 5 * MIN);
+    edge(ds, 'idle', r + 5 * MIN + 10_000);
+    const h = harness();
+    for (let m = 6; m <= 60; m += 1) h.sweepAt([ds], r + m * MIN);
+    expect(h.compact).not.toHaveBeenCalled();
+  });
+
+  it('releasing never drops a newer turn\'s arm', () => {
+    const ds = suspended('c01d0004');
+    const r = T0 + 120 * MIN;
+    const start = noteReforkTurnStarted(ds, 'om_first', vi.fn(), r);
+    noteIdleAutoCompactTurnStarted(ds, 'om_second', r + 1_000);
+    start.releaseIdleCompactArm();
+    expect(ds.idleAutoCompactArm).toEqual({ at: r + 1_000, busy: false });
+  });
+
+  it('persists a retry invalidation right away', () => {
+    const ds = suspended('c01d0005');
+    ds.session.idleAutoCompact!.retry = { stretch: T0, attempts: 1, reason: 'unconfirmed' };
+    const persist = vi.fn();
+    noteReforkTurnStarted(ds, 'om_cold_resume', persist, T0 + 120 * MIN);
+    expect(persist).toHaveBeenCalledTimes(1);
+    expect(ds.session.idleAutoCompact!.retry).toBeUndefined();
+  });
+});
+
+describe('debug line when the info log says nothing', () => {
+  it('names the silent reason once per change and stays out of what info reports', () => {
+    const debug = vi.fn();
+    const log = vi.fn();
+    const cold = makeDs('dbg00001', { enabled: true });
+    clearIdleAutoCompactStretch(cold);
+    cold.idleAutoCompactArm = undefined;
+    edge(cold, 'idle', T0);
+    const timed = makeDs('dbg00002', { enabled: true, minutes: 20 });
+    edge(timed, 'idle', T0);
+    const off = makeDs('dbg00003');
+    edge(off, 'idle', T0);
+    const h = harness({ debug, log });
+    for (let m = 5; m <= 10; m += 1) h.sweepAt([cold, timed, off], T0 + m * MIN);
+    const lines = debug.mock.calls.map(call => call[0] as string);
+    expect(lines).toEqual([
+      '[idle-compact] dbg00001 waiting: no warm stretch to time (no botmux turn has gone busy and idle since the CLI started)',
+    ]);
+    // The timed session's wait is the info log's ("idle 5m of 20m"), written once.
+    expect(log.mock.calls.filter(call => String(call[0]).includes('dbg00002'))).toHaveLength(1);
+
+    debug.mockClear();
+    const unsupported = harness({ debug, supported: () => false });
+    unsupported.sweepAt([timed], T0 + 11 * MIN);
+    unsupported.sweepAt([timed], T0 + 12 * MIN);
+    expect(debug.mock.calls).toEqual([
+      ['[idle-compact] dbg00002 skipped: this session does not support idle auto-compact'],
+    ]);
+  });
+});
+
+describe('debug line after turning the feature off and on', () => {
+  it('writes the same silent reason again', () => {
+    const debug = vi.fn();
+    const cold = makeDs('dbg00009', { enabled: true });
+    clearIdleAutoCompactStretch(cold);
+    cold.idleAutoCompactArm = undefined;
+    edge(cold, 'idle', T0);
+    const h = harness({ debug });
+    h.sweepAt([cold], T0 + MIN);
+    applyIdleAutoCompactSetting(cold.session, { enabled: false });
+    h.sweepAt([cold], T0 + 2 * MIN);
+    applyIdleAutoCompactSetting(cold.session, { enabled: true });
+    h.sweepAt([cold], T0 + 3 * MIN);
+    expect(debug).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('a new session\'s opening turn', () => {
+  it('opens a warm stretch, so a session with a single turn is compacted', () => {
+    const ds = {
+      session: { sessionId: 'open0001-0000-0000-0000-000000000000', lastMessageAt: new Date(T0).toISOString() },
+    } as unknown as DaemonSession;
+    applyIdleAutoCompactSetting(ds.session, { enabled: true, minutes: 20 });
+    noteOpeningTurnStarted(ds, 'om_opening', vi.fn(), T0);
+    edge(ds, 'working', T0 + 5_000);
+    edge(ds, 'idle', T0 + 40_000);
+    const h = harness();
+    expect(h.sweepAt([ds], T0 + 40_000 + 19 * MIN)).toBe(0);
+    expect(h.sweepAt([ds], T0 + 40_000 + 20 * MIN)).toBe(1);
+  });
+
+  it('without it the same opening turn never opens a stretch', () => {
+    const ds = {
+      session: { sessionId: 'open0002-0000-0000-0000-000000000000', lastMessageAt: new Date(T0).toISOString() },
+    } as unknown as DaemonSession;
+    applyIdleAutoCompactSetting(ds.session, { enabled: true, minutes: 20 });
+    edge(ds, 'working', T0 + 5_000);
+    edge(ds, 'idle', T0 + 40_000);
+    const h = harness();
+    for (let m = 1; m <= 60; m += 1) h.sweepAt([ds], T0 + 40_000 + m * MIN);
+    expect(h.compact).not.toHaveBeenCalled();
+  });
+});
+
+describe('a new session turned on after its opening turn', () => {
+  it('starts off, turned on after the first turn, compacted on time', () => {
+    const ds = {
+      session: { sessionId: 'open0003-0000-0000-0000-000000000000', lastMessageAt: new Date(T0).toISOString() },
+    } as unknown as DaemonSession;
+    const persist = vi.fn();
+    noteOpeningTurnStarted(ds, 'om_opening', persist, T0);
+    expect(persist).not.toHaveBeenCalled();
+    edge(ds, 'working', T0 + 5_000);
+    edge(ds, 'idle', T0 + 40_000);
+    applyIdleAutoCompactSetting(ds.session, { enabled: true, minutes: 20 });
+    const h = harness();
+    expect(h.sweepAt([ds], T0 + 40_000 + 19 * MIN)).toBe(0);
+    expect(h.sweepAt([ds], T0 + 40_000 + 20 * MIN)).toBe(1);
   });
 });
