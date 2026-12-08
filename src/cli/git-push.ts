@@ -1,4 +1,6 @@
-import { accessSync, constants, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
 import { runBoundedBytedcliChild, BytedcliBrokerError } from '../core/bytedcli-broker-process.js';
 import { GIT_PUSH_COMMAND, validGitPushHost, validGitPushBranch, validGitPushRepo } from '../core/git-push-operation.js';
 import { BYTEDCLI_EXEC_LIMITS } from './bytedcli-exec-protocol.js';
@@ -18,31 +20,64 @@ function isReadableConfigFile(path: string): boolean {
   } catch { return false; }
 }
 /**
+ * Sanitize one Git config-file scope for a local preparation child.
+ *
+ * An explicit GIT_CONFIG_* path is resolved against `effectiveCwd` (the cwd
+ * the Git child reaches after applying its leading `-C` options), because Git
+ * resolves relative config paths only after that chdir. A readable file is
+ * pinned to its absolute path so every local child judges the same location;
+ * an unreadable location (directory, permission error, missing) is redirected
+ * to /dev/null, since Git 2.39 dies with exit 128 ("unknown error occurred
+ * while reading the configuration files") otherwise.
+ *
+ * With no explicit override, Git uses its compiled default location
+ * (`$HOME/.gitconfig`, `/etc/gitconfig`); a default that exists but is not a
+ * readable file gets the same degradation, while a missing default is the
+ * normal case and is left alone.
+ */
+function sanitizeConfigLocation(
+  env: NodeJS.ProcessEnv,
+  key: 'GIT_CONFIG_GLOBAL' | 'GIT_CONFIG_SYSTEM',
+  effectiveCwd: string,
+  defaultPath?: string,
+): void {
+  const raw = env[key];
+  if (typeof raw === 'string' && raw.length > 0) {
+    const resolved = isAbsolute(raw) ? raw : resolve(effectiveCwd, raw);
+    env[key] = isReadableConfigFile(resolved) ? resolved : '/dev/null';
+    return;
+  }
+  if (defaultPath && existsSync(defaultPath) && !isReadableConfigFile(defaultPath)) env[key] = '/dev/null';
+}
+/**
  * Environment for the client's local Git preparation children. The client only
  * parses the workspace repository and reconstructs the push resources; the
  * host broker performs the write with its own clean environment.
  *
  * Healthy system/global config keeps participating so remote/branch resolution
  * matches a normal `git push` (remote.pushDefault, push.default, ...); only a
- * config location Git cannot read is redirected to /dev/null, because Git 2.39
- * dies with exit 128 ("unknown error occurred while reading the configuration
- * files") when GIT_CONFIG_GLOBAL/SYSTEM points at a directory or an
- * unreadable file, which previously failed the whole preparation.
+ * config location Git cannot read is degraded to /dev/null.
  *
  * GIT_CONFIG_PARAMETERS is an ambient `-c` channel that can carry
  * include.path to the same broken sources or override resolution past the
- * masked file scopes; it is dropped for these children. The turn's
- * authoritative Git config pairs travel via GIT_CONFIG_COUNT /
- * GIT_CONFIG_KEY_<n> / GIT_CONFIG_VALUE_<n> (injected by the worker) and are
- * preserved. The caller's process.env is never mutated.
+ * file scopes; it is dropped for these children. The turn's authoritative Git
+ * config pairs travel via GIT_CONFIG_COUNT / GIT_CONFIG_KEY_<n> /
+ * GIT_CONFIG_VALUE_<n> (injected by the worker) and are preserved. The
+ * caller's process.env is never mutated.
+ *
+ * @param effectiveCwd working directory the Git child ends up in after the
+ *   leading `-C` chain (spawn cwd plus each `-C` directory, resolved in order).
  */
-export function gitPushLocalChildEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+export function gitPushLocalChildEnv(
+  base: NodeJS.ProcessEnv = process.env,
+  effectiveCwd: string = process.cwd(),
+): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base, GIT_TERMINAL_PROMPT: '0' };
   delete env.GIT_CONFIG_PARAMETERS;
-  for (const key of ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM'] as const) {
-    const value = env[key];
-    if (typeof value === 'string' && value.length > 0 && !isReadableConfigFile(value)) env[key] = '/dev/null';
-  }
+  const home = env.HOME || homedir();
+  sanitizeConfigLocation(env, 'GIT_CONFIG_GLOBAL', effectiveCwd, join(home, '.gitconfig'));
+  // GIT_CONFIG_NOSYSTEM=1 already makes Git skip the system scope entirely.
+  if (env.GIT_CONFIG_NOSYSTEM !== '1') sanitizeConfigLocation(env, 'GIT_CONFIG_SYSTEM', effectiveCwd, '/etc/gitconfig');
   return env;
 }
 function repoFromUrl(value: string, host: string): string {
@@ -72,9 +107,13 @@ export async function runGitPushClient(options: GitPushClientOptions): Promise<n
   try {
     const gitHost = options.gitHost?.toLowerCase();
     if (!gitHost || !validGitPushHost(gitHost)) fail('git_push_host_not_configured');
-    const argv = options.argv, globals: string[] = []; let index = 0;
-    while (argv[index] === '-C') { const dir = argv[index + 1]; if (!dir) fail(); globals.push('-C', dir!); index += 2; }
+    const argv = options.argv, globals: string[] = [], cwdDirs: string[] = []; let index = 0;
+    while (argv[index] === '-C') { const dir = argv[index + 1]; if (!dir) fail(); globals.push('-C', dir!); cwdDirs.push(dir!); index += 2; }
     if (argv[index++] !== 'push') fail();
+    const spawnCwd = options.cwd ?? process.cwd();
+    // Git applies the leading -C chain before resolving relative config paths.
+    let effectiveGitCwd = spawnCwd;
+    for (const dir of cwdDirs) effectiveGitCwd = resolve(effectiveGitCwd, dir);
     let setUpstream = false; const positionals: string[] = []; let separator = false;
     for (; index < argv.length; index++) {
       const arg = argv[index]!;
@@ -87,8 +126,8 @@ export async function runGitPushClient(options: GitPushClientOptions): Promise<n
     if (positionals.length > 2) fail();
     const local = async (args: readonly string[], max = BYTEDCLI_EXEC_LIMITS.inputBytes, allowMissing = false) => {
       const result = await runBoundedBytedcliChild({ executable: options.realGit, argv: [...globals,
-        '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], cwd: options.cwd ?? process.cwd(),
-        env: gitPushLocalChildEnv(),
+        '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], cwd: spawnCwd,
+        env: gitPushLocalChildEnv(process.env, effectiveGitCwd),
         signal: controller.signal, timeoutMs: 30_000, outputLimitBytes: max });
       if (result.exitCode !== 0 && !(allowMissing && result.exitCode === 1)) fail('git_push_local_preparation_failed');
       return result;

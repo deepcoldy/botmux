@@ -181,6 +181,40 @@ describe.skipIf(process.platform === 'win32')('mixed-mode Git push client', () =
     expect(await run(f, port, ['push']).result).toBe(0);
     expect(parseBytedcliOperation(request.argv).resources.repo).toBe('ecom/mix');
   });
+  it('resolves a relative GIT_CONFIG_GLOBAL against the -C target cwd, not the client cwd', async () => {
+    const cwdFixture = fixture();
+    const target = fixture();
+    target.git('remote', 'add', 'backup', 'git@code.example.com:ecom/backup.git');
+    writeFileSync(join(target.root, 'relative.gitconfig'), '[remote]\n\tpushDefault = backup\n');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '0');
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_GLOBAL', 'relative.gitconfig');
+    let request: any; let stderr = '';
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    const code = await runGitPushClient({ realGit: '/usr/bin/git', gitHost: 'code.example.com', cwd: cwdFixture.root,
+      sessionId: 'session', port, argv: ['-C', target.root, 'push'], stdout: () => undefined, stderr: b => { stderr += b; } });
+    expect(code).toBe(0);
+    expect(stderr).toBe('');
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources)
+      .toEqual({ repo: 'ecom/backup', branch: 'topic/test', commit: target.base });
+    expect(process.env.GIT_CONFIG_GLOBAL).toBe('relative.gitconfig');
+  });
+  it('degrades a broken default HOME .gitconfig directory instead of failing preparation', async () => {
+    const f = fixture();
+    const fakeHome = join(f.root, 'fake-home');
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(join(fakeHome, '.gitconfig'));
+    vi.stubEnv('HOME', fakeHome);
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    let request: any;
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(0);
+    expect(invocation.stderr()).toBe('');
+    expect(parseBytedcliOperation(request.argv).resources)
+      .toEqual({ repo: 'ecom/mix', branch: 'topic/test', commit: f.base });
+  });
   it.each([
     ['push', '--force', 'origin'], ['push', '--delete', 'origin', 'master'], ['push', '--mirror'],
     ['-c', 'remote.origin.url=https://elsewhere/repo', 'push'], ['push', 'https://elsewhere/repo'],
@@ -254,5 +288,31 @@ describe('gitPushLocalChildEnv', () => {
     const env = gitPushLocalChildEnv();
     expect(env.GIT_TERMINAL_PROMPT).toBe('0');
     expect(env.GIT_CONFIG_PARAMETERS).toBeUndefined();
+  });
+  it('resolves relative config paths against the supplied effective cwd and pins them absolute', () => {
+    const root = mkdtempSync(join(tmpdir(), 'git-push-env-cwd-')); roots.push(root);
+    const configPath = join(root, 'relative.gitconfig');
+    writeFileSync(configPath, '[remote]\n\tpushDefault = backup\n');
+    const env = gitPushLocalChildEnv({ GIT_CONFIG_GLOBAL: 'relative.gitconfig' }, root);
+    expect(env.GIT_CONFIG_GLOBAL).toBe(configPath);
+  });
+  it('redirects a relative config path that is unreadable under the effective cwd to /dev/null', () => {
+    const root = mkdtempSync(join(tmpdir(), 'git-push-env-cwd-bad-')); roots.push(root);
+    const dir = join(root, 'cfg-dir'); mkdirSync(dir);
+    const env = gitPushLocalChildEnv({ GIT_CONFIG_GLOBAL: 'cfg-dir' }, root);
+    expect(env.GIT_CONFIG_GLOBAL).toBe('/dev/null');
+  });
+  it('covers a broken default HOME .gitconfig but leaves a healthy or absent default alone', () => {
+    const badHome = mkdtempSync(join(tmpdir(), 'git-push-env-home-bad-')); roots.push(badHome);
+    mkdirSync(join(badHome, '.gitconfig'));
+    const bad = gitPushLocalChildEnv({ HOME: badHome });
+    expect(bad.GIT_CONFIG_GLOBAL).toBe('/dev/null');
+    const goodHome = mkdtempSync(join(tmpdir(), 'git-push-env-home-good-')); roots.push(goodHome);
+    writeFileSync(join(goodHome, '.gitconfig'), '[user]\n\tname = T\n');
+    const good = gitPushLocalChildEnv({ HOME: goodHome });
+    expect(good.GIT_CONFIG_GLOBAL).toBeUndefined();
+    const emptyHome = mkdtempSync(join(tmpdir(), 'git-push-env-home-empty-')); roots.push(emptyHome);
+    const absent = gitPushLocalChildEnv({ HOME: emptyHome });
+    expect(absent.GIT_CONFIG_GLOBAL).toBeUndefined();
   });
 });
