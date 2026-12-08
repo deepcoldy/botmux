@@ -315,7 +315,7 @@ export class FleetSupervisor {
   /** Process names can change after setup/clone. Keep an active daemon's name
    * as its handle until it stops; App ID owns identity, including crash backoff.
    * Dashboard/plugin members have separate identities and must not coalesce. */
-  private resolveDaemonSpec(spec: FleetBotSpec): FleetBotSpec {
+  private resolveDaemonSpec(spec: FleetBotSpec, procs?: readonly FleetProcState[]): FleetBotSpec {
     if (spec.external || (spec.entry ?? 'daemon') !== 'daemon' || !spec.appId) return spec;
     // Maintenance admission can defer the very first spawn before any state
     // row exists. Its in-memory timer still owns this App ID.
@@ -323,9 +323,26 @@ export class FleetSupervisor {
       && !p.external && (p.entry ?? 'daemon') === 'daemon'
       && (this.children.has(p.name) || this.restartTimers.has(p.name)));
     if (pending) return { ...spec, name: pending.name };
-    const active = (readFleetState(this.opts.statePath)?.procs ?? []).find(p =>
+    const active = (procs ?? readFleetState(this.opts.statePath)?.procs ?? []).find(p =>
       p.appId === spec.appId && (p.status === 'online' || p.status === 'launching'));
     return active ? { ...spec, name: active.name } : spec;
+  }
+
+  private buildSpecByName(
+    bots: readonly FleetBotSpec[],
+    procs?: readonly FleetProcState[],
+  ): Map<string, FleetBotSpec> {
+    const specByName = new Map<string, FleetBotSpec>();
+    const daemonApps = new Set<string>();
+    for (const input of bots) {
+      const spec = this.resolveDaemonSpec(input, procs);
+      if (!spec.external && (spec.entry ?? 'daemon') === 'daemon' && spec.appId) {
+        if (daemonApps.has(spec.appId)) continue;
+        daemonApps.add(spec.appId);
+      }
+      specByName.set(spec.name, spec);
+    }
+    return specByName;
   }
 
   /** Start (or reconcile) the fleet: spawn every configured bot not already
@@ -340,9 +357,9 @@ export class FleetSupervisor {
     // after reading that claim, so every member op meant for it is enqueued
     // later than this.
     this.startedAtMs ??= this.now();
-    const owner = this.claimFleetOwnership(identityRuntime);
-    if (owner !== undefined) {
-      this.log(`fleet is owned by live supervisor pid ${owner}; not starting a second one`);
+    const claim = this.claimFleetOwnership(identityRuntime, bots);
+    if (claim.owner !== undefined) {
+      this.log(`fleet is owned by live supervisor pid ${claim.owner}; not starting a second one`);
       return false;
     }
     // A same-process full start supersedes every outstanding cold-start slot,
@@ -351,16 +368,7 @@ export class FleetSupervisor {
     // handle and the orphaned callback could still spawn after that stop.
     for (const timer of this.startStaggerTimers.values()) clearTimeout(timer);
     this.startStaggerTimers.clear();
-    const specByName = new Map<string, FleetBotSpec>();
-    const daemonApps = new Set<string>();
-    for (const input of bots) {
-      const spec = this.resolveDaemonSpec(input);
-      if (!spec.external && (spec.entry ?? 'daemon') === 'daemon' && spec.appId) {
-        if (daemonApps.has(spec.appId)) continue;
-        daemonApps.add(spec.appId);
-      }
-      specByName.set(spec.name, spec);
-    }
+    const specByName = claim.specByName;
     // Remember the spec set so queued start-bot/stop-bot can resolve name→spec.
     this.knownSpecs.clear();
     for (const b of specByName.values()) this.knownSpecs.set(b.name, b);
@@ -416,7 +424,10 @@ export class FleetSupervisor {
       for (const p of cur.procs) {
         if (shouldMarkFleetProcStoppedAtStart(p, identityRuntime)) {
           p.pid = 0;
-          p.status = 'stopped';
+          // Configured members are about to be started by this same start() pass;
+          // keep them 'launching' (pid 0) instead of briefly flashing 'stopped',
+          // which would let stopBotViaSupervisor() short-circuit as already-stopped (#4865).
+          p.status = specByName.has(p.name) ? 'launching' : 'stopped';
         } else if (p.pid > 1 && !this.children.has(p.name) && (this.specForProc(p) || this.orphanStops.has(p.name))) {
           // Retirement admission may have failed its first write. A successful
           // reconcile still cannot publish an unowned PID as healthy.
@@ -580,8 +591,13 @@ export class FleetSupervisor {
    * pid, recycled pid) is taken over as before, and an 'unverifiable' legacy
    * record keeps the existing takeover path so upgrades are not blocked.
    */
-  private claimFleetOwnership(identityRuntime: FleetProcessIdentityRuntime): number | undefined {
+  private claimFleetOwnership(
+    identityRuntime: FleetProcessIdentityRuntime,
+    bots: readonly FleetBotSpec[],
+  ): { owner?: number; specByName: Map<string, FleetBotSpec> } {
     let owner: number | undefined;
+    let specByName = new Map<string, FleetBotSpec>();
+    const nowIso = new Date().toISOString();
     mutateFleetState(this.opts.statePath, (cur) => {
       const recordedPid = cur.supervisorPid;
       if (recordedPid > 1 && recordedPid !== process.pid
@@ -607,12 +623,30 @@ export class FleetSupervisor {
       // start forever, so status/uptime would misreport across restarts. Keep it
       // only when the SAME supervisor re-reconciles (idempotent re-start).
       if (recordedPid !== process.pid || !cur.supervisorStartedAt) {
-        cur.supervisorStartedAt = new Date().toISOString();
+        cur.supervisorStartedAt = nowIso;
       }
       cur.supervisorPid = process.pid;
+      // Publish pending 'launching' (pid 0) rows for every configured member in
+      // the SAME atomic state write as the ownership claim (#4865). Without this,
+      // another process calling stopBotViaSupervisor() after the claim lands but
+      // before spawn/stagger publishing sees absent or legacy 'stopped'/'errored'
+      // rows, short-circuits as already-stopped, and the subsequent spawn starts
+      // the member anyway. Existing 'online'/'launching' rows keep their pid so
+      // live children and unowned orphan retirement remain untouched.
+      specByName = this.buildSpecByName(bots, cur.procs);
+      for (const [name, spec] of specByName) {
+        const existing = cur.procs.find((p) => p.name === name);
+        if (!existing) {
+          cur.procs.push({ ...freshProc(name, spec.appId, 0, nowIso), status: 'launching' });
+        } else if (existing.status === 'stopped' || existing.status === 'errored') {
+          existing.appId = spec.appId;
+          existing.pid = 0;
+          existing.status = 'launching';
+        }
+      }
       return cur;
     });
-    return owner;
+    return { owner, specByName };
   }
 
   /** Start (or reconcile) ONE bot without touching the rest — the live side of

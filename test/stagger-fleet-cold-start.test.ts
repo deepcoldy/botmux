@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { FleetSupervisor, type FleetBotSpec } from '../src/core/fleet-supervisor.js';
-import { readFleetState } from '../src/core/fleet-state-store.js';
+import { readFleetState, writeFleetState } from '../src/core/fleet-state-store.js';
+import { fleetProcessIdentityRuntime } from '../src/core/fleet-process-identity.js';
 import {
   fleetStatePath, fleetCommandPath, stopBotViaSupervisor, resolveFleetBotByAppId,
 } from '../src/core/fleet-runtime.js';
@@ -257,6 +258,167 @@ describe('fleet cold-start staggering', () => {
     await delay(700);
     expect(readMarkerLines(newMarker)).toBe(1);
     expect(readMarkerLines(oldMarker)).toBe(0);
+  });
+
+  it('closes the claim-to-publish stop-bot short-circuit window on staggered cold start (#4865)', async () => {
+    const configDir = dirname(fleetStatePath());
+    mkdirSync(configDir, { recursive: true });
+    const appId = 'cli_claim_window_stagger';
+    const marker = join(configDir, 'claim-window-stagger.log');
+    writeFileSync(join(configDir, 'bots.json'), JSON.stringify([{ name: 'claim-window-bot', larkAppId: appId }]));
+    writeFileSync(fleetCommandPath(), JSON.stringify({ commands: [] }));
+    const resolved = resolveFleetBotByAppId(appId)!;
+    const targetName = resolved.name;
+    const nowIso = new Date().toISOString();
+    // Seed a legacy stopped row for the target + a dead online row for another
+    // member so start()'s reconciliation invokes pidExists() strictly AFTER
+    // claimFleetOwnership() wrote supervisorPid and BEFORE publishStaggerPending().
+    writeFleetState(fleetStatePath(), {
+      supervisorPid: 0,
+      supervisorStartedAt: nowIso,
+      procs: [
+        { name: targetName, appId, pid: 0, status: 'stopped', restarts: 0, startedAt: nowIso },
+        { name: 'stagger-0', appId: '', pid: 999_999, status: 'online', restarts: 0, startedAt: nowIso },
+      ],
+    });
+    const fleet: FleetBotSpec[] = Array.from({ length: 12 }, (_, i) =>
+      i === 11
+        ? {
+            name: targetName, appId, botIndex: resolved.botIndex,
+            external: {
+              command: process.execPath,
+              args: ['-e', `require('node:fs').appendFileSync(${JSON.stringify(marker)}, 'spawn\\n'); setInterval(() => {}, 1000);`],
+            },
+          }
+        : member(i));
+
+    let probed = false;
+    let probeResult: ReturnType<typeof stopBotViaSupervisor> | undefined;
+    const sup = new FleetSupervisor({
+      statePath: fleetStatePath(),
+      distDir: join(configDir, 'dist'),
+      daemonEnv: {},
+      cwd: configDir,
+      log: () => {},
+      processIdentityRuntime: {
+        ...fleetProcessIdentityRuntime,
+        pidExists: (pid) => {
+          if (!probed && pid === 999_999) {
+            probed = true;
+            // Mid-start probe: ownership claim is already on disk, reconcile is still running.
+            probeResult = stopBotViaSupervisor(appId, () => 'claim-window-stop', () => new Date().toISOString(), 0);
+          }
+          return fleetProcessIdentityRuntime.pidExists(pid);
+        },
+      },
+    });
+    supervisors.push(sup);
+
+    let drainChain: Promise<void> = Promise.resolve();
+    const onHup = () => {
+      drainChain = drainChain.then(async () => {
+        const commands = drainFleetCommands(fleetCommandPath());
+        if (commands.length) await sup.drainCommands(commands);
+      }).catch(() => {});
+    };
+    process.on('SIGHUP', onHup);
+    try {
+      sup.start(fleet);
+      expect(probed).toBe(true);
+      // Must NOT short-circuit as already-stopped; with timeoutMs=0 in-process it
+      // enqueues stop-bot + sends SIGHUP and returns timeout until SIGHUP drains.
+      expect(probeResult).toMatchObject({ ok: false, reason: 'timeout', name: targetName });
+
+      const stopped = await waitFor(() => {
+        const p = readFleetState(fleetStatePath())?.procs.find((x) => x.name === targetName);
+        return p?.status === 'stopped';
+      }, 5000);
+      expect(stopped).toBe(true);
+      await drainChain;
+      await delay(500);
+
+      const row = readFleetState(fleetStatePath())?.procs.find((x) => x.name === targetName);
+      expect(row?.status).toBe('stopped');
+      expect(row?.pid ?? 0).toBe(0);
+      expect(readMarkerLines(marker)).toBe(0);
+    } finally {
+      process.removeListener('SIGHUP', onHup);
+    }
+  });
+
+  it('closes the claim-to-spawn stop-bot window on small sync fleets and dead online rows (#4865)', async () => {
+    const configDir = dirname(fleetStatePath());
+    mkdirSync(configDir, { recursive: true });
+    const appIdAbsent = 'cli_claim_window_absent';
+    const appIdDeadOnline = 'cli_claim_window_dead_online';
+    writeFileSync(join(configDir, 'bots.json'), JSON.stringify([
+      { name: 'sync-absent-bot', larkAppId: appIdAbsent },
+      { name: 'sync-dead-online-bot', larkAppId: appIdDeadOnline },
+    ]));
+    writeFileSync(fleetCommandPath(), JSON.stringify({ commands: [] }));
+    const resAbsent = resolveFleetBotByAppId(appIdAbsent)!;
+    const resDeadOnline = resolveFleetBotByAppId(appIdDeadOnline)!;
+    const nowIso = new Date().toISOString();
+    // Seed only the dead online row; sync-absent-bot has NO row at all yet.
+    writeFleetState(fleetStatePath(), {
+      supervisorPid: 0,
+      supervisorStartedAt: nowIso,
+      procs: [
+        { name: resDeadOnline.name, appId: appIdDeadOnline, pid: 999_998, status: 'online', restarts: 0, startedAt: nowIso },
+      ],
+    });
+    const fleet: FleetBotSpec[] = [
+      {
+        name: resAbsent.name, appId: appIdAbsent, botIndex: resAbsent.botIndex,
+        external: { command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'] },
+      },
+      {
+        name: resDeadOnline.name, appId: appIdDeadOnline, botIndex: resDeadOnline.botIndex,
+        external: { command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'] },
+      },
+    ];
+
+    let absentProbe: ReturnType<typeof stopBotViaSupervisor> | undefined;
+    const sup = new FleetSupervisor({
+      statePath: fleetStatePath(),
+      distDir: join(configDir, 'dist'),
+      daemonEnv: {},
+      cwd: configDir,
+      log: () => {},
+      processIdentityRuntime: {
+        ...fleetProcessIdentityRuntime,
+        pidExists: (pid) => {
+          if (!absentProbe && pid === 999_998) {
+            absentProbe = stopBotViaSupervisor(appIdAbsent, () => 'sync-absent-stop', () => new Date().toISOString(), 0);
+          }
+          return fleetProcessIdentityRuntime.pidExists(pid);
+        },
+      },
+    });
+    supervisors.push(sup);
+
+    let drainChain: Promise<void> = Promise.resolve();
+    const onHup = () => {
+      drainChain = drainChain.then(async () => {
+        const commands = drainFleetCommands(fleetCommandPath());
+        if (commands.length) await sup.drainCommands(commands);
+      }).catch(() => {});
+    };
+    process.on('SIGHUP', onHup);
+    try {
+      sup.start(fleet);
+      expect(absentProbe).toMatchObject({ ok: false, reason: 'timeout', name: resAbsent.name });
+      const stopped = await waitFor(() => {
+        const p = readFleetState(fleetStatePath())?.procs.find((x) => x.name === resAbsent.name);
+        return p?.status === 'stopped';
+      }, 5000);
+      expect(stopped).toBe(true);
+      await drainChain;
+      const deadOnlineRow = readFleetState(fleetStatePath())?.procs.find((x) => x.name === resDeadOnline.name);
+      expect(deadOnlineRow?.status).toBe('online');
+    } finally {
+      process.removeListener('SIGHUP', onHup);
+    }
   });
 });
 
