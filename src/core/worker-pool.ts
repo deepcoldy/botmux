@@ -106,6 +106,8 @@ import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-prog
 import { sessionExecutionActivity } from './session-execution-activity.js';
 import { streamCardExecutionLabel } from './stream-card-activity.js';
 import { sessionWaiting, recordMemoryWaiting, clearMemoryWaiting } from './session-waiting.js';
+import { clearWorkerCliInputBacklog, hasReportedCliInputBacklog, recordWorkerCliInputBacklog } from './cli-input-backlog.js';
+export { recordWorkerCliInputBacklog } from './cli-input-backlog.js';
 import { sessionWaitingMatchesCardStatus } from './session-wait-state.js';
 import { listPendingAsks } from './ask-broker.js';
 import { isHookPermissionAsk } from './ask-hook/types.js';
@@ -3565,7 +3567,7 @@ function publishExecutionActivityPatch(ds: DaemonSession): void {
 
 function publishWaitingPatch(ds: DaemonSession): void {
   dashboardEventBus.publish({ type: 'session.update', body: { sessionId: ds.session.sessionId,
-    patch: { waiting: sessionWaiting(ds) ?? null } } });
+    patch: { waiting: sessionWaiting(ds) ?? null, inputPending: hasReportedCliInputBacklog(ds) } } });
 }
 
 /** Presentation-only edge fan-out. A telemetry/repaint failure must never block admission. */
@@ -19174,13 +19176,9 @@ export function protectedMcpCallHoldUntil(ds: DaemonSession, now: number): numbe
   return deadline !== undefined && deadline > now ? deadline : undefined;
 }
 
-type WorkerCliInputBacklog = Omit<Extract<WorkerToDaemon, { type: 'cli_input_backlog' }>, 'type'>;
-
-/** Latest `cli_input_backlog` each worker reported while it was the live
- * generation. Keyed by the process, so a replacement never inherits it. Reports
- * after retirement are ignored: tearing down the CLI fails the write in flight,
- * which must not erase the turn that write was carrying. */
-const workerCliInputBacklogs = new WeakMap<ChildProcess, WorkerCliInputBacklog>();
+/** Latest `cli_input_backlog` is stored by worker process in
+ * cli-input-backlog.ts so both lifecycle guards and display projections read
+ * the same generation-local fact. */
 
 /** TurnIds whose `turn_input_committed` ACK the daemon observed from this exact
  *  worker, including ACKs that drained after it retired (the stale-message
@@ -19414,24 +19412,13 @@ function recordWorkerCommittedTurn(worker: ChildProcess, turnId: string): void {
   committed.add(turnId);
 }
 
-export function recordWorkerCliInputBacklog(worker: ChildProcess, backlog: WorkerCliInputBacklog): void {
-  if (!backlog.pending && !backlog.writingTurnId) {
-    workerCliInputBacklogs.delete(worker);
-    return;
-  }
-  workerCliInputBacklogs.set(worker, {
-    pending: backlog.pending,
-    ...(backlog.writingTurnId ? { writingTurnId: backlog.writingTurnId } : {}),
-  });
-}
-
 /** Input delivered to this session that its CLI has not taken yet: an ordinary
  * IM turn the worker has not committed, or the live worker's own report.
  * Reclaiming the worker now would destroy that input together with the CLI.
  * Both signals are exact receipts; neither is a recency guess. */
 export function hasUnacceptedCliInput(ds: DaemonSession): boolean {
   if (hasPendingOrdinaryImDelivery(ds)) return true;
-  return !!ds.worker && workerCliInputBacklogs.get(ds.worker)?.pending === true;
+  return hasReportedCliInputBacklog(ds);
 }
 
 function ordinaryImDeliveryKey(ds: DaemonSession, turnId: string, workerGeneration: number): string {
@@ -19931,8 +19918,7 @@ function settleWorkerCliInputBacklog(
   worker: ChildProcess,
   options: { notify: boolean; ownedByDeliveryTracker: ReadonlySet<string> },
 ): void {
-  const turnId = workerCliInputBacklogs.get(worker)?.writingTurnId;
-  workerCliInputBacklogs.delete(worker);
+  const turnId = clearWorkerCliInputBacklog(worker)?.writingTurnId;
   const committedTurns = workerCommittedTurnIds.get(worker);
   workerCommittedTurnIds.delete(worker);
   if (!turnId || !options.notify || options.ownedByDeliveryTracker.has(turnId)) return;
@@ -31421,6 +31407,10 @@ function setupWorkerHandlers(
       }
       case 'cli_input_backlog': {
         recordWorkerCliInputBacklog(worker, msg);
+        // Queue arrival/drain can change while the CLI remains visibly idle
+        // (for example behind native /rename). Publish the same fact to
+        // Dashboard, observe rows and the waiting card without changing status.
+        publishWaitingStateChange(ds);
         if (!msg.pending) queueMicrotask(() => runPendingSuspendIfSettled(ds, ownsWorkerSession));
         break;
       }

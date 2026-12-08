@@ -1500,12 +1500,14 @@ export interface CliAdapter {
     command: string,
   ): SessionRenameSurface;
 
-  /** Armed right before `command` is typed; the probe turns true once the CLI
-   *  durably recorded that exact title for `cliSessionId` (Codex/TRAE
-   *  `session_index.jsonl`). Missing native identity must disable the probe:
-   *  a same-title record from another thread is not evidence. A matching
-   *  receipt can settle an empty or unrecognised composer, never an occupied
-   *  one or an exact command still waiting in the composer. */
+  /** Armed right before `command` is typed; the live probe turns true once the
+   *  CLI appends a non-empty title for `cliSessionId` (Codex/TRAE
+   *  `session_index.jsonl`). The exact thread id and pre-write byte baseline are
+   *  the execution receipt; terminal input may rewrite the title. An explicit
+   *  `fromByte: 0` historical recovery scan still requires a normalized title.
+   *  Missing native identity must disable either probe. A matching receipt can
+   *  settle an empty or unrecognised composer, never an occupied one or an exact
+   *  command still waiting in the composer. */
   watchSessionRename?(
     command: string,
     context: {

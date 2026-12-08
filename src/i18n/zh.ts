@@ -304,6 +304,8 @@ export const messages: Record<string, string> = {
   'card.wait.hint.tool': '工具仍在执行，完成后继续。',
   'card.wait.user_input': '等待你的选择',
   'card.wait.hint.user_input': '请完成当前交互卡片中的选择。',
+  'card.wait.cli_input': '输入排队中',
+  'card.wait.hint.cli_input': '输入尚未发送至 CLI，将在当前阻塞解除后自动发送。',
   'card.wait.elapsed': '已等待 {seconds} 秒',
   'card.status.model_queue': '模型排队中',
   'card.status.tool_running': '工具执行中',

@@ -773,6 +773,10 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
     // Enter meant to submit /rename selects a file instead and the next user
     // message is appended to the still-open rename command. Preserve the title
     // text with a full-width at sign so the command remains a single submit.
+    // Preserve every other title character (including 、): the receipt and
+    // composer probes tolerate native input rewrites without changing the name
+    // the user asked for. Future rewrites cannot weaken the live UUID+baseline
+    // receipt proof.
     buildSessionRenameCommand: (title) => `/rename ${title.replaceAll('@', '＠')}`,
     sessionRenameSurface: ({ viewport }, command) => traexSessionRenameSurface(viewport, command),
     watchSessionRename: (command, { getCliSessionId, fromByte }) => watchNativeSessionIndex(

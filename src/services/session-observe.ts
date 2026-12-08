@@ -146,6 +146,9 @@ export interface ObserveSession {
   turn: ObserveTurn;
   phase: ObservePhase;
   queued: ObserveQueued;
+  /** True while a live worker owns input its CLI has not accepted yet. This is
+   * orthogonal to `queued`, which retains its parked-session/liveness meaning. */
+  inputPending?: boolean;
   /** True only while an active/dormant session holds an unsettled durable
    *  queued-activation journal awaiting adapter submission ACK. Omitted when
    *  inactive, closed, or probe failed. */
@@ -395,6 +398,7 @@ export function normalizeSessionRow(
   };
 
   if (hasRuntimeFacts && closed !== true) {
+    if (row.inputPending === true) observe.inputPending = true;
     if (row.queuedActivationPending === true) observe.queuedActivationPending = true;
     if (typeof row.queuedActivationTailCount === 'number'
       && Number.isInteger(row.queuedActivationTailCount)
@@ -483,6 +487,7 @@ export interface RawSessionRow {
   adoptCliPid?: unknown;
   adopt?: unknown;
   queued?: unknown;
+  inputPending?: unknown;
   queuedActivationPending?: unknown;
   queuedActivationTailCount?: unknown;
   backgroundTaskCount?: unknown;

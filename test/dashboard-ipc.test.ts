@@ -2124,6 +2124,53 @@ describe('GET /api/bot-default-oncall — oncall chat counts', () => {
     }
   });
 
+  it('counts live input held behind native rename in pendingTurnCount without changing residency', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-rename-backlog-'));
+    const configPath = join(dir, 'bots.json');
+    const appId = 'test-rename-backlog-app';
+    const prevBotsConfig = process.env.BOTS_CONFIG;
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    const previousRegistry = workerPool.getActiveSessionsRegistry();
+    const worker = { killed: false, connected: true } as any;
+    try {
+      process.env.BOTS_CONFIG = configPath;
+      process.env.SESSION_DATA_DIR = dir;
+      writeFileSync(configPath, JSON.stringify([{
+        larkAppId: appId, larkAppSecret: 'secret', cliId: 'traex',
+      }]));
+      loadBotConfigs().forEach((c: any) => registerBot(c));
+      setLarkAppId(appId);
+      const ds = {
+        session: {
+          sessionId: 'rename-hold', rootMessageId: 'om_root', chatId: 'oc_chat',
+          title: 'A/B、C', status: 'active', createdAt: new Date().toISOString(), cliId: 'traex',
+        },
+        worker, workerPort: null, workerToken: null, larkAppId: appId,
+        chatId: 'oc_chat', chatType: 'group', scope: 'thread', spawnedAt: Date.now(),
+        lastMessageAt: Date.now(), hasHistory: true, lastScreenStatus: 'idle',
+      } as any;
+      workerPool.setActiveSessionsRegistry(new Map([['rename-hold', ds]]));
+      workerPool.recordWorkerCliInputBacklog(worker, { pending: true });
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+
+      const read = async () => (await (await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`)).json());
+      expect(await read()).toMatchObject({ pendingTurnCount: 1, residentSessionCount: 1 });
+
+      workerPool.recordWorkerCliInputBacklog(worker, { pending: false });
+      expect(await read()).toMatchObject({ pendingTurnCount: 0, residentSessionCount: 1 });
+    } finally {
+      workerPool.recordWorkerCliInputBacklog(worker, { pending: false });
+      workerPool.setActiveSessionsRegistry(previousRegistry);
+      if (handle) await handle.close();
+      handle = null;
+      if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = prevBotsConfig;
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('marks the advice inputs localSandboxApplies=false for a riff backend even with BOTMUX_SANDBOX on', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-riff-advice-'));
     const configPath = join(dir, 'bots.json');
