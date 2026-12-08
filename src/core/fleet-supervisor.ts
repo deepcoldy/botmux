@@ -345,6 +345,12 @@ export class FleetSupervisor {
       this.log(`fleet is owned by live supervisor pid ${owner}; not starting a second one`);
       return false;
     }
+    // A same-process full start supersedes every outstanding cold-start slot,
+    // including names absent from the new spec set. Merely replacing a Map entry
+    // below would orphan the old timer: stopOneBot would cancel only the newest
+    // handle and the orphaned callback could still spawn after that stop.
+    for (const timer of this.startStaggerTimers.values()) clearTimeout(timer);
+    this.startStaggerTimers.clear();
     const specByName = new Map<string, FleetBotSpec>();
     const daemonApps = new Set<string>();
     for (const input of bots) {

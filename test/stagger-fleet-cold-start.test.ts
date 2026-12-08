@@ -103,6 +103,37 @@ describe('fleet cold-start staggering', () => {
     expect(spawnedNames(sup, statePath)).not.toContain('stagger-11');
   });
 
+  it('invalidates every prior slot when a full start reconciles again', async () => {
+    const root = tmp(); const statePath = join(root, 'fleet.json');
+    const marker = join(root, 'restarted-slot.log');
+    const target = 'stagger-restart-11';
+    const fleet = Array.from({ length: 12 }, (_, i) => ({
+      ...member(i),
+      ...(i === 11 ? {
+        name: target,
+        external: {
+          command: process.execPath,
+          args: ['-e', `require('node:fs').appendFileSync(${JSON.stringify(marker)}, 'spawn\\n'); setInterval(() => {}, 1000);`],
+        },
+      } : {}),
+    }));
+    const sup = supervisor(statePath, root);
+
+    sup.start(fleet);
+    await delay(60);
+    // start() is explicitly idempotent. Its second reconciliation must replace
+    // the old timer generation, not overwrite only the handles in the Map.
+    sup.start(fleet);
+    await sup.stopOneBot(target);
+    expect(readFleetState(statePath)?.procs.find(p => p.name === target)?.status).toBe('stopped');
+
+    await delay(700);
+    const row = readFleetState(statePath)?.procs.find(p => p.name === target);
+    expect(row?.status).toBe('stopped');
+    expect(row?.pid ?? 0).toBe(0);
+    expect(readMarkerLines(marker)).toBe(0);
+  });
+
   it('publishes durable launching rows for queued slots immediately', () => {
     const root = tmp(); const statePath = join(root, 'fleet.json');
     const sup = supervisor(statePath, root);
