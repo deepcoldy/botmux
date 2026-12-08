@@ -23,6 +23,7 @@ import {
   resolveAtomcodeLaunchAdditionalDirs,
 } from '../src/adapters/cli/atomcode.js';
 import { resolveCommandEntry } from '../src/adapters/cli/registry.js';
+import { teardownScratchSession } from '../src/adapters/backend/scratch-sandbox.js';
 import {
   AtomcodeAcpSession,
   normalizeAtomcodeAcpMcpServers,
@@ -180,6 +181,15 @@ describe('AtomCode 5.2.9 native ACP parity: --add-dir & dynamic HTTP/stdio mcpSe
     for (const srv of servers.splice(0)) {
       await new Promise<void>(done => srv.close(() => done()));
     }
+    // The real-worker scratch case mounts an overlay stack in the host mount
+    // namespace; killProcessTree SIGKILLs the worker before its cleanup() runs.
+    // Tear the stack down before rm so recursive deletion does not hit EBUSY on
+    // mount points and the review/CI host is not left with leaked mounts.
+    // No-op where mount primitives are unavailable (non-root runners):
+    // prepareScratchSandbox returns null and no stack is created.
+    try {
+      teardownScratchSession('atom-scratch-1', join(root, '.botmux', 'data'));
+    } catch { /* best-effort cleanup */ }
     rmSync(root, { recursive: true, force: true });
     vi.unstubAllEnvs();
   });
