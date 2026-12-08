@@ -54,6 +54,13 @@ describe('task board card', () => {
     expect(left(rows(result)[0])).toContain('1️⃣ 任务 11');
     expect(left(rows(result)[7])).toContain('8️⃣ 任务 4');
   });
+  it('renders explicit classic defaults exactly like the unconfigured compact card', () => {
+    const task = entry(7, 60, 'active', [{ kind: 'thread', ref: 'oc_chat/omt_topic' }]);
+    task.item.title = `验收（经典） [事项] ${'长标题'.repeat(58)}`;
+    const legacy = card([task]);
+    expect(left(rows(legacy)[0])).toContain('长标题'.repeat(58));
+    expect(card([task], { boardCard: { layout: 'compact' } })).toEqual(legacy);
+  });
   it('numbers the second row by position while keeping its ledger number in the button', () => {
     const r = rows(card([entry(42, 20), entry(7, 60)]));
     expect(left(r[1])).toMatch(/^2️⃣ 任务 42/);

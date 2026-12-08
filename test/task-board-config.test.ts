@@ -4,6 +4,13 @@ import { BOARD_CARD_TIP_MAX_LENGTH, resolveBoardCardConfig } from '../src/core/d
 import { stewardFormFrom, stewardPayload } from '../src/dashboard/web/decision-board-model.js';
 
 describe('task board steward configuration', () => {
+  it.each([undefined, null, {}])('keeps existing steward settings with default card settings %j', boardCard => {
+    const steward = { enabled: true, chatId: 'oc_s', dispatchChatId: 'oc_dispatch', workerBot: 'cli_worker',
+      taskBoardCard: true, guideMode: 'replace' as const, guideText: 'Keep my rules',
+      autoJoinNewGroups: false, autoJoinSoloGroups: true, decisionCards: false, closeHints: true,
+      taskHints: true, vars: { custom: 'kept' } };
+    expect(normalizeStewardConfig({ ...steward, boardCard })).toEqual({ ok: true, value: steward });
+  });
   it('defaults old configs to compact and derives table-only defaults without writing them', () => {
     expect(normalizeStewardConfig({ boardCard: {} })).toEqual({ ok: true, value: null });
     expect(resolveBoardCardConfig()).toMatchObject({ layout: 'compact', threadJumpMode: 'top', showStats: false });

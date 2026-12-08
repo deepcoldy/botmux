@@ -6,7 +6,7 @@ import { DecisionBoardService, type DecisionBoardServiceDeps } from '../src/core
 import { TASK_BOARD_ACTION_DONE } from '../src/core/decision-board/card.js';
 import { handleDecisionCardAction, setDecisionCardService } from '../src/core/decision-board/card-action.js';
 import { isBotmuxCardAction } from '../src/core/card-action-namespace.js';
-import type { StewardConfig } from '../src/core/decision-board/model.js';
+import { normalizeStewardConfig, type StewardConfig } from '../src/core/decision-board/model.js';
 import { resolveStewardChat } from '../src/core/decision-board/steward-chat.js';
 import type { Session } from '../src/types.js';
 
@@ -58,6 +58,22 @@ function click(seq: number, messageId: string, operatorOpenId = 'ou_owner') {
 }
 
 describe('task board synchronization', () => {
+  it.each([undefined, null, {}])('keeps classic render and push behavior with default card settings %j', async boardCard => {
+    vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+    add('Classic');
+    const classic = service.taskBoardCard!.render();
+    const normalized = normalizeStewardConfig({ ...steward, boardCard });
+    expect(normalized.ok).toBe(true);
+    if (!normalized.ok || !normalized.value) throw new Error('Expected enabled steward');
+    steward = normalized.value;
+    expect(service.taskBoardCard!.render()).toEqual(classic);
+    await service.reconcileCards();
+    expect(sent.map(entry => entry.card)).toEqual([classic.card]);
+    await service.taskBoardCard!.refresh();
+    expect(sent).toHaveLength(1);
+    expect(updated).toHaveLength(0);
+    expect(deliver).not.toHaveBeenCalled();
+  });
   it('uses the current card jump mode for board links without changing their destination', () => {
     const links = [{ kind: 'thread' as const, ref: 'oc_dispatch/omt_topic' }];
     const position = () => new URL(service.renderLinks(links)[0]!.url!);

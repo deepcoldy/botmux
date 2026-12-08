@@ -67,6 +67,7 @@ import { BlockedUsersEditor } from './blocked-users-editor.js';
 import { QuietPresetSection } from './quiet-preset-section.js';
 import { PromptCacheEditor } from './prompt-cache-editor.js';
 import { WorkspaceAgentsDialogHost, WorkspaceAgentsEditor } from './workspace-agents-editor.js';
+import { ModalDialog } from './modal-dialog.js';
 import { normalizeLauncherCommand, supportsLocalLauncher } from '../../core/cli-launcher-command.js';
 import { resolvePromptCachePolicy, type PromptCacheConfig } from '../../services/prompt-cache-policy.js';
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
@@ -11679,6 +11680,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   const [decisionCards, setDecisionCards] = useState(savedForm.decisionCards);
   const [taskBoardCard, setTaskBoardCard] = useState(savedForm.taskBoardCard === true);
   const [boardCard, setBoardCard] = useState<BoardCardConfig>(savedForm.boardCard ?? {});
+  const [boardCardOpen, setBoardCardOpen] = useState(false);
   const savedBoardCardKey = JSON.stringify(savedForm.boardCard ?? {});
   const [closeHints, setCloseHints] = useState(savedForm.closeHints);
   const [taskHints, setTaskHints] = useState(savedForm.taskHints);
@@ -11699,6 +11701,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   const dispatchPickerId = useId();
   const workerPickerId = useId();
   const guideTextId = useId();
+  const boardCardTitleId = useId();
 
   // 各自只在自己那部分的已保存值变化时同步：保存开关后不能把没保存的提示词冲掉。
   useEffect(() => { setEnabled(savedForm.enabled); }, [appId, savedForm.enabled]);
@@ -11717,7 +11720,8 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
     setGuideText(savedForm.guideText);
   }, [appId, savedForm.guideMode, savedForm.guideText]);
   useEffect(() => { setVarRows(Object.entries(JSON.parse(savedVarsKey) as Record<string, string>)); }, [appId, savedVarsKey]);
-  useEffect(() => { setStatus(null); setGuideStatus(null); setBoardCardStatus(null); }, [appId]);
+  useEffect(() => { setStatus(null); setGuideStatus(null); setBoardCardStatus(null); setBoardCardOpen(false); }, [appId]);
+  useEffect(() => { if (!props.active || !enabled || !taskBoardCard) setBoardCardOpen(false); }, [props.active, enabled, taskBoardCard]);
 
   useEffect(() => {
     if (!props.active || !enabled) return;
@@ -11847,6 +11851,12 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   const guideDirty = guideMode !== savedForm.guideMode || guideText.trim() !== savedForm.guideText.trim()
     || JSON.stringify(varRows) !== JSON.stringify(Object.entries(savedForm.vars ?? {}));
   const card = resolveBoardCardConfig(boardCard);
+  const savedCard = resolveBoardCardConfig(savedForm.boardCard);
+  const boardCardSummary = savedForm.boardCard
+    ? [tr(`botDefaults.boardCardLayout.${savedCard.layout}`),
+      ...(savedCard.layout === 'table' ? [tr('botDefaults.boardCardSummaryColumns', { count: savedCard.columns.length })] : []),
+      tr(`botDefaults.boardCardThreadJump.${savedCard.threadJumpMode}`)].join(' · ')
+    : tr('botDefaults.boardCardDefault');
   const boardCardDirty = JSON.stringify(boardCard) !== savedBoardCardKey;
   const chatOptions = chats
     ? [...chats, ...(chatId && !chats.some(chat => chat.chatId === chatId) ? [{ chatId }] : [])]
@@ -11935,12 +11945,26 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
             onChange={toggleTaskBoardCard}
           />
           {taskBoardCard ? (
-            <div className="bd-steward-card-settings" data-steward-card-settings>
+            <>
+            <button type="button" className="bd-steward-card-entry" data-action="open-board-card" disabled={busy}
+              aria-haspopup="dialog" onClick={() => { setBoardCard(savedForm.boardCard ?? {}); setBoardCardStatus(null); setBoardCardOpen(true); }}>
+              <FieldTitle>{tr('botDefaults.boardCardSettings')}</FieldTitle>
+              <small data-steward-card-summary>{boardCardSummary}</small>
+              <span aria-hidden="true">›</span>
+            </button>
+            <ModalDialog open={boardCardOpen} className="bd-dialog bd-steward-card-dialog" aria-labelledby={boardCardTitleId}
+              backdropClose={false} onRequestClose={() => { if (!busy) setBoardCardOpen(false); }} onClose={() => setBoardCardOpen(false)}>
+            {boardCardOpen ? <div className="bd-steward-card-settings" data-steward-card-settings aria-busy={busy}>
+              <div className="bd-steward-card-head">
+                <button type="button" data-action="back-board-card" disabled={busy} onClick={() => setBoardCardOpen(false)}>{tr('botDefaults.boardCardBack')}</button>
+                <h3 id={boardCardTitleId}>{tr('botDefaults.boardCardSettings')}</h3>
+              </div>
+              <p className="bd-section-note">{tr('botDefaults.boardCardSettingsHelp')}</p>
               <div className="bd-row"><div className="bd-field">
                 <FieldTitle>{tr('botDefaults.boardCardLayout')}</FieldTitle>
                 <DropdownField dataInput="boardCardLayout" ariaLabel={tr('botDefaults.boardCardLayout')}
                   value={card.layout} disabled={busy}
-                  options={(['compact', 'table'] as const).map(value => ({ value, label: tr(`botDefaults.boardCardLayout.${value}`) }))}
+                  options={(['compact', 'table'] as const).map(value => ({ value, label: tr(`botDefaults.boardCardLayout.${value === 'compact' ? 'compactDefault' : value}`) }))}
                   onChange={layout => setBoardCard(current => ({ ...current, layout }))} />
               </div></div>
               {card.layout === 'table' ? (
@@ -12005,9 +12029,13 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
               <div className="actions bd-steward-guide-actions">
                 <button type="button" className="primary" data-action="save-board-card" disabled={busy || !boardCardDirty}
                   onClick={() => void save({ ...savedForm, boardCard }, setBoardCardStatus)}>{tr('botDefaults.boardCardSave')}</button>
+                <button type="button" data-action="reset-board-card" disabled={busy || (!savedForm.boardCard && !boardCardDirty)}
+                  onClick={() => { void save({ ...savedForm, boardCard: undefined }, setBoardCardStatus).then(saved => { if (saved) setBoardCard({}); }); }}>{tr('botDefaults.boardCardReset')}</button>
                 <StatusSpan status={boardCardStatus} attr={{ 'data-steward-card-status': '' }} />
               </div>
-            </div>
+            </div> : null}
+            </ModalDialog>
+            </>
           ) : null}
           <ToggleRow
             checked={autoJoin}

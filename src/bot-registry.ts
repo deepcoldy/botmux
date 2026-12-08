@@ -161,6 +161,7 @@ import { normalizeSettledReplyCardProcess, normalizeSettledReplyCardProcessDelay
 import { validateCodexConfigHome } from './services/codex-config-home.js';
 import { cliConfigDirEnvKey, cliSupportsConfigDir, normalizeCliConfigDir } from './core/cli-config-dir.js';
 import { normalizeStewardConfig, type StewardConfig } from './core/decision-board/model.js';
+import { normalizeBoardCardConfig } from './core/decision-board/task-board-config.js';
 import { normalizeBotTaskRoutingConfig, type BotTaskRoutingConfig } from './core/task-routing/model.js';
 import type {
   VcMeetingConsumerAgentConfig,
@@ -5561,9 +5562,13 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       autoStartOnNewTopic: entry.autoStartOnNewTopic === true || undefined,
       chatManagerEnabled: entry.chatManagerEnabled === true || undefined,
       chatManagerSharedTopic: entry.chatManagerSharedTopic === true || undefined,
-      // 非法的 steward 配置按关处理（不阻断 bot 启动）；Dashboard / /config 写入时已校验。
+      // 无法读取的卡片选项回退经典卡片；其余 steward 配置非法时按关处理，不阻断 bot 启动。
       steward: (() => {
-        const parsed = normalizeStewardConfig(entry.steward);
+        const raw = entry.steward;
+        const boardCard = normalizeBoardCardConfig(Object.hasOwn(entry, 'stewardBoardCard') ? entry.stewardBoardCard : raw?.boardCard);
+        const parsed = normalizeStewardConfig(raw && typeof raw === 'object' && !Array.isArray(raw)
+          ? { ...raw, boardCard: boardCard.ok ? boardCard.value : undefined }
+          : raw);
         return parsed.ok ? parsed.value ?? undefined : undefined;
       })(),
       // 非法的 taskRouting 配置按关处理（不阻断 bot 启动）；写入路径已校验。

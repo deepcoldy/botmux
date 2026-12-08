@@ -61,7 +61,7 @@ describe('task board card settings in Chromium', () => {
     await page.setContent('<html lang="zh" data-theme="light"><body><main id="root" style="padding:24px;max-width:900px;margin:auto"></main></body></html>');
     await page.addStyleTag({ content: readFileSync('src/dashboard/web/style.css', 'utf8') });
     await page.addScriptTag({ content: script });
-    await page.locator('[data-steward-card-settings]').waitFor();
+    await page.locator('[data-action="open-board-card"]').waitFor();
   });
   afterEach(async () => { await page?.close(); });
 
@@ -72,7 +72,25 @@ describe('task board card settings in Chromium', () => {
 
   it.each([1080, 400])('edits, saves and reopens card settings without overflow at %ipx', async width => {
     await page.setViewportSize({ width, height: 1000 });
+    const entry = page.locator('[data-action="open-board-card"]');
+    expect(await page.getByRole('dialog').count()).toBe(0);
+    expect(await entry.innerText()).toContain(tr('botDefaults.boardCardDefault'));
+    const autoJoinToggle = page.locator('label.toggle-row:has([data-action="toggle-steward-auto-join"])');
+    expect(await autoJoinToggle.evaluate((node, previous) => node.getBoundingClientRect().top - document.querySelector(previous)!.getBoundingClientRect().bottom,
+      'label.toggle-row:has([data-action="toggle-steward-task-board-card"])')).toBeLessThan(120);
+    await entry.focus();
+    await page.keyboard.press('Enter');
+    const dialog = page.getByRole('dialog', { name: tr('botDefaults.boardCardSettings'), exact: true });
+    await dialog.waitFor();
+    expect(await dialog.locator('[data-action="back-board-card"]').isVisible()).toBe(true);
     expect(await page.locator('[data-input="boardCardThreadJumpMode"]').inputValue()).toBe('top');
+    await page.locator('[data-input="boardCard-headerTip"]').fill('Unsaved draft');
+    await page.locator('[data-action="back-board-card"]').click();
+    expect(await page.getByRole('dialog').count()).toBe(0);
+    expect(await entry.evaluate(node => node === document.activeElement)).toBe(true);
+    expect(await page.evaluate(() => (window as any).__lastPut)).toBeUndefined();
+    await entry.click();
+    expect(await page.locator('[data-input="boardCard-headerTip"]').inputValue()).toBe('');
     await choose('boardCardLayout', tr('botDefaults.boardCardLayout.table'));
     expect(await page.locator('[data-input="boardCardThreadJumpMode"]').inputValue()).toBe('latest');
     expect(await page.locator('[data-action="toggle-board-card-stats"]').isChecked()).toBe(true);
@@ -94,13 +112,29 @@ describe('task board card settings in Chromium', () => {
         layout: 'table', columns: ['task', 'threads'], collapsedStates: [], sort: 'createdAsc', showAll: false, headerTip: '<literal header>',
       } } },
     });
+    await page.locator('[data-action="back-board-card"]').click();
+    expect(await entry.innerText()).toContain(tr('botDefaults.boardCardLayout.table'));
+    expect(await entry.innerText()).toContain(tr('botDefaults.boardCardSummaryColumns', { count: 2 }));
+    expect(await entry.innerText()).toContain(tr('botDefaults.boardCardThreadJump.latest'));
+    if (process.env.BOARD_CARD_SETTINGS_SCREENSHOT) {
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.screenshot({ path: `${process.env.BOARD_CARD_SETTINGS_SCREENSHOT}-main-${width}.png`, animations: 'disabled' });
+    }
+    await page.locator('label.toggle-row:has([data-action="toggle-steward-task-hints"]) .toggle-tx').click();
+    await expect.poll(() => page.evaluate(() => (window as any).__lastPut.body.steward.taskHints)).toBe(true);
+    expect(await page.evaluate(() => (window as any).__lastPut.body.steward.boardCard.headerTip)).toBe('<literal header>');
     await page.evaluate(() => (window as any).__remount());
+    await page.locator('[data-action="open-board-card"]').click();
     await expect.poll(() => page.locator('[data-input="boardCard-headerTip"]').inputValue()).toBe('<literal header>');
     expect(await page.locator('[data-input="boardCardSort"]').inputValue()).toBe('createdAsc');
     expect(await page.locator('[data-board-card-collapse="active"]').isChecked()).toBe(false);
     expect(await page.locator('[data-action="toggle-board-card-all"]').isChecked()).toBe(false);
     const settings = page.locator('[data-steward-card-settings]');
     expect(await settings.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    expect(await dialog.evaluate(node => {
+      const box = node.getBoundingClientRect();
+      return box.left >= 0 && box.right <= window.innerWidth && box.top >= 0 && box.bottom <= window.innerHeight;
+    })).toBe(true);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     expect(await settings.locator('.bd-steward-mode label').evaluateAll(nodes => nodes.every(node => {
       const box = node.querySelector('input')!.getBoundingClientRect();
@@ -108,11 +142,25 @@ describe('task board card settings in Chromium', () => {
       return box.right <= text.left && Math.abs((box.top + box.bottom - text.top - text.bottom) / 2) < 2;
     }))).toBe(true);
     if (process.env.BOARD_CARD_SETTINGS_SCREENSHOT) {
-      await settings.screenshot({ path: `${process.env.BOARD_CARD_SETTINGS_SCREENSHOT}-${width}.png`, animations: 'disabled' });
+      await dialog.evaluate(node => { node.scrollTop = 0; });
+      await dialog.screenshot({ path: `${process.env.BOARD_CARD_SETTINGS_SCREENSHOT}-panel-${width}.png`, animations: 'disabled' });
     }
     await header.fill('x'.repeat(BOARD_CARD_TIP_MAX_LENGTH));
     await header.press('End');
     await header.press('x');
     expect((await header.inputValue()).length).toBe(BOARD_CARD_TIP_MAX_LENGTH);
+    await page.locator('[data-action="reset-board-card"]').click();
+    await expect.poll(() => page.locator('[data-input="boardCardLayout"]').inputValue()).toBe('compact');
+    expect(await page.evaluate(() => Object.hasOwn((window as any).__lastPut.body.steward, 'boardCard'))).toBe(false);
+    expect(await page.evaluate(() => (window as any).__lastPut.body.steward)).toMatchObject({
+      enabled: true, taskBoardCard: true, guideText: 'Keep the saved rules', vars: { team: 'oc_team' }, taskHints: true,
+    });
+    expect(await page.locator('[data-action="save-board-card"]').isDisabled()).toBe(true);
+    await page.keyboard.press('Escape');
+    expect(await page.getByRole('dialog').count()).toBe(0);
+    await page.evaluate(() => (window as any).__remount());
+    await page.locator('[data-action="open-board-card"]').click();
+    expect(await page.locator('[data-input="boardCardLayout"]').inputValue()).toBe('compact');
+    expect(await page.locator('[data-input="boardCard-headerTip"]').inputValue()).toBe('');
   });
 });

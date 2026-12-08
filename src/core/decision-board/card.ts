@@ -386,15 +386,13 @@ function compactTaskBoardCard(input: TaskBoardCardInput): Record<string, unknown
   const active = input.items.filter(({ item }) => item.state !== 'done' && item.state !== 'closed')
     .sort((a, b) => a.item.createdAt - b.item.createdAt);
   if (!active.length) return shell([line(en ? '📋 No unfinished tasks' : '📋 没有未完成的任务')]);
-  const all = input.summaryUrl && input.boardCard?.showAll !== false ? ` · ${input.boardCard
-    ? noticeMarkdownLink(en ? 'All' : '全部', taskUrl(input.summaryUrl))
-    : `[${en ? 'All' : '全部'}](${input.summaryUrl})`}` : '';
+  const all = input.summaryUrl && input.boardCard?.showAll !== false ? ` · [${en ? 'All' : '全部'}](${input.summaryUrl})` : '';
   const elements: unknown[] = [line(`📋 ${en ? `Unfinished ${active.length}` : `未完成 ${active.length}`}${all}`)];
   const positions = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣'];
   for (const [index, { item, links }] of active.slice(0, 8).entries()) {
     const thread = links.find(link => link.kind === 'thread');
     const [chatId, threadId] = thread?.ref.split('/') ?? [];
-    const title = input.boardCard ? escapeNoticeMarkdown(clip(oneLine(item.title), 160)) : md(oneLine(item.title));
+    const title = md(oneLine(item.title));
     const displayTitle = chatId && threadId ? `[${title}](${threadAppLink(chatId, threadId, input.brand, input.boardCard?.threadJumpMode)})` : title;
     elements.push({
       tag: 'column_set', flex_mode: 'none',

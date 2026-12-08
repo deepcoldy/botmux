@@ -34,14 +34,14 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function mount(steward: StewardConfig) {
+async function mount(steward: StewardConfig, active = false) {
   const patchBot = vi.fn((_appId: string, patch: { steward: StewardConfig }) => {
     steward = patch.steward;
     renderer!.update(element());
   });
-  const element = () => React.createElement(StewardSection, { bot: { larkAppId: 'cli_settings', steward }, patchBot, active: false });
+  const element = () => React.createElement(StewardSection, { bot: { larkAppId: 'cli_settings', steward }, patchBot, active });
   await act(async () => { renderer = TestRenderer.create(element()); });
-  return { patchBot, saved: () => steward };
+  return { patchBot, saved: () => steward, setActive: (next: boolean) => { active = next; renderer!.update(element()); } };
 }
 
 const action = (name: string) => renderer!.root.find(node => node.type === 'input' && node.props['data-action'] === name);
@@ -50,6 +50,8 @@ const dropdown = (key: string) => renderer!.root.findAllByType(DropdownField).fi
 const column = (key: string) => renderer!.root.findByProps({ 'data-board-card-column': key });
 const collapse = (key: string) => renderer!.root.findByProps({ 'data-board-card-collapse': key });
 const saveButton = () => renderer!.root.findByProps({ 'data-action': 'save-board-card' });
+const click = (name: string) => act(async () => renderer!.root.findByProps({ 'data-action': name }).props.onClick());
+const open = () => click('open-board-card');
 const check = (node: TestRenderer.ReactTestInstance, checked: boolean) => act(async () => node.props.onChange({ currentTarget: { checked } }));
 const choose = (key: string, value: string) => act(async () => dropdown(key).props.onChange(value));
 const type = (key: string, value: string) => act(async () => input(key).props.onChange({ currentTarget: { value } }));
@@ -66,8 +68,31 @@ describe('Dashboard task board card settings', () => {
     expect(stewardPayload({ ...stewardFormFrom({ enabled: true }), taskHints: true })).toEqual({ enabled: true, taskHints: true });
   });
 
+  it.each([undefined, null, {}])('omits empty card settings (%j) from forms and unrelated requests', boardCard => {
+    const form = stewardFormFrom({ enabled: true, boardCard } as StewardConfig);
+    expect(form.boardCard).toBeUndefined();
+    expect(stewardPayload({ ...form, taskHints: true })).toEqual({ enabled: true, taskHints: true });
+    expect(stewardPayload({ ...form, boardCard } as typeof form)).toEqual({ enabled: true });
+  });
+
+  it('opens from the compact saved summary and returns without saving a draft', async () => {
+    await mount({ enabled: true, taskBoardCard: true });
+    expect(renderer!.root.findAllByProps({ 'data-steward-card-settings': true })).toHaveLength(0);
+    expect(renderer!.root.findByProps({ 'data-steward-card-summary': true }).props.children).toBe(createDashboardTranslator('zh')('botDefaults.boardCardDefault'));
+    await open();
+    await choose('boardCardLayout', 'table');
+    await type('boardCard-headerTip', 'discard me');
+    await click('back-board-card');
+    expect(puts).toHaveLength(0);
+    await open();
+    expect(dropdown('boardCardLayout').props.value).toBe('compact');
+    expect(input('boardCard-headerTip').props.value).toBe('');
+    expect(saveButton().props.disabled).toBe(true);
+  });
+
   it('uses layout defaults without persisting them and shows table-only controls in table layout', async () => {
     await mount({ enabled: true, taskBoardCard: true });
+    await open();
     expect(dropdown('boardCardLayout').props.value).toBe('compact');
     expect(dropdown('boardCardThreadJumpMode').props.value).toBe('top');
     expect(action('toggle-board-card-stats').props.checked).toBe(false);
@@ -88,10 +113,20 @@ describe('Dashboard task board card settings', () => {
     expect(renderer!.root.findAll(node => node.props['data-board-card-column'])).toHaveLength(0);
   });
 
+  it('closes the secondary view when the parent category becomes inactive', async () => {
+    const h = await mount({ enabled: true, taskBoardCard: true }, true);
+    await open();
+    await act(async () => h.setActive(false));
+    expect(renderer!.root.findAllByProps({ 'data-steward-card-settings': true })).toHaveLength(0);
+    await act(async () => h.setActive(true));
+    expect(renderer!.root.findAllByProps({ 'data-steward-card-settings': true })).toHaveLength(0);
+  });
+
   it('saves all card controls through the steward API, keeps one column and permits no collapsed groups', async () => {
     const initial: StewardConfig = { enabled: true, taskBoardCard: true, chatId: 'oc_owner', guideText: 'saved guide', vars: { team: 'oc_team' },
       boardCard: { layout: 'table', columns: ['task', 'status'] } };
     const h = await mount(initial);
+    await open();
     await check(column('status'), false);
     expect(column('task').props.disabled).toBe(true);
     await check(column('threads'), true);
@@ -117,6 +152,7 @@ describe('Dashboard task board card settings', () => {
   it('keeps saved card settings on unrelated saves and preserves an unsaved card draft', async () => {
     const initial: StewardConfig = { enabled: true, taskBoardCard: true, boardCard: { layout: 'table', headerTip: 'saved' } };
     await mount(initial);
+    await open();
     await type('boardCard-headerTip', 'draft');
     await check(action('toggle-steward-decision-cards'), false);
     expect(puts.at(-1)!.body.steward).toEqual({ ...initial, decisionCards: false });
@@ -128,6 +164,7 @@ describe('Dashboard task board card settings', () => {
   it('retains the draft and saved state when the server rejects a card save', async () => {
     const initial: StewardConfig = { enabled: true, taskBoardCard: true, boardCard: { headerTip: 'saved' } };
     const h = await mount(initial);
+    await open();
     await type('boardCard-headerTip', 'draft');
     failSave = true;
     await save();
@@ -139,5 +176,36 @@ describe('Dashboard task board card settings', () => {
     failSave = false;
     await save();
     expect(h.saved().boardCard?.headerTip).toBe('draft');
+  });
+
+  it('restores defaults immediately, omits boardCard and keeps unrelated saved settings', async () => {
+    const initial: StewardConfig = { enabled: true, taskBoardCard: true, guideText: 'saved guide', vars: { team: 'oc_team' },
+      boardCard: { layout: 'table', headerTip: 'saved', showAll: false } };
+    const h = await mount(initial);
+    await open();
+    await type('boardCard-headerTip', 'draft');
+    await click('reset-board-card');
+    const { boardCard: _removed, ...expected } = initial;
+    expect(puts.at(-1)!.body).toEqual({ steward: expected });
+    expect(h.saved()).toEqual(expected);
+    expect(dropdown('boardCardLayout').props.value).toBe('compact');
+    expect(input('boardCard-headerTip').props.value).toBe('');
+    expect(saveButton().props.disabled).toBe(true);
+    await click('back-board-card');
+    await open();
+    expect(dropdown('boardCardLayout').props.value).toBe('compact');
+  });
+
+  it('retains saved configuration and draft if the reset fails', async () => {
+    const initial: StewardConfig = { enabled: true, taskBoardCard: true, boardCard: { layout: 'table', headerTip: 'saved' } };
+    const h = await mount(initial);
+    await open();
+    await type('boardCard-headerTip', 'draft');
+    failSave = true;
+    await click('reset-board-card');
+    expect(h.saved()).toEqual(initial);
+    expect(h.patchBot).not.toHaveBeenCalled();
+    expect(dropdown('boardCardLayout').props.value).toBe('table');
+    expect(input('boardCard-headerTip').props.value).toBe('draft');
   });
 });
