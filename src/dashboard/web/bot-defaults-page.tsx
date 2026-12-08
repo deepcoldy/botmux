@@ -1,4 +1,5 @@
 import type { OncallSelfImprovementConfig } from '../../services/oncall-improvement/policy.js';
+import { DEFAULT_ONCALL_REVIEW_PROMPT, MAX_ONCALL_REVIEW_PROMPT_CHARS } from '../../services/oncall-improvement/review-prompt.js';
 import type { AuthorizationDiagnostics } from '../../services/oncall-improvement/authorization-diagnostics.js';
 import type { ImprovementReadiness } from '../../services/oncall-improvement/runtime.js';
 import type { EvidenceRef, ImprovementCoverage, ImprovementProposal } from '../../services/oncall-improvement/store.js';
@@ -6704,6 +6705,12 @@ function botCliUsedBy(names: string[], tr: (key: string, params?: Record<string,
     : tr('botDefaults.oncallImproveBotCliUsedByMore', { names: names.slice(0, 2).join(' / '), count: names.length });
 }
 
+/** Blank and the default text both mean "use the default", as the server stores them. */
+function sameReviewPrompt(a: string | undefined, b: string | undefined): boolean {
+  const effective = (text: string | undefined) => text?.trim() || DEFAULT_ONCALL_REVIEW_PROMPT;
+  return effective(a) === effective(b);
+}
+
 const WORKDAYS = [1, 2, 3, 4, 5];
 /** Monday first, the way the week reads in a calendar. */
 const WEEKDAY_ORDER = [1, 2, 3, 4, 5, 6, 0];
@@ -6726,6 +6733,7 @@ function toggleWeekday(weekdays: number[] | undefined, day: number): number[] | 
 function sameOncallImprovementConfig(a: OncallSelfImprovementConfig, b: OncallSelfImprovementConfig): boolean {
   return a.playbookSkillName === b.playbookSkillName && a.enabled === b.enabled && a.time === b.time && a.timezone === b.timezone && a.teamRole === b.teamRole
     && JSON.stringify(a.weekdays ?? null) === JSON.stringify(b.weekdays ?? null)
+    && sameReviewPrompt(a.reviewPrompt, b.reviewPrompt)
     && JSON.stringify(a.analyzer) === JSON.stringify(b.analyzer)
     && JSON.stringify(a.expansion ?? null) === JSON.stringify(b.expansion ?? null)
     && a.skillPaths.length === b.skillPaths.length && a.skillPaths.every(path => b.skillPaths.includes(path));
@@ -7289,6 +7297,17 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
       </section>
       <details className="oncall-v2-advanced" open={advancedOpen} onToggle={event => setAdvancedOpen(event.currentTarget.open)}>
         <summary><strong>{tV2('Advanced')}</strong><small>{tV2('AdvancedSummary', { zone: draft.timezone, analyzer: analyzerLabel })}</small></summary>
+        <div className="oncall-v2-review-prompt">
+          <label><FieldTitle>{tV2('ReviewPrompt')}</FieldTitle>
+            <textarea rows={7} maxLength={MAX_ONCALL_REVIEW_PROMPT_CHARS} value={draft.reviewPrompt ?? DEFAULT_ONCALL_REVIEW_PROMPT}
+              disabled={disabled} data-oncall-review-prompt
+              onChange={event => setDraft({ ...draft, reviewPrompt: event.currentTarget.value })} /></label>
+          <div className="oncall-v2-inline">
+            <small>{tV2('ReviewPromptHelp')}</small>
+            <button type="button" className="btn-sm" disabled={disabled || sameReviewPrompt(draft.reviewPrompt, undefined)}
+              data-oncall-review-prompt-reset onClick={() => setDraft({ ...draft, reviewPrompt: undefined })}>{tV2('ReviewPromptReset')}</button>
+          </div>
+        </div>
         <div className="oncall-improve-fields">
           <label><FieldTitle>{tr('botDefaults.oncallImproveTimezone')}</FieldTitle>
             <input value={draft.timezone} list="oncall-improvement-timezones" disabled={disabled} onChange={event => setDraft({ ...draft, timezone: event.currentTarget.value })} /></label>

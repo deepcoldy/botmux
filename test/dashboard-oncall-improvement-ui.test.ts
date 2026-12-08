@@ -543,6 +543,27 @@ it('picks a review cycle: every day, weekdays, or chosen days of the week', asyn
   expect(day(3)[0]!.props['aria-pressed']).toBe(true);
 });
 
+it('edits the review prompt starting from the default and resets it', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const { DEFAULT_ONCALL_REVIEW_PROMPT } = await import('../src/services/oncall-improvement/review-prompt.js');
+  const config = { enabled: true, time: '22:00', timezone: 'Asia/Shanghai', teamRole: true,
+    analyzer: { kind: 'bot-cli' as const }, skillPaths: [], playbookSkillName: 'oncall-playbook' };
+  const enabledBot = { ...bot, oncallSelfImprovement: config } as Parameters<typeof OncallImprovementSection>[0]['bot'];
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ config, available: true, candidates: [], proposals: [], run: null,
+    readiness: { state: 'ready', source: 'local', checkedAt: 1796731800000 } })));
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: enabledBot, active: true, patchBot: vi.fn() })); });
+  const root = mounted!.root;
+  const box = () => root.findByProps({ 'data-oncall-review-prompt': true });
+  const reset = () => root.findByProps({ 'data-oncall-review-prompt-reset': true });
+  expect(box().props.value).toBe(DEFAULT_ONCALL_REVIEW_PROMPT);
+  expect(reset().props.disabled).toBe(true);
+  await act(async () => { box().props.onChange({ currentTarget: { value: '只看排查步骤。' } }); });
+  expect(box().props.value).toBe('只看排查步骤。');
+  expect(reset().props.disabled).toBe(false);
+  await act(async () => { reset().props.onClick(); });
+  expect(box().props.value).toBe(DEFAULT_ONCALL_REVIEW_PROMPT);
+});
+
 it('settles claimed notice and 1.5s polling when another run supersedes latest state.run while inactive', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.useFakeTimers();

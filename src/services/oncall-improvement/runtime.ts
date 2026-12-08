@@ -441,7 +441,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
               if (!valid(epoch, owner)) throw new Error('authority_changed');
               return analyzer.analyze(system, payload, analysisSignal);
             },
-          }, targets, evidence, signal, dropped, (done, total) => progress({ stage: 'analyzing', done, total }));
+          }, targets, evidence, signal, dropped, (done, total) => progress({ stage: 'analyzing', done, total }), settings.reviewPrompt);
           signal.throwIfAborted();
           store.transaction(state => {
             if (state.run?.id !== runId || state.run.state !== 'running' || !valid(epoch, owner)) {

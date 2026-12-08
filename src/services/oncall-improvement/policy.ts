@@ -1,5 +1,6 @@
 import { isAbsolute, normalize } from 'node:path';
 import { isValidTimeZone, zonedDateParts } from '../../utils/timezone.js';
+import { DEFAULT_ONCALL_REVIEW_PROMPT, MAX_ONCALL_REVIEW_PROMPT_CHARS } from './review-prompt.js';
 import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from '../owner-group-follow-policy.js';
 
 /** CLIs the `bot-cli` analyzer can drive in one-shot mode. */
@@ -36,6 +37,8 @@ export interface OncallSelfImprovementConfig {
    * previous scheduled time, so a weekly run covers the whole week.
    */
   weekdays?: number[];
+  /** The owner's review instructions; absent means the built-in default. */
+  reviewPrompt?: string;
   analyzer: AnalyzerConfig;
   teamRole: boolean;
   skillPaths: string[];
@@ -55,6 +58,14 @@ function record(raw: unknown, keys: readonly string[]): Record<string, unknown> 
   return raw as Record<string, unknown>;
 }
 
+/** Trimmed custom instructions; blank or the default text is stored as absent. */
+function normalizeReviewPrompt(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || raw.length > MAX_ONCALL_REVIEW_PROMPT_CHARS) throw new Error('invalid_oncall_improvement_config');
+  const text = raw.trim();
+  return text && text !== DEFAULT_ONCALL_REVIEW_PROMPT ? text : undefined;
+}
+
 /** Sorted, unique weekdays; every day is stored as absent so both spellings mean the same config. */
 function normalizeWeekdays(raw: unknown): number[] | undefined {
   if (raw === undefined) return undefined;
@@ -67,8 +78,9 @@ function normalizeWeekdays(raw: unknown): number[] | undefined {
 
 export function normalizeOncallSelfImprovementConfig(raw: unknown): OncallSelfImprovementConfig | undefined {
   if (raw == null) return undefined;
-  const value = record(raw, ['enabled', 'time', 'timezone', 'weekdays', 'analyzer', 'teamRole', 'skillPaths', 'playbookSkillName', 'expansion']);
+  const value = record(raw, ['enabled', 'time', 'timezone', 'weekdays', 'reviewPrompt', 'analyzer', 'teamRole', 'skillPaths', 'playbookSkillName', 'expansion']);
   const weekdays = normalizeWeekdays(value.weekdays);
+  const reviewPrompt = normalizeReviewPrompt(value.reviewPrompt);
   const { enabled, time, timezone, teamRole, skillPaths, playbookSkillName } = value;
   if (typeof enabled !== 'boolean' || typeof teamRole !== 'boolean'
     || typeof time !== 'string' || !/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(time)
@@ -122,7 +134,7 @@ export function normalizeOncallSelfImprovementConfig(raw: unknown): OncallSelfIm
       expansion = { kind: 'rules', rules };
     } else throw new Error('invalid_expansion');
   }
-  return { enabled, time, timezone, ...(weekdays ? { weekdays } : {}), analyzer, teamRole, skillPaths: paths, ...(playbookSkillName ? { playbookSkillName } : {}), ...(expansion ? { expansion } : {}) };
+  return { enabled, time, timezone, ...(weekdays ? { weekdays } : {}), ...(reviewPrompt ? { reviewPrompt } : {}), analyzer, teamRole, skillPaths: paths, ...(playbookSkillName ? { playbookSkillName } : {}), ...(expansion ? { expansion } : {}) };
 }
 
 const minute = 60_000;

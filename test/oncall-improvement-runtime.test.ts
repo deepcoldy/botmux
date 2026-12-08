@@ -47,6 +47,7 @@ function fixture() {
   let notifications = 0;
   let analysisError: Error | undefined;
   let analysisOutput: string | undefined;
+  let lastInstructions = '';
   const switchSuggestions: string[] = [];
   const switchAttempts: string[] = [];
   const collectionWindows: Array<{ from: number; to: number }> = [];
@@ -72,7 +73,8 @@ function fixture() {
       return { coverage: { chatsRead: 1, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false },
         evidence: [{ id: 'observed', source: 'oncall', text: 'Please repeat the reproduction step.', at: to }] };
     },
-    analyzer: () => ({ analyze: async () => {
+    analyzer: () => ({ analyze: async (system: string) => {
+      lastInstructions = system;
       await deferredAnalysis?.wait();
       if (analysisError) throw analysisError;
       if (analysisOutput !== undefined) return analysisOutput;
@@ -112,6 +114,7 @@ function fixture() {
     failSwitch: (value: boolean) => { failSwitch = value; },
     blockSwitch: () => deferredSwitch = heldOperation(),
     answerWith: (output: string | undefined) => { analysisOutput = output; },
+    lastInstructions: () => lastInstructions,
     setTime: (value: number) => { now = value; }, setOwner: (value: string) => { currentOwner = value; },
     pairingNonce: () => pairingNonce, setReady: (value: boolean) => { ready = value; }, blockAnalyzer: () => deferredAnalysis = heldOperation(),
     blockNotification: () => deferredNotification = heldOperation(), blockPair: () => deferredPair = heldOperation(),
@@ -575,4 +578,15 @@ describe('improvementDashboardUrl', () => {
     expect(improvementDashboardUrl(appId, () => undefined, () => 'http://10.0.0.1:7891')).toBe(`http://10.0.0.1:7891${path}`);
     expect(improvementDashboardUrl(appId, () => undefined, () => undefined)).toBeUndefined();
   });
+});
+
+it('reviews with the owner prompt saved in the config', async () => {
+  const f = fixture();
+  try {
+    (f.config as { reviewPrompt?: string }).reviewPrompt = '重点看用户要先提供哪些信息。';
+    f.runtime.configChanged();
+    await claimRun(f.runtime, 'custom-prompt');
+    await waitForRunToSettle(f.runtime);
+    expect(f.lastInstructions().startsWith('重点看用户要先提供哪些信息。')).toBe(true);
+  } finally { f.dispose(); }
 });

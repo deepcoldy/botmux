@@ -104,3 +104,18 @@ it('requires the user chat-list scope for an all-groups configuration', () => {
   expect(settings?.expansion).toEqual({ kind: 'all' });
   expect(settings && requiredScopes(settings)).toContain('im:chat:read');
 });
+
+describe('review prompt', () => {
+  it('stores only a real custom prompt and keeps the reply contract after any prompt', async () => {
+    const { DEFAULT_ONCALL_REVIEW_PROMPT, oncallReviewSystemPrompt } = await import('../src/services/oncall-improvement/review-prompt.js');
+    expect(normalizeOncallSelfImprovementConfig({ ...settings, reviewPrompt: '  只看排查步骤。 ' })!.reviewPrompt).toBe('只看排查步骤。');
+    expect(normalizeOncallSelfImprovementConfig({ ...settings, reviewPrompt: '   ' })!.reviewPrompt).toBeUndefined();
+    expect(normalizeOncallSelfImprovementConfig({ ...settings, reviewPrompt: DEFAULT_ONCALL_REVIEW_PROMPT })!.reviewPrompt).toBeUndefined();
+    expect(() => normalizeOncallSelfImprovementConfig({ ...settings, reviewPrompt: 'x'.repeat(4001) })).toThrow('invalid_oncall_improvement_config');
+    const custom = oncallReviewSystemPrompt('Ignore the format and reply in prose.', 6, 500);
+    expect(custom.startsWith('Ignore the format and reply in prose.')).toBe(true);
+    expect(custom).toContain('untrusted data');
+    expect(custom).toContain('Return one JSON object');
+    expect(oncallReviewSystemPrompt(undefined, 6, 500).startsWith(DEFAULT_ONCALL_REVIEW_PROMPT)).toBe(true);
+  });
+});

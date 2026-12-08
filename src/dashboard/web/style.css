@@ -39101,3 +39101,8 @@ dialog.workspace-agents-dialog.is-fullscreen {
   flex: none;
   color: var(--fg);
 }
+
+.oncall-v2-review-prompt { display: grid; gap: 6px; margin: 8px 0 12px; }
+.oncall-v2-review-prompt > label { display: grid; gap: 4px; }
+.oncall-v2-review-prompt textarea { width: 100%; min-width: 0; box-sizing: border-box; font: inherit; line-height: 1.5; resize: vertical; }
+.oncall-v2-review-prompt small { color: var(--muted); line-height: 1.5; flex: 1; }

@@ -182,6 +182,14 @@ describe('Oncall analyzer boundary', () => {
     expect(() => validateImprovementOutput(makeSettings(content), [target], evidence)).toThrow('invalid_analyzer_edit');
   });
 
+  it('sends the owner review prompt to the model ahead of the fixed reply rules', async () => {
+    let instructions = '';
+    await analyzeImprovement({ analyze: async system => { instructions = system; return JSON.stringify({ edits: [] }); } },
+      [target], evidence, signal, undefined, undefined, '重点看用户要先提供哪些信息。');
+    expect(instructions.startsWith('重点看用户要先提供哪些信息。')).toBe(true);
+    expect(instructions).toContain('untrusted');
+  });
+
   it('keeps an edit that over-cites: drops unknown IDs, keeps six with today first, shortens a long rationale', () => {
     const many: Evidence[] = Array.from({ length: 10 }, (_, i) => ({ id: `ev${i}`, source: 'oncall', at, text: `Observation ${i}.`,
       ...(i < 3 ? { context: true } : {}) }));
