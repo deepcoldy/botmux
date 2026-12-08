@@ -364,12 +364,8 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'deferTurnInputCommitUntilSubmission') {
     return (scope.deferTurnInputCommitUntilSubmission ??= () => false);
   }
-  if (key === 'traexLeaseSettlements') return (scope.traexLeaseSettlements ??= new Set());
-  if (key === 'settleTraexLeasesForShutdown') {
-    return (scope.settleTraexLeasesForShutdown ??= async () => {});
-  }
-  if (key === 'stopOwnedProcessesForTraexSettlement') {
-    return (scope.stopOwnedProcessesForTraexSettlement ??= async () => true);
+  if (key === 'stopOwnedProcessesForShutdown') {
+    return (scope.stopOwnedProcessesForShutdown ??= async () => true);
   }
   if (key === 'traexFirstPromptReadinessPoller') {
     return (scope.traexFirstPromptReadinessPoller ??= new TraexFirstPromptReadinessPoller());

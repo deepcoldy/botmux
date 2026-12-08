@@ -37,13 +37,16 @@
  * (verified: "unknown option -- N"), so use it only when the client is ≥ 3.2.
  *
  * On older clients (< 3.2) there is no -N. Linux is still safe while merely
- * busy (connect blocks), so bounded waiting suffices. The remaining Linux-only
- * orphan case is "socket file unlinked under a live botmux server": tmux
- * recreates its socket on SIGUSR1 (man tmux; verified on 3.0a — display then
- * returns the SAME pid, sessions survive, a new inode is bound). USR1 first
- * unlinks then binds, so it may only target the single, botmux-fingerprinted
- * listener when the path is provably ENOENT — otherwise it could steal a
- * freshly booted successor's path.
+ * busy (connect blocks), so bounded waiting suffices. The remaining orphan case
+ * is "socket file unlinked under a live botmux server": tmux recreates its
+ * socket on SIGUSR1 (man tmux; verified on Linux 3.0a/3.5a and macOS 3.4 —
+ * display then returns the SAME pid, sessions survive, a new inode is bound).
+ * USR1 first unlinks then binds, so it may only target a botmux-fingerprinted
+ * listener when the path is provably ENOENT and the generation is attested —
+ * Linux orders multiple generations by monotonic start ticks; macOS requires a
+ * non-null libproc birth identity and a UNIQUE candidate (wall-clock birth ids
+ * cannot order across clock steps) — otherwise it could steal a freshly booted
+ * successor's path.
  *
  * Decision before every server-booting command:
  *
@@ -55,8 +58,9 @@
  *       client ≥ 3.2              → bounded wait; the eventual spawn carries
  *                                   -N, so an ECONNREFUSED during the race
  *                                   errors instead of forking;
- *       client < 3.2, path ENOENT,
- *       exactly one bmx listener  → SIGUSR1 it to recreate the socket, then
+ *       client < 3.2, path ENOENT, generation attested and
+ *       (Linux: strictly newest bmx listener; macOS: unique bmx listener)
+ *                                  → SIGUSR1 it to recreate the socket, then
  *                                   re-probe and attach;
  *       otherwise                 → bounded wait (never boot, never unlink,
  *                                   never signal a non-botmux server).
@@ -69,7 +73,7 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { lstatSync, realpathSync, readFileSync, readdirSync, readlinkSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, readFileSync, readdirSync, readlinkSync } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
 import {
   tmuxEnv,
@@ -78,6 +82,7 @@ import {
   type TmuxVersion,
 } from '../setup/ensure-tmux.js';
 import { resolveTmuxSocketRoot, tmuxSocketPathIn } from '../adapters/backend/tmux-socket-root.js';
+import { darwinReadProcessStartIdentity } from '../utils/darwin-libproc.js';
 
 /**
  * Botmux server fingerprint: the server's booting argv carries its first
@@ -91,15 +96,52 @@ function argvCarriesBotmuxSession(cmd: string): boolean {
   return /(?:^|\s)new-session\b.*\s-s\s+(?:bmx(?:-diag)?-[0-9a-f]{8}|bmx-reap-bootstrap-\d+)(?:\s|$)/s.test(cmd);
 }
 
+function systemPsBin(): string | undefined {
+  for (const candidate of ['/usr/bin/ps', '/bin/ps']) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
 /** Whether pid's booting argv is a botmux tmux server. Linux reads
- *  /proc/<pid>/cmdline directly; non-/proc or any read failure returns false
- *  (fail closed — never signal a process we cannot fingerprint). */
-export function procIsBotmuxListener(pid: number): boolean {
-  if (process.platform !== 'linux') return false;
-  try {
-    const cmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ').trim();
-    return argvCarriesBotmuxSession(cmdline);
-  } catch { return false; }
+ *  /proc/<pid>/cmdline directly; macOS queries system `ps`; any read failure
+ *  returns false (fail closed — never signal a process we cannot fingerprint). */
+export function procIsBotmuxListener(
+  pid: number,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+  if (platform === 'linux') {
+    try {
+      const cmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ').trim();
+      return argvCarriesBotmuxSession(cmdline);
+    } catch { return false; }
+  }
+  if (platform === 'darwin') {
+    const ps = systemPsBin();
+    if (!ps) return false;
+    try {
+      const cmdline = execFileSync(ps, ['-ww', '-o', 'command=', '-p', String(pid)], {
+        encoding: 'utf8',
+        timeout: 1_500,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env: { PATH: '/usr/bin:/bin', LANG: 'C' },
+      }).trim();
+      return argvCarriesBotmuxSession(cmdline);
+    } catch { return false; }
+  }
+  return false;
+}
+
+/** Parse darwin libproc `<tvsec>.<tvusec>` birth identity into monotonic microseconds. */
+export function parseDarwinStartIdentityMicros(identity: string | undefined): number | null {
+  if (!identity) return null;
+  const match = /^(\d+)\.(\d{1,6})$/.exec(identity.trim());
+  if (!match) return null;
+  const sec = Number(match[1]);
+  const usec = Number(match[2].padEnd(6, '0'));
+  const micros = sec * 1_000_000 + usec;
+  return Number.isSafeInteger(micros) && micros >= 0 ? micros : null;
 }
 
 function tmuxSocketArgs(socketName?: string): string[] {
@@ -127,7 +169,8 @@ export type BootDirective =
    *  command can never boot a server (attach only). Cold boots use false. */
   | { mode: 'spawn'; noFork: boolean }
   /** Send SIGUSR1 to this single botmux listener to recreate an ENOENT socket,
-   *  then re-evaluate. Linux, client < 3.2 only. */
+   *  then re-evaluate. Linux orders generations by monotonic start ticks;
+   *  macOS requires a non-null birth attestation and a unique candidate. */
   | { mode: 'recreate-socket'; pid: number }
   /** A live listener is bound but unreachable; sleep and probe again.
    *  `unprotected` marks a platform/tmux with NEITHER -N NOR SIGUSR1 recovery
@@ -146,12 +189,18 @@ export interface GuardInputs {
   filePresent: boolean | null;
   /** Client supports the -N flag (tmux ≥ 3.2). */
   supportsNoFork: boolean;
-  /** Whether SIGUSR1 socket recovery is usable (Linux: strong pid/census proof). */
+  /** Whether SIGUSR1 socket recovery is usable (Linux /proc; macOS lsof +
+   *  libproc birth identity + ps argv fingerprint). */
   canSignalRecovery: boolean;
   /** Whether a pid's booting argv carries the botmux bmx-* fingerprint. */
   isBotmuxListener: (pid: number) => boolean;
-  /** Process start time (clock ticks since boot); newest listener wins USR1. */
+  /** Process start time (Linux: clock ticks since boot, monotonic; Darwin:
+   *  birth micros from wall-clock timestamps, used for identity equality). */
   startTicks: (pid: number) => number | null;
+  /** How to pick among multiple fingerprinted listeners: Linux orders by
+   *  monotonic start ticks; Darwin only accepts a unique attested listener
+   *  (wall-clock birth ids cannot order generations across clock steps). */
+  ordering?: 'start-ticks' | 'unique';
 }
 
 export interface TmuxServerGuardSeam {
@@ -313,6 +362,7 @@ export function linuxListeningServerPids(
   // A descriptor can only identify an inode selected from this socket table.
   if (listeningInodes.size === 0) return [];
   const pids = new Set<number>();
+  const matchedInodes = new Set<string>();
   for (const entry of procEntries) {
     if (!/^\d+$/.test(entry)) continue;
     const pid = Number(entry);
@@ -322,9 +372,18 @@ export function linuxListeningServerPids(
       let target: string;
       try { target = fs.readlinkSync(`/proc/${entry}/fd/${fd}`); } catch { continue; }
       const m = /^socket:\[(\d+)\]$/.exec(target);
-      if (m && listeningInodes.has(m[1])) { pids.add(pid); break; }
+      if (m && listeningInodes.has(m[1])) {
+        pids.add(pid);
+        matchedInodes.add(m[1]);
+      }
     }
   }
+  // /proc/net/unix proved at least one LISTENING socket inode on this pathname.
+  // If any listening inode could not be mapped to a PID (e.g. hidepid / EPERM /
+  // restricted /proc/<pid>/fd), treat the census as incomplete (null → wait)
+  // rather than returning [] or a partial PID list that could cold-boot a
+  // competing server.
+  if (matchedInodes.size < listeningInodes.size) return null;
   return [...pids];
 }
 
@@ -416,23 +475,30 @@ export function listeningServersOnPath(socketPath: string, platform: NodeJS.Plat
   return null;
 }
 
-function defaultIsBotmuxListener(pid: number): boolean {
-  return procIsBotmuxListener(pid);
-}
-
-/** Process start time in clock ticks since boot (/proc/<pid>/stat field 22),
- *  used to pick the NEWEST displaced server. Null when unavailable. */
-export function procStartTicks(pid: number): number | null {
-  if (process.platform !== 'linux') return null;
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    const after = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-    // after: [state, ppid, pgrp, session, tty_nr, tpgid, flags, minflt,
-    // cminflt, majflt, cmajflt, utime, stime, cutime, cstime, priority, nice,
-    // num_threads, itrealvalue, starttime(22nd field)]
-    const starttime = Number(after[19]);
-    return Number.isFinite(starttime) ? starttime : null;
-  } catch { return null; }
+/** Process start time order (Linux: `/proc/<pid>/stat` field 22 clock ticks;
+ *  macOS: libproc `PROC_PIDTBSDINFO` microsecond birth timestamp). Used to
+ *  verify process generation and pick the strictly newest displaced server.
+ *  Null when unavailable. */
+export function procStartTicks(
+  pid: number,
+  platform: NodeJS.Platform = process.platform,
+): number | null {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return null;
+  if (platform === 'linux') {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const after = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      // after: [state, ppid, pgrp, session, tty_nr, tpgid, flags, minflt,
+      // cminflt, majflt, cmajflt, utime, stime, cutime, cstime, priority, nice,
+      // num_threads, itrealvalue, starttime(22nd field)]
+      const starttime = Number(after[19]);
+      return Number.isFinite(starttime) ? starttime : null;
+    } catch { return null; }
+  }
+  if (platform === 'darwin') {
+    return parseDarwinStartIdentityMicros(darwinReadProcessStartIdentity(pid));
+  }
+  return null;
 }
 
 /** -N capability resolved for the SAME environment the pane launch uses (its
@@ -485,9 +551,13 @@ export function decideBootDirective(i: GuardInputs): BootDirective {
   if (i.canSignalRecovery && i.filePresent === false) {
     // Multi-orphan shape: the socket file is gone but one or several botmux server
     // generations still LISTEN on the pathname at the same time.
-    // Recover the NEWEST by start time instead of deadlocking. The caller
+    // Recover the NEWEST by start time on Linux; on Darwin the wall-clock birth
+    // ids cannot order generations across clock steps, so only a unique attested
+    // listener is recovered (otherwise fall through to bounded wait). The caller
     // re-runs the census before signalling; older generations go to the reaper.
-    const chosen = newestBotmuxListener(i.listeners, i.isBotmuxListener, i.startTicks);
+    const chosen = newestBotmuxListener(i.listeners, i.isBotmuxListener, i.startTicks, {
+      requireUnique: i.ordering === 'unique',
+    });
     if (chosen !== null) return { mode: 'recreate-socket', pid: chosen };
   }
 
@@ -519,9 +589,11 @@ export function resolveBootDirective(
   const owner = seam.owner
     ?? (seam.probeOwner ? seam.probeOwner() : probeTmuxOwner(socketName, env, seam.cwd));
   const supportsNoFork = seam.supportsNoFork ?? supportsNoForkForEnv(env);
-  // SIGUSR1 socket recovery is safe only where pid/census/fingerprint proof is
-  // strong (Linux /proc). macOS has no /proc and a wider TOCTOU window.
-  const canSignalRecovery = seam.canSignalRecovery ?? (platform === 'linux');
+  // SIGUSR1 socket recovery is enabled on Linux (/proc) and macOS (lsof +
+  // libproc microsecond birth attestation + ps argv fingerprint). On macOS,
+  // recoverNewestBotmuxSocket additionally requires non-null generation proof
+  // before signalling.
+  const canSignalRecovery = seam.canSignalRecovery ?? (platform === 'linux' || platform === 'darwin');
   if (owner.kind === 'reachable') {
     // Happy path: a server answered, so attach; -N when supported. No census
     // (an answering owner is necessarily listening).
@@ -538,15 +610,23 @@ export function resolveBootDirective(
         try { lstatSync(socketPath); return true; }
         catch (err) { return (err as NodeJS.ErrnoException)?.code === 'ENOENT' ? false : null; }
       })());
-  const isBotmuxListener = seam.isBotmuxListener ?? defaultIsBotmuxListener;
-  const startTicks = seam.startTicks ?? procStartTicks;
+  const isBotmuxListener = seam.isBotmuxListener ?? ((pid: number) => procIsBotmuxListener(pid, platform));
+  const startTicks = seam.startTicks ?? ((pid: number) => procStartTicks(pid, platform));
 
   const directive = decideBootDirective({
     owner, listeners, filePresent, supportsNoFork, canSignalRecovery, isBotmuxListener, startTicks,
+    ordering: platform === 'darwin' ? 'unique' : 'start-ticks',
   });
   if (directive.mode === 'recreate-socket') {
+    const expectedStartTicks = startTicks(directive.pid);
     if (!recoverNewestBotmuxSocket(socketPath, platform, directive.pid, {
-      listeningServerPids: seam.listeningServerPids, isBotmuxListener, startTicks, recreateSocket: seam.recreateSocket,
+      listeningServerPids: seam.listeningServerPids,
+      socketFilePresent: seam.socketFilePresent,
+      isBotmuxListener,
+      startTicks,
+      expectedStartTicks,
+      requireStartTicks: platform === 'darwin',
+      recreateSocket: seam.recreateSocket,
     })) {
       return { mode: 'wait', reason: 'socket state changed before SIGUSR1; not stealing a successor path' };
     }
@@ -556,8 +636,13 @@ export function resolveBootDirective(
 
 export interface RecoverSocketSeam {
   listeningServerPids?: (path: string, platform: NodeJS.Platform) => number[] | null;
+  socketFilePresent?: () => boolean | null;
   isBotmuxListener?: (pid: number) => boolean;
   startTicks?: (pid: number) => number | null;
+  /** Process start-time attestation captured before the re-census; mismatch aborts SIGUSR1. */
+  expectedStartTicks?: number | null;
+  /** Require non-null start-time proof before signalling (used on darwin to close PID-reuse TOCTOU). */
+  requireStartTicks?: boolean;
   recreateSocket?: (pid: number) => void;
 }
 
@@ -566,8 +651,9 @@ export interface RecoverSocketSeam {
  * by {@link decideBootDirective}) to recreate an ENOENT socket via SIGUSR1.
  *
  * Re-runs the census immediately before signalling: SIGUSR1 first unlinks then
- * binds, so the path must STILL be absent, the pid must STILL listen, and it
- * must STILL be the newest botmux listener. If a successor rebound meanwhile,
+ * binds, so the path must STILL be absent, the pid must STILL listen with its
+ * botmux fingerprint and start-time generation intact, and it must STILL be
+ * uniquely the newest botmux listener. If a successor rebound meanwhile,
  * the signal is withheld (never steal its path). Returns true only when the
  * signal was sent.
  */
@@ -578,45 +664,100 @@ export function recoverNewestBotmuxSocket(
   seam: RecoverSocketSeam = {},
 ): boolean {
   const census = seam.listeningServerPids ?? listeningServersOnPath;
-  const isBotmuxListener = seam.isBotmuxListener ?? defaultIsBotmuxListener;
-  const startTicks = seam.startTicks ?? procStartTicks;
+  const isBotmuxListener = seam.isBotmuxListener ?? ((pid: number) => procIsBotmuxListener(pid, platform));
+  const startTicks = seam.startTicks ?? ((pid: number) => procStartTicks(pid, platform));
   const recreate = seam.recreateSocket ?? ((pid) => { process.kill(pid, 'SIGUSR1'); });
 
   const fresh = census(socketPath, platform);
-  let fileNow: boolean | null;
-  try { lstatSync(socketPath); fileNow = true; }
-  catch (err) { fileNow = (err as NodeJS.ErrnoException)?.code === 'ENOENT' ? false : null; }
+  const fileNow = seam.socketFilePresent
+    ? seam.socketFilePresent()
+    : (() => {
+        try { lstatSync(socketPath); return true; }
+        catch (err) { return (err as NodeJS.ErrnoException)?.code === 'ENOENT' ? false : null; }
+      })();
+
+  if (fileNow !== false || !Array.isArray(fresh) || !fresh.includes(expectedPid)) return false;
+  if (!isBotmuxListener(expectedPid)) return false;
 
   const chosenTicks = startTicks(expectedPid);
-  const stillNewest = Array.isArray(fresh)
-    && fresh.includes(expectedPid)
-    && fresh.filter(p => isBotmuxListener(p))
-      .every(p => (startTicks(p) ?? -1) <= (chosenTicks ?? Number.POSITIVE_INFINITY));
-  if (fileNow !== false || !stillNewest) return false;
-  recreate(expectedPid);
+  if (seam.requireStartTicks && chosenTicks === null) return false;
+  if (
+    seam.expectedStartTicks !== undefined
+    && seam.expectedStartTicks !== null
+    && chosenTicks !== seam.expectedStartTicks
+  ) {
+    return false;
+  }
+
+  if (newestBotmuxListener(fresh, isBotmuxListener, startTicks, {
+    requireUnique: platform === 'darwin',
+  }) !== expectedPid) return false;
+  try {
+    recreate(expectedPid);
+  } catch (err) {
+    // The last census/fingerprint/generation checks and the signal are not
+    // atomic: the target may exit in the gap (ESRCH) or be un-signalable
+    // (EPERM). An exception here must not escape into the caller — the reaper
+    // runs inside daemon startup and an uncaught throw exits the daemon. Report
+    // "signal not sent"; callers take their bounded wait/fallback path.
+    return false;
+  }
   return true;
 }
 
 /**
- * Choose the NEWEST (by /proc start time) botmux-fingerprinted listener for a
- * socket path whose file is gone, or null when there is none / the census is
- * unreadable. Used by both the worker boot gate and the daemon orphan reaper's
- * pre-bootstrap recovery.
+ * Choose the NEWEST (by start time) botmux-fingerprinted listener for a
+ * socket path whose file is gone, or null when there is none, the census is
+ * unreadable, or multiple botmux generations cannot be strictly ordered
+ * (missing or tied start times fail closed). Used by both the worker boot gate
+ * and the daemon orphan reaper's pre-bootstrap recovery.
  */
 export function newestBotmuxListener(
   listeners: number[],
   isBotmuxListener: (pid: number) => boolean,
   startTicks: (pid: number) => number | null,
+  opts: {
+    /**
+     * Require exactly one fingerprinted candidate before selecting it. Used on
+     * Darwin, where the start identity is a wall-clock birth timestamp
+     * (`pbi_start_tvsec/usec`) rather than a monotonic clock: a clock step-back
+     * can make an older generation carry a larger value, so tick ordering is not
+     * a valid "newest" proof there. With multiple candidates the caller fails
+     * closed to wait instead of recovering the wrong generation.
+     */
+    requireUnique?: boolean;
+  } = {},
 ): number | null {
+  if (opts.requireUnique) {
+    // Darwin orders generations by wall-clock birth ids, which are not monotonic
+    // across clock steps, so uniqueness must be proven on the RAW census before
+    // fingerprint filtering. The production fingerprint reader collapses every
+    // read failure (ps timeout / exec error / unreadable cmdline) to false;
+    // filtering first would turn [attested-old, unreadable-new] into a fake
+    // unique candidate and signal/reap the wrong generation. Exactly one raw
+    // listener is allowed, and that sole pid must fingerprint as botmux.
+    if (listeners.length !== 1) return null;
+    const only = listeners[0]!;
+    return isBotmuxListener(only) ? only : null;
+  }
   const botmux = listeners.filter(p => isBotmuxListener(p));
   if (botmux.length === 0) return null;
-  let chosen = botmux[0]!;
-  let newestTicks: number | null = startTicks(chosen);
-  for (const pid of botmux.slice(1)) {
+  if (botmux.length === 1) return botmux[0]!;
+  let chosen: number | null = null;
+  let newestTicks = -1;
+  let tied = false;
+  for (const pid of botmux) {
     const t = startTicks(pid);
-    // Unknown ticks never win; a known start time beats an unknown one, and a
-    // strictly larger known start time (started later) wins.
-    if (t !== null && (newestTicks === null || t > newestTicks)) { chosen = pid; newestTicks = t; }
+    // Multi-generation ordering requires complete, strictly-ordered start times.
+    // Missing start time on any candidate leaves the newest generation unproven.
+    if (t === null || !Number.isFinite(t)) return null;
+    if (chosen === null || t > newestTicks) {
+      chosen = pid;
+      newestTicks = t;
+      tied = false;
+    } else if (t === newestTicks) {
+      tied = true;
+    }
   }
-  return chosen;
+  return tied ? null : chosen;
 }

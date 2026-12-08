@@ -7,9 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
-import { acquireTraexRuntimeOccupancy, type TraexRuntimeLease } from '../src/services/traex-runtime-gate.js';
 import { appendUnsentInputs, saveUnsentInputs, takeUnsentInputs, UNSENT_INPUT_MAX_AGE_MS } from '../src/services/unsent-input-journal.js';
-import { readTraexRuntimeOccupants } from '../src/services/traex-runtime-registry.js';
 import { FAKE_PI_SUBMIT_READY_EMIT } from './helpers/fake-pi-submit-ready.js';
 
 const children = new Set<ChildProcess>();
@@ -18,7 +16,6 @@ const cliPidDirs = new Set<string>();
 // A normal close also stops the OS session scope. Concurrent test invocations
 // must never share its identity.
 const runId = randomUUID();
-const runtimeLeases: TraexRuntimeLease[] = [];
 
 function writeFakeCli(file: string, script: string): string {
   const pidDir = `${file}.pids`;
@@ -50,6 +47,29 @@ async function waitFor(
     await new Promise(resolvePromise => setTimeout(resolvePromise, 25));
   }
   throw new Error(`worker condition timed out\n${logs.join('')}`);
+}
+
+function plantLegacyRuntimeResidue(traeHome: string): () => void {
+  const metadata = join(traeHome, '.botmux-traex-runtime');
+  const skills = join(traeHome, 'skills');
+  mkdirSync(metadata, { recursive: true });
+  mkdirSync(skills, { recursive: true });
+  const occupants = JSON.stringify([
+    { occupantId: 'old-version', comboKey: 'old', phase: 'running', cliPid: 2_147_000_001 },
+    { occupantId: 'unknown-version', comboKey: '', phase: 'running', cliPid: 2_147_000_002 },
+    { occupantId: 'darwin-residue', comboKey: 'legacy', phase: 'draining', cliPid: 2_147_000_003 },
+  ]);
+  const files = new Map<string, string>([
+    [join(metadata, 'legacy-domain.json'), occupants],
+    [join(metadata, 'legacy-domain.lock'), 'held-by-an-old-worker'],
+    [join(traeHome, '.botmux-traex-runtime.lock'), 'legacy-lock'],
+    [join(skills, '.botmux-traex-runtime.json'), occupants],
+    [join(skills, '.botmux-traex-runtime.lock'), 'legacy-skills-lock'],
+  ]);
+  for (const [file, content] of files) writeFileSync(file, content);
+  return () => {
+    for (const [file, content] of files) expect(readFileSync(file, 'utf8')).toBe(content);
+  };
 }
 
 async function stopChildren(): Promise<void> {
@@ -93,7 +113,6 @@ async function stopChildren(): Promise<void> {
 
 afterEach(async () => {
   await stopChildren();
-  for (const lease of runtimeLeases.splice(0)) await lease.abandon();
   for (const dir of tempDirs) {
     // Re-walk the tree after a transient race. Retrying just the final rmdir
     // cannot remove directory entries created after the original readdir.
@@ -113,7 +132,7 @@ afterEach(async () => {
 
 describe.skipIf(process.platform === 'win32')('opaque TRAE launcher real worker startup', () => {
   it.each(['override', 'path', 'reattach'] as const)(
-    'starts at the original script location despite unknown native occupancy (%s)',
+    'starts at the original script location with legacy runtime residue (%s)',
     async mode => {
       const root = mkdtempSync(join(tmpdir(), 'botmux-traex-launcher-'));
       tempDirs.add(root);
@@ -123,17 +142,8 @@ describe.skipIf(process.platform === 'win32')('opaque TRAE launcher real worker 
       const snapshotsRoot = join(root, 'snapshots');
       mkdirSync(dataDir);
       mkdirSync(bin);
-      // A real, isolated registry blocker. A native new exec must not overlap
-      // it; an opaque launcher never had a valid native-content lease to take.
-      const old = await acquireTraexRuntimeOccupancy({
-        traeHome, releaseDir: bin, workerPid: process.pid, daemonPid: process.ppid,
-        existingRuntime: true,
-      });
-      expect(old.kind).toBe('granted');
-      if (old.kind !== 'granted') return;
-      runtimeLeases.push(old.lease);
-      const before = readTraexRuntimeOccupants(old.lease.domain);
-      expect(before).toHaveLength(1);
+      // Unknown, old-version and Darwin residue must all be ignored byte-for-byte.
+      const assertResidueUnchanged = plantLegacyRuntimeResidue(traeHome);
 
       const entry = join(bin, 'traex');
       const receipt = join(root, 'started.json');
@@ -175,9 +185,9 @@ setInterval(() => {}, 1000);
       await waitFor(() => first.messages.some(m => m.type === 'ready') && existsSync(receipt), first.logs, 25_000);
       const original = JSON.parse(readFileSync(receipt, 'utf8')) as { pid: number; directory: string };
       expect(original.directory).toBe(realpathSync(bin));
-      expect(first.messages.some(m => m.type === 'traex_runtime_deferred')).toBe(false);
+      expect(first.messages.some(m => m.type === 'error' || m.type === 'worker_error')).toBe(false);
       expect(existsSync(snapshotsRoot)).toBe(false);
-      expect(readTraexRuntimeOccupants(old.lease.domain)).toEqual(before);
+      assertResidueUnchanged();
 
       if (mode === 'reattach') {
         // Simulate losing only the worker, not its persistent CLI. The second
@@ -190,77 +200,14 @@ setInterval(() => {}, 1000);
         await waitFor(() => second.messages.some(m => m.type === 'ready'), second.logs, 25_000);
         expect(JSON.parse(readFileSync(receipt, 'utf8')).pid).toBe(original.pid);
         expect(processAlive(original.pid)).toBe(true);
-        expect(second.messages.some(m => m.type === 'traex_runtime_deferred')).toBe(false);
-        expect(readTraexRuntimeOccupants(old.lease.domain)).toEqual(before);
+        expect(second.messages.some(m => m.type === 'error' || m.type === 'worker_error')).toBe(false);
+        assertResidueUnchanged();
       }
     },
     60_000,
   );
 
-  it('refuses a native replacement instead of execing it with the earlier script exemption', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'botmux-traex-launcher-reverse-'));
-    tempDirs.add(root);
-    const dataDir = join(root, 'session');
-    const bin = join(root, 'bin');
-    const traeHome = join(root, '.trae');
-    const snapshotsRoot = join(root, 'snapshots');
-    mkdirSync(dataDir);
-    mkdirSync(bin);
-    const old = await acquireTraexRuntimeOccupancy({
-      traeHome, releaseDir: bin, workerPid: process.pid, daemonPid: process.ppid,
-      existingRuntime: true,
-    });
-    expect(old.kind).toBe('granted');
-    if (old.kind !== 'granted') return;
-    runtimeLeases.push(old.lease);
-    const before = readTraexRuntimeOccupants(old.lease.domain);
 
-    const entry = join(bin, 'traex');
-    writeFileSync(entry, '#!/bin/sh\nexec node "$(dirname "$0")/entry.cjs" "$@"\n', { mode: 0o755 });
-    writeFakeCli(join(bin, 'entry.cjs'), `#!/usr/bin/env node
-if (process.argv.includes('--version')) { console.log('traex 0.214.1'); process.exit(0); }
-process.stdout.write('MUST_NOT_START\\n');
-setInterval(() => {}, 1000);
-`);
-    const sessionId = `launcher-reverse-${randomUUID()}`;
-    const messages: WorkerToDaemon[] = [];
-    const logs: string[] = [];
-    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
-      cwd: resolve('.'),
-      env: {
-        ...process.env, HOME: root, TRAE_HOME: traeHome, SESSION_DATA_DIR: dataDir,
-        BOTMUX_SESSION_ID: sessionId, BOTMUX_TRAEX_SNAPSHOT_DIR: snapshotsRoot,
-      },
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-    });
-    children.add(child);
-    child.on('message', raw => messages.push(raw as WorkerToDaemon));
-    let replaced = false;
-    const replaceAtOpaqueClassification = (chunk: unknown) => {
-      const text = String(chunk);
-      logs.push(text);
-      if (!replaced && text.includes('opaque wrapper/forge/script launch excluded')) {
-        replaced = true;
-        // Any native executable proves the point: the final launch fence must
-        // classify it as native, not inherit the earlier shebang verdict.
-        copyFileSync(process.execPath, entry);
-        chmodSync(entry, 0o755);
-      }
-    };
-    child.stdout?.on('data', replaceAtOpaqueClassification);
-    child.stderr?.on('data', replaceAtOpaqueClassification);
-    child.send({
-      type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
-      workingDir: dataDir, cliId: 'traex', cliPathOverride: entry, backendType: 'pty',
-      prompt: '', larkAppId: 'cli_test', larkAppSecret: 'test-secret',
-    } satisfies DaemonToWorker);
-    await waitFor(() => logs.join('').includes('launch-entry-changed'), logs, 25_000);
-    expect(replaced).toBe(true);
-    expect(messages.some(m => m.type === 'ready')).toBe(false);
-    expect(logs.join('')).not.toContain('MUST_NOT_START');
-    expect(readTraexRuntimeOccupants(old.lease.domain)).toEqual(before);
-    expect(existsSync(snapshotsRoot)).toBe(false);
-  }, 60_000);
 });
 
 describe('worker init fixture cleanup', () => {

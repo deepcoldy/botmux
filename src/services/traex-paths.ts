@@ -60,8 +60,8 @@ export function pinWorkerTraeHome(env: NodeJS.ProcessEnv, opts: {
  *
  *   base (worker env) → session envUnset / strict policy → per-bot env → mojo env
  *
- * This is the only correct input for the shared-cache domain gate. Reading
- * `process.env.TRAE_HOME` (or `homedir()`) is wrong in two ways: an `envUnset`
+ * Callers that inspect per-session TRAE state must use this composed home.
+ * Reading `process.env.TRAE_HOME` (or `homedir()`) is wrong in two ways: an `envUnset`
  * entry can remove the variable (the CLI then falls back to `$HOME/.trae`), and
  * a per-bot `env.TRAE_HOME` reaches only the child, never the worker's own
  * process env. `HOME` itself is read from the composed env for the same reason.
