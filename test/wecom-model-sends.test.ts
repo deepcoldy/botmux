@@ -1,0 +1,272 @@
+/**
+ * The messages a WeCom session's model sends itself with `botmux send`, as the
+ * gateway delivers them (gateway/bridge/model-sends.ts) and as the end of the
+ * turn reads them (answer-delivery.ts): a real bridge, its core's send queue the
+ * real one (core/native-gateway-sends.ts), the platform a recording fake.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { WecomBridge, type WecomBridgePolicy } from '../src/im/wecom/gateway/bridge.js';
+import { WecomDeliveryUncertainError, type WecomInboundMessage } from '../src/im/wecom/protocol/types.js';
+import {
+  __resetNativeGatewaySendsForTest,
+  awaitNativeGatewaySend,
+  enqueueNativeGatewaySend,
+  pendingNativeGatewaySends,
+  settleNativeGatewaySend,
+} from '../src/core/native-gateway-sends.js';
+import { WECOM_MODEL_SENT_CLOSE } from '../src/im/wecom/gateway/bridge/answer-delivery.js';
+import {
+  WECOM_MODEL_SEND_CARD_INTERVAL_MS,
+  WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS,
+  WECOM_MODEL_SEND_SEPARATE_MAX,
+} from '../src/im/wecom/gateway/bridge/model-sends.js';
+import type { NativeGatewaySendKind } from '../src/core/native-gateway-contract.js';
+import type { TriggerResponse } from '../src/services/trigger-types.js';
+
+const dirs: string[] = [];
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(1_800_000_000_000);
+});
+afterEach(() => {
+  vi.useRealTimers();
+  __resetNativeGatewaySendsForTest();
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+const CARD: Partial<WecomBridgePolicy> = { disableStreamingCard: false, replyCardMode: 'unified' };
+const NO_CARD: Partial<WecomBridgePolicy> = { disableStreamingCard: true };
+
+type Event =
+  | { kind: 'reply'; text: string; streamId?: string; finish?: boolean }
+  | { kind: 'send'; to: string; text: string };
+
+function harness(policy: Partial<WecomBridgePolicy>, stateFile?: string) {
+  const dir = mkdtempSync(join(tmpdir(), 'wecom-model-sends-'));
+  dirs.push(dir);
+  const file = stateFile ?? join(dir, 'state.json');
+  const events: Event[] = [];
+  let result: TriggerResponse = { ok: true, state: 'running' };
+  const transport = {
+    reply: vi.fn(async (_m: WecomInboundMessage, text: string, options?: { streamId?: string; finish?: boolean }) => {
+      events.push({ kind: 'reply', text, ...options });
+    }),
+    send: vi.fn(async (to: string, text: string) => { events.push({ kind: 'send', to, text }); }),
+  };
+  const core = {
+    trigger: vi.fn(async () => ({ ok: true, triggerId: 'turn', target: { kind: 'turn' as const, sessionId: 'sid' } })),
+    result: vi.fn(async () => result),
+    interrupt: vi.fn(async () => {}),
+    sends: async (sessionId: string, triggerId: string) => pendingNativeGatewaySends(sessionId, triggerId),
+    settleSend: async (sessionId: string, s: { triggerId: string; id: string; outcome: any }) => settleNativeGatewaySend(sessionId, s.triggerId, s.id, s.outcome),
+  };
+  const bridge = new WecomBridge({
+    botId: 'bot', stateFile: file, allowedUsers: ['alice'], transport, core,
+    policy: () => ({ allowedUsers: ['alice'], ...policy }) as WecomBridgePolicy,
+  } as any);
+  /** What the model's `botmux send` does: queue it in the core, then wait (briefly) for its settlement. */
+  const model = (kind: NativeGatewaySendKind, text: string) => {
+    const queued = enqueueNativeGatewaySend({ sessionId: 'sid', turnId: 'turn', kind, text });
+    if (!queued.ok) throw new Error(queued.error);
+    return { id: queued.id, outcome: () => awaitNativeGatewaySend('sid', 'turn', queued.id, 1) };
+  };
+  return {
+    bridge, events, transport, core, file, model,
+    start: async (text = 'question') => {
+      await bridge.receive({ messageId: 'm1', userId: 'alice', conversationId: 'room', chatType: 'group', text, attachments: [], replyContext: { requestId: 'm1' } });
+      await bridge.tick();
+    },
+    end: (content: string) => { result = { ok: true, state: 'completed', output: { content } }; },
+    later: (ms: number) => vi.setSystemTime(Date.now() + ms),
+    frames: () => events.filter((e): e is Extract<Event, { kind: 'reply' }> => e.kind === 'reply'),
+    sends: () => events.filter((e): e is Extract<Event, { kind: 'send' }> => e.kind === 'send'),
+  };
+}
+
+describe('with the turn\'s stream card open', () => {
+  it('adds every progress message to the card, in order, and closes it with the final answer', async () => {
+    const h = harness(CARD);
+    await h.start();
+    const one = h.model('progress', '定位到 login.ts');
+    await h.bridge.tick();
+    h.later(WECOM_MODEL_SEND_CARD_INTERVAL_MS);
+    const two = h.model('progress', '已修复，正在跑测试');
+    await h.bridge.tick();
+    await expect(one.outcome()).resolves.toEqual({ status: 'delivered', via: 'card' });
+    await expect(two.outcome()).resolves.toEqual({ status: 'delivered', via: 'card' });
+    const card = h.frames().at(-1)!;
+    expect(card).toMatchObject({ finish: false });
+    expect(card.text.indexOf('定位到 login.ts')).toBeLessThan(card.text.indexOf('已修复，正在跑测试'));
+    h.later(WECOM_MODEL_SEND_CARD_INTERVAL_MS);
+    const final = h.model('final', '已修复登录超时，测试全部通过。');
+    await h.bridge.tick();
+    await expect(final.outcome()).resolves.toEqual({ status: 'delivered', via: 'card' });
+    expect(h.frames().at(-1)).toMatchObject({ finish: true });
+    expect(h.frames().at(-1)!.text).toContain('已修复登录超时');
+    expect(h.sends()).toEqual([]);
+  });
+
+  // Mutation: dropping the card frame interval (cardDue) turns this red.
+  it('writes the card at most every interval, and keeps what follows waiting behind it', async () => {
+    const h = harness(CARD);
+    await h.start();
+    h.model('progress', '一');
+    await h.bridge.tick();
+    const framesAfterFirst = h.frames().length;
+    const two = h.model('progress', '二');
+    const final = h.model('final', '完成');
+    await h.bridge.tick();
+    // Within the interval: no frame, and the final waits behind the progress.
+    expect(h.frames()).toHaveLength(framesAfterFirst);
+    await expect(two.outcome()).resolves.toEqual({ status: 'timeout' });
+    await expect(final.outcome()).resolves.toEqual({ status: 'timeout' });
+    h.later(WECOM_MODEL_SEND_CARD_INTERVAL_MS);
+    await h.bridge.tick();
+    h.later(WECOM_MODEL_SEND_CARD_INTERVAL_MS);
+    await h.bridge.tick();
+    const texts = h.frames().slice(framesAfterFirst).map(frame => [frame.finish, frame.text.includes('二'), frame.text.includes('完成')]);
+    expect(texts).toEqual([[false, true, false], [true, false, true]]);
+  });
+
+  it('sends an auxiliary message as one of its own', async () => {
+    const h = harness(CARD);
+    await h.start();
+    const extra = h.model('auxiliary', '补充一句');
+    await h.bridge.tick();
+    await expect(extra.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    expect(h.sends()).toEqual([{ kind: 'send', to: 'room', text: '补充一句' }]);
+  });
+
+  it('falls back to messages of their own once the platform refuses the card', async () => {
+    const h = harness(CARD);
+    await h.start();
+    h.transport.reply.mockRejectedValueOnce(new Error('stream expired'));
+    const one = h.model('progress', '进度');
+    await h.bridge.tick();
+    await expect(one.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    expect(h.sends()).toEqual([{ kind: 'send', to: 'room', text: '进度' }]);
+  });
+});
+
+describe('without a stream card', () => {
+  it('sends each message as one of its own; the final answer keeps the group\'s head', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    h.model('progress', '进度一');
+    await h.bridge.tick();
+    const final = h.model('final', '最终答复');
+    await h.bridge.tick();
+    await expect(final.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    const [progress, answer] = h.sends();
+    expect(progress).toEqual({ kind: 'send', to: 'room', text: '进度一' });
+    expect(answer.text.startsWith('用户 alice 的任务结果：\n')).toBe(true);
+    expect(answer.text).toContain('最终答复');
+  });
+
+  // Mutation: dropping the interval check, or the per-turn cap, turns this red.
+  it('limits messages of their own by interval and per turn, never the final answer', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    h.model('progress', 'p0');
+    await h.bridge.tick();
+    const tooSoon = h.model('progress', 'p1');
+    await h.bridge.tick();
+    await expect(tooSoon.outcome()).resolves.toEqual({ status: 'rejected', reason: 'rate_limited' });
+    for (let index = 1; index < WECOM_MODEL_SEND_SEPARATE_MAX; index++) {
+      h.later(WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS);
+      h.model('progress', `p${index + 1}`);
+      await h.bridge.tick();
+    }
+    h.later(WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS);
+    const overCap = h.model('auxiliary', 'one too many');
+    await h.bridge.tick();
+    await expect(overCap.outcome()).resolves.toEqual({ status: 'rejected', reason: 'rate_limited' });
+    const final = h.model('final', '答复');
+    await h.bridge.tick();
+    await expect(final.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    expect(h.sends()).toHaveLength(WECOM_MODEL_SEND_SEPARATE_MAX + 1);
+  });
+
+  it('reports a send the platform did not confirm as uncertain', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    h.transport.send.mockRejectedValueOnce(new WecomDeliveryUncertainError('ack lost'));
+    const one = h.model('progress', '进度');
+    await h.bridge.tick();
+    await expect(one.outcome()).resolves.toEqual({ status: 'uncertain' });
+  });
+});
+
+// Mutation: sending again for an `attempted` record turns this red.
+it('never sends a message twice: after a restart mid-send it is reported uncertain', async () => {
+  const h = harness(NO_CARD);
+  await h.start();
+  let calls = 0;
+  h.transport.send.mockImplementation(() => { calls++; return new Promise<void>(() => {}); });
+  const one = h.model('progress', '进度');
+  void h.bridge.tick();
+  await vi.waitFor(() => expect(calls).toBe(1));
+  h.bridge.halt();
+  const restarted = harness(NO_CARD, h.file);
+  await restarted.bridge.tick();
+  await expect(one.outcome()).resolves.toEqual({ status: 'uncertain' });
+  expect(restarted.sends()).toEqual([]);
+});
+
+it('refuses the messages of a turn the person stopped', async () => {
+  const h = harness(NO_CARD);
+  await h.start();
+  await h.bridge.receive({ messageId: 'stop', userId: 'alice', conversationId: 'room', chatType: 'group', text: '/stop', attachments: [], replyContext: { requestId: 'stop' } });
+  const one = h.model('progress', '进度');
+  await h.bridge.tick();
+  await expect(one.outcome()).resolves.toEqual({ status: 'rejected', reason: 'not_allowed' });
+  expect(h.sends()).toEqual([]);
+});
+
+describe('the end of the turn', () => {
+  // Mutation: dropping the `final === delivered` branch in deliverAnswer turns this red.
+  it('does not post the turn\'s output again once the model delivered its final answer', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    h.model('final', '最终答复');
+    await h.bridge.tick();
+    h.end('模型又写了一段总结');
+    await h.bridge.tick();
+    await h.bridge.tick();
+    expect(JSON.stringify(h.events)).not.toContain('模型又写了一段总结');
+  });
+
+  it('posts the turn\'s output when the model wrote an answer but sent no final (as in Feishu)', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    h.model('progress', '进度');
+    await h.bridge.tick();
+    h.end('答了但没发');
+    await h.bridge.tick();
+    expect(JSON.stringify(h.events)).toContain('答了但没发');
+  });
+
+  it('closes the card on a neutral line when the model sent its messages and ended with nothing more', async () => {
+    const h = harness(CARD);
+    await h.start();
+    h.model('progress', '进度');
+    await h.bridge.tick();
+    h.end('');
+    await h.bridge.tick();
+    expect(h.frames().at(-1)).toMatchObject({ text: WECOM_MODEL_SENT_CLOSE, finish: true });
+  });
+
+  it('posts the turn\'s output when the final answer may not have reached the platform', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    h.transport.send.mockRejectedValueOnce(new WecomDeliveryUncertainError('ack lost'));
+    h.model('final', '最终答复');
+    await h.bridge.tick();
+    h.end('最终答复（兜底）');
+    await h.bridge.tick();
+    expect(JSON.stringify(h.events)).toContain('最终答复（兜底）');
+  });
+});

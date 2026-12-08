@@ -1834,6 +1834,7 @@ export const BOT_PROFILE_SHARED_PARTS = {
   HerdrConfigSection,
   CodexAppDisplaySection,
   PromptInjectionSection,
+  ReplyDeliverySection,
   SessionOwnerReminderSection,
   SenderTagSection,
   RuntimeEnvironmentSection,
@@ -10527,6 +10528,10 @@ export function PromptInjectionSection(props: { bot: BotDefaultsRow; patchBot: P
  *  为 send；两个方向都显式落盘。当前 CLI 没有转写采集通道时开关禁用并说明。 */
 export function ReplyDeliverySection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   const tr = useT();
+  // Through the provider's request context, like the sections beside it: a WeCom
+  // card stores the setting in its own configuration (wecom-bot-config.tsx).
+  const sendJson = useContext(BotProfileRequestContext);
+  const wecom = providerOf(props.bot) === 'wecom';
   const [transcript, setTranscript] = useState(props.bot.replyDelivery === 'transcript');
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
@@ -10539,14 +10544,14 @@ export function ReplyDeliverySection(props: { bot: BotDefaultsRow; patchBot: Pat
     const previous = transcript;
     setTranscript(next);
     await saveBotField({
-      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/reply-delivery`, { replyDelivery: next ? 'transcript' : 'send' }),
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/reply-delivery`, { replyDelivery: next ? 'transcript' : 'send' }),
       setStatus,
       setBusy,
       saved: tr('botDefaults.cardPrefSaved'),
       onSaved: body => {
         const saved = body.replyDelivery === 'transcript';
         setTranscript(saved);
-        props.patchBot(props.bot.larkAppId, { replyDelivery: saved ? 'transcript' : 'send' });
+        props.patchBot(providerBotKey(props.bot), { replyDelivery: saved ? 'transcript' : 'send' });
       },
       rollback: () => setTranscript(previous),
     });
@@ -10555,18 +10560,19 @@ export function ReplyDeliverySection(props: { bot: BotDefaultsRow; patchBot: Pat
   return (
     <section className="bd-section" data-reply-delivery>
       <h3 className="bd-section-title">{tr('botDefaults.replyDelivery')}</h3>
-      <TopicUnavailablePolicySection {...props} />
+      {wecom ? null : <TopicUnavailablePolicySection {...props} />}
       <ToggleRow
         checked={transcript}
         disabled={busy || !supported || props.bot.promptInjection === 'none'}
         dataAction="toggle-reply-delivery"
         title={tr('botDefaults.replyDeliveryTranscript')}
-        help={tr('botDefaults.replyDeliveryHelp')}
+        help={tr(wecom ? 'botDefaults.wecom.replyDeliveryHelp' : 'botDefaults.replyDeliveryHelp')}
         onChange={checked => void save(checked)}
       />
       <small className="bd-section-note">
         {props.bot.promptInjection === 'none' ? tr('botDefaults.replyDeliveryZeroPrompt')
-          : supported ? tr('botDefaults.replyDeliveryNote', { defaultMode }) : tr('botDefaults.replyDeliveryUnsupported')}
+          : !supported ? tr('botDefaults.replyDeliveryUnsupported')
+          : tr(wecom ? 'botDefaults.wecom.replyDeliveryNote' : 'botDefaults.replyDeliveryNote', { defaultMode })}
       </small>
       <div className="actions">
         <StatusSpan status={status} attr={{ 'data-reply-delivery-status': '' }} />

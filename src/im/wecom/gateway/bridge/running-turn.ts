@@ -12,6 +12,7 @@ import { type WecomProgress, renderWecomProgress } from '../presentation.js';
 import { wecomProgressEnabled } from '../../config/message-config.js';
 import { splitWecomText, clipWecomStream } from '../text-chunks.js';
 import { deliverLatchedNotice } from './outbox.js';
+import { dispatchModelSends, wecomStreamFrame } from './model-sends.js';
 import type { WecomBridge } from '../bridge.js';
 import type { Task, WecomBridgePolicy } from './types.js';
 
@@ -43,6 +44,14 @@ export async function whileRunning(bridge: WecomBridge, task: Task, asks: AskDis
     && bridge.options.core.answerAsk
     && bridge.options.transport.sendCard) {
     await dispatchAsks(bridge, task, asks);
+  }
+  try {
+    await dispatchModelSends(bridge, task);
+  } catch (error) {
+    // One failed poll skips this tick's model messages only; they are listed again next tick.
+    if (bridge.poisoned) {
+      throw error;
+    }
   }
   let progress: WecomProgress | undefined;
   try {
@@ -201,7 +210,9 @@ async function recordProgress(
   task.lastProgressAtMs = progress.lastProgressAtMs
     ?? (signature !== task.observedProgressSignature ? Date.now() : task.lastProgressAtMs);
   task.observedProgressSignature = signature;
-  if (text !== task.progressText && (text || task.progressText) && wecomProgressEnabled(policy)) {
+  // Once the model's final answer closed the stream card, nothing more is written to it.
+  if (text !== task.progressText && (text || task.progressText) && wecomProgressEnabled(policy)
+    && !task.modelSends?.finalInCard) {
     if (policy.replyCardMode === 'legacy') {
       for (const part of splitWecomText(clipWecomStream(text || '正在处理…'))) {
         if (task.revoked || !bridge.taskAllowed(task)) {
@@ -210,7 +221,8 @@ async function recordProgress(
         await bridge.options.transport.send(bridge.recipient(task), bridge.sanitize(part));
       }
     } else {
-      await bridge.replyTask(task, clipWecomStream(text || '正在处理…'), {
+      // The card also carries the progress the model sent itself (model-sends.ts).
+      await bridge.replyTask(task, wecomStreamFrame({ ...task, progressText: text }), {
         streamId: task.streamId,
         finish: false,
       });

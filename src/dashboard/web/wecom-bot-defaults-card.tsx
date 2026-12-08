@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { WecomConnectionAction, WecomConnectionDto } from '../../im/wecom/contract/dashboard-dto.js';
 import { isRemoteCliId } from '../../core/remote-cli-ids.js';
+import { defaultReplyDeliveryFor } from '../../core/reply-delivery-default.js';
 import { selectionKeyForBot } from '../../setup/cli-selection.js';
 import type { BotProfileSharedParts, CardPrefPatch, PatchBot } from './bot-defaults-page.js';
 import {
@@ -95,6 +96,7 @@ export function WecomBotDefaultsCard(props: WecomBotDefaultsCardProps) {
     HerdrConfigSection,
     CodexAppDisplaySection,
     PromptInjectionSection,
+    ReplyDeliverySection,
     SessionOwnerReminderSection,
     SenderTagSection,
     RuntimeEnvironmentSection,
@@ -143,6 +145,9 @@ export function WecomBotDefaultsCard(props: WecomBotDefaultsCardProps) {
       config?.botConfig?.cliLaunchMode as any,
     ),
     defaultWorkingDir: config?.workingDirectory,
+    // As in Feishu: unset follows the CLI's default; the gateway always holds the turn's output.
+    replyDeliveryDefault: defaultReplyDeliveryFor(config?.cli),
+    replyDeliverySupported: true,
     codexBrowser: (config?.botConfig?.codexBrowser as any)?.enabled === true,
     codexBrowserAutoApproveOrigins: (config?.botConfig?.codexBrowser as any)?.autoApproveOrigins === true,
     teamRole: config?.role?.content ?? '',
@@ -449,6 +454,7 @@ export function WecomBotDefaultsCard(props: WecomBotDefaultsCardProps) {
               {shows('prompt-injection') ? (
                 <section className="bd-tile" id={botDefaultsSectionDomId('prompt-injection')}>
                   <PromptInjectionSection bot={bot} patchBot={patchBot} />
+                  {shows('reply-delivery') ? <ReplyDeliverySection bot={bot} patchBot={patchBot} /> : null}
                 </section>
               ) : null}
               {shows('owner-reminder') ? (
