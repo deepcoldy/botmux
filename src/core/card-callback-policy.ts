@@ -42,25 +42,58 @@ function hasAllowedFormSubmit(value: unknown, policy: InteractiveCardCallbackPol
   if (Array.isArray(value)) return value.some(child => hasAllowedFormSubmit(child, policy));
   if (!isRecord(value)) return false;
   const isSubmit = value.form_action_type === 'submit' || value.action_type === 'form_submit';
-  const action = pluginActionFor(value);
-  if (isSubmit && action && policy.allowsAction(action)) return true;
+  if (isSubmit) {
+    const action = pluginActionFor(value);
+    // Card 2.0 stores the callback on the button's `behaviors`; the legacy
+    // shape stores it on the button's top-level `value.action`.
+    if ((!!action && policy.allowsAction(action)) || hasAllowedCallbackBehavior(value, policy)) {
+      return true;
+    }
+  }
   return Object.values(value).some(child => hasAllowedFormSubmit(child, policy));
 }
 
 /**
- * Locate the first callback-capable element that is not admitted by policy.
- * `key` and `root_id` remain Botmux-only on every path, including cards
- * returned by a plugin service after an earlier callback.
+ * Validate EVERY item of a Card 2.0 `behaviors` array as an admissible
+ * interaction. A `callback` item must carry an action owned by the selected
+ * plugin and must not smuggle Botmux-only `key`/`root_id` discriminators;
+ * `open_url` is the safe navigation behavior. Any other type, a missing
+ * action, or a non-whitelisted action is reported at its own index — one
+ * allowed sibling must never mask an unauthorized or malformed sibling.
+ * The generic tree walk remains the backstop for callbacks nested elsewhere.
  */
-export function findDisallowedCardCallback(
-  value: unknown,
-  path = 'card',
+function findDisallowedBehavior(
+  behaviors: unknown,
+  path: string,
   policy?: InteractiveCardCallbackPolicy,
-  inAllowedPluginForm = false,
+): string | null {
+  if (!Array.isArray(behaviors)) return null;
+  for (let i = 0; i < behaviors.length; i++) {
+    const itemPath = `${path}[${i}]`;
+    const behavior = behaviors[i];
+    if (!isRecord(behavior)) return itemPath;
+    if (behavior.type === 'open_url') continue;
+    if (behavior.type !== 'callback') return `${itemPath}.type`;
+    const action = pluginActionFor(behavior);
+    if (!action || !policy?.allowsAction(action)) return `${itemPath}.type`;
+    if (isRecord(behavior.value)) {
+      for (const field of ['key', 'root_id'] as const) {
+        if (typeof behavior.value[field] === 'string') return `${itemPath}.value.${field}`;
+      }
+    }
+  }
+  return null;
+}
+
+function walkCardCallback(
+  value: unknown,
+  path: string,
+  policy: InteractiveCardCallbackPolicy | undefined,
+  inAllowedPluginForm: boolean,
 ): string | null {
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) {
-      const found = findDisallowedCardCallback(value[i], `${path}[${i}]`, policy, inAllowedPluginForm);
+      const found = walkCardCallback(value[i], `${path}[${i}]`, policy, inAllowedPluginForm);
       if (found) return found;
     }
     return null;
@@ -71,6 +104,14 @@ export function findDisallowedCardCallback(
     || (value.tag === 'form' && !!policy && hasAllowedFormSubmit(value, policy));
   const action = pluginActionFor(value);
   const allowedPluginAction = !!action && !!policy && policy.allowsAction(action);
+  const admittedByBehavior = hasAllowedCallbackBehavior(value, policy);
+  const callbackAdmitted = allowedPluginAction || admittedByBehavior;
+  // A native reset button (v2 `form_action_type: 'reset'` or v1
+  // `action_type: 'form_reset'`) carries no callback of its own. Inside a form
+  // whose submit is policy-admitted it is a safe form control; any callback it
+  // does carry is still validated by the behaviors pass and the recursive walk.
+  const nativeResetInAllowedForm =
+    (value.form_action_type === 'reset' || value.action_type === 'form_reset') && allowedPluginForm;
 
   if (isRecord(value.value)) {
     for (const field of ['key', 'root_id'] as const) {
@@ -79,10 +120,12 @@ export function findDisallowedCardCallback(
   }
 
   if (value.type === 'callback' && !allowedPluginAction) return `${path}.type`;
-  if (typeof value.form_action_type === 'string' && !allowedPluginAction) {
+  if (typeof value.form_action_type === 'string'
+      && !callbackAdmitted && !nativeResetInAllowedForm) {
     return `${path}.form_action_type`;
   }
-  if ((value.action_type === 'form_submit' || value.action_type === 'form_reset') && !allowedPluginAction) {
+  if ((value.action_type === 'form_submit' || value.action_type === 'form_reset')
+      && !callbackAdmitted && !nativeResetInAllowedForm) {
     return `${path}.action_type`;
   }
   if (typeof value.tag === 'string') {
@@ -92,8 +135,10 @@ export function findDisallowedCardCallback(
     if (value.tag === 'button') {
       if ('value' in value && value.value !== undefined && !allowedPluginAction) return `${path}.value`;
       // Card 2.0 stores callbacks in behaviors, not on the button itself.
-      // Admit the container only; recursion still validates EVERY behavior.
-      if (!allowedPluginAction && !isOpenUrlButton(value) && !hasAllowedCallbackBehavior(value, policy)) {
+      // Admit the container only; the behaviors pass and recursion validate
+      // EVERY behavior item, including mixed unauthorized siblings.
+      if (!allowedPluginAction && !isOpenUrlButton(value) && !admittedByBehavior
+          && !nativeResetInAllowedForm) {
         return `${path}.tag(button)`;
       }
     }
@@ -101,8 +146,29 @@ export function findDisallowedCardCallback(
   if (action && !allowedPluginAction) return `${path}.value.action`;
 
   for (const [key, child] of Object.entries(value)) {
-    const found = findDisallowedCardCallback(child, `${path}.${key}`, policy, allowedPluginForm);
+    if (key === 'behaviors') {
+      const behaviorViolation = findDisallowedBehavior(child, `${path}.behaviors`, policy);
+      if (behaviorViolation) return behaviorViolation;
+    }
+    const found = walkCardCallback(child, `${path}.${key}`, policy, allowedPluginForm);
     if (found) return found;
   }
   return null;
+}
+
+/**
+ * Locate the first callback-capable element that is not admitted by policy.
+ * `key` and `root_id` remain Botmux-only on every path, including cards
+ * returned by a plugin service after an earlier callback.
+ *
+ * The form-admission flag is an internal recursion accumulator only: the public
+ * entry always validates a whole card from the root with the flag false, so a
+ * caller cannot force an arbitrary subtree to be treated as an admitted form.
+ */
+export function findDisallowedCardCallback(
+  value: unknown,
+  path = 'card',
+  policy?: InteractiveCardCallbackPolicy,
+): string | null {
+  return walkCardCallback(value, path, policy, false);
 }

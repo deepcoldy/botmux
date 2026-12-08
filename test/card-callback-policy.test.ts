@@ -57,3 +57,228 @@ describe('Card 2.0 plugin callback admission', () => {
     ] }, 'card', policy)).toBeNull();
   });
 });
+
+describe('Card 2.0 forms with behaviors-based submit and reset', () => {
+  // Generic plugin prefix standing in for one enabled plugin's action route;
+  // fixtures stay free of any real product or namespace.
+  const pluginPolicy: InteractiveCardCallbackPolicy = {
+    allowsAction: action => action.startsWith('demo.'),
+  };
+
+  const multilineInput = (name = 'note'): Record<string, unknown> => ({
+    tag: 'input',
+    name,
+    required: true,
+    input_type: 'multiline_text',
+    rows: 3,
+    placeholder: { tag: 'plain_text', content: 'please input' },
+  });
+
+  const selectControl = (): Record<string, unknown> => ({
+    tag: 'select_static',
+    name: 'channel',
+    options: [
+      { text: { tag: 'plain_text', content: 'email' }, value: 'email' },
+      { text: { tag: 'plain_text', content: 'chat' }, value: 'chat' },
+    ],
+  });
+
+  const behaviorsSubmit = (options: {
+    marker?: 'v2' | 'v1';
+    action?: string;
+    behaviors?: unknown[];
+  } = {}): Record<string, unknown> => {
+    const { marker = 'v2', action = 'demo.form_submit', behaviors } = options;
+    return {
+      tag: 'button',
+      name: 'submit',
+      type: 'primary',
+      ...(marker === 'v2' ? { form_action_type: 'submit' } : { action_type: 'form_submit' }),
+      text: { tag: 'plain_text', content: 'submit' },
+      behaviors: behaviors ?? [{ type: 'callback', value: { action } }],
+    };
+  };
+
+  const nativeReset = (marker: 'v2' | 'v1' = 'v2'): Record<string, unknown> => (
+    marker === 'v2'
+      ? { tag: 'button', name: 'reset', form_action_type: 'reset', text: { tag: 'plain_text', content: 'reset' } }
+      : { tag: 'button', name: 'reset', action_type: 'form_reset', text: { tag: 'plain_text', content: 'reset' } }
+  );
+
+  const formCard = (elements: unknown[]): Record<string, unknown> => ({
+    schema: '2.0',
+    config: { width_mode: 'fill' },
+    body: { elements: [{ tag: 'form', name: 'demo_form', elements }] },
+  });
+
+  it('admits a form with multiline input, select and a behaviors submit', () => {
+    const card = formCard([multilineInput(), selectControl(), behaviorsSubmit()]);
+    expect(findDisallowedCardCallback(card, 'card', pluginPolicy)).toBeNull();
+  });
+
+  it('admits a behaviors submit carrying the v1 action_type form_submit marker', () => {
+    const card = formCard([multilineInput(), selectControl(), behaviorsSubmit({ marker: 'v1' })]);
+    expect(findDisallowedCardCallback(card, 'card', pluginPolicy)).toBeNull();
+  });
+
+  it('finds a behaviors submit nested inside layout columns', () => {
+    const card = formCard([
+      multilineInput(),
+      {
+        tag: 'column_set',
+        flex_mode: 'none',
+        columns: [{
+          tag: 'column',
+          width: 'weighted',
+          weight: 1,
+          elements: [behaviorsSubmit()],
+        }],
+      },
+    ]);
+    expect(findDisallowedCardCallback(card, 'card', pluginPolicy)).toBeNull();
+  });
+
+  it.each(['v2', 'v1'] as const)(
+    'admits a callback-less native %s reset button inside the admitted form',
+    marker => {
+      const card = formCard([multilineInput(), selectControl(), behaviorsSubmit(), nativeReset(marker)]);
+      expect(findDisallowedCardCallback(card, 'card', pluginPolicy)).toBeNull();
+    },
+  );
+
+  it('admits reset buttons whose own callbacks are whitelisted via behaviors or top-level value', () => {
+    const resetViaBehavior = {
+      tag: 'button',
+      name: 'reset-behavior',
+      form_action_type: 'reset',
+      behaviors: [{ type: 'callback', value: { action: 'demo.form_reset' } }],
+    };
+    const resetViaValue = {
+      tag: 'button',
+      name: 'reset-value',
+      form_action_type: 'reset',
+      value: { action: 'demo.reset' },
+    };
+    const card = formCard([multilineInput(), behaviorsSubmit(), resetViaBehavior, resetViaValue]);
+    expect(findDisallowedCardCallback(card, 'card', pluginPolicy)).toBeNull();
+  });
+
+  it('keeps the legacy top-level value.action form submit shape admitted', () => {
+    const legacySubmit = {
+      tag: 'button',
+      name: 'submit',
+      form_action_type: 'submit',
+      value: { action: 'demo.legacy_submit', request_id: 'req-1' },
+    };
+    const card = formCard([multilineInput(), selectControl(), legacySubmit]);
+    expect(findDisallowedCardCallback(card, 'card', pluginPolicy)).toBeNull();
+  });
+
+  it('keeps open_url behaviors alongside the whitelisted submit callback', () => {
+    const submit = behaviorsSubmit({
+      behaviors: [
+        { type: 'callback', value: { action: 'demo.form_submit' } },
+        { type: 'open_url', default_url: 'https://example.com/form-help' },
+      ],
+    });
+    expect(findDisallowedCardCallback(formCard([multilineInput(), submit]), 'card', pluginPolicy)).toBeNull();
+  });
+
+  it('still defaults to deny when no plugin policy is supplied', () => {
+    expect(findDisallowedCardCallback(formCard([multilineInput(), behaviorsSubmit()]))).not.toBeNull();
+  });
+
+  it('keeps the form-admission flag internal to the recursive walk', () => {
+    // The recursion accumulator is not part of the public entry: passing an
+    // extra fourth argument must not force a standalone reset/control into an
+    // admitted-form context.
+    const callRoot = findDisallowedCardCallback as unknown as (
+      value: unknown,
+      path?: string,
+      policy?: InteractiveCardCallbackPolicy,
+      forceForm?: boolean,
+    ) => string | null;
+    expect(callRoot(nativeReset('v2'), 'card', pluginPolicy, true)).not.toBeNull();
+    expect(callRoot({ tag: 'input', name: 'note' }, 'card', pluginPolicy, true)).not.toBeNull();
+  });
+
+  it.each(['v2', 'v1'] as const)('rejects a native %s reset outside an admitted form', marker => {
+    expect(findDisallowedCardCallback(nativeReset(marker), 'card', pluginPolicy)).not.toBeNull();
+  });
+
+  it('rejects a native reset inside a form whose submit callback is not whitelisted', () => {
+    const unauthorizedSubmit = behaviorsSubmit({ action: 'other.submit' });
+    const card = formCard([nativeReset('v2'), unauthorizedSubmit]);
+    expect(findDisallowedCardCallback(card, 'card', pluginPolicy)).not.toBeNull();
+  });
+
+  it('rejects a form submit whose behaviors action is outside the plugin prefix', () => {
+    const card = formCard([multilineInput(), selectControl(), behaviorsSubmit({ action: 'other.submit' })]);
+    expect(findDisallowedCardCallback(card, 'card', pluginPolicy)).not.toBeNull();
+    expect(findDisallowedCardCallback(behaviorsSubmit({ action: 'other.submit' }), 'card', pluginPolicy))
+      .toBe('card.form_action_type');
+  });
+
+  it('rejects every sibling behavior when one callback is unauthorized, in either order', () => {
+    const allowed = { type: 'callback', value: { action: 'demo.form_submit' } };
+    const denied = { type: 'callback', value: { action: 'other.evil' } };
+    expect(findDisallowedCardCallback(
+      { tag: 'button', form_action_type: 'submit', behaviors: [allowed, denied] },
+      'card',
+      pluginPolicy,
+    )).toBe('card.behaviors[1].type');
+    expect(findDisallowedCardCallback(
+      { tag: 'button', form_action_type: 'submit', behaviors: [denied, allowed] },
+      'card',
+      pluginPolicy,
+    )).toBe('card.behaviors[0].type');
+  });
+
+  it('rejects an illegal behavior type mixed next to an allowed callback', () => {
+    const mixedButton = {
+      tag: 'button',
+      form_action_type: 'submit',
+      behaviors: [
+        { type: 'callback', value: { action: 'demo.form_submit' } },
+        { type: 'unknown_interaction', value: { action: 'demo.form_submit' } },
+      ],
+    };
+    expect(findDisallowedCardCallback(mixedButton, 'card', pluginPolicy))
+      .toBe('card.behaviors[1].type');
+    // The admitted-form flag must not rescue a malformed sibling inside a form.
+    expect(findDisallowedCardCallback(formCard([multilineInput(), mixedButton]), 'card', pluginPolicy))
+      .not.toBeNull();
+  });
+
+  it.each(['key', 'root_id'] as const)(
+    'seals reserved %s inside a behaviors submit even when the action is allowed',
+    field => {
+      const submit = behaviorsSubmit({
+        behaviors: [{ type: 'callback', value: { action: 'demo.form_submit', [field]: 'core' } }],
+      });
+      const result = findDisallowedCardCallback(formCard([multilineInput(), submit]), 'card', pluginPolicy);
+      expect(result).not.toBeNull();
+      expect(result).toContain(`.value.${field}`);
+    },
+  );
+
+  it('rejects a reset button inside an admitted form that carries a non-whitelisted callback', () => {
+    const badResetBehavior = {
+      tag: 'button',
+      name: 'reset',
+      form_action_type: 'reset',
+      behaviors: [{ type: 'callback', value: { action: 'other.reset' } }],
+    };
+    const badResetValue = {
+      tag: 'button',
+      name: 'reset',
+      form_action_type: 'reset',
+      value: { action: 'other.reset' },
+    };
+    const viaBehavior = formCard([behaviorsSubmit(), badResetBehavior]);
+    expect(findDisallowedCardCallback(viaBehavior, 'card', pluginPolicy))
+      .toBe('card.body.elements[0].elements[1].behaviors[0].type');
+    const viaValue = formCard([behaviorsSubmit(), badResetValue]);
+    expect(findDisallowedCardCallback(viaValue, 'card', pluginPolicy)).not.toBeNull();
+  });
+});

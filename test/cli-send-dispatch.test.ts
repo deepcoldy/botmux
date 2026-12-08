@@ -502,6 +502,59 @@ describe('normalizeInteractiveCardInput', () => {
     if (!denied.ok) expect(denied.error).toContain('callback');
   });
 
+  it('accepts Card 2.0 forms whose submit/reset buttons use behaviors callbacks', () => {
+    const card = {
+      schema: '2.0',
+      body: { elements: [{
+        tag: 'form',
+        name: 'plugin_form',
+        elements: [
+          { tag: 'input', name: 'note', input_type: 'multiline_text', rows: 3 },
+          {
+            tag: 'select_static',
+            name: 'channel',
+            options: [{ text: { tag: 'plain_text', content: 'email' }, value: 'email' }],
+          },
+          {
+            tag: 'button',
+            name: 'submit',
+            form_action_type: 'submit',
+            text: { tag: 'plain_text', content: 'submit' },
+            behaviors: [{ type: 'callback', value: { action: 'demo.form_submit' } }],
+          },
+          {
+            tag: 'button',
+            name: 'reset',
+            form_action_type: 'reset',
+            text: { tag: 'plain_text', content: 'reset' },
+          },
+        ],
+      }] },
+    };
+    const raw = JSON.stringify(card);
+    const policy = { allowsAction: (action: string) => action.startsWith('demo.') };
+
+    const accepted = normalizeInteractiveCardInput(raw, { callbackPolicy: policy });
+    expect(accepted.ok).toBe(true);
+    if (accepted.ok) expect(accepted.cardJson).toBe(raw);
+
+    // Display-only default and a foreign plugin prefix both stay denied.
+    expect(normalizeInteractiveCardInput(raw).ok).toBe(false);
+    expect(normalizeInteractiveCardInput(raw, {
+      callbackPolicy: { allowsAction: action => action.startsWith('other.') },
+    }).ok).toBe(false);
+
+    // An unauthorized sibling behavior must not be masked by the allowed one.
+    const mixedCard = JSON.parse(JSON.stringify(card)) as typeof card;
+    const submitButton = mixedCard.body.elements[0].elements[2] as {
+      behaviors: Array<{ type: string; value: { action: string } }>;
+    };
+    submitButton.behaviors.push({ type: 'callback', value: { action: 'other.evil' } });
+    const mixedResult = normalizeInteractiveCardInput(JSON.stringify(mixedCard), { callbackPolicy: policy });
+    expect(mixedResult.ok).toBe(false);
+    if (!mixedResult.ok) expect(mixedResult.error).toContain('behaviors[1].type');
+  });
+
   it('keeps built-in key/root routing sealed in plugin-card mode', () => {
     const res = normalizeInteractiveCardInput(JSON.stringify({
       schema: '2.0',
