@@ -55,6 +55,7 @@ function harness(policy: Partial<WecomBridgePolicy>, stateFile?: string) {
       events.push({ kind: 'reply', text, ...options });
     }),
     send: vi.fn(async (to: string, text: string) => { events.push({ kind: 'send', to, text }); }),
+    sendCard: vi.fn(async (_to: string, _card: unknown) => {}),
   };
   const core = {
     trigger: vi.fn(async () => ({ ok: true, triggerId: 'turn', target: { kind: 'turn' as const, sessionId: 'sid' } })),
@@ -75,6 +76,7 @@ function harness(policy: Partial<WecomBridgePolicy>, stateFile?: string) {
   };
   return {
     bridge, events, transport, core, file, model,
+    sendCard: transport.sendCard,
     start: async (text = 'question') => {
       await bridge.receive({ messageId: 'm1', userId: 'alice', conversationId: 'room', chatType: 'group', text, attachments: [], replyContext: { requestId: 'm1' } });
       await bridge.tick();
@@ -121,8 +123,10 @@ describe('with the turn\'s stream card open', () => {
     await h.bridge.tick();
     // Within the interval: no frame, and the final waits behind the progress.
     expect(h.frames()).toHaveLength(framesAfterFirst);
-    await expect(two.outcome()).resolves.toEqual({ status: 'timeout' });
-    await expect(final.outcome()).resolves.toEqual({ status: 'timeout' });
+    // Both stay unsettled in the core queue (the CLI's 1ms wait is not asserted
+    // here: under `bun test` the Date-only fake-clock setup freezes the real
+    // timer the queue wait uses; queue state is the engine-independent signal).
+    expect(pendingNativeGatewaySends('sid', 'turn').map(s => s.id)).toEqual([two.id, final.id]);
     h.later(WECOM_MODEL_SEND_CARD_INTERVAL_MS);
     await h.bridge.tick();
     h.later(WECOM_MODEL_SEND_CARD_INTERVAL_MS);
@@ -268,5 +272,38 @@ describe('the end of the turn', () => {
     h.end('最终答复（兜底）');
     await h.bridge.tick();
     expect(JSON.stringify(h.events)).toContain('最终答复（兜底）');
+  });
+
+  // Regression: the model-self-send happy path ends the turn with empty output
+  // (the prompt tells the model to write BOTMUX_NOTHING_TO_SEND after the
+  // final), so task.silent is true. The feedback/controls cards must still
+  // follow a final the model delivered itself — the silent-turn guard in
+  // auxiliaryCards must not swallow them (parity with the transcript path).
+  it('still sends the feedback and controls cards after a model-delivered final on a silent turn', async () => {
+    const h = harness({
+      disableStreamingCard: true,
+      replyCardActions: true,
+      feedback: {
+        enabled: true,
+        buttons: [
+          { key: 'up', label: '赞', style: 'primary' },
+          { key: 'down', label: '踩', style: 'danger' },
+        ],
+      },
+    } as Partial<WecomBridgePolicy>);
+    await h.start();
+    h.model('final', '最终答复');
+    await h.bridge.tick();
+    h.end('');
+    await h.bridge.tick();
+    await h.bridge.tick();
+    const task = Object.values(h.bridge.state.tasks)[0];
+    expect(task.silent).toBe(true);
+    expect(task.modelSends?.final).toBe('delivered');
+    const cardTaskIds = h.sendCard.mock.calls.map(call => (call[1] as { task_id?: string })?.task_id ?? '');
+    expect(cardTaskIds.some(id => id.endsWith('-final'))).toBe(true);
+    expect(cardTaskIds.some(id => id.endsWith('-controls'))).toBe(true);
+    // The final answer itself went out as a separate message with the group head.
+    expect(h.sends().some(e => e.text.includes('最终答复'))).toBe(true);
   });
 });
