@@ -522,6 +522,50 @@ describe.skipIf(process.platform === 'win32')('mixed-mode Git push client', () =
     expect(calls).toBe(0);
     expect(stderr).toContain('git_push_config_probe_unavailable');
   });
+  it('keeps a healthy relative XDG source inside the -C repo when HOME default is a directory', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'pr4870-r8-xdg-')); roots.push(root);
+    const repo = join(root, 'target', 'repo'); mkdirSync(repo, { recursive: true });
+    const git = (...args: string[]) => spawnSync('/usr/bin/git',
+      ['-c', 'user.name=Test', '-c', 'user.email=t@e', '-c', 'commit.gpgsign=false', ...args],
+      { cwd: repo, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_COUNT: '0', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } });
+    git('init', '-b', 'master'); writeFileSync(join(repo, 'file.txt'), 'base'); git('add', '.'); git('commit', '-m', 'base');
+    const base = git('rev-parse', 'HEAD').stdout.trim();
+    git('remote', 'add', 'origin', 'git@code.example.com:ecom/mix.git');
+    git('remote', 'add', 'backup', 'git@code.example.com:ecom/backup.git');
+    git('update-ref', 'refs/remotes/origin/master', base);
+    git('checkout', '-b', 'topic/test');
+    const xdgDir = join(repo, 'relative-xdg', 'git'); mkdirSync(xdgDir, { recursive: true });
+    writeFileSync(join(xdgDir, 'config'), '[remote]\n\tpushDefault = backup\n');
+    const badHome = join(root, 'bad-home'); mkdirSync(join(badHome, '.gitconfig'), { recursive: true });
+    vi.stubEnv('HOME', badHome);
+    vi.stubEnv('XDG_CONFIG_HOME', 'relative-xdg');
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    let request: any;
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    let stderr = '';
+    const code = await runGitPushClient({ realGit: '/usr/bin/git', gitHost: 'code.example.com', cwd: root, sessionId: 's', port,
+      argv: ['-C', 'target/repo', 'push'], stdout: () => undefined, stderr: b => { stderr += b; } });
+    expect(code).toBe(0);
+    expect(stderr).toBe('');
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources)
+      .toEqual({ repo: 'ecom/backup', branch: 'topic/test', commit: base });
+  });
+  it('degrades a GIT_CONFIG_GLOBAL that is a symlink loop instead of failing preparation', async () => {
+    const f = fixture();
+    const loop = join(f.root, 'loop.gitconfig');
+    symlinkSync('loop.gitconfig', loop); // self-referential symlink -> ELOOP
+    vi.stubEnv('GIT_CONFIG_GLOBAL', loop);
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    let request: any;
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(0);
+    expect(invocation.stderr()).toBe('');
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources)
+      .toEqual({ repo: 'ecom/mix', branch: 'topic/test', commit: f.base });
+  });
   it.each([
     ['push', '--force', 'origin'], ['push', '--delete', 'origin', 'master'], ['push', '--mirror'],
     ['-c', 'remote.origin.url=https://elsewhere/repo', 'push'], ['push', 'https://elsewhere/repo'],

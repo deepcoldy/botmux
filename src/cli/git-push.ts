@@ -116,11 +116,13 @@ function physicalCwd(spawnCwd: string, globals: readonly string[]): string {
   }
   return cwd;
 }
-/** Classify a selector's top-level path using physical filesystem semantics. */
-function classifyTopLevel(file: string, physicalBase: string): 'file' | 'dir' | 'missing' {
+/** Classify a selector's top-level path using physical filesystem semantics.
+ * Only ENOENT means absent; ELOOP/EACCES/EIO etc. are unreadable and must be
+ * degraded rather than treated as a healthy missing selector. */
+function classifyTopLevel(file: string, physicalBase: string): 'file' | 'dir' | 'missing' | 'unreadable' {
   const path = isAbsolute(file) ? file : join(physicalBase, file);
   try { return statSync(path).isFile() ? 'file' : 'dir'; }
-  catch { return 'missing'; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable'; }
 }
 /**
  * Probe one config file's full include chain in the SAME repository/option
@@ -163,7 +165,7 @@ async function assessSelector(
   physicalBase: string,
 ): Promise<ChainVerdict> {
   const top = classifyTopLevel(file, physicalBase);
-  if (top === 'dir') return 'broken';
+  if (top === 'dir' || top === 'unreadable') return 'broken';
   if (top === 'missing') return 'healthy';
   return probeConfigChain(file, scope, ctx);
 }
@@ -205,8 +207,12 @@ async function hardenConfigChains(env: NodeJS.ProcessEnv, ctx: ChainProbeContext
     const healthy: string[] = [];
     let broken = false;
     for (const path of paths) {
-      if (!existsSync(path)) continue;
-      const verdict = await assessSelector(path, 'global', { ...ctx, baseEnv: env }, physicalBase);
+      // Classify against the physical -C cwd (not the Node process cwd) and
+      // let classifyTopLevel distinguish absent / directory / unreadable.
+      const top = classifyTopLevel(path, physicalBase);
+      if (top === 'missing') continue;
+      if (top === 'dir' || top === 'unreadable') { broken = true; continue; }
+      const verdict = await probeConfigChain(path, 'global', { ...ctx, baseEnv: env });
       if (verdict === 'error') failClosed();
       if (verdict === 'healthy') healthy.push(path); else broken = true;
     }
