@@ -163,6 +163,7 @@ import { isInputCaptureTerminalRejection } from '../../core/plugins/input-captur
 import { shouldPersistTriggeredMessage } from '../../services/durable-primary-turn-admission.js';
 import { coordinationModeIsPrimary } from '../../services/durable-coordination-runtime.js';
 import { LARK_CODE_APP_SCOPE_MISSING, larkChatUnavailableCode } from './lark-errors.js';
+import { larkThreadReply, type LarkThreadReply } from './thread-placement.js';
 import {
   frequencyLimitBackoffMs,
   isLarkFrequencyLimited,
@@ -5289,11 +5290,12 @@ export interface EventHandlers {
   ) => SubtopicMentionlessHandoff | null | Promise<SubtopicMentionlessHandoff | null>;
   /** Resolve a persisted topic reply alias back to its owning chat-scope session. */
   resolveReplyThreadAlias?: (rootId: string, chatId: string, larkAppId: string) => { chatId: string; sessionId: string; anchor?: string } | null;
-  /** Resolve whether an inbound message in `chatId` under `candidateRootIds`
-   *  replies to a cross-chat message sent by an active session of `larkAppId`
-   *  in another chat. */
+  /** Resolve whether a reply inside a topic of `chatId` replies to a
+   *  cross-chat message sent by an active session of `larkAppId` in another
+   *  chat. Only a real topic reply ({@link larkThreadReply}) can follow: a
+   *  quote reply on the main timeline is a top-level message of `chatId`. */
   resolveCrossChatFollowedThread?: (
-    candidateRootIds: readonly string[],
+    threadReply: LarkThreadReply,
     chatId: string,
     larkAppId: string,
   ) => import('../../services/cross-chat-thread-binding.js').CrossChatFollowedThreadMatch | null;
@@ -5536,7 +5538,7 @@ async function maybeApplySharedTopicSeed(input: {
   // This helper only seeds a shared reply topic. A message with both fields is
   // already a reply inside a native thread; folding it would divert an owned
   // thread session back into the group lobby and split one topic's context.
-  if (message?.root_id && message?.thread_id) return undefined;
+  if (larkThreadReply(message)) return undefined;
   if (chatType !== 'group') return undefined;
   if (resolveRegularGroupMode(larkAppId, chatId) !== 'shared') return undefined;
   // Seeding a shared topic normally needs an @mention. But the 'never' and
@@ -5595,9 +5597,9 @@ async function maybeFoldMentionedRegularGroupThreadToChat(input: {
   if (forceTopicApplied || ownsThreadSession) return undefined;
   if (!mentionedThisBot) return undefined;
   if (chatType !== 'group') return undefined;
-  const rootId: string | undefined = message?.root_id;
-  const threadId: string | undefined = message?.thread_id;
-  if (!rootId || !threadId) return undefined;
+  const threadReply = larkThreadReply(message);
+  if (!threadReply) return undefined;
+  const { rootMessageId: rootId, threadId } = threadReply;
   // A genuine native Lark topic is an explicit user-created context boundary,
   // even when this bot first enters on a later reply rather than on the seed.
   // In `chat-topic` mode that boundary is honored — don't fold it into the group
@@ -5847,7 +5849,6 @@ async function decideRoutingWithSource(
   larkAppId: string,
   message: any,
 ): Promise<RoutingDecision> {
-  const rootId: string | undefined = message.root_id;
   const threadId: string | undefined = message.thread_id;
   const chatType: string = message.chat_type ?? 'group';
   const messageId: string = message.message_id;
@@ -5870,7 +5871,8 @@ async function decideRoutingWithSource(
     }
   }
 
-  if (rootId && threadId) return { scope: 'thread', anchor: rootId, source: 'real-thread' };
+  const threadReply = larkThreadReply(message);
+  if (threadReply) return { scope: 'thread', anchor: threadReply.rootMessageId, source: 'real-thread' };
 
   // 私聊 thread / group 模式（显式 opt-out）：每条 top-level DM 都视为新话题 — 跟
   // 话题群同款，匹配 Lark DM 的话题化行为，把 1:1 对话按消息拆成独立 CLI 进程
@@ -6929,8 +6931,9 @@ export function createLarkEventDispatcherRuntime(
       const chatId = message.chat_id;
       const chatType = (message.chat_type === 'p2p' ? 'p2p' : 'group') as 'group' | 'p2p';
       const messageId = message.message_id;
-      if (message.root_id && message.thread_id) {
-        rememberVisibleThreadMessage(larkAppId, message.root_id, messageId);
+      const visibleThreadReply = larkThreadReply(message);
+      if (visibleThreadReply) {
+        rememberVisibleThreadMessage(larkAppId, visibleThreadReply.rootMessageId, messageId);
       }
 
       // 个人助理模式且不允许多人群：真人 ≥2 的群里什么都不做（不旁听、不路由、不认领），被真人 @ 时回一句。
@@ -7437,14 +7440,16 @@ export function createLarkEventDispatcherRuntime(
         if (botTalk.reason === 'sameOwnerBot') {
           learnSameOwnerSiblingCrossRef(config.session.dataDir, larkAppId, senderOpenId, senderUnionId);
         }
-        const botCrossChatCandidates = [message.root_id, message.parent_id]
-          .filter((id): id is string => typeof id === 'string' && id.startsWith('om_'));
+        // Same placement rule as decideRouting: only a reply inside the topic of
+        // a cross-chat message follows it back; a main-timeline quote reply is a
+        // top-level message of this chat.
+        const botThreadReply = larkThreadReply(message);
         const botCrossChatFollowUp = explicitlyMentionedThisBot
           && !substituteTrigger
           && chatType === 'group'
-          && botCrossChatCandidates.length > 0
+          && botThreadReply
           && botTalk.reason !== 'blocked'
-          ? (handlers.resolveCrossChatFollowedThread?.(botCrossChatCandidates, chatId, larkAppId) ?? null)
+          ? (handlers.resolveCrossChatFollowedThread?.(botThreadReply, chatId, larkAppId) ?? null)
           : null;
         if (botCrossChatFollowUp) {
           logger.info(
@@ -7563,7 +7568,7 @@ export function createLarkEventDispatcherRuntime(
         if (substituteTrigger && substituteRoute?.kind === 'trigger' && substituteRoute.chatMode === 'group') {
           ctx.scope = 'chat';
           ctx.anchor = chatId;
-          replyRootId = (message.root_id && message.thread_id) ? message.root_id : messageId;
+          replyRootId = larkThreadReply(message)?.rootMessageId ?? messageId;
         }
         if (chatType === 'p2p' && forcedTopic) {
           recordP2pForceTopicRoot(larkAppId, messageId, chatId);
@@ -7790,7 +7795,7 @@ export function createLarkEventDispatcherRuntime(
       // "no thread" (chat-scope / topic / new-topic depending on context),
       // which is the authoritative behavior. Logging it here so we can spot
       // any future surprise in the wild.
-      if (message.root_id && !message.thread_id) {
+      if (message.root_id && !larkThreadReply(message)) {
         logger.info(
           `[routing] root_id w/o thread_id (Lark UI quirk, treating as top-level): ` +
           `msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)} ` +
@@ -7827,8 +7832,9 @@ export function createLarkEventDispatcherRuntime(
       // 语义不变),这里只补 replyRootId 让 sendReply 用 reply_in_thread 锚回话题根。
       // 群聊侧的同类保留由 maybeFold / alias 分支处理(它们 gate chatType==='group',
       // 私聊走不到),故私聊必须在此单独补。仅 p2p:群顶层消息不该被强行塞进话题。
-      if (routing.scope === 'chat' && chatType === 'p2p' && message.root_id && message.thread_id) {
-        replyRootId = message.root_id;
+      const dmThreadReply = larkThreadReply(message);
+      if (routing.scope === 'chat' && chatType === 'p2p' && dmThreadReply) {
+        replyRootId = dmThreadReply.rootMessageId;
       }
       const explicitlyMentionedThisBot = isBotMentioned(larkAppId, message, senderOpenId);
       const messageListener = chatType === 'group'
@@ -7975,7 +7981,7 @@ export function createLarkEventDispatcherRuntime(
       const substituteTopicSession = isolateSubstituteTopics && !messageListener && !!substituteTrigger;
       if (substituteTrigger) {
         if (substituteChatMode === 'group') {
-          const topicRoot = (message.root_id && message.thread_id) ? message.root_id : messageId;
+          const topicRoot = larkThreadReply(message)?.rootMessageId ?? messageId;
           routing.scope = substituteTopicSession ? 'thread' : 'chat';
           routing.anchor = substituteTopicSession ? topicRoot : chatId;
           routingSource = substituteTopicSession ? 'regular-group-thread' : 'regular-group-chat';
@@ -8128,7 +8134,7 @@ export function createLarkEventDispatcherRuntime(
           && !yieldToImportedTopicHandler
           && !importedTopicCoordinatorFolded
           && mentionModeForAlias !== 'always'
-          && routing.scope === 'thread' && message.root_id && message.thread_id && chatType === 'group'
+          && routing.scope === 'thread' && !!larkThreadReply(message) && chatType === 'group'
           && !((mentionModeForAlias === 'topic' || mentionModeForAlias === 'ambient') && await mentionsOtherInChat())) {
         const alias = aliasForRoot !== undefined
           ? aliasForRoot
@@ -8199,17 +8205,17 @@ export function createLarkEventDispatcherRuntime(
       const ownsThreadSessionBeforeFold = routing.scope === 'thread'
         ? (handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false)
         : false;
-      const candidateCrossChatRoots = [message.root_id, message.parent_id]
-        .filter((id): id is string => typeof id === 'string' && id.startsWith('om_'));
+      // Same placement rule as decideRouting and the bot-sender path above.
+      const crossChatThreadReply = larkThreadReply(message);
       const crossChatFollowUp = !forceTopicApplied
         && !ownsThreadSessionBeforeFold
         && !messageListener
         && !substituteTrigger
         && explicitlyMentionedThisBot
         && chatType === 'group'
-        && candidateCrossChatRoots.length > 0
+        && crossChatThreadReply
         && evaluateTalk(larkAppId, chatId, senderOpenId, undefined, humanSenderUnionId, chatType).reason !== 'blocked'
-        ? (handlers.resolveCrossChatFollowedThread?.(candidateCrossChatRoots, chatId, larkAppId) ?? null)
+        ? (handlers.resolveCrossChatFollowedThread?.(crossChatThreadReply, chatId, larkAppId) ?? null)
         : null;
       if (crossChatFollowUp) {
         isAllowed = true;

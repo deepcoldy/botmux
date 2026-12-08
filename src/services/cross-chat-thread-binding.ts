@@ -99,8 +99,23 @@ function readSessionFollowBindings(dataDir: string, sessionId: string): readonly
 }
 
 /**
- * Resolve whether an inbound message in `chatId` (under `candidateRootIds`, e.g.
- * `[message.root_id, message.parent_id]`) is replying to a cross-chat message
+ * Candidate followed roots of a reply inside a Lark topic: the topic root and
+ * the message it directly replies to. Only a real topic reply (`larkThreadReply`
+ * in `im/lark/thread-placement.ts`) may be looked up — a quote reply on the
+ * main timeline carries root_id/parent_id too, but it is a top-level message
+ * of its own chat and must never follow a cross-chat send back.
+ */
+export function crossChatFollowCandidateRoots(threadReply: {
+  rootMessageId: string;
+  parentMessageId?: string;
+}): string[] {
+  return [threadReply.rootMessageId, threadReply.parentMessageId]
+    .filter((id): id is string => typeof id === 'string' && id.length > 0);
+}
+
+/**
+ * Resolve whether an inbound message in `chatId` (under `candidateRootIds`, from
+ * {@link crossChatFollowCandidateRoots}) is replying to a cross-chat message
  * sent by an active session of `larkAppId` in ANOTHER chat.
  *
  * Precedence:

@@ -1174,6 +1174,8 @@ function makeBotMessageEvent(opts: {
   senderAppId?: string;
   content: string;
   rootId?: string;
+  /** Lark `parent_id`: the message this one replies to. Omitted by default. */
+  parentId?: string;
   /** Pass `null` to omit thread_id (model Lark quote-bubble quirk).
    *  Otherwise defaults to rootId, matching real Lark threaded messages
    *  where root_id and thread_id are co-present. */
@@ -1195,6 +1197,7 @@ function makeBotMessageEvent(opts: {
     message: {
       message_id: opts.messageId ?? 'msg-001',
       root_id: rootId,
+      ...(opts.parentId ? { parent_id: opts.parentId } : {}),
       thread_id: threadId,
       chat_id: opts.chatId ?? 'chat-001',
       chat_type: opts.chatType ?? 'group',
@@ -21591,5 +21594,152 @@ describe('im.message.receive_v1 — scheduled task message trigger', () => {
     await flushEventWork();
     expect(handlers.handleScheduleMessageTrigger).not.toHaveBeenCalled();
     expect(handlers.handleNewTopic.mock.calls.length + handlers.handleThreadReply.mock.calls.length).toBe(1);
+  });
+});
+
+// 跨群跟随必须按飞书真实位置（thread_id）判定：只有真正处在跨群消息话题里的回复
+// 才回到发出那条消息的会话；主时间线上的引用回复（root_id/parent_id 有值、没有
+// thread_id）与 decideRouting 一样按顶层处理，进入本群自己的会话。
+describe('im.message.receive_v1 — cross-chat follow keys on Lark thread placement', () => {
+  const TASK_CHAT = 'oc_task_group_chat';
+  const SOURCE_CHAT = 'oc_source_dm_chat';
+  // 编排者从别的会话用 --chat-id --top-level 跨群发出的派单（任务群主时间线上的一条顶层消息）。
+  const DISPATCH = 'om_cross_chat_dispatch';
+  const followMatch = () => ({
+    sourceSessionId: 'sess-source-0001',
+    sourceChatId: SOURCE_CHAT,
+    followedChatId: TASK_CHAT,
+    followedRootMessageId: DISPATCH,
+    sourceReceiptMessageId: DISPATCH,
+    followThreadEpoch: 'epoch-1',
+    scope: 'chat' as const,
+    anchor: SOURCE_CHAT,
+  });
+  let handlers: ReturnType<typeof makeHandlers> & { resolveCrossChatFollowedThread: ReturnType<typeof vi.fn> };
+
+  beforeEach(() => {
+    capturedHandlers = {};
+    __resetAnchorQueues();
+    __resetEventClaimsForTest();
+    _resetGrantPending();
+    mockReplyMessage.mockClear();
+    mockGetOwnerOpenId.mockReset();
+    mockGetOwnerOpenId.mockReturnValue(undefined);
+    mockGetCachedChatMode.mockReset();
+    mockGetCachedChatMode.mockReturnValue(undefined);
+    mockGetChatMode.mockResolvedValue('group');
+    mockListChatBotMembers.mockResolvedValue([{ openId: MY_OPEN_ID, name: 'BotA' }]);
+    // The replying bot may talk here (in the real event it is a same-owner sibling).
+    setupBotState({ allowedUsers: [USER_OPEN_ID, OTHER_BOT_OPEN_ID] });
+    handlers = { ...makeHandlers(), resolveCrossChatFollowedThread: vi.fn(() => followMatch()) };
+    mockFindOncallChat.mockReturnValue(undefined);
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+  });
+
+  const routedContexts = () => [
+    ...handlers.handleThreadReply.mock.calls,
+    ...handlers.handleNewTopic.mock.calls,
+  ].map(call => call[1] as Record<string, any>);
+
+  const mentionsMe = [{ key: '@_user_1', name: 'BotA', id: { open_id: MY_OPEN_ID } }];
+
+  it('a bot quote-reply on the main timeline (root_id=parent_id=dispatch, no thread_id) stays in this chat', async () => {
+    // 真实事件形态：worker bot 在任务群主时间线上引用派单并 @ 编排者。
+    const event = makeBotMessageEvent({
+      senderOpenId: OTHER_BOT_OPEN_ID,
+      senderType: 'bot',
+      messageType: 'interactive',
+      content: JSON.stringify({ text: '@_user_1 Review 交接' }),
+      messageId: 'om_worker_review_handoff',
+      rootId: DISPATCH,
+      parentId: DISPATCH,
+      threadId: null,
+      chatId: TASK_CHAT,
+      mentions: mentionsMe,
+    });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    const contexts = routedContexts();
+    expect(contexts).toHaveLength(1);
+    expect(contexts[0]).toMatchObject({ scope: 'chat', anchor: TASK_CHAT, larkAppId: MY_APP_ID });
+    expect(contexts[0].chatId ?? TASK_CHAT).toBe(TASK_CHAT);
+    expect(contexts[0].crossChatThreadFollowUp).toBeUndefined();
+  });
+
+  it('a human quote-reply on the main timeline stays in this chat as well', async () => {
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '@_user_1 看一下' }),
+      messageId: 'om_human_quote_reply',
+      rootId: DISPATCH,
+      parentId: DISPATCH,
+      threadId: null,
+      chatId: TASK_CHAT,
+      mentions: mentionsMe,
+    });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    const contexts = routedContexts();
+    expect(contexts).toHaveLength(1);
+    expect(contexts[0]).toMatchObject({ scope: 'chat', anchor: TASK_CHAT, larkAppId: MY_APP_ID });
+    expect(contexts[0].chatId ?? TASK_CHAT).toBe(TASK_CHAT);
+    expect(contexts[0].crossChatThreadFollowUp).toBeUndefined();
+  });
+
+  it('a bot reply inside the dispatch topic (thread_id present) still follows back to the source session', async () => {
+    const event = makeBotMessageEvent({
+      senderOpenId: OTHER_BOT_OPEN_ID,
+      senderType: 'bot',
+      content: JSON.stringify({ text: '@_user_1 话题里的交接' }),
+      messageId: 'om_worker_in_topic',
+      rootId: DISPATCH,
+      parentId: DISPATCH,
+      threadId: 'omt_dispatch_topic',
+      chatId: TASK_CHAT,
+      mentions: mentionsMe,
+    });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.resolveCrossChatFollowedThread).toHaveBeenCalledTimes(1);
+    const contexts = routedContexts();
+    expect(contexts).toHaveLength(1);
+    expect(contexts[0]).toMatchObject({
+      scope: 'chat',
+      anchor: SOURCE_CHAT,
+      chatId: SOURCE_CHAT,
+      crossChatThreadFollowUp: expect.objectContaining({ followedRootMessageId: DISPATCH, followedChatId: TASK_CHAT }),
+    });
+  });
+
+  it('a human reply inside the dispatch topic still follows back to the source session', async () => {
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '@_user_1 话题里追问' }),
+      messageId: 'om_human_in_topic',
+      rootId: DISPATCH,
+      parentId: DISPATCH,
+      threadId: 'omt_dispatch_topic',
+      chatId: TASK_CHAT,
+      mentions: mentionsMe,
+    });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.resolveCrossChatFollowedThread).toHaveBeenCalledTimes(1);
+    const contexts = routedContexts();
+    expect(contexts).toHaveLength(1);
+    expect(contexts[0]).toMatchObject({
+      scope: 'chat',
+      anchor: SOURCE_CHAT,
+      chatId: SOURCE_CHAT,
+      crossChatThreadFollowUp: expect.objectContaining({ followedRootMessageId: DISPATCH, followedChatId: TASK_CHAT }),
+    });
   });
 });
