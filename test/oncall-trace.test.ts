@@ -316,6 +316,68 @@ describe('Oncall session trace files', () => {
     expect(readMeta(path).turnCount).toBe(2);
   });
 
+  it.each(['existing meta', 'legacy empty marker', 'legacy empty marker with refresh', 'legacy gap already cleared'])('keeps failed protected checkpoints private with %s', async startingState => {
+    const path = prepare();
+    const privatePrompt = 'private protected prompt';
+    const privateCommand = 'private protected command';
+    appendTranscript([user(privatePrompt), ...claudeTool('protected-call', { command: privateCommand }, privatePrompt)]);
+    const hardlink = transcript + '.protected-checkpoint-rejected';
+    linkSync(transcript, hardlink);
+    session.protectedResults = true;
+    await record('om_protected_checkpoint_failure');
+    expect(readEvents(path)).toEqual([expect.objectContaining({ type: 'turn_redacted', reason: 'protected_results' })]);
+    if (startingState === 'existing meta' || startingState === 'legacy gap already cleared') {
+      expect(readMeta(path)).toMatchObject({ protectedGap: true, artifactBaselineRequired: true });
+      expect(readMeta(path)).not.toHaveProperty('artifactBaselineEmpty');
+    } else {
+      const meta = readMeta(path) as unknown as Record<string, unknown>;
+      delete meta.artifactBaselineRequired;
+      meta.artifactBaselineEmpty = true;
+      writeFileSync(join(path, 'meta.json'), JSON.stringify(meta));
+    }
+    session.protectedResults = false;
+    if (startingState === 'legacy empty marker with refresh') {
+      expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+      expect(readMeta(path)).toMatchObject({ artifactBaselineRequired: true });
+      expect(readMeta(path)).not.toHaveProperty('artifactBaselineEmpty');
+    }
+    unlinkSync(hardlink);
+    await record('om_visible_after_protection');
+    expect(readMeta(path)).toMatchObject({ artifactBaselineRequired: true });
+    expect(readMeta(path)).not.toHaveProperty('protectedGap');
+    if (startingState === 'legacy gap already cleared') {
+      const meta = readMeta(path) as unknown as Record<string, unknown>;
+      expect(meta.messageCursor).toBeDefined();
+      delete meta.artifactBaselineRequired;
+      meta.artifactBaselineEmpty = true;
+      writeFileSync(join(path, 'meta.json'), JSON.stringify(meta));
+    }
+    clearOncallTraceInputs(session.sessionId);
+    await record('om_restart_without_dispatch');
+
+    const visible = readEvents(path).slice(1);
+    expect(visible.map(event => event.turnId)).toEqual(['om_visible_after_protection', 'om_restart_without_dispatch']);
+    for (const event of visible) {
+      expect(event).toMatchObject({ type: 'turn', toolFilesTruncated: true });
+      expect(event).not.toHaveProperty('inputFile');
+      expect(event).not.toHaveProperty('toolFiles');
+    }
+    expect(existsSync(join(path, 'inputs'))).toBe(false);
+    expect(existsSync(join(path, 'tools'))).toBe(false);
+    expect(readMeta(path).artifactBaselineRequired).toBe(true);
+
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBe(path);
+    appendTranscript([user('verified visible prompt'), ...claudeTool('visible-call', {}, 'verified result')]);
+    await record('om_after_verified_refresh');
+    expect(artifact(path, 'inputs/om_after_verified_refresh.json')).toMatchObject({ text: 'verified visible prompt', source: 'transcript' });
+    expect(artifact(path, 'tools/om_after_verified_refresh-001.json')).toMatchObject({ callId: 'visible-call' });
+    expect(readdirSync(join(path, 'inputs'))).toEqual(['om_after_verified_refresh.json']);
+    expect(readdirSync(join(path, 'tools'))).toEqual(['om_after_verified_refresh-001.json']);
+    const events = JSON.stringify(readEvents(path));
+    expect(events).not.toContain(privatePrompt);
+    expect(events).not.toContain(privateCommand);
+  });
+
   it('stores the complete dispatched Argos input, scrubs credentials, and retains query context', async () => {
     const path = prepare();
     const link = 'https://host/trace?logid=20261207abc&region=cn&meeting_id=123';

@@ -79,7 +79,9 @@ type TraceCursors = {
   /** The first native transcript was verified absent at archive creation. */
   artifactBaselineEmpty?: true;
 };
-const clearedProgressFields = ['cliSessionId', 'transcriptPath', 'model', 'protectedGap', 'artifactCursor', 'artifactBaselineEmpty'] as const;
+const clearedProgressFields = [
+  'cliSessionId', 'transcriptPath', 'model', 'protectedGap', 'artifactCursor', 'artifactBaselineRequired', 'artifactBaselineEmpty',
+] as const;
 
 type DiskMeta = OncallTraceMeta & TraceCursors & {
   // The checkpoint is enough to reconcile a crashed append without copying any
@@ -490,7 +492,7 @@ export function ensureSessionOncallTraceDir({
       // settlement advances the cursor and clears artifactBaselineEmpty. A late
       // refresh must not baseline to the current EOF: the worker may already
       // have written the first turn, and advancing would swallow its evidence.
-      const stickyFirstGeneration = meta.artifactBaselineEmpty === true
+      const stickyFirstGeneration = canScanFirstArtifactWindow(meta)
         && meta.cliId === cliId && meta.cliSessionId === cliSessionId
         && meta.workingDir === workingDir;
       let artifactCursor: ArtifactCursor | undefined = previous;
@@ -503,14 +505,8 @@ export function ensureSessionOncallTraceDir({
         artifactBaselineRequired = undefined;
         artifactBaselineEmpty = true;
       } else {
-        // If this launch already knows the same session has no history, the
-        // file may legitimately appear before a queued refresh gets the lock.
-        const firstNativeFile = meta.artifactBaselineEmpty === true && opened === 'missing'
-          && readback !== undefined && meta.cliId === cliId
-          && meta.cliSessionId === cliSessionId && meta.workingDir === workingDir;
-        const sameBoundary = previous
-          ? observed && sameArtifactFile(previous, observed) && previous.offset <= observed.offset
-          : firstNativeFile;
+        const sameBoundary = previous && observed && sameArtifactFile(previous, observed)
+          && previous.offset <= observed.offset;
         const establishBaseline = meta.artifactBaselineRequired === true || !sameBoundary;
         artifactCursor = establishBaseline && checkpoint ? checkpoint : previous;
         artifactBaselineRequired = establishBaseline && !checkpoint || undefined;
@@ -547,6 +543,13 @@ export function ensureSessionOncallTraceDir({
 
 function sameArtifactFile(left: ArtifactCursor, right: ArtifactCursor): boolean {
   return left.path === right.path && left.dev === right.dev && left.ino === right.ino;
+}
+
+function canScanFirstArtifactWindow(meta: TraceCursors): boolean {
+  // Older archives may retain the empty marker after the projection crossed
+  // a protected gap. Even an empty verified projection sets messageCursor.
+  return meta.artifactBaselineEmpty === true && !meta.artifactBaselineRequired
+    && !meta.protectedGap && !meta.messageCursor;
 }
 
 function reconcileAppend(files: TraceFiles, fd: number, meta: DiskMeta): DiskMeta {
@@ -793,8 +796,9 @@ export async function recordOncallTraceTurn({
           const query = traceQuery(bot, session, cliId, workingDir);
           const header = { at, turnId: traceLabel(turnId, 256), status, terminalStatus };
           const gap = meta.protectedGap === true;
+          const firstArtifactWindow = canScanFirstArtifactWindow(meta);
           const baselineRequired = meta.artifactBaselineRequired === true
-            || (!meta.artifactCursor && !gap && !meta.artifactBaselineEmpty);
+            || (!meta.artifactCursor && !firstArtifactWindow);
           const progressBase: TraceProgress = {
             cliId, cliSessionId, transcriptPath: meta.transcriptPath, model, workingDir,
             status: meta.status, closedAt: meta.closedAt, updatedAt: at,
@@ -823,7 +827,7 @@ export async function recordOncallTraceTurn({
               // attribution. The only scan-zero exception is a confirmed-empty
               // first generation (no cursor + artifactBaselineEmpty).
               const boundaryMatches = !boundary
-                ? meta.artifactBaselineEmpty === true
+                ? firstArtifactWindow
                 : sameArtifactFile(boundary, end) && boundary.offset <= end.offset;
               const canRead = !baselineRequired && boundaryMatches
                 && (!gap || (!!boundary && sameArtifactFile(boundary, end) && boundary.offset <= end.offset));
@@ -866,7 +870,11 @@ export async function recordOncallTraceTurn({
               appendEvent(files, fd, meta,
                 encodeSafeEvent({ type: 'turn_redacted', ...header, reason: 'protected_results' }),
                 { ...progressBase, transcriptPath: checkpoint?.path, messageCursor: meta.messageCursor,
-                  artifactCursor: checkpoint, protectedGap: true });
+                  artifactCursor: checkpoint, protectedGap: true,
+                  // Missing a protected checkpoint leaves an unknown history.
+                  // Reestablish it even if projection clears the protected gap.
+                  artifactBaselineRequired: checkpoint ? undefined : true,
+                  artifactBaselineEmpty: undefined });
               return;
             }
             if (alreadyRecorded && gap) return;
