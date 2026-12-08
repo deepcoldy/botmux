@@ -95,7 +95,10 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
     scope.syncBackgroundOnlyProjection = loadWorkerPoolFunction('syncBackgroundOnlyProjection', scope);
   }
   if (!('backgroundOnlyPatch' in scope)) scope.backgroundOnlyPatch = loadWorkerPoolFunction('backgroundOnlyPatch', scope);
-  if (!('dashboardEventBus' in scope)) scope.dashboardEventBus = { publish: () => {} };
+  // The dashboard event bus defaults to the real singleton in the qoder live
+  // metadata injection block below (the sliced active_runtime /
+  // qoder_available_commands / clearQoderLiveMetadata branches publish SSE
+  // patches through it). Callers that need a mock may still pass one in scope.
   // Required-reply terminal settlement crosses these module-level seams. Inject
   // the real extracted functions without importing worker-pool itself: that
   // would load the full daemon graph and conflict with isolated test mocks.

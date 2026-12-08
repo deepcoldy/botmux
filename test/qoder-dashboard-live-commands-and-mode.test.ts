@@ -758,6 +758,31 @@ describe('qoder-runner -> worker -> worker-pool -> Dashboard SSE -> Store -> Web
     }
   });
 
+  it('rejects the Qoder-only runtime mode field on non-Qoder ACP CLIs at the worker boundary', async () => {
+    // The worker-side `mode` field is Qoder-only (it feeds RuntimeModeBadge).
+    // A well-formed runtime marker for another framed ACP CLI (atomcode) that
+    // nevertheless carries `mode` must fail closed and forward nothing; the
+    // same marker without `mode` is accepted as a normal model/effort runtime.
+    const { scope, sent, handle: handleWorkerMarker } = createWorkerScope();
+    scope.lastInitConfig = { cliId: 'atomcode', cliSessionId: 'qoder-cmd-mode-sess-1' };
+
+    expect(await handleWorkerMarker('runtime', {
+      threadId: 'qoder-cmd-mode-sess-1',
+      model: 'atomcode-pro',
+      mode: 'yolo',
+    })).toBe(false);
+    expect(sent).toHaveLength(0);
+
+    expect(await handleWorkerMarker('runtime', {
+      threadId: 'qoder-cmd-mode-sess-1',
+      model: 'atomcode-pro',
+    })).toBe(true);
+    const runtimeIpcs = sent.filter(m => m.type === 'active_runtime');
+    expect(runtimeIpcs).toHaveLength(1);
+    expect(runtimeIpcs[0].model).toBe('atomcode-pro');
+    expect(runtimeIpcs[0].mode).toBeUndefined();
+  });
+
   it('renders mode badge tones and hides Qoder panels on closed or non-Qoder sessions', () => {
     const yoloHtml = renderToStaticMarkup(createElement(RuntimeModeBadge, {
       row: { status: 'working', cliId: 'qodercli', runtimeMode: 'yolo' },
