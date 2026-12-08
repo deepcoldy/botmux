@@ -503,6 +503,12 @@ describe('oneShotProfileEnv (cliConfigDir parity with the worker)', () => {
       CLAUDE_CONFIG_DIR: '/opt/claude-profile',
     });
     expect(oneShotProfileEnv({ cliId: 'claude-code' })).toEqual({});
-    expect(oneShotProfileEnv({ cliId: 'codex', cliConfigDir: '~/.codex-x' })).toEqual({});
+    expect(oneShotProfileEnv({ cliId: 'traex', cliConfigDir: '~/.trae-x' })).toEqual({});
+  });
+
+  it('carries the Codex home for one-shot requests', () => {
+    expect(oneShotProfileEnv({ cliId: 'codex', cliConfigDir: '~/.codex-x' })).toEqual({
+      CODEX_HOME: join(homedir(), '.codex-x'),
+    });
   });
 });

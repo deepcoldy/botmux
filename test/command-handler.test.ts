@@ -1235,6 +1235,95 @@ describe('DAEMON_COMMANDS set', () => {
   });
 });
 
+describe('/list-slash-command config dir discovery', () => {
+  beforeEach(() => {
+    vi.mocked(discoverSlashCommandsForAdapter).mockClear();
+  });
+
+  async function listerAdapter(ds: DaemonSession) {
+    const deps = makeDeps(ds);
+    await handleCommand('/list-slash-command', ROOT_ID, makeLarkMessage('/list-slash-command'), deps, LARK_APP_ID);
+    expect(discoverSlashCommandsForAdapter).toHaveBeenCalledTimes(1);
+    return vi.mocked(discoverSlashCommandsForAdapter).mock.calls[0]![1] as
+      | { skillsDir?: string }
+      | undefined;
+  }
+
+  it('passes the frozen Codex cliConfigDir to the discovery adapter', async () => {
+    // command-discovery is mocked but receives the REAL codex adapter (the
+    // registry mock wraps the factory with importOriginal).
+    const ds = makeDaemonSession({
+      session: makeSession({ cliId: 'codex', cliConfigDir: '/profiles/codex-a' }),
+    });
+    const adapterArg = await listerAdapter(ds);
+    expect(adapterArg?.skillsDir).toBe(join('/profiles/codex-a', 'skills'));
+  });
+
+  it('keeps the CLI default for a frozen default-home session after the Bot gains a dir', async () => {
+    // R3 blocker: a session that froze with no explicit dir froze the DEFAULT
+    // home; a later Bot cliConfigDir must not redirect discovery.
+    const prevCodexHome = process.env.CODEX_HOME;
+    delete process.env.CODEX_HOME;
+    vi.mocked(getBot).mockImplementationOnce(((id: string = LARK_APP_ID) => ({
+      botName: 'Claude',
+      config: {
+        larkAppId: id, larkAppSecret: 'secret-1', cliId: 'claude-code' as const,
+        cliConfigDir: '/new-bot-home', workingDir: '~/projects',
+      },
+    })) as any);
+    try {
+      const ds = makeDaemonSession({
+        session: makeSession({ cliId: 'codex', agentFrozen: true }),
+      });
+      const adapterArg = await listerAdapter(ds);
+      expect(adapterArg?.skillsDir).toBe(join('/home/testuser', '.codex', 'skills'));
+      expect(adapterArg?.skillsDir).not.toContain('new-bot-home');
+    } finally {
+      if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = prevCodexHome;
+    }
+  });
+
+  it('uses an Entry-Agent snapshot own cliConfigDir for discovery', async () => {
+    const ds = makeDaemonSession({
+      session: makeSession({
+        cliId: 'codex',
+        cliLaunchSnapshot: {
+          version: 1, state: 'resolved', entryId: 'entry-agent', cliId: 'codex',
+          cliConfigDir: '/entry-agent-home', cliRuntime: null, cliPathOverride: null,
+          wrapperCli: null, cliLaunchMode: null, model: null, reasoningEffort: null,
+          launchShell: null, startupCommands: [],
+        },
+      }),
+    });
+    const adapterArg = await listerAdapter(ds);
+    expect(adapterArg?.skillsDir).toBe(join('/entry-agent-home', 'skills'));
+  });
+
+  it('treats an explicit snapshot null cliConfigDir as the CLI default', async () => {
+    const prevCodexHome = process.env.CODEX_HOME;
+    delete process.env.CODEX_HOME;
+    try {
+      const ds = makeDaemonSession({
+        session: makeSession({
+          cliId: 'codex',
+          cliLaunchSnapshot: {
+            version: 1, state: 'resolved', entryId: '/cli', cliId: 'codex',
+            cliConfigDir: null, cliRuntime: null, cliPathOverride: null,
+            wrapperCli: null, cliLaunchMode: null, model: null, reasoningEffort: null,
+            launchShell: null, startupCommands: [],
+          },
+        }),
+      });
+      const adapterArg = await listerAdapter(ds);
+      expect(adapterArg?.skillsDir).toBe(join('/home/testuser', '.codex', 'skills'));
+    } finally {
+      if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = prevCodexHome;
+    }
+  });
+});
+
 describe('/cli session selection', () => {
   it('rejects unsupported CLIs using the frozen session policy before changing selection', async () => {
     const ds = makeDaemonSession({

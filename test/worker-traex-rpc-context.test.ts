@@ -8,6 +8,7 @@ import { CodexRpcDeliveryError, CodexRpcEngine } from '../src/codex-rpc-engine.j
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import { TurnExecutionClock } from '../src/services/turn-execution-clock.js';
 import { seedIsolatedCodexHome } from '../src/services/codex-isolated-config.js';
+import { validateCodexConfigHome } from '../src/services/codex-config-home.js';
 import { botHomePath } from '../src/adapters/cli/read-isolation.js';
 import { pendingInputMayFlush } from '../src/utils/pending-input-queue.js';
 import { applyOncallTraceDirEnv } from '../src/utils/child-env.js';
@@ -449,6 +450,9 @@ function engageHarness(opts: {
     pendingTraexSpawnAbandon: undefined,
     cliSpawnGeneration: 1,
     createCliAdapterSync: () => ({ resolvedBin: '/bin/traex' }),
+    // PR #4811: engageCodexRpc pins CODEX_HOME through this real helper; the
+    // strict engage scope throws on any unstubbed worker global.
+    validateCodexConfigHome,
     // RPC hook-trust gating (PR #3515): the engine reads the global toggle and
     // probes the CLI version during engageCodexRpc. Stub both so the harness does
     // not exec the fake resolvedBin and keeps a deterministic supported verdict.

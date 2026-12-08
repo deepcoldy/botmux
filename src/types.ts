@@ -1511,7 +1511,7 @@ export interface Session {
   cliRuntime?: import('./adapters/cli/runtime.js').CliRuntimeSnapshot;
   /** Optional CLI binary override frozen with `cliId`; used when no wrapper launcher is set. */
   cliPathOverride?: string;
-  /** CLI config profile dir frozen with `cliId` (claude-code: CLAUDE_CONFIG_DIR).
+  /** CLI config profile dir frozen with `cliId` (Claude: CLAUDE_CONFIG_DIR; Codex: CODEX_HOME).
    *  Frozen so a resume reads the transcript from the dir the CLI actually wrote,
    *  even after the bot's `cliConfigDir` changes. Absent = the CLI's default. */
   codexProfile?: string | null;

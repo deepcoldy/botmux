@@ -2279,6 +2279,19 @@ function persistRow(session: Session, options: {
     if (durable.codexProfile !== undefined) {
       session = { ...session, codexProfile: durable.codexProfile, codexProfileHome: durable.codexProfileHome };
     }
+    if (durable.cliId === 'codex' && durable.agentFrozen
+      && (session.cliId === undefined || session.cliId === 'codex')
+      && !session.existingAppServerEndpoint) {
+      if (session.cliConfigDir !== undefined && session.cliConfigDir !== durable.cliConfigDir) {
+        throw new Error('Codex config home is immutable');
+      }
+      // Metadata captured before the first launch must not erase the Home or
+      // unfreeze the launch identity and send a resumed CLI to another root.
+      session = { ...session, cliConfigDir: durable.cliConfigDir,
+        cliId: durable.cliId, cliRuntime: durable.cliRuntime ?? session.cliRuntime,
+        cliPathOverride: durable.cliPathOverride ?? session.cliPathOverride,
+        wrapperCli: durable.wrapperCli, cliLaunchMode: durable.cliLaunchMode, agentFrozen: true };
+    }
     if (session.serviceTier === undefined && durable.serviceTier !== undefined) {
       session = { ...session, serviceTier: durable.serviceTier };
     }

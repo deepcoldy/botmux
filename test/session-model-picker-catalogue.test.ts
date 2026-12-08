@@ -803,3 +803,15 @@ describe('R26 冻结原生 Claude 会话读写配置根同源', () => {
     }
   });
 });
+
+
+it('probes live Codex models from the configured Home for both session and default menus', async () => {
+  bot.cliId = 'codex';
+  bot.cliConfigDir = '/profiles/codex-a';
+  bot.customModels = [];
+  const ds = sessionFixture();
+  Object.assign(ds.session, { cliId: 'codex', cliConfigDir: '/profiles/codex-a', agentFrozen: true });
+  expect(await sessionModelChoices(ds)).toContain('live-model');
+  expect(await defaultModelChoices(app)).toContain('live-model');
+  expect(detectModelsMock).toHaveBeenCalled();
+});

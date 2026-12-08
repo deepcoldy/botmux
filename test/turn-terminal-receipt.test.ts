@@ -394,6 +394,28 @@ describe('independent turn terminal receipt', () => {
       expect(publishFinal).not.toHaveBeenCalled();
     });
 
+    it.each(['config', 'profile', 'tilde', 'instance'] as const)(
+      'passes the frozen %s home through the real empty-reply recovery IPC path', async kind => {
+        const { ds, terminal } = incident('frozen_home_' + kind);
+        Object.assign(botConfig, { cliConfigDir: '/new-bot-home' });
+        const frozen = join(dataDir, 'old session home');
+        const selected = kind === 'tilde' ? '~/old-session-home' : frozen;
+        if (kind === 'profile') ds.session.codexProfileHome = selected;
+        else ds.session.cliConfigDir = selected;
+        if (kind === 'instance') ds.session.cliInstanceBinding = {
+          version: 1, source: 'legacy', instanceId: null, cliId: 'codex',
+          codexHome: join(dataDir, 'bound-home'), authMode: 'global',
+        };
+        selectSummary.mockResolvedValue({ kind: 'blocked', reason: 'no_evidence' });
+        await deliver(ds, terminal);
+        await settle(ds);
+        const expected = kind === 'instance' ? ds.session.cliInstanceBinding!.codexHome
+          : kind === 'tilde' ? join((await import('node:os')).homedir(), 'old-session-home') : frozen;
+        expect(readEvidence).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          codexHome: expected,
+        }), readOrigin.mock.results[0].value);
+      });
+
     it('keeps native completion but records failed delivery for a partial recovery, once on the frozen topic', async () => {
       const { ds, key, terminal, ledger } = incident('partial');
       const text = '本轮没有生成完整答复。已核对日志。';

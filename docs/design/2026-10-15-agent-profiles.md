@@ -70,12 +70,39 @@ Agent 只收录 Dashboard 已经有逐字段写入接口、线上确实在用的
 
 ### 做法
 
-- `BotConfig.cliConfigDir`：绝对路径或 `~/` 开头，目前仅 `claude-code`。格式非法时 loader 直接拒绝；对不支持的 CLI 丢弃，和其它 CLI 专属字段一致。
+- `BotConfig.cliConfigDir`：绝对路径或 `~/` 开头，支持 `claude-code` 与本地 `codex`。格式非法时 loader 直接拒绝；对不支持的 CLI 丢弃，和其它 CLI 专属字段一致。
 - 适配器层复用 relay / seed 已有的「Claude 家族 + 自定义数据根」机制（`claudeConfigProfileVariant`）：数据根、`.claude.json`、hook 目标、MCP 网关、`CLAUDE_CONFIG_DIR`、续聊命令前缀全部跟着走，不逐处打补丁。hook / skills 的「每个 daemon 生命周期装一次」门控改为按 `(cli, 配置目录)` 计。
 - 按会话冻结：`Session.cliConfigDir` 在首次 fork 时冻结（与 `cliId`、wrapper 同一套纪律）。改 Bot 配置只影响新会话；旧版本冻结过的会话不回填；`/cli` 临时切换的会话不继承 Bot 的配置目录。Session 以整行 JSON 存储，新增可选字段不需要迁移。
-- 与文件沙盒兼容：沙盒仍把数据根重定向到 BOT_HOME 以保证隔离，但预置 BOT_HOME 时，env 的继承来源、登录凭证、`.claude.json` 都改为取自配置目录，而不是全局 `~/.claude`。这样无论是否开沙盒，Bot 用的都是这套配置，不会回落到全局账号。
+- Claude 与文件沙盒兼容：沙盒仍把数据根重定向到 BOT_HOME 以保证隔离，但预置 BOT_HOME 时，env 的继承来源、登录凭证、`.claude.json` 都改为取自配置目录，而不是全局 `~/.claude`。这样无论是否开沙盒，Bot 用的都是这套配置，不会回落到全局账号。
 - 修改配置目录不会关闭正在运行的会话（它们按冻结的目录继续运行）。这和切换 CLI 不同。
 - Dashboard：Bot 配置页「Agent 配置」与 Agent 页「执行」分组都有「配置目录」字段，写入前校验目录存在。
+
+### Codex Home
+
+Codex 复用同一 `cliConfigDir` 字段，不新增实例绑定。配置示例（省略已有 Bot 身份字段）：
+
+```json
+{
+  "cliId": "codex",
+  "backendType": "tmux",
+  "cliConfigDir": "~/.codex-bots/assistant-a"
+}
+```
+
+先创建目录，并在该 Home 下完成 Codex 配置与认证：
+
+```sh
+mkdir -p ~/.codex-bots/assistant-a
+CODEX_HOME=~/.codex-bots/assistant-a codex login
+```
+
+目录承载 `config.toml`、文件型认证（使用文件存储时的 `auth.json`）、`skills/`、插件、`history.jsonl`、`session_index.jsonl`、`sessions/` 和 Codex 自己的状态文件。配置/登录不会自动从默认 Home 复制。项目工作目录独立指定；共享项目文件、外部凭证服务及共享 skills 路径不因这个字段自动隔离。这是 CLI 配置与状态隔离，不是文件系统沙盒。
+
+- `cliConfigDir` 是 Botmux 知道的启动身份；由它设置 worker、TUI 与托管 RPC 引擎的 `CODEX_HOME`。适配器的配置、MCP、skills、输入提交确认、导入/手动续聊与 transcript 扫描使用同一目录。普通 `env.CODEX_HOME` 继续拒绝覆盖它。
+- 目录随会话冻结；修改 Bot 配置只改变尚未冻结的新会话。续聊、恢复及 fork 保留原目录，默认目录的历史会话不回填新配置。找不到冻结目录里的 transcript 时不跨到默认 Home 猜测。
+- 支持本地 `pty`/`tmux`，以及托管的 Codex RPC 输入模式。命名 `codexProfile` 在该 Home 内解析。实例池、`codexAuthSync: isolated`、读隔离、文件沙盒、wrapper/外部 launcher、外部 app-server 与 adopt 不接受显式 Codex `cliConfigDir`，避免两个配置同时拥有数据根。已有这些模式且未配置本字段的行为保持不变。
+- 若要迁移正在使用的 Home，应先结束旧会话，再为新会话配置新目录；不要通过改 Bot 字段或移动旧 Home 来让一个存量会话换根。
+
 
 ## 存储
 

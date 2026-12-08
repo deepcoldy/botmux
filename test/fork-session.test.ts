@@ -1277,9 +1277,35 @@ describe('sessionAgentConfig — cliConfigDir (Claude config profile) is frozen 
   });
 
   it('drops the profile for a CLI that does not support it', () => {
-    const ds = makeSourceDs({ cliId: 'codex', agentFrozen: false, cliConfigDir: undefined });
-    const cfg = sessionAgentConfig(ds, { cliId: 'codex', cliConfigDir: '~/.claude-api' });
+    const ds = makeSourceDs({ cliId: 'traex', agentFrozen: false, cliConfigDir: undefined });
+    const cfg = sessionAgentConfig(ds, { cliId: 'traex', cliConfigDir: '~/.claude-api' });
     expect(cfg.cliConfigDir).toBeUndefined();
+  });
+
+  it('freezes the Codex home on first fork and preserves it after bot edits', () => {
+    const ds = makeSourceDs({ cliId: 'codex', agentFrozen: false, cliConfigDir: undefined });
+    expect(sessionAgentConfig(ds, { cliId: 'codex', cliConfigDir: '~/.codex-a' }).cliConfigDir).toBe('~/.codex-a');
+    expect(sessionAgentConfig(ds, { cliId: 'codex', cliConfigDir: '~/.codex-b' }).cliConfigDir).toBe('~/.codex-a');
+  });
+
+  it('uses the profile home frozen at creation when bot config changes before first fork', () => {
+    const ds = makeSourceDs({ cliId: 'codex', agentFrozen: false, cliConfigDir: undefined,
+      codexProfile: 'selected', codexProfileHome: '/old-home' });
+    const cfg = sessionAgentConfig(ds, { cliId: 'codex', cliConfigDir: '/new-home' });
+    expect(cfg.cliConfigDir).toBe('/old-home');
+    expect(cfg.codexProfileHome).toBe('/old-home');
+  });
+
+  it.each([false, true])('preserves an existing instance home during first launch (profile=%s)', withProfile => {
+    const binding = { version: 1 as const, source: 'legacy' as const, instanceId: null,
+      cliId: 'codex' as const, codexHome: '/old-home', authMode: 'global' as const };
+    const ds = makeSourceDs({ cliId: 'codex', agentFrozen: false, cliInstanceBinding: binding,
+      ...(withProfile ? { codexProfile: 'selected', codexProfileHome: '/old-home' } : {}) });
+    const cfg = sessionAgentConfig(ds, { cliId: 'codex', cliConfigDir: '/new-home' });
+    expect(cfg.cliConfigDir).toBeUndefined();
+    expect(ds.session.cliInstanceBinding).toEqual(binding);
+    expect(cfg.codexProfileHome).toBe(withProfile ? '/old-home' : undefined);
+    expect(sessionAgentConfig(ds, { cliId: 'codex', cliConfigDir: '/another-home' }).cliConfigDir).toBeUndefined();
   });
 
   it('does not hand the bot profile to a per-session /cli selection', () => {

@@ -426,7 +426,10 @@ function buildLocalCliResumeCommand(
   if (!workingDir) return fail('missing_working_dir', 'Session working directory is missing.');
 
   const runtimeExecutable = frozenRuntimeExecutable(ds, cliId);
-  const adapter = opts.adapterFactory?.(cliId) ?? createCliAdapterSync(cliId, runtimeExecutable);
+  const adapter = opts.adapterFactory?.(cliId) ?? createCliAdapterSync(cliId, runtimeExecutable, {
+    configDir: ds.session.adoptedFrom || ds.adoptedFrom ? undefined : ds.session.cliConfigDir
+      ?? (cliId === 'codex' ? ds.session.codexProfileHome : undefined),
+  });
   const rawResume = adapter.buildResumeCommand?.({
     sessionId: ds.session.sessionId,
     cliSessionId: nativeResumeId(ds),
