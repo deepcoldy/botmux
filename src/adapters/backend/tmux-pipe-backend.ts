@@ -1666,7 +1666,11 @@ export class TmuxPipeBackend implements SessionBackend {
     const commands: string[][] = [];
     for (const [index, line] of lines.entries()) {
       if (index > 0) commands.push(['send-keys', '-t', this.paneTarget, softNewlineKey]);
-      if (line.length > 0) commands.push(...this.literalCommands(line));
+      if (line.length > 0) {
+        const literal = this.literalCommands(line);
+        if (literal === null) return false; // deterministic pre-write refusal
+        commands.push(...literal);
+      }
     }
     if (commands.length === 0) return true;
     return this.runInputCommands('send-lines', commands);
@@ -1674,12 +1678,29 @@ export class TmuxPipeBackend implements SessionBackend {
 
   /** Literal `send-keys` commands for `text`: unchanged when they fit one
    *  tmux command (one atomic write, as before), else chunked so no single
-   *  argument approaches tmux's command cap. */
-  private literalCommands(text: string): string[][] {
+   *  argument approaches tmux's command cap.
+   *
+   *  Returns null when the NEW chunk boundaries would silently lose a trailing
+   *  ';' on tmux < 3.0 (the splitter's unavoidable hard cut inside a long pure
+   *  semicolon run); the caller must refuse before writing. Atomic whole-command
+   *  shapes keep the master-compatible old-tmux behaviour (the documented
+   *  trailing-semicolon limitation of literalSendKeysArgs), so ordinary short
+   *  messages ending in ';' are not rejected. */
+  private literalCommands(text: string): string[][] | null {
     const whole = this.literalChunkCommands(text);
     if (this.inputBatchBytes(whole) <= TMUX_INPUT_BATCH_MAX_BYTES) return whole;
     const commands: string[][] = [];
     for (const chunk of splitLiteralTextChunks(text)) commands.push(...this.literalChunkCommands(chunk));
+    const version = getTmuxVersionCached();
+    if (version !== null && !tmuxVersionAtLeast(version, 3, 0)
+        && commands.some(command => {
+          const dashDash = command.indexOf('--');
+          return dashDash >= 0
+            && command.slice(dashDash + 1).some(arg => typeof arg === 'string' && arg.endsWith(';'));
+        })) {
+      process.stderr.write(`[tmux-pipe-backend] send-lines refused before writing: a new chunk boundary would drop a trailing ';' on tmux < 3.0\n`);
+      return null;
+    }
     return commands;
   }
 
@@ -1713,20 +1734,6 @@ export class TmuxPipeBackend implements SessionBackend {
     const batches = batchTmuxInputCommands(commands, cmds => this.inputBatchBytes(cmds));
     if (batches.some(batch => this.inputBatchBytes(batch) > TMUX_COMMAND_MAX_BYTES)) {
       process.stderr.write(`[tmux-pipe-backend] ${op} refused before writing: a batch exceeds tmux's command cap\n`);
-      return false;
-    }
-    // tmux < 3.0 drops a literal send-keys argument whose LAST character is
-    // ';' (literalSendKeysArgs only emits the -H 3b hex form on tmux >= 3.0).
-    // A chunk shape that would silently lose that semicolon is refused before
-    // the first batch is written instead of delivering a corrupted prefix.
-    const cachedTmuxVersion = getTmuxVersionCached();
-    if (cachedTmuxVersion !== null && !tmuxVersionAtLeast(cachedTmuxVersion, 3, 0)
-        && commands.some(command => {
-          const dashDash = command.indexOf('--');
-          return dashDash >= 0
-            && command.slice(dashDash + 1).some(arg => typeof arg === 'string' && arg.endsWith(';'));
-        })) {
-      process.stderr.write(`[tmux-pipe-backend] ${op} refused before writing: trailing ';' literal requires tmux >= 3.0\n`);
       return false;
     }
     for (const batch of batches) {

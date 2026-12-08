@@ -13,7 +13,7 @@ const previousScale = process.env.BOTMUX_TIME_SCALE;
 process.env.HOME = home;
 process.env.BOTMUX_TIME_SCALE = '0.02';
 
-const { createAntigravityAdapter } = await import('../src/adapters/cli/antigravity.js');
+const { createAntigravityAdapter, isAntigravityEmptyComposerScreen } = await import('../src/adapters/cli/antigravity.js');
 
 afterAll(() => {
   if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
@@ -95,6 +95,42 @@ describe('Antigravity soft-newline input stops at the first rejected write', () 
       submitted: false, failureReason: 'antigravity_composer_holds_partial_input',
     });
     expect(stale.ops).toEqual([]);
+  });
+
+  it('accepts a provably empty composer in the busy (esc to cancel) layout but rejects a busy draft', () => {
+    const busyEmpty = 'working\n────────\n>\n────────\nesc to cancel';
+    const busyFragment = 'working\n────────\n> B-fragment\n────────\nesc to cancel';
+    expect(isAntigravityEmptyComposerScreen(busyEmpty)).toBe(true);
+    expect(isAntigravityEmptyComposerScreen(busyFragment)).toBe(false);
+    // The idle fixtures keep working through the same predicate.
+    expect(isAntigravityEmptyComposerScreen(IDLE_EMPTY_COMPOSER)).toBe(true);
+    expect(isAntigravityEmptyComposerScreen(IDLE_WITH_FRAGMENT)).toBe(false);
+  });
+
+  it('releases the fence for a busy type-ahead successor when the fresh busy composer is empty', async () => {
+    const adapter = legacyAdapter();
+    const failing = tmuxLikePty({ rejectAt: (op, index) => op[0] === 'lines' && index > 0 });
+    expect(await adapter.writeInput(failing.pty, longInput)).toMatchObject({ submitted: false });
+
+    // Fresh authoritative capture shows the busy layout with an EMPTY composer:
+    // the failed batch's prefix is gone (e.g. cleared), so type-ahead proceeds.
+    const next = tmuxLikePty();
+    (next.pty as any).captureViewportAsync = async () => 'working\n────────\n>\n────────\nesc to cancel';
+    await adapter.writeInput(next.pty, 'busy type-ahead');
+    expect(next.ops.some(op => op[0] === 'lines')).toBe(true);
+  });
+
+  it('keeps the fence closed for a busy screen that still holds a draft fragment', async () => {
+    const adapter = legacyAdapter();
+    const failing = tmuxLikePty({ rejectAt: (op, index) => op[0] === 'lines' && index > 0 });
+    expect(await adapter.writeInput(failing.pty, longInput)).toMatchObject({ submitted: false });
+
+    const blocked = tmuxLikePty();
+    (blocked.pty as any).captureViewportAsync = async () => 'working\n────────\n> old-prefix\n────────\nesc to cancel';
+    expect(await adapter.writeInput(blocked.pty, 'another')).toMatchObject({
+      submitted: false, failureReason: 'antigravity_composer_holds_partial_input',
+    });
+    expect(blocked.ops).toEqual([]);
   });
 
   it('does not lift the fence on unattributed same-text history when the fresh screen still holds the fragment', async () => {

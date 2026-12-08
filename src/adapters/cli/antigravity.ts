@@ -588,6 +588,23 @@ export function isAntigravityIdleComposerScreen(screen: string): boolean {
   return readyComposerRowAbove(plain) !== undefined || ERROR_COMPOSER_PATTERN.test(plain);
 }
 
+/** Whether the visible composer input row is EMPTY in either the idle
+ *  (`? for shortcuts` footer) or busy (`esc to cancel` footer) layout. The
+ *  fragment fence uses this so a fresh authoritative capture proving an empty
+ *  composer can release the fence even while a turn is running (type-ahead).
+ *  A non-empty draft row, a picker/permission surface or an unrecognised
+ *  layout returns false (fail-closed). */
+export function isAntigravityEmptyComposerScreen(screen: string): boolean {
+  const plain = stripAnsiScreenText(screen).replace(/\r\n/g, '\n');
+  // A selection/picker surface owns the keyboard rather than the plain composer.
+  if (/[┃|].*Enter\/Esc to cancel/i.test(plain)) return false;
+  // Normalise the busy footer to the ready footer so the existing composer-row
+  // walker can validate the empty prompt row above it (same trick as
+  // hasAntigravitySideQuestionComposer).
+  const normalized = plain.replace(/^([ \t]*)esc to cancel(?=\s|$)/gim, '$1? for shortcuts');
+  return readyComposerRowAbove(normalized) !== undefined;
+}
+
 /** Lifecycle readers need the freshest record, not the richest content. Agy
  * writes compact first and full 0–3ms later, so compact is authoritative for
  * turn progress; full is only a fallback for builds/files without compact. */
@@ -960,9 +977,11 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
   // proof pending.
   let reattachPasteProofVersion: string | undefined;
   // A soft-newline write stopped part-way: the composer may hold the pieces
-  // that landed. Nothing is written until the composer is seen empty again,
-  // so the next input cannot be submitted glued to the fragment.
-  let composerMayHoldPartialInput = false;
+  // that landed. The fence is owned by the write that set it (its writeInput
+  // sequence id); a late proof from an OLDER write must not clear a NEWER
+  // write's fence. Undefined = no fence.
+  let fragmentFenceWriteId: number | undefined;
+  let writeInputSeq = 0;
   let knownCliSessionId: string | undefined;
   let submitSeq = 0;
   let confirmedSubmitSeq = 0;
@@ -993,6 +1012,8 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     pty: Pick<PtyHandle, 'cliPid' | 'cliCwd'>;
     /** This submit's ledger entry, used to attribute post-baseline USER_INPUT. */
     ledgerEntry: ReturnType<AntigravitySubmitLedger['register']> | undefined;
+    /** writeInput sequence id that owns the fragment fence for this submit. */
+    fragmentWriteId: number;
     /** Cold-launch sole-stream evidence captured for this write (PR #4107). */
     lateLogBaseline?: typeof lateLogGrace;
   } | undefined;
@@ -1083,7 +1104,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       bracketedPasteSupported = supportsAntigravityBracketedPaste(effectivePasteVersion);
       reattachPasteProofVersion = reattach && !reattachCliVersion ? cliVersion : undefined;
       // A fresh process starts with an empty composer; a reattached one keeps it.
-      if (!reattach) composerMayHoldPartialInput = false;
+      if (!reattach) fragmentFenceWriteId = undefined;
       awaitNativeStreamLog = !reattach && !(resume && resumeSessionId);
       writesSinceLaunch = 0;
       lateLogGrace = undefined;
@@ -1199,23 +1220,29 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     },
 
     async writeInput(pty: PtyHandle, content: string) {
-      if (composerMayHoldPartialInput) {
+      const writeId = ++writeInputSeq;
+      if (fragmentFenceWriteId !== undefined) {
         // Lifting this mutation fence requires fresh, authoritative viewport
         // evidence. The sync captureCurrentScreen on snapshot transports (ZMX)
         // is a display-only cached history snapshot that can predate the landed
         // fragment (see backendScreenEvidenceIsAuthoritativeForMutation); without
         // an async fresh capture we stay fail-closed until a new process
-        // generation resets the flag in buildArgs.
+        // generation resets the fence in buildArgs. The empty-composer check
+        // accepts both the idle (? for shortcuts) and busy (esc to cancel)
+        // layouts so busy type-ahead is not hard-refused when the composer is
+        // provably empty.
         let screen: string | undefined;
         try {
           if (typeof pty.captureViewportAsync === 'function') {
             screen = await pty.captureViewportAsync();
           }
         } catch { screen = undefined; }
-        if (!screen || !isAntigravityIdleComposerScreen(screen)) {
+        if (!screen || !isAntigravityEmptyComposerScreen(screen)) {
           return { submitted: false, failureReason: 'antigravity_composer_holds_partial_input' };
         }
-        composerMayHoldPartialInput = false;
+        // The fresh screen proves the CURRENT composer is empty; release the
+        // fence regardless of which write originally owned it.
+        fragmentFenceWriteId = undefined;
       }
       if (!bracketedPasteSupported && reattachPasteProofVersion !== undefined && pty.cliPid) {
         // One answer per launch: the surviving process tree does not change.
@@ -1311,9 +1338,11 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         const proofCid = activeSessionId(pty) ?? knownCliSessionId;
         if (!proveOwned(proofCid)) return undefined;
         knownCliSessionId = proofCid;
-        // An owned consumption record proves the ambiguous Enter submitted the
-        // whole input, so the "composer may hold a fragment" fence is lifted.
-        composerMayHoldPartialInput = false;
+        // An owned consumption record proves THIS write's ambiguous Enter
+        // submitted the whole input; clear the fence only if it still belongs
+        // to this write (a late proof from an older write must not clear a
+        // newer write's fragment fence).
+        if (fragmentFenceWriteId === writeId) fragmentFenceWriteId = undefined;
         return { cliSessionId: proofCid };
       };
       // The probe does not depend on the id being known yet: a fresh launch can
@@ -1362,7 +1391,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         const rejected = (result: unknown): boolean => result === false;
         // Even a rejected batch may have landed in part: always re-check.
         const partialWriteRejected = () => {
-          composerMayHoldPartialInput = true;
+          fragmentFenceWriteId = writeId;
           return { submitted: false as const, failureReason: 'antigravity_input_write_rejected' };
         };
         try {
@@ -1400,7 +1429,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
             }
           }
         } catch {
-          composerMayHoldPartialInput = true;
+          fragmentFenceWriteId = writeId;
           return { submitted: false };
         }
 
@@ -1410,7 +1439,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         const enterOutcome = trySendEnter();
         if (enterOutcome === 'failed') {
           // The whole input may sit typed in the composer, never submitted.
-          composerMayHoldPartialInput = true;
+          fragmentFenceWriteId = writeId;
           return { submitted: false };
         }
         enterUnconfirmed = enterOutcome === 'rejected';
@@ -1455,6 +1484,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           transcriptCreatedAfter: transcriptCreatedAfterSubmit,
           pty,
           ledgerEntry,
+          fragmentWriteId: writeId,
           lateLogBaseline,
         };
       }
@@ -1508,15 +1538,15 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         if (cliSessionId) knownCliSessionId = cliSessionId;
         const proofCid = cliSessionId ?? knownCliSessionId;
         if (proveOwned(proofCid)) {
-          // Owned consumption proof: this pane's own transcript accepted the
-          // exact submit, so its composer no longer holds the fragment.
-          composerMayHoldPartialInput = false;
+          // Owned consumption proof for this write: clear its fence only when
+          // the current fence still belongs to this write.
+          if (fragmentFenceWriteId === writeId) fragmentFenceWriteId = undefined;
           return confirmedResult(proofCid, true)!;
         }
         return confirmedResult(cliSessionId, false) ?? true;
       };
       // An unconfirmed Enter may have left the whole input in the composer.
-      if (enterUnconfirmed) composerMayHoldPartialInput = true;
+      if (enterUnconfirmed) fragmentFenceWriteId = writeId;
       return { submitted: false, recheck, proveConsumed, settleConsumed };
     },
 
@@ -1594,10 +1624,11 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
             // lifecycle reader: an open step keeps the session busy, a terminal
             // record releases on this same probe (fast-turn timely release).
             pendingUnconfirmedSubmit = undefined;
-            // Owned ledger claim is strong proof this pane accepted the submit;
-            // lift the fragment fence so a busy-turn type-ahead is not refused.
-            // Unattributed history-marker resolution above must NOT clear it.
-            composerMayHoldPartialInput = false;
+            // Owned ledger claim is strong proof this pane accepted THAT submit;
+            // clear the fence only when it still belongs to the same write (a
+            // newer interleaved failure may own the current fence). Unattributed
+            // history-marker resolution above must NOT clear it.
+            if (fragmentFenceWriteId === pending.fragmentWriteId) fragmentFenceWriteId = undefined;
             if (pending.seq === submitSeq && confirmedSubmitSeq !== pending.seq) {
               confirmedSubmitSeq = pending.seq;
               recordConfirmedSubmit(pending.pty, pending.preSize, pending.transcriptCreatedAfter, undefined, pending.prePath, pending.lateLogBaseline);
