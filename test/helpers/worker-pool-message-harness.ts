@@ -47,6 +47,14 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // paths executable. The real flush is covered by the PR's lifecycle/integration
   // tests against the full handler.
   if (!('flushVisibleCliLaunchNotices' in scope)) scope.flushVisibleCliLaunchNotices = () => {};
+  // PR #4766 R4 narrowed the native_input_consumed clause's waiting refresh to
+  // the Dashboard-only publishWaitingPatch (the full streaming-card repaint
+  // stays in the real handler). Sliced clauses run under a raw `with(scope)`
+  // and cannot see this module-local declaration; reply-card fixtures do not
+  // model the waiting event bus, so an inert no-op keeps the receipt path
+  // executable. The real projection is covered by session-waiting /
+  // background-wait-card tests against the full handler.
+  if (!('publishWaitingPatch' in scope)) scope.publishWaitingPatch = () => {};
   // A completed turn_terminal clears the usage limit it was holding through
   // setupWorkerHandlers' closure-local clearUsageLimitOnCompletedTerminal
   // (#4501). Sliced clauses run outside that closure and these fixtures carry
