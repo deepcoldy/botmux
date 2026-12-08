@@ -17153,6 +17153,8 @@ let ompQuietCandidateCompleteOffset: number | undefined;
  *  in `structuredBridgeDriverState`), same shape as OMP's. */
 let antigravityQuietCandidateKey: string | undefined;
 let antigravityQuietCandidateCompleteOffset: number | undefined;
+let antigravityQuietCandidateAgeKey: string | undefined;
+let antigravityQuietCandidateAgeOffset: number | undefined;
 let antigravityQuietCandidateFirstSeenAtMs: number | undefined;
 let antigravityObservedWorkingOwner: CodexPendingTurn | undefined;
 let antigravityWorkingScanTail = '';
@@ -23315,6 +23317,9 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
   ompQuietCandidateCompleteOffset = undefined;
   antigravityQuietCandidateKey = undefined;
   antigravityQuietCandidateCompleteOffset = undefined;
+  antigravityQuietCandidateAgeKey = undefined;
+  antigravityQuietCandidateAgeOffset = undefined;
+  antigravityQuietCandidateFirstSeenAtMs = undefined;
   antigravityFullUpgradeAttemptKey = undefined;
   if (structuredBridgeIs('antigravity') && mode === 'baseline-existing') {
     rolloutPath = antigravityRecoveryAttachPath(rolloutPath);
@@ -24110,6 +24115,9 @@ function codexBridgeDetachFile(): void {
   ompQuietCandidateCompleteOffset = undefined;
   antigravityQuietCandidateKey = undefined;
   antigravityQuietCandidateCompleteOffset = undefined;
+  antigravityQuietCandidateAgeKey = undefined;
+  antigravityQuietCandidateAgeOffset = undefined;
+  antigravityQuietCandidateFirstSeenAtMs = undefined;
   antigravityFullUpgradeAttemptKey = undefined;
   antigravityPendingRebind = false;
   structuredMissingFinalWatchdog?.observe(undefined);
@@ -25249,6 +25257,17 @@ function codexBridgeIngest(opts: {
   // without releasing input or settling a held provider failure.
   if (hasAssistantFinal) {
     if (structuredBridgeIs('traex')) emitReadyCodexTurns();
+    if (structuredBridgeIs('antigravity')
+      && typeof emitReadyCodexTurns === 'function'
+      && codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined)) {
+      // A subsequent USER_INPUT confirmed the predecessor turn's `assistant_final`
+      // while the successor turn is already live and running. Emit the completed
+      // predecessor prefix now instead of stalling it behind the successor's
+      // prompt_ready (which can take minutes if the successor launches background
+      // tasks). Keep single-turn trailing flushes on the existing prompt_ready /
+      // subagent-idle probe path so turn authority is not released prematurely.
+      emitReadyCodexTurns();
+    }
     if (structuredBridgeIs('pi')) {
       const answers = codexBridgeQueue.drainEmittable(piAnswerCanPublishWhileBusy);
       if (answers.length) emitReadyCodexTurns(answers);
@@ -25388,6 +25407,9 @@ function maybeUpgradeAntigravityBridgeToFull(): void {
   codexBridgePendingTail = '';
   antigravityQuietCandidateKey = undefined;
   antigravityQuietCandidateCompleteOffset = undefined;
+  antigravityQuietCandidateAgeKey = undefined;
+  antigravityQuietCandidateAgeOffset = undefined;
+  antigravityQuietCandidateFirstSeenAtMs = undefined;
   antigravityFullUpgradeAttemptKey = undefined;
   try {
     codexBridgeWatcher = fsWatch(action.path, { persistent: false }, () => {
@@ -25461,6 +25483,8 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     antigravityInterruptedFallbackWatchdog.observe(undefined);
     antigravityQuietCandidateKey = undefined;
     antigravityQuietCandidateCompleteOffset = undefined;
+    antigravityQuietCandidateAgeKey = undefined;
+    antigravityQuietCandidateAgeOffset = undefined;
     antigravityQuietCandidateFirstSeenAtMs = undefined;
     return;
   }
@@ -25537,6 +25561,8 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   if (!candidate && !owner) {
     antigravityQuietCandidateKey = undefined;
     antigravityQuietCandidateCompleteOffset = undefined;
+    antigravityQuietCandidateAgeKey = undefined;
+    antigravityQuietCandidateAgeOffset = undefined;
     antigravityQuietCandidateFirstSeenAtMs = undefined;
     return;
   }
@@ -25610,6 +25636,8 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   if (!candidate) {
     antigravityQuietCandidateKey = undefined;
     antigravityQuietCandidateCompleteOffset = undefined;
+    antigravityQuietCandidateAgeKey = undefined;
+    antigravityQuietCandidateAgeOffset = undefined;
     antigravityQuietCandidateFirstSeenAtMs = undefined;
     return;
   }
@@ -25620,19 +25648,36 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   if (!quietCandidateStable) {
     antigravityQuietCandidateKey = key;
     antigravityQuietCandidateCompleteOffset = codexBridgeOffset;
+  }
+  const candidateAgeMatches = antigravityQuietCandidateFirstSeenAtMs !== undefined
+    && (quietCandidateStable
+      || (antigravityQuietCandidateAgeKey === key
+        && antigravityQuietCandidateAgeOffset === codexBridgeOffset));
+  if (!candidateAgeMatches) {
     antigravityQuietCandidateFirstSeenAtMs = now;
   }
+  antigravityQuietCandidateAgeKey = key;
+  antigravityQuietCandidateAgeOffset = codexBridgeOffset;
   if (codexBridgePendingTail || !screen || busy
     || !cliAdapter?.readyPattern?.test(stripAnsiScreenText(screen))) {
     antigravityQuietCandidateKey = undefined;
     antigravityQuietCandidateCompleteOffset = undefined;
+    antigravityQuietCandidateAgeKey = undefined;
+    antigravityQuietCandidateAgeOffset = undefined;
     antigravityQuietCandidateFirstSeenAtMs = undefined;
     return;
   }
+  const programStatusBlocked = !!idleDetector?.programStatusBlock();
+  const programStatusHeldWorking = idleDetector?.programStatusHeldWorking() === true;
   if (typeof shouldDeferAntigravityQuietFinalForProgramStatus === 'function'
     && shouldDeferAntigravityQuietFinalForProgramStatus({
-      blocked: !!idleDetector?.programStatusBlock(),
-      heldWorking: idleDetector?.programStatusHeldWorking() === true,
+      blocked: programStatusBlocked,
+      // While the transcript itself proves background work is still running,
+      // Antigravity intentionally keeps OSC 7501 `working` until those tasks
+      // settle — and the branch below NEVER flushes `assistant_final` (it only
+      // publishes a non-terminal background reply preview). Do not let the
+      // expected `working` hold block background-reply preview delivery.
+      heldWorking: transcriptWorkPending ? false : programStatusHeldWorking,
       programStatusQuietMs: idleDetector?.programStatusQuietMs(now) ?? Number.POSITIVE_INFINITY,
       candidateAgeMs: antigravityQuietCandidateFirstSeenAtMs !== undefined
         ? now - antigravityQuietCandidateFirstSeenAtMs
@@ -25641,7 +25686,14 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     })) {
     antigravityQuietCandidateKey = undefined;
     antigravityQuietCandidateCompleteOffset = undefined;
-    antigravityQuietCandidateFirstSeenAtMs = undefined;
+    // Preserve candidate age while deferring solely on a non-blocked OSC
+    // `working` hold so `candidateAgeMs` can actually reach `staleQuietMs` if
+    // the terminal OSC `idle` was lost; clear it on explicit block or other veto.
+    if (programStatusBlocked || !programStatusHeldWorking) {
+      antigravityQuietCandidateAgeKey = undefined;
+      antigravityQuietCandidateAgeOffset = undefined;
+      antigravityQuietCandidateFirstSeenAtMs = undefined;
+    }
     return;
   }
   // 原有任务终态守卫保留：屏幕 footer 的任务/子代理证据仍阻止提前释放真终态。
@@ -25660,6 +25712,8 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
       // 让随后到达的工具记录/真正终稿有机会替换等待文案。
       antigravityQuietCandidateKey = undefined;
       antigravityQuietCandidateCompleteOffset = undefined;
+      antigravityQuietCandidateAgeKey = undefined;
+      antigravityQuietCandidateAgeOffset = undefined;
       antigravityQuietCandidateFirstSeenAtMs = undefined;
     }
     return;
@@ -25667,6 +25721,8 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   if (!quietCandidateStable) return;
   antigravityQuietCandidateKey = undefined;
   antigravityQuietCandidateCompleteOffset = undefined;
+  antigravityQuietCandidateAgeKey = undefined;
+  antigravityQuietCandidateAgeOffset = undefined;
   antigravityQuietCandidateFirstSeenAtMs = undefined;
   let flushedCandidateFinal = false;
   codexBridgeIngest({
@@ -27173,6 +27229,9 @@ function stopCodexBridge(): void {
   ompQuietCandidateCompleteOffset = undefined;
   antigravityQuietCandidateKey = undefined;
   antigravityQuietCandidateCompleteOffset = undefined;
+  antigravityQuietCandidateAgeKey = undefined;
+  antigravityQuietCandidateAgeOffset = undefined;
+  antigravityQuietCandidateFirstSeenAtMs = undefined;
   ompRetiredTranscriptPaths.clear();
   ebsdRetiredTranscriptPaths.clear();
   hermesBridgeOffset = 0;

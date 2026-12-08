@@ -11,6 +11,8 @@ import {
 import { drainAntigravityTranscript, hasAntigravityPendingTasks } from '../src/services/antigravity-transcript.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { createAntigravityAdapter, isAntigravityInterruptedScreen, parseAntigravityFooterCounts, parseAntigravityFooterEvidence, parseAntigravityFooterSubagents } from '../src/adapters/cli/antigravity.js';
+import { shouldDeferAntigravityQuietFinalForProgramStatus } from '../src/core/program-status-gate.js';
+import { STALE_PROGRAM_STATUS_QUIET_MS } from '../src/utils/stale-program-status.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 afterEach(() => vi.useRealTimers());
@@ -739,5 +741,222 @@ describe('Antigravity replies while background work is still running', () => {
     expect(previews.take(owner, candidate)).toBeUndefined();
   });
 
+  it('publishes background reply preview under OSC heldWorking and deduplicates when SYSTEM_MESSAGE later wakes the turn', () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const h = rig();
+    try {
+      let blocked: { kind: string } | null = null;
+      h.scope.shouldDeferAntigravityQuietFinalForProgramStatus = shouldDeferAntigravityQuietFinalForProgramStatus;
+      h.scope.STALE_PROGRAM_STATUS_QUIET_MS = STALE_PROGRAM_STATUS_QUIET_MS;
+      h.scope.idleDetector = {
+        programStatusBlock: () => blocked,
+        programStatusHeldWorking: () => true,
+        programStatusQuietMs: () => 5_000,
+      };
+      const fullConclusion = '排查完了：完整根因分析与复现步骤。'.repeat(20);
+      h.queue.mark('om_case1', '看下这个问题', Date.now());
+      h.append(user('看下这个问题'), running, answer(fullConclusion));
+
+      // Explicit block (e.g. permission/auth dialog) still suppresses preview.
+      blocked = { kind: 'permission' };
+      h.tick();
+      vi.advanceTimersByTime(1_000);
+      h.tick();
+      expect(h.scope.send).not.toHaveBeenCalled();
+
+      // Unblocked OSC `working` (expected while a background task is running)
+      // must NOT block preview behind the 60s stale-OSC timer.
+      blocked = null;
+      h.tick();
+      expect(h.scope.send).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1_000);
+      h.tick();
+      expect(h.scope.send).toHaveBeenCalledTimes(1);
+      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+        turnId: 'om_case1',
+        answer: fullConclusion,
+        progress: true,
+        backgroundProgress: true,
+      }));
+      const previewUuid = h.scope.send.mock.calls[0][0].replyUuid;
+      h.scope.antigravityBackgroundReplyPreview.acknowledge('om_case1', 0, previewUuid);
+
+      // 7 minutes later, the background task times out and wakes the model,
+      // which only writes a short cleanup note. The SYSTEM_MESSAGE preservation
+      // event carries the same uuid and is deduplicated; the cleanup note
+      // flushes as the turn's assistant_final.
+      vi.advanceTimersByTime(7 * 60_000);
+      h.append(
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task timed out\n</SYSTEM_MESSAGE>' },
+        answer('顺手清理了残留后台命令，不影响以上结论。'),
+      );
+      expect(h.scope.send).toHaveBeenCalledTimes(1);
+      h.scope.screen = '? for shortcuts';
+      h.scope.idleDetector.programStatusHeldWorking = () => false;
+      h.tick();
+      vi.advanceTimersByTime(1_000);
+      h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_case1', finalText: '顺手清理了残留后台命令，不影响以上结论。' },
+      ]);
+    } finally { h.close(); }
+  });
+
+  it('preserves a held answer when SYSTEM_MESSAGE wakes the turn before any quiet-tick preview fires', () => {
+    const h = rig();
+    try {
+      const idsConclusion = '找到了，日会群 ID: 7698972091995687935，反馈群 ID: 7698972091995687936。';
+      const wakeupFollowup = '其余 3 个存量群也核验完毕，确认就是上面两个 ID。';
+      h.queue.mark('om_case2', '找到这两个群 id', Date.now());
+      // Model outputs the full answer while task-8392 is still running, and the
+      // task completes before two quiet ticks can elapse (same-batch or <2s).
+      h.append(
+        user('找到这两个群 id'),
+        running,
+        answer(idsConclusion),
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
+        answer(wakeupFollowup),
+      );
+      expect(h.scope.send).toHaveBeenCalledTimes(1);
+      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+        turnId: 'om_case2',
+        answer: idsConclusion,
+        progress: true,
+        backgroundProgress: true,
+      }));
+      h.scope.screen = '? for shortcuts';
+      h.tick();
+      h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_case2', finalText: wakeupFollowup },
+      ]);
+    } finally { h.close(); }
+  });
+
+  it('accumulates candidateAgeMs across OSC heldWorking deferrals instead of resetting to 0 every tick', () => {
+    vi.useFakeTimers({ now: 2_000_000 });
+    const h = rig();
+    try {
+      let lastOscAt = Date.now() - STALE_PROGRAM_STATUS_QUIET_MS;
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      h.scope.shouldDeferAntigravityQuietFinalForProgramStatus = shouldDeferAntigravityQuietFinalForProgramStatus;
+      h.scope.STALE_PROGRAM_STATUS_QUIET_MS = STALE_PROGRAM_STATUS_QUIET_MS;
+      h.scope.idleDetector = {
+        programStatusBlock: () => null,
+        programStatusHeldWorking: () => true,
+        programStatusQuietMs: (now = Date.now()) => now - lastOscAt,
+      };
+      h.queue.mark('om_stale_osc', 'Done?', Date.now());
+      h.append(user('Done?'), answer('Final without OSC idle'));
+
+      // Defers across the 60s window without resetting FirstSeenAtMs.
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      vi.advanceTimersByTime(30_000);
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      vi.advanceTimersByTime(29_000);
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+
+      // At 60s, candidateAgeMs reaches STALE_PROGRAM_STATUS_QUIET_MS: arms a
+      // fresh quiet tick first (no premature flush on the boundary tick), then
+      // flushes cleanly on the confirming tick.
+      vi.advanceTimersByTime(1_000);
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      vi.advanceTimersByTime(1_000);
+      h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_stale_osc', finalText: 'Final without OSC idle' },
+      ]);
+
+      // Sanity check: changing the candidate resets age tracking so a newer
+      // candidate cannot inherit an older candidate's elapsed wait.
+      lastOscAt = Date.now() - STALE_PROGRAM_STATUS_QUIET_MS;
+      h.queue.mark('om_stale_osc_2', 'Second?', Date.now());
+      h.append(user('Second?'), answer('Draft 1'));
+      h.tick();
+      vi.advanceTimersByTime(55_000);
+      h.tick();
+      h.append(answer('Draft 2'));
+      vi.advanceTimersByTime(10_000);
+      h.tick();
+      vi.advanceTimersByTime(1_000);
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+    } finally { h.close(); }
+  });
+
+  it('emits an Antigravity predecessor confirmed by a successor USER_INPUT without waiting for prompt_ready', () => {
+    const root = mkdtempSync(join(tmpdir(), 'agy-predecessor-emit-'));
+    const path = join(root, 'transcript.jsonl');
+    const queue = new CodexBridgeQueue();
+    const emitReadyCodexTurns = vi.fn();
+    let step = 0;
+    const scope: Record<string, any> = {
+      structuredBridgeIs: (id: string) => id === 'antigravity',
+      bridgeSpecFor: (id?: string) => (id === 'antigravity' ? { stateCommit: 'ingest' } : undefined),
+      codexBridgeFallbackActive: () => true,
+      codexBridgeBaselineDone: true,
+      codexBridgeRolloutPath: path,
+      codexBridgeOffset: 0,
+      codexBridgePendingTail: '',
+      structuredBridgeDriverState: {},
+      codexBridgeQueue: queue,
+      rpcTurnsAwaitingActivation: new Map(),
+      rpcTranscriptIngestBlockedByAwaitingActivation: () => false,
+      lastInitConfig: { cliId: 'antigravity', adoptMode: false },
+      cliAdapter: { id: 'antigravity', postTerminalPromptFence: false },
+      emitReadyCodexTurns,
+      structuredBridgeIngestPath: (p: string, offset: number, opts?: { flushAntigravityTrailingFinal?: boolean }) =>
+        drainAntigravityTranscript(p, offset, scope.structuredBridgeDriverState ?? {}, {
+          flushTrailingFinal: opts?.flushAntigravityTrailingFinal,
+          adoptMode: scope.lastInitConfig?.adoptMode === true,
+        }),
+      checkpointStructuredBridgeRecovery: () => {},
+      observeStructuredBackgroundTasks: () => {},
+      noteSpawnArgvTurnStartTranscriptEvidence: () => {},
+      pruneExpiredStructuredHeadsAndEmit: () => {},
+      refreshBackgroundWait: () => {},
+      idleDetector: undefined,
+      OrcaBackend: class {},
+      backend: null,
+      isPromptReady: false,
+      log: () => {},
+    };
+    try {
+      const ingest = loadWorkerFunction<(opts?: any) => void>('codexBridgeIngest', scope);
+      queue.mark('om_turn_1', '贴一段排查报告', Date.now());
+      queue.mark('om_turn_2', '看下这个问题', Date.now());
+      appendFileSync(path, [
+        { step_index: step++, created_at: new Date().toISOString(), ...user('贴一段排查报告') },
+        { step_index: step++, created_at: new Date().toISOString(), ...answer('收到这段排查结论，请问你想让我做什么？') },
+        { step_index: step++, created_at: new Date().toISOString(), ...user('看下这个问题') },
+        { step_index: step++, created_at: new Date().toISOString(), ...running },
+      ].map(r => JSON.stringify(r) + '\n').join(''));
+
+      ingest();
+      // Turn 1's assistant_final was confirmed by Turn 2's USER_INPUT while
+      // Turn 2 is live and running — emitReadyCodexTurns must fire immediately.
+      expect(emitReadyCodexTurns).toHaveBeenCalledTimes(1);
+      expect(queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_turn_1', finalText: '收到这段排查结论，请问你想让我做什么？' },
+      ]);
+      expect(queue.peek()).toMatchObject([{ turnId: 'om_turn_2', started: true }]);
+      expect(queue.peek()[0]?.finalText).toBeUndefined();
+
+      // Single-turn trailing flush (no live successor) keeps its existing
+      // prompt_ready / subagent-idle delivery path instead of emitting inside ingest.
+      emitReadyCodexTurns.mockClear();
+      appendFileSync(path, [
+        { step_index: step++, created_at: new Date().toISOString(), type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
+        { step_index: step++, created_at: new Date().toISOString(), ...answer('排查完成。') },
+      ].map(r => JSON.stringify(r) + '\n').join(''));
+      ingest({ flushAntigravityTrailingFinal: true });
+      expect(emitReadyCodexTurns).not.toHaveBeenCalled();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
 
 });

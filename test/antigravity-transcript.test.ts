@@ -311,8 +311,12 @@ describe('drainAntigravityTranscript', () => {
     ].join(''));
 
     const r = drainAntigravityTranscript(path, 0);
-    expect(r.events.filter(e => !e.antigravityProgress).map(e => e.kind)).toEqual(['user']);
-    // The interim "Wait…" must NOT survive; only the real final is held.
+    expect(r.events.filter(e => !e.antigravityProgress && !e.antigravityBackgroundProgress).map(e => e.kind)).toEqual(['user']);
+    // The interim "Wait…" must NOT survive as provisionalFinal; only the real final is held,
+    // while the pre-wakeup candidate is preserved as non-terminal background progress.
+    expect(r.events.filter(e => e.antigravityBackgroundProgress).map(e => e.assistantMessage)).toEqual([
+      'Wait for task `build-1` to finish.',
+    ]);
     expect(r.state.provisionalFinal?.text).toBe('构建通过，产物已就绪。');
   });
 
@@ -509,7 +513,8 @@ describe('drainAntigravityTranscript', () => {
       line(BG_SYSTEM_RECORD),
     ].join(''));
     const r = drainAntigravityTranscript(path, 0);
-    expect(r.events.filter(e => !e.antigravityProgress).map(e => e.kind)).toEqual(['user']);
+    expect(r.events.filter(e => !e.antigravityProgress && !e.antigravityBackgroundProgress).map(e => e.kind)).toEqual(['user']);
+    expect(r.events.filter(e => e.antigravityBackgroundProgress).map(e => e.assistantMessage)).toEqual(['看似收尾']);
     expect(r.state.provisionalFinal).toBeUndefined();
     expect(r.state.hasPendingTask).toBeUndefined();
   });
@@ -880,7 +885,7 @@ describe('hasAntigravityTranscriptPendingTasks & multi-task/daemon tracking', ()
     expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
     const finalDrain = drainAntigravityTranscript(path, drained.newOffset, drained.state, { flushTrailingFinal: true });
     expect(finalDrain.state).toEqual({});
-    expect(finalDrain.events.map(e => e.text)).toEqual(['两个任务全部完成。']);
+    expect(finalDrain.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['两个任务全部完成。']);
   });
 
   it('abandons a killed background task via manage_task(Action="kill") without clearing other tasks', () => {
@@ -1125,7 +1130,7 @@ describe('hasAntigravityTranscriptPendingTasks & multi-task/daemon tracking', ()
     ].join(''));
     const finalDrain = drainAntigravityTranscript(path, drained.newOffset, drained.state, { flushTrailingFinal: true });
     expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
-    expect(finalDrain.events.map(event => event.text)).toEqual(['两个后台任务均已完成。']);
+    expect(finalDrain.events.filter(event => event.kind === 'assistant_final').map(event => event.text)).toEqual(['两个后台任务均已完成。']);
   });
 
   describe('parallel batch provenance across physical write reordering', () => {
