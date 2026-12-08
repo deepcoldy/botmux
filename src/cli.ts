@@ -278,7 +278,6 @@ import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
 import { buildTurnRequestIdentity, buildLegacyTurnRequestIdentity, type TurnRequestIdentityInput } from './core/turn-request-identity.js';
-import { deliverCardActionProvenance } from './core/plugins/card-provenance-delivery.js';
 import { buildTurnReplyCard, replyCardPresentation } from './im/lark/turn-reply-card.js';
 import { readRenderableSessionTaskProgress } from './core/task-progress-display.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
@@ -7644,7 +7643,7 @@ async function noteTurnFinalOutsideReplyCard(
 async function postSessionCliIpc(
   ipcPort: number,
   sessionId: string,
-  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | 'card-provenance-record' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
+  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
   payload: Record<string, unknown>,
   signal?: AbortSignal,
   opts?: { originClaim?: RelayedTurnReplyClientClaim | null; relayHeaders?: Record<string, string> },
@@ -15622,43 +15621,36 @@ async function cmdSend(
   };
 
   // Best-effort card-sender provenance write shared by the early ledger-replay
-  // return and the normal post-delivery path. Prefer the host daemon IPC so
-  // managed local-isolated/remote workers with a disjoint HOME still bind the
-  // store the click-handling daemon reads; the delivery module falls back to
-  // the local SQLite store for same-HOME/standalone runs. The store keeps the
-  // first owner immutable; a conflicting attribution is reported, never
-  // overwritten. A legacy-ledger replay (final fingerprint from before the
-  // plugin-identity dimension) only restores dedupe and must not claim a fresh
-  // owner from the retry argument (those pre-feature cards keep fallback).
+  // return, dispatchPrimary and the unified reply-card branch. The store binds
+  // a message id to its FIRST plugin/app owner immutably; a conflicting
+  // attribution is reported, never overwritten. A legacy-ledger replay
+  // (final fingerprint from before the plugin-identity schema v2) only restores
+  // dedupe and must not claim a fresh owner from the retry argument (those
+  // pre-feature cards keep the built-in fallback posture).
+  //
+  // Cross-boundary (sandboxed/isolated) sessions do not write here as the
+  // authoritative record: their `botmux send` is relayed through the outbox
+  // watcher which re-executes `send` OUTSIDE the sandbox with the forwarded
+  // `--plugin-card-action` flag (see buildRelayHostArgs / validateRelayRequest
+  // in adapters/backend/sandbox.ts), and that host-side process reaches this
+  // same write against the host store. A disjoint-FS remote CLI that sends
+  // directly has no host-visible delivery receipt and therefore cannot securely
+  // establish the binding; its name channel fails closed to the built-in
+  // handler rather than exposing a self-reported write primitive.
   const recordCliCardProvenance = async (
     messageId: string,
-    opts: {
-      legacyBridge?: boolean;
-      proof?: { turnId?: string; identity?: string };
-    } = {},
+    opts: { legacyBridge?: boolean } = {},
   ): Promise<void> => {
     if (!pluginCardActionId || !messageId.startsWith('om_')) return;
+    if (opts.legacyBridge === true) return;
     try {
-      const envPort = resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);
-      const proof = opts.proof?.turnId && opts.proof.identity
-        ? { turnId: opts.proof.turnId, identity: opts.proof.identity }
-        : undefined;
-      const outcome = await deliverCardActionProvenance(
-        {
-          messageId,
-          larkAppId: appId ?? s.larkAppId ?? '',
-          pluginId: pluginCardActionId,
-          source: 'cli-send',
-        },
-        {
-          ...(envPort ? { ipcPort: envPort } : {}),
-          sessionId: sid,
-          postIpc: postSessionCliIpc,
-          legacyBridge: opts.legacyBridge === true,
-          ...(proof ? { proof } : {}),
-        },
-      );
-      const result = outcome.via === 'skipped' ? undefined : outcome.result;
+      const { getCardActionProvenanceStore } = await import('./core/plugins/card-action-provenance.js');
+      const result = getCardActionProvenanceStore().record({
+        messageId,
+        larkAppId: appId ?? s.larkAppId ?? '',
+        pluginId: pluginCardActionId,
+        source: 'cli-send',
+      });
       if (result?.conflict) {
         console.error(
           `⚠️ 卡片消息 ${messageId} 的发卡归属已绑定插件 ${result.record.pluginId}`
@@ -15788,15 +15780,9 @@ async function cmdSend(
     // record provenance here too, since this early return bypasses the normal
     // post-delivery write inside dispatchPrimary. The store refuses to rebind
     // a message already owned by another plugin. A legacy-fingerprint replay
-    // (pre-plugin-identity ledger record) is dedupe-only and writes no owner.
-    // On the main turn key, attach the ledger receipt proof so the host IPC
-    // route can bind the om_ to this turn+identity; cross-turn catch-up/
-    // promoted replays omit the proof and rely on the same-HOME local write.
+    // (pre-identity-schema-v2 ledger record) is dedupe-only and writes no owner.
     await recordCliCardProvenance(existingTurnPrimary.messageId, {
       legacyBridge: existingTurnPrimary.matchedLegacy === true,
-      ...(replayTurnKey === turnSendKey && turnSendKey?.turnId
-        ? { proof: { turnId: turnSendKey.turnId, identity: turnRequestIdentity } }
-        : {}),
     });
     console.error(`✓ 已复用本轮最终回答 ${existingTurnPrimary.messageId}`);
     console.log(JSON.stringify({
@@ -17181,14 +17167,9 @@ async function cmdSend(
     // so the legacy action.name channel can be bound back to this plugin at click.
     // Also covers ledger replays returned by executeTurnPrimary; the store keeps
     // the first owner and reports a conflict if a different plugin reuses the id.
-    // A legacy-fingerprint replay writes no owner (pre-provenance record). The
-    // ledger receipt proof lets the host IPC route authorize the write in
-    // disjoint-HOME managed workers.
+    // A legacy-fingerprint replay writes no owner (pre-v2 record).
     await recordCliCardProvenance(result.messageId, {
       legacyBridge: result.matchedLegacy === true,
-      ...(turnSendKey?.turnId
-        ? { proof: { turnId: turnSendKey.turnId, identity: turnRequestIdentity } }
-        : {}),
     });
     return result.messageId;
   };
@@ -17944,9 +17925,6 @@ async function cmdSend(
         // this plugin after a create or an existing-card content replacement.
         await recordCliCardProvenance(messageId, {
           legacyBridge: replyDelivery.matchedLegacy === true,
-          ...(turnSendKey?.turnId ?? currentTurnId
-            ? { proof: { turnId: turnSendKey?.turnId ?? currentTurnId!, identity: turnRequestIdentity } }
-            : {}),
         });
       } else {
         const standaloneCard = responseKind === undefined ? replyCardJson
