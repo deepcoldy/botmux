@@ -4141,6 +4141,16 @@ describe('TmuxPipeBackend long input (tmux sends one command as one 16 KiB imsg)
     expect(sendKeyCalls()).toHaveLength(0);
   });
 
+  it('refuses before writing anything when a later batch could never be sent', () => {
+    const be = new TmuxPipeBackend('0:3.1');
+    be.spawn('', [], spawnOpts());
+    mockedExecFileSync.mockClear();
+    // A NUL cannot cross execve: the 20 KB prefix must not reach the pane
+    // ahead of a batch that is bound to fail.
+    expect(be.sendLines(['a'.repeat(20_000), 'tail\0'], 'M-Enter')).toBe(false);
+    expect(sendKeyCalls()).toEqual([]);
+  });
+
   it('stops at the first rejected batch: nothing after it reaches the pane', () => {
     const be = new TmuxPipeBackend('0:3.1');
     be.spawn('', [], spawnOpts());

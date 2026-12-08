@@ -1693,7 +1693,19 @@ export class TmuxPipeBackend implements SessionBackend {
   /** Run input commands in byte-bounded batches, stopping at the first one
    *  that fails (each runs behind guardedSend). */
   private runInputCommands(op: string, commands: readonly (readonly string[])[]): boolean {
-    for (const batch of batchTmuxInputCommands(commands, cmds => this.inputBatchBytes(cmds))) {
+    // Every deterministic refusal happens before the first batch is written,
+    // so a split write never leaves a prefix in the pane for these: a NUL
+    // cannot cross execve, and no batch may exceed tmux's command cap.
+    if (commands.some(command => command.some(arg => arg.includes('\0')))) {
+      process.stderr.write(`[tmux-pipe-backend] ${op} refused before writing: input contains NUL\n`);
+      return false;
+    }
+    const batches = batchTmuxInputCommands(commands, cmds => this.inputBatchBytes(cmds));
+    if (batches.some(batch => this.inputBatchBytes(batch) > TMUX_COMMAND_MAX_BYTES)) {
+      process.stderr.write(`[tmux-pipe-backend] ${op} refused before writing: a batch exceeds tmux's command cap\n`);
+      return false;
+    }
+    for (const batch of batches) {
       const sent = this.guardedSend(op, () => {
         if (this.nativeStatusRelayWitness) {
           this.runPinned(batch);
