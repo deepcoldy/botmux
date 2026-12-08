@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -419,6 +419,109 @@ describe.skipIf(process.platform === 'win32')('mixed-mode Git push client', () =
     const invocation = run(f, port, ['push']);
     expect(await invocation.result).toBe(77);
   });
+  it('purifies a broken system scope before judging a healthy global (cross-scope)', async () => {
+    const f = fixture();
+    f.git('remote', 'add', 'backup', 'git@code.example.com:ecom/backup.git');
+    const badSystemInclude = join(f.root, 'bad-system-include'); mkdirSync(badSystemInclude);
+    const systemConfig = join(f.root, 'bad-system.gitconfig');
+    writeFileSync(systemConfig, `[include]\n\tpath = ${badSystemInclude}\n`);
+    const globalConfig = join(f.root, 'healthy-global.gitconfig');
+    writeFileSync(globalConfig, '[remote]\n\tpushDefault = backup\n');
+    vi.stubEnv('GIT_CONFIG_GLOBAL', globalConfig);
+    vi.stubEnv('GIT_CONFIG_SYSTEM', systemConfig);
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '0');
+    let request: any;
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(0);
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources)
+      .toEqual({ repo: 'ecom/backup', branch: 'topic/test', commit: f.base });
+  });
+  it('filters includeIf.* COUNT pairs whose key contains a condition', async () => {
+    const f = fixture();
+    const badInclude = join(f.root, 'count-includeif-dir'); mkdirSync(badInclude);
+    vi.stubEnv('GIT_CONFIG_COUNT', '1');
+    vi.stubEnv('GIT_CONFIG_KEY_0', 'includeIf.onbranch:topic/test.path');
+    vi.stubEnv('GIT_CONFIG_VALUE_0', badInclude);
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    const port = await host((_body, _req, res) => reply(_body, res));
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(0);
+  });
+  it.each(['01', '+1'])('accepts Git-style COUNT %s and filters its include pair', async count => {
+    const f = fixture();
+    const badInclude = join(f.root, `count-${count.replace('+', 'plus')}-dir`); mkdirSync(badInclude);
+    vi.stubEnv('GIT_CONFIG_COUNT', count);
+    vi.stubEnv('GIT_CONFIG_KEY_0', 'include.path');
+    vi.stubEnv('GIT_CONFIG_VALUE_0', badInclude);
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    const port = await host((_body, _req, res) => reply(_body, res));
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(0);
+  });
+  it('fails closed on a valid but oversized COUNT block (65 pairs)', async () => {
+    const f = fixture();
+    vi.stubEnv('GIT_CONFIG_COUNT', '65');
+    for (let i = 0; i < 65; i++) {
+      vi.stubEnv(`GIT_CONFIG_KEY_${i}`, i === 64 ? 'include.path' : `user.padding${i}`);
+      vi.stubEnv(`GIT_CONFIG_VALUE_${i}`, i === 64 ? join(f.root, 'unused') : 'v');
+    }
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    const port = await host((_body, _req, res) => reply(_body, res));
+    const invocation = run(f, port, ['push']);
+    expect(await invocation.result).toBe(77);
+    expect(invocation.stderr()).toContain('git_push_config_env_invalid');
+  });
+  it('resolves a relative GIT_CONFIG_GLOBAL through a symlink and .. -C path physically', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'pr4870-symlink-')); roots.push(root);
+    const physicalActual = join(root, 'physical', 'actual'); mkdirSync(physicalActual, { recursive: true });
+    const repo = join(root, 'physical', 'repo'); mkdirSync(repo, { recursive: true });
+    const git = (...args: string[]) => spawnSync('/usr/bin/git',
+      ['-c', 'user.name=Test', '-c', 'user.email=t@e', '-c', 'commit.gpgsign=false', ...args],
+      { cwd: repo, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_COUNT: '0', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } });
+    git('init', '-b', 'master'); writeFileSync(join(repo, 'file.txt'), 'base'); git('add', '.'); git('commit', '-m', 'base');
+    const base = git('rev-parse', 'HEAD').stdout.trim();
+    git('remote', 'add', 'origin', 'git@code.example.com:ecom/mix.git');
+    git('remote', 'add', 'backup', 'git@code.example.com:ecom/backup.git');
+    git('update-ref', 'refs/remotes/origin/master', base);
+    git('checkout', '-b', 'topic/test');
+    writeFileSync(join(repo, 'relative.gitconfig'), '[remote]\n\tpushDefault = backup\n');
+    symlinkSync(physicalActual, join(root, 'link'), 'dir');
+    vi.stubEnv('GIT_CONFIG_GLOBAL', 'relative.gitconfig');
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    let request: any;
+    const port = await host((body, _req, res) => { request = body; reply(body, res); });
+    let stderr = '';
+    const code = await runGitPushClient({ realGit: '/usr/bin/git', gitHost: 'code.example.com', cwd: root, sessionId: 's', port,
+      argv: ['-C', 'link/../repo', 'push'], stdout: () => undefined, stderr: b => { stderr += b; } });
+    expect(code).toBe(0);
+    expect(stderr).toBe('');
+    expect(parseBytedcliOperation(request.argv, request.inputs).resources)
+      .toEqual({ repo: 'ecom/backup', branch: 'topic/test', commit: base });
+  });
+  it('fails closed when the chain probe hits an infrastructure error (spawn failure)', async () => {
+    const f = fixture();
+    const healthyGlobal = join(f.root, 'healthy.gitconfig');
+    writeFileSync(healthyGlobal, '[remote]\n\tpushDefault = origin\n');
+    vi.stubEnv('GIT_CONFIG_GLOBAL', healthyGlobal);
+    vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    let calls = 0;
+    const port = await host((_body, _req, res) => { calls++; reply(_body, res); });
+    let stderr = '';
+    // A nonexistent Git binary makes the bounded probe reject (spawn failure);
+    // hardening must treat that as an infrastructure error and fail closed
+    // instead of downgrading the healthy global and pushing elsewhere.
+    const code = await runGitPushClient({ realGit: join(f.root, 'no-such-git'), gitHost: 'code.example.com', cwd: f.root, sessionId: 's', port,
+      argv: ['push'], stdout: () => undefined, stderr: b => { stderr += b; } });
+    expect(code).toBe(77);
+    expect(calls).toBe(0);
+    expect(stderr).toContain('git_push_config_probe_unavailable');
+  });
   it.each([
     ['push', '--force', 'origin'], ['push', '--delete', 'origin', 'master'], ['push', '--mirror'],
     ['-c', 'remote.origin.url=https://elsewhere/repo', 'push'], ['push', 'https://elsewhere/repo'],
@@ -478,74 +581,40 @@ describe('gitPushLocalChildEnv', () => {
     expect(env.GIT_TERMINAL_PROMPT).toBe('0');
     expect(base).toEqual(snapshot);
   });
-  it('redirects directory or missing config locations to /dev/null', () => {
-    const root = mkdtempSync(join(tmpdir(), 'git-push-env-bad-')); roots.push(root);
-    const dir = join(root, 'config-dir'); mkdirSync(dir);
-    const missing = join(root, 'missing.gitconfig');
-    const env = gitPushLocalChildEnv({ GIT_CONFIG_GLOBAL: dir, GIT_CONFIG_SYSTEM: missing, GIT_CONFIG_PARAMETERS: 'x' });
-    expect(env.GIT_CONFIG_GLOBAL).toBe('/dev/null');
-    expect(env.GIT_CONFIG_SYSTEM).toBe('/dev/null');
-    expect(env.GIT_CONFIG_PARAMETERS).toBeUndefined();
+  it('accepts Git-style COUNT numeric forms (leading zero / plus) and filters include pairs', () => {
+    const leadingZero = gitPushLocalChildEnv({
+      GIT_CONFIG_COUNT: '01', GIT_CONFIG_KEY_0: 'include.path', GIT_CONFIG_VALUE_0: '/bad/dir',
+    });
+    expect(leadingZero.GIT_CONFIG_COUNT).toBeUndefined();
+    expect(leadingZero.GIT_CONFIG_KEY_0).toBeUndefined();
+    const plusForm = gitPushLocalChildEnv({
+      GIT_CONFIG_COUNT: '+1', GIT_CONFIG_KEY_0: 'includeIf.onbranch:topic/test.path', GIT_CONFIG_VALUE_0: '/bad/dir',
+    });
+    expect(plusForm.GIT_CONFIG_COUNT).toBeUndefined();
+    expect(plusForm.GIT_CONFIG_KEY_0).toBeUndefined();
+  });
+  it('leaves malformed or incomplete COUNT blocks untouched for native Git rejection', () => {
+    const junk = gitPushLocalChildEnv({
+      GIT_CONFIG_COUNT: '1junk', GIT_CONFIG_KEY_0: 'remote.pushDefault', GIT_CONFIG_VALUE_0: 'backup',
+    });
+    expect(junk.GIT_CONFIG_COUNT).toBe('1junk');
+    expect(junk.GIT_CONFIG_KEY_0).toBe('remote.pushDefault');
+    const missingValue = gitPushLocalChildEnv({ GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'remote.pushDefault' });
+    expect(missingValue.GIT_CONFIG_COUNT).toBe('1');
+    expect(missingValue.GIT_CONFIG_KEY_0).toBe('remote.pushDefault');
+    expect(missingValue.GIT_CONFIG_VALUE_0).toBeUndefined();
+  });
+  it('fails closed on a valid but oversized COUNT block, bounded in O(1)', () => {
+    const started = Date.now();
+    expect(() => gitPushLocalChildEnv({ GIT_CONFIG_COUNT: '65' })).toThrow('git_push_config_env_invalid');
+    expect(() => gitPushLocalChildEnv({ GIT_CONFIG_COUNT: '5000000' })).toThrow('git_push_config_env_invalid');
+    expect(Date.now() - started).toBeLessThan(500);
   });
   it('defaults to the process environment and forces GIT_TERMINAL_PROMPT', () => {
     vi.stubEnv('GIT_CONFIG_PARAMETERS', "'x=y'");
     const env = gitPushLocalChildEnv();
     expect(env.GIT_TERMINAL_PROMPT).toBe('0');
     expect(env.GIT_CONFIG_PARAMETERS).toBeUndefined();
-  });
-  it('resolves relative config paths against the supplied effective cwd and pins them absolute', () => {
-    const root = mkdtempSync(join(tmpdir(), 'git-push-env-cwd-')); roots.push(root);
-    const configPath = join(root, 'relative.gitconfig');
-    writeFileSync(configPath, '[remote]\n\tpushDefault = backup\n');
-    const env = gitPushLocalChildEnv({ GIT_CONFIG_GLOBAL: 'relative.gitconfig' }, root);
-    expect(env.GIT_CONFIG_GLOBAL).toBe(configPath);
-  });
-  it('redirects a relative config path that is unreadable under the effective cwd to /dev/null', () => {
-    const root = mkdtempSync(join(tmpdir(), 'git-push-env-cwd-bad-')); roots.push(root);
-    const dir = join(root, 'cfg-dir'); mkdirSync(dir);
-    const env = gitPushLocalChildEnv({ GIT_CONFIG_GLOBAL: 'cfg-dir' }, root);
-    expect(env.GIT_CONFIG_GLOBAL).toBe('/dev/null');
-  });
-  it('covers a broken default HOME .gitconfig but leaves a healthy or absent default alone', () => {
-    const badHome = mkdtempSync(join(tmpdir(), 'git-push-env-home-bad-')); roots.push(badHome);
-    mkdirSync(join(badHome, '.gitconfig'));
-    const bad = gitPushLocalChildEnv({ HOME: badHome });
-    expect(bad.GIT_CONFIG_GLOBAL).toBe('/dev/null');
-    const goodHome = mkdtempSync(join(tmpdir(), 'git-push-env-home-good-')); roots.push(goodHome);
-    writeFileSync(join(goodHome, '.gitconfig'), '[user]\n\tname = T\n');
-    const good = gitPushLocalChildEnv({ HOME: goodHome });
-    expect(good.GIT_CONFIG_GLOBAL).toBeUndefined();
-    const emptyHome = mkdtempSync(join(tmpdir(), 'git-push-env-home-empty-')); roots.push(emptyHome);
-    const absent = gitPushLocalChildEnv({ HOME: emptyHome });
-    expect(absent.GIT_CONFIG_GLOBAL).toBeUndefined();
-  });
-  it('handles the two default global sources (HOME .gitconfig and XDG git/config) without masking a healthy one', () => {
-    const root = mkdtempSync(join(tmpdir(), 'git-push-env-xdg-')); roots.push(root);
-    // Bad HOME .gitconfig + healthy XDG -> pin the healthy XDG file.
-    const badHome = join(root, 'home-bad'); mkdirSync(join(badHome, '.gitconfig'), { recursive: true });
-    const xdgGood = join(root, 'xdg-good');
-    const xdgGoodConfig = join(xdgGood, 'git', 'config');
-    mkdirSync(join(xdgGood, 'git'), { recursive: true });
-    writeFileSync(xdgGoodConfig, '[remote]\n\tpushDefault = backup\n');
-    const mixed = gitPushLocalChildEnv({ HOME: badHome, XDG_CONFIG_HOME: xdgGood });
-    expect(mixed.GIT_CONFIG_GLOBAL).toBe(xdgGoodConfig);
-    // Healthy HOME + bad XDG directory -> pin the healthy HOME file.
-    const goodHome = join(root, 'home-good');
-    const homeGit = join(goodHome, '.gitconfig');
-    mkdirSync(goodHome, { recursive: true }); writeFileSync(homeGit, '[user]\n\tname = T\n');
-    const xdgBad = join(root, 'xdg-bad'); mkdirSync(join(xdgBad, 'git', 'config'), { recursive: true });
-    const pinHome = gitPushLocalChildEnv({ HOME: goodHome, XDG_CONFIG_HOME: xdgBad });
-    expect(pinHome.GIT_CONFIG_GLOBAL).toBe(homeGit);
-    // Both sources unreadable -> /dev/null.
-    const bothBadHome = join(root, 'home-both-bad'); mkdirSync(join(bothBadHome, '.gitconfig'), { recursive: true });
-    const bothBadXdg = join(root, 'xdg-both-bad'); mkdirSync(join(bothBadXdg, 'git', 'config'), { recursive: true });
-    const bothBad = gitPushLocalChildEnv({ HOME: bothBadHome, XDG_CONFIG_HOME: bothBadXdg });
-    expect(bothBad.GIT_CONFIG_GLOBAL).toBe('/dev/null');
-    // All default sources healthy/absent -> leave GIT_CONFIG_GLOBAL unset.
-    const cleanHome = join(root, 'home-clean'); mkdirSync(cleanHome, { recursive: true });
-    writeFileSync(join(cleanHome, '.gitconfig'), '[user]\n\tname = T\n');
-    const clean = gitPushLocalChildEnv({ HOME: cleanHome });
-    expect(clean.GIT_CONFIG_GLOBAL).toBeUndefined();
   });
   it('drops the GIT_CONFIG selector and include* COUNT pairs while keeping identity pairs', () => {
     const env = gitPushLocalChildEnv({
@@ -570,10 +639,9 @@ describe('gitPushLocalChildEnv', () => {
     const env = gitPushLocalChildEnv({ GIT_CONFIG_GLOBAL: '', HOME: '/nonexistent-home-pr4870' });
     expect(env.GIT_CONFIG_GLOBAL).toBe('');
   });
-  it('bounds COUNT processing and leaves an oversized block untouched', () => {
+  it('fails closed on an oversized COUNT block in O(1)', () => {
     const started = Date.now();
-    const env = gitPushLocalChildEnv({ GIT_CONFIG_COUNT: '5000000' });
+    expect(() => gitPushLocalChildEnv({ GIT_CONFIG_COUNT: '5000000' })).toThrow('git_push_config_env_invalid');
     expect(Date.now() - started).toBeLessThan(500);
-    expect(env.GIT_CONFIG_COUNT).toBe('5000000');
   });
 });
