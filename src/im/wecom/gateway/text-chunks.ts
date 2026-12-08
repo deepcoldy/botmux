@@ -34,14 +34,16 @@ export function clipWecomStreamTail(text: string, maxBytes = 20000): string {
   return kept.reverse().join('');
 }
 
-export function splitWecomText(text: string): string[] {
+/** Conservative proactive-message byte budget; only the stream has a documented 20KB bound. */
+export const WECOM_PROACTIVE_MESSAGE_MAX_BYTES = 3000;
+
+export function splitWecomText(text: string, maxBytes: number = WECOM_PROACTIVE_MESSAGE_MAX_BYTES): string[] {
   const chunks: string[] = [];
   let current = '';
   let bytes = 0;
   for (const char of text) {
     const size = Buffer.byteLength(char, 'utf8');
-    // Conservative proactive-message budget; only stream has a documented 20KB bound.
-    if (bytes + size > 3000) {
+    if (bytes + size > maxBytes) {
       chunks.push(current);
       current = '';
       bytes = 0;

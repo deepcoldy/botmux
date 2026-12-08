@@ -23,7 +23,7 @@
  */
 import { WecomDeliveryUncertainError } from '../../protocol/types.js';
 import { renderWecomFinal } from '../presentation.js';
-import { clipWecomStreamTail, splitWecomText } from '../text-chunks.js';
+import { clipWecomStreamTail, splitWecomText, WECOM_PROACTIVE_MESSAGE_MAX_BYTES } from '../text-chunks.js';
 import { confirmedAdmissionNotice } from './answer-delivery.js';
 import type { NativeGatewaySendOutcome, NativeGatewaySendSnapshot } from '../../../../core/native-gateway-contract.js';
 import type { WecomBridge } from '../bridge.js';
@@ -151,10 +151,15 @@ function renderFinal(bridge: WecomBridge, task: Task, text: string): string {
   }), policy);
 }
 
+/** Reserve for the `[i/n]\n` part marker added by splitWecomText on multi-part messages. */
+const PART_MARKER_RESERVE_BYTES = 16;
+
 /**
  * One message of its own, in platform-sized parts. A failure before the first
  * part reached the platform is a plain failure; one after it, or an
- * unconfirmed part, is uncertain.
+ * unconfirmed part, is uncertain. The chunk budget already accounts for the
+ * group final attribution head and the `[i/n]` marker, so every actual
+ * transport message stays within the proactive byte budget.
  */
 async function sendSeparate(bridge: WecomBridge, task: Task, send: NativeGatewaySendSnapshot): Promise<Entry['state']> {
   const text = send.kind === 'final' ? renderFinal(bridge, task, send.text) : bridge.sanitize(send.text, bridge.policy());
@@ -162,7 +167,11 @@ async function sendSeparate(bridge: WecomBridge, task: Task, send: NativeGateway
   const head = send.kind === 'final' && task.message.chatType === 'group'
     ? `用户 ${task.message.userId.slice(0, 256)} 的任务结果：\n`
     : '';
-  const parts = splitWecomText(text);
+  const chunkBudget = Math.max(
+    200,
+    WECOM_PROACTIVE_MESSAGE_MAX_BYTES - Buffer.byteLength(head, 'utf8') - PART_MARKER_RESERVE_BYTES,
+  );
+  const parts = splitWecomText(text, chunkBudget);
   for (let index = 0; index < parts.length; index++) {
     try {
       await bridge.options.transport.send(bridge.recipient(task), `${head}${parts[index]}`);

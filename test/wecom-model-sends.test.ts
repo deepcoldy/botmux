@@ -510,3 +510,46 @@ describe('R4 review fix: unified→legacy hot-switch in one tick must not double
     expect(settled.some(e => e.kind === 'progress' && e.state === 'delivered' && e.via === 'card')).toBe(true);
   });
 });
+
+describe('R6 review fixes: policy-only re-emit and proactive byte budget', () => {
+  it('re-emits the card frame when only the privacy policy changes for identical progress text', async () => {
+    const pol: any = { disableStreamingCard: false, replyCardMode: 'unified', hideLocalAddresses: false, workingDirectory: '/workspace' };
+    const h = harness(pol);
+    await h.start();
+    (h.core as any).progress = vi.fn(async () => ({
+      turnId: 'turn', workerGeneration: 1, dispatchAttempt: 1,
+      entries: [{ kind: 'text', text: '/workspace/private-file' }],
+    }));
+    await h.bridge.tick();
+    expect(h.frames().at(-1)!.text).toContain('/workspace/private-file');
+    // Same core progress, only the privacy policy flips: the card must be
+    // re-composed under the new policy instead of keeping the unredacted frame.
+    pol.hideLocalAddresses = true;
+    await h.bridge.tick();
+    const redacted = h.frames().at(-1)!.text;
+    expect(redacted).not.toContain('/workspace/private-file');
+    expect(redacted).toContain('private-file');
+    // Unchanged presentation on the next tick must not resend.
+    const frameCount = h.frames().length;
+    await h.bridge.tick();
+    expect(h.frames().length).toBe(frameCount);
+  });
+
+  it('keeps every group final message within the 3000-byte budget including attribution head and part markers', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    // 'x' does not occur in the group attribution head (which contains the
+    // userId "alice"), so counting body chars stays exact across chunks.
+    const body = 'x'.repeat(3000); // exactly the old chunk budget; the group head previously pushed the single message to 3032 bytes
+    h.model('final', body);
+    await h.bridge.tick();
+    const messages = h.sends();
+    expect(messages.length).toBeGreaterThan(1); // head + marker overhead forces splitting
+    for (const m of messages) {
+      expect(Buffer.byteLength(m.text, 'utf8')).toBeLessThanOrEqual(3000);
+      expect(m.text.startsWith('用户 alice 的任务结果：')).toBe(true);
+    }
+    // All 3000 body bytes survive across the chunked messages.
+    expect(messages.map(m => (m.text.match(/x/g) ?? []).length).reduce((a, b) => a + b, 0)).toBe(3000);
+  });
+});

@@ -62,9 +62,9 @@ export async function whileRunning(bridge: WecomBridge, task: Task, asks: AskDis
   const progressValid = !!progress
     && progress.turnId === task.triggerId
     && (!task.progressGeneration || progress.workerGeneration >= task.progressGeneration);
-  let prepared: { text: string; changed: boolean; hadText: boolean } | undefined;
+  let prepared: { presentation: string; changed: boolean; hadPrevious: boolean } | undefined;
   if (progressValid && progress) {
-    prepared = prepareProgressText(task, progress, policy);
+    prepared = prepareProgressText(bridge, task, progress, policy);
   }
   let modelCardFrameWritten = false;
   try {
@@ -98,10 +98,10 @@ export async function whileRunning(bridge: WecomBridge, task: Task, asks: AskDis
     await handOverToPeer(bridge, task, fallback, progress.limit.key);
     return;
   }
-  if (progressValid && prepared?.changed && (prepared.text || prepared.hadText)) {
-    await emitProgressFrame(bridge, task, prepared.text, policy, {
+  if (progressValid && prepared?.changed && (prepared.presentation || prepared.hadPrevious)) {
+    await emitProgressFrame(bridge, task, prepared.presentation, policy, {
       // The model dispatch already wrote this tick's card frame (composed with
-      // the same fresh progress text): do not write a second frame.
+      // the same fresh progress presentation): do not write a second frame.
       suppressCardFrame: modelCardFrameWritten,
     });
   }
@@ -201,24 +201,27 @@ async function handOverToPeer(
 }
 
 /**
- * Bookkeeping for one core progress poll and render the visible text. Publishes
- * the sanitized text into `task.progressText` BEFORE model sends compose their
- * frames this tick, so a model card frame includes the freshest progress.
- * Returns whether the rendered text changed versus the previous poll.
+ * Bookkeeping for one core progress poll and render its PRESENTATION under the
+ * tick's current policy (cot/goal gating in render + address redaction). The
+ * sanitized presentation is published into `task.progressText` BEFORE model
+ * sends compose their card frames this tick, so a model frame written this
+ * tick already carries the freshest progress. Change detection compares the
+ * current presentation with the last stored one: identical core progress with
+ * only a presentation-policy change (e.g. hideLocalAddresses toggled) still
+ * produces a new frame, while an unchanged presentation does not resend.
  */
 function prepareProgressText(
+  bridge: WecomBridge,
   task: Task,
   progress: WecomProgress,
   policy: WecomBridgePolicy,
-): { text: string; changed: boolean; hadText: boolean } {
+): { presentation: string; changed: boolean; hadPrevious: boolean } {
   task.progressGeneration = progress.workerGeneration;
   if (progress.model) {
     task.model = progress.model;
   }
-  // Raw rendered text; outbound sanitization happens at frame emission /
-  // composition with the policy current at write time (so a mid-turn privacy
-  // switch is honored even for text prepared earlier in the tick).
-  const text = renderWecomProgress(progress, policy);
+  const rendered = renderWecomProgress(progress, policy);
+  const presentation = bridge.sanitize(rendered, policy);
   const signature = createHash('sha256')
     .update(JSON.stringify([
       progress.workerGeneration,
@@ -230,12 +233,12 @@ function prepareProgressText(
   task.lastProgressAtMs = progress.lastProgressAtMs
     ?? (signature !== task.observedProgressSignature ? Date.now() : task.lastProgressAtMs);
   task.observedProgressSignature = signature;
-  const changed = text !== task.progressText;
-  const hadText = Boolean(task.progressText);
+  const hadPrevious = Boolean(task.progressText);
+  const changed = presentation !== task.progressText;
   if (wecomProgressEnabled(policy)) {
-    task.progressText = text;
+    task.progressText = presentation;
   }
-  return { text, changed, hadText };
+  return { presentation, changed, hadPrevious };
 }
 
 /**
@@ -249,7 +252,7 @@ function prepareProgressText(
 async function emitProgressFrame(
   bridge: WecomBridge,
   task: Task,
-  text: string,
+  presentation: string,
   policy: WecomBridgePolicy,
   opts: { suppressCardFrame: boolean },
 ): Promise<void> {
@@ -257,7 +260,9 @@ async function emitProgressFrame(
   if (!wecomProgressEnabled(policy) || cardClosed) {
     return;
   }
-  const safeText = bridge.sanitize(text, policy);
+  // `presentation` was already rendered and sanitized with this tick's policy;
+  // re-running sanitize is idempotent and covers the legacy per-part path.
+  const safeText = bridge.sanitize(presentation, policy);
   // The model dispatch already wrote this tick's card frame, composed with the
   // same fresh progress text (the preparation published it before dispatch).
   // That merged frame is the single presentation of this tick's progress: do
