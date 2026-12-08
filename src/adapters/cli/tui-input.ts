@@ -50,9 +50,10 @@ export function terminalInputSubmits(data: string): boolean {
  * 不做提交校验、不返回 `submitted` —— 只适用于没有可验证提交信号的 CLI
  * （aiden / copilot / mtr）。
  */
-export async function writeTextThenEnter(pty: PtyHandle, content: string): Promise<void> {
+export async function writeTextThenEnter(pty: PtyHandle, content: string): Promise<void | { submitted: false }> {
   if (pty.sendText && pty.sendSpecialKeys) {
-    pty.sendText(content);
+    // A rejected (possibly partial) write must not be submitted.
+    if (pty.sendText(content) === false) return { submitted: false };
     await delay(200);
     pty.sendSpecialKeys('Enter');
   } else {

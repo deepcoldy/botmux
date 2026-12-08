@@ -3673,11 +3673,19 @@ describe('/rename production routing — must not pre-create a session (review P
     );
 
     expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
-    expect(mocks.forkWorker).toHaveBeenCalledWith(ds, exactOpening, {
-      resume: false,
-      turnId: 'om_prior_trigger',
-      dispatchAttempt: 4,
-    });
+    // The retained replay keeps its exact resume descriptor (3rd arg). The
+    // idle-compact admission fix adds a fourth options argument carrying the
+    // onAdmission observation channel (and the observational-settlement flag).
+    expect(mocks.forkWorker).toHaveBeenCalledWith(
+      ds,
+      exactOpening,
+      {
+        resume: false,
+        turnId: 'om_prior_trigger',
+        dispatchAttempt: 4,
+      },
+      expect.objectContaining({ onAdmission: expect.any(Function) }),
+    );
     expect(mocks.forkWorker.mock.calls[0]![1]).toBe(exactOpening);
     expect(JSON.stringify(mocks.forkWorker.mock.calls[0]![1]))
       .not.toContain('STALE_REBUILD_SOURCE_MUST_NOT_BE_USED');

@@ -229,6 +229,12 @@ export interface DaemonSession {
     cliSpawnGeneration?: number;
     enginePid?: number;
     engineProcStart?: string;
+    /** Actual app-server image, distinct from the RPC viewer's `cliExe`. */
+    engineExe?: import('../services/cli-install-identity.js').ExecutableIdentity;
+    /** Mutable install entry selected for this app-server spawn. */
+    engineInstallEntry?: string;
+    /** `engineInstallEntry` resolved immediately before app-server start. */
+    engineInstallAtSpawn?: import('../services/cli-install-identity.js').ExecutableIdentity;
     workerGeneration?: number;
     /** Last applied private IPC observation; deferred startup frames may replay later. */
     ipcSequence?: number;
@@ -1074,6 +1080,8 @@ export interface DaemonSession {
   modelFallback?: ModelFallbackState;
   /** Runtime change arrived while a streaming-card POST was in flight. */
   pendingActiveRuntimeCardRefresh?: boolean;
+  /** Latest live usage observation pushed by AtomCode ACP `usage_update` notifications. */
+  atomcodeLiveUsage?: import('../services/atomcode-live-notifications.js').AtomcodeLiveUsageState;
   /** Queued suspend: the request arrived while the session was producing
    *  (working/analyzing), where killing the worker would drop that turn's reply.
    *  Record the reason instead and cash it in once screen_update settles into
