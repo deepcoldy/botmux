@@ -490,65 +490,16 @@ const INTERNAL_REASONING_BODY_RE = new RegExp([
   ')',
 ].join(''), 'i');
 
-/** Optional discourse opener allowed at the start of a Rule 1 body line. */
-const SENTINEL_DISCOURSE_PREFIX_RE =
-  '^(?:(?:Okay|Alright|Hmm|Wait|Whoa|Wow|Now|Next|First|Finally|Great|Good|Actually|So|Well),\\s*)?';
-
-/** Narration frame for a Rule 1 body: first-person cognition/observation or
- *  an explicit meta-monologue frame. This is only the "mirror narration"
- *  half of the evidence. For the EXPANDED heading tier it must be conjoined
- *  with a bounded internal/protocol signal and must not look like an
- *  engineering report (R3 review 6243185074 P2-1/P2-3). */
-const SENTINEL_NARRATION_FRAME_RE = new RegExp([
-  SENTINEL_DISCOURSE_PREFIX_RE,
-  '(?:',
-  [
-    `I(?:['’]m|\\s+am)\\s+(?:(?:now|currently|just|still|also|about\\s+to)\\s+)?(?:${REASONING_BODY_ING}|processing|parsing|scrutinizing|scrutinising|digesting|deciphering|working\\s+through|focused\\s+on)\\b`,
-    `I(?:['’]ve|\\s+have)\\s+(?:(?:just|already|successfully|now)\\s+)?(?:${REASONING_BODY_PAST}|confirmed|confirming|verified|verifying|checked|checking|noticed|noticing|observed|observing|seen|seeing|pinpointed|pinpointing|realized|realised|realizing|realising|understood|understanding|recognized|recognised|determined|concluded|decided|tracked|tracking|traced|tracing|located|locating|gathered|reviewed|reviewing|analyzed|analysed|analyzing|analysing|parsed|parsing|read|reading|noted|noting)\\b`,
-    `My\\s+(?:recent\\s+analysis|internal\\s+monologue|thoughts|final|latest|current|analysis)\\b`,
-    `It\\s+(?:sent|was\\s+sent|seems|appears)\\b`,
-  ].join('|'),
-  ')',
-].join(''), 'i');
-
-/** Precise botmux/Cursor internal compounds used ONLY by the legacy
- *  processing-class additive gate. Bare product names (`botmux`/`cursor`)
- *  and generic nouns are excluded: they can be the topic of a real task
- *  report ("processing the Botmux release candidate", R4 P2-3). The whole
- *  alternation is word-bounded so substrings like `turn` in `return` cannot
- *  match (R3 P2-2). */
-const SENTINEL_INTERNAL_DOMAIN_RE = new RegExp(
-  '\\b(?:' + [
-    'jsonl', 'agent-transcripts?', 'transcripts?', 'acknotification',
-    'message\\s+delivery\\s+status', 'delivery\\s+status', 'message\\s+status',
-    'system\\s+notifications?', 'message\\s+notifications?', 'notification\\s+queue',
-    'message\\s+queue', 'queue\\s+logic',
-    'session\\s+id', 'turn\\s+id',
-    'routing\\s+marker', 'spawn\\s+marker', 'opening\\s+prompt',
-    'shell\\s+command(?:s)?\\s+timeout',
-    'internal\\s+monologue', 'internal\\s+reasoning',
-    'user_query', 'botmux_routing', 'system_notification', 'system_reminder',
-    'synthetic\\s+(?:background|notification|cursor)',
-  ].join('|') + ')\\b',
-  'i',
-);
-
-/** Processing-class cognition verbs paired with an internal domain object in
- *  the same body line. Used by the LEGACY heading tier's additive gate (the
- *  released broad `INTERNAL_REASONING_BODY_RE` does not cover `processing`). */
-const SENTINEL_GENERIC_COGNITION_BODY_RE = new RegExp([
-  SENTINEL_DISCOURSE_PREFIX_RE,
-  '(?:',
-  `I(?:['’]m|\\s+am)\\s+(?:(?:now|currently|just|still|also|about\\s+to)\\s+)?(?:processing|parsing|scrutinizing|scrutinising|digesting|deciphering|working\\s+through|focused\\s+on)\\b[^\\n]{0,160}?${SENTINEL_INTERNAL_DOMAIN_RE.source}`,
-  ')',
-].join(''), 'i');
-
-const SENTINEL_PROTOCOL_TOKEN_RE = new RegExp([
-  '\\b(?:BOTMUX_NOTHING_TO_SEND|BOTMUX_NO_REPLY|BOTMUX_TURN_ID|AckNotification|internal\\s+monologue)\\b',
-  '(?:^|[\\s`"\'(])--response-kind\\s+final\\b',
-  '<(?:user_query|botmux_routing|system_notification|system_reminder)>',
-  '\\bsynthetic\\s+(?:background|notification|cursor)\\b',
-].join('|'), 'i');
+/** R5 convergence (review 6247293797, executing the agreed stop-the-regex-arms-race
+ *  strategy): for the 22 EXPANDED heading words added by this PR, Rule 1 strips
+ *  ONLY on an explicit mirror signature — the model's own meta-monologue or the
+ *  bridge silence/delivery self-protocol markers. Generic first-person narration
+ *  plus a product/domain/protocol word is no longer sufficient: those sentences
+ *  are often the real technical answer the user asked for. The original 22
+ *  LEGACY heading words keep the released `INTERNAL_REASONING_BODY_RE` gate
+ *  unchanged (the PR-new additive cognition/domain/protocol paths are removed). */
+const SENTINEL_EXPANDED_STRICT_RE =
+  /internal\s+monologue|internal\s+reasoning|paragraph\s+is\s+internal|BOTMUX_NOTHING_TO_SEND|BOTMUX_NO_REPLY|--response-kind\s+final|synthetic\s+(?:background|notification|cursor)/i;
 
 /** High-precision alert / failure constructions scanned over the EXACT span
  *  that Rule 1/2 would delete (heading line through EOF). These require a
@@ -558,43 +509,37 @@ const SENTINEL_PROTOCOL_TOKEN_RE = new RegExp([
  *  "**Confirming Response Failed**" is caught, while a topic heading like
  *  "**Debugging Error Handling**" is not. */
 const SENTINEL_FAIL_OPEN_GUARD_RE =
-  /\b(?:not|never|cannot|wasn['’]t|weren['’]t|isn['’]t|aren['’]t|doesn['’]t|don['’]t|didn['’]t|couldn['’]t|shouldn['’]t|wouldn['’]t|haven['’]t|hasn['’]t|hadn['’]t|can['’]t|won['’]t)\b|\bno\s+(?:final\s+)?(?:response|reply|message|delivery|send|sends|notification|alert|report|result|output|turn|request|task)\b[^.\n]{0,60}?\b(?:delivered|sent|received|arrived|completed|succeeded|rejected|denied|failed|dropped|lost|undelivered)\b|\b(?:was|were|is|are|been|be|has|have|had)\s+(?:not\s+)?(?:rejected|denied|failed|dropped|lost|undelivered|errored|unsuccessful|timed\s+out)\b|\b(?:was|were|is|are|been|be|has|have|had)\s+(?:not|n['’]t)\s+(?:delivered|sent|received|arrived|completed|succeeded|successful|acknowledged|finished)\b|\bHTTP\s*[45]\d{2}\b|\b(?:delivery|deliver|send|sending|response|reply|message|notification|alert|api|http|request|task|job|build|test|deploy|deployment|upload|download|publish|webhook|callback|queue|turn)\b[^.\n]{0,60}\b(?:fail(?:ed|ure|ures|ing)?|errors?|errored|unsuccessful|reject(?:ed|ion)?|denied|timeout|timed\s+out|undelivered|exception|crash(?:ed)?|missing|unable)\b|\b(?:fail(?:ed|ure|ures|ing)?|errors?|errored|unsuccessful|reject(?:ed|ion)?|denied|timeout|timed\s+out|undelivered|exception|crash(?:ed)?)\b[^.\n]{0,40}\b(?:delivery|response|reply|message|notification|send|request|task|job|build|deploy|api|http)\b|\b(?:rejected|denied|undelivered|timeout|timed\s+out|exception|crashed?|crashing|unsuccessful|retr(?:y|ies|ied|ying)|pending|approvals?|unable|missing)\b|发送失败|投递失败|发送出错|投递出错|发送异常|投递异常|发送不成功|未送达|无法送达|送达失败|请重试/i;
+  /\b(?:not|never|cannot|wasn['’]t|weren['’]t|isn['’]t|aren['’]t|doesn['’]t|don['’]t|didn['’]t|couldn['’]t|shouldn['’]t|wouldn['’]t|haven['’]t|hasn['’]t|hadn['’]t|can['’]t|won['’]t)\b|\bno\s+(?:final\s+)?(?:response|reply|message|delivery|send|sends|notification|alert|report|result|output|turn|request|task)\b[^.\n]{0,60}?\b(?:delivered|sent|received|arrived|completed|succeeded|rejected|denied|failed|dropped|lost|undelivered)\b|\b(?:was|were|is|are|been|be|has|have|had)\s+(?:not\s+)?(?:rejected|denied|failed|dropped|lost|undelivered|errored|unsuccessful|timed\s+out)\b|\b(?:was|were|is|are|been|be|has|have|had)\s+(?:not|n['’]t)\s+(?:delivered|sent|received|arrived|completed|succeeded|successful|acknowledged|finished)\b|\bHTTP\s*[45]\d{2}\b|\bstatus\s+[45]\d{2}\b|\b(?:delivery|deliver|send|sending|response|reply|message|notification|alert|api|http|request|task|job|build|test|deploy|deployment|upload|download|publish|webhook|callback|queue|turn)\b[^.\n]{0,60}\b(?:fail(?:ed|ure|ures|ing)?|errors?|errored|unsuccessful|reject(?:ed|ion)?|denied|timeout|timed\s+out|undelivered|exception|crash(?:ed)?|missing|unable)\b|\b(?:fail(?:ed|ure|ures|ing)?|errors?|errored|unsuccessful|reject(?:ed|ion)?|denied|timeout|timed\s+out|undelivered|exception|crash(?:ed)?)\b[^.\n]{0,40}\b(?:delivery|response|reply|message|notification|send|request|task|job|build|deploy|api|http)\b|\b(?:rejected|denied|undelivered|timeout|timed\s+out|exception|crashed?|crashing|unsuccessful|retr(?:y|ies|ied|ying)|pending|approvals?|unable|missing)\b|发送失败|投递失败|发送出错|投递出错|发送异常|投递异常|发送不成功|没有发送成功|未发送成功|未送达|无法送达|送达失败|请重试/i;
 
 /** Engineering / task-delivery report markers. Scanned over the WHOLE span
  *  that would be deleted (every line, not just the candidate body), so a
  *  qualifying first block cannot authorize deleting a later real report
  *  paragraph (R4 P2-1). Any hit is fail-open: the original text is kept. */
 const SENTINEL_ENGINEERING_REPORT_RE =
-  /\b(?:fixed|fix|fixes|fixing|bug|bugs|patch(?:ed|ing)?|implement(?:ed|ing|ation)?|added|adds|adding|wrote|written|rewrote|updated|updates|updating|modified|modifies|changed|changes|created|creates|built|builds|deployed|deploys|deploying|shipped|ships|merged|merges|committed|commits|pull\s+request|documentation|docs|readme|refund|refunds|customer|payment|payments|invoice|order|orders|package|packages|packaged|arrived|shipment|release\s+candidate|service\s+update|configuration|config(?:uration)?\s+(?:is\s+)?(?:below|above|as\s+follows)|audit\s+summary|requested\s+documentation|parsing\s+logic|code\s+fix|health\s+checks?\s+passed|all\s+checks\s+passed|tests?\s+(?:pass|passed|fail|failed|green)|configuration\s+issue|root\s+cause)\b|[A-Z][A-Z0-9_]{2,}\s*=\s*\S+/i;
+  /\b(?:fixed|fix|fixes|fixing|patch(?:ed|ing)?|implement(?:ed|ing|ation)?|added|adds|adding|wrote|written|rewrote|updated|updates|updating|modified|modifies|changed|changes|created|creates|built|builds|deployed|deploys|deploying|shipped|ships|merged|merges|committed|commits|pull\s+request|documentation|docs|readme|refund|refunds|customer|payment|payments|invoice|order|orders|package|packages|packaged|arrived|shipment|release\s+candidate|service\s+update|configuration|config(?:uration)?\s+(?:is\s+)?(?:below|above|as\s+follows)|audit\s+summary|requested\s+documentation|parsing\s+logic|code\s+fix|health\s+checks?\s+passed|all\s+checks\s+passed|tests?\s+(?:pass|passed|fail|failed|green)|configuration\s+issue|root\s+cause)\b|[A-Z][A-Z0-9_]{2,}\s*=\s*\S+/i;
 
-/** True when the exact deletion span contains a high-confidence real-report
- *  or alert signal. Checked over `text.slice(headingStart)` — the same bytes
- *  the strip would remove — so evidence scope is at least the deletion scope. */
-function sentinelSpanUnsafe(span: string): boolean {
-  return SENTINEL_FAIL_OPEN_GUARD_RE.test(span) || SENTINEL_ENGINEERING_REPORT_RE.test(span);
+/** Per-line safety signal for the O(n) suffix precompute in
+ *  stripCursorReasoningLeak. The guard/engineering regexes are line-local
+ *  (their bounded windows never cross \n), so testing each line is equivalent
+ *  to scanning the whole deletion span while avoiding the O(n^2) per-candidate
+ *  slice+regex that R5 perf review flagged. */
+function sentinelLineUnsafe(rawLine: string): boolean {
+  return SENTINEL_FAIL_OPEN_GUARD_RE.test(rawLine) || SENTINEL_ENGINEERING_REPORT_RE.test(rawLine);
 }
 
 /** Rule 1 positive evidence on the candidate heading's immediate body line.
- *  Tiered per the R4 convergence (review 6245269741):
- *  - EXPANDED heading words (the 22 added by this PR): the v3 conjunction
- *    (narration frame + strict protocol token OR a NARROWED word-bounded
- *    internal compound) is kept, but bare product/domain words were removed
- *    from the signal list and the whole deletion span is safety-checked by
- *    the caller, so a real config/report answer named after a protocol token
- *    or domain term still fails open.
- *  - LEGACY heading words (the original released 22): keep the released broad
- *    internal-narration gate plus the precise processing-class and strict
- *    protocol additive paths.
- *  Whole-span safety (alerts + engineering reports across all deleted lines)
- *  is enforced by the caller via {@link sentinelSpanUnsafe}. */
+ *  v5 two-tier contract (R5 convergence, review 6247293797):
+ *  - EXPANDED heading words (the 22 added by this PR): only the explicit
+ *    mirror signature in `SENTINEL_EXPANDED_STRICT_RE`.
+ *  - LEGACY heading words (the original released 22): the released broad
+ *    `INTERNAL_REASONING_BODY_RE` gate only.
+ *  The whole deletion span is safety-checked via the precomputed unsafe
+ *  suffix at the call site. */
 function isSentinelRule1Evidence(bodyTrimmed: string, expandedHeading: boolean): boolean {
   if (expandedHeading) {
-    return SENTINEL_NARRATION_FRAME_RE.test(bodyTrimmed)
-      && (SENTINEL_PROTOCOL_TOKEN_RE.test(bodyTrimmed) || SENTINEL_INTERNAL_DOMAIN_RE.test(bodyTrimmed));
+    return SENTINEL_EXPANDED_STRICT_RE.test(bodyTrimmed);
   }
-  return INTERNAL_REASONING_BODY_RE.test(bodyTrimmed)
-    || SENTINEL_GENERIC_COGNITION_BODY_RE.test(bodyTrimmed)
-    || (SENTINEL_NARRATION_FRAME_RE.test(bodyTrimmed) && SENTINEL_PROTOCOL_TOKEN_RE.test(bodyTrimmed));
+  return INTERNAL_REASONING_BODY_RE.test(bodyTrimmed);
 }
 
 interface IndexedLine {
@@ -640,6 +585,18 @@ function stripCursorReasoningLeak(text: string, adoptMode = false): string {
   for (let i = n - 1; i >= 0; i--) {
     nextNonEmpty[i] = nextIdx;
     if (lines[i].trimmed.length > 0) nextIdx = i;
+  }
+
+  // O(n) precompute of lines carrying a fail-open real-report/alert signal,
+  // plus a suffix flag so each candidate heading's deletion span is checked in
+  // O(1) (the per-candidate slice+regex was O(n^2), R5 perf review).
+  const unsafeLine = new Uint8Array(n);
+  for (let k = 0; k < n; k++) {
+    if (sentinelLineUnsafe(lines[k].raw)) unsafeLine[k] = 1;
+  }
+  const unsafeSuffix = new Uint8Array(n + 1);
+  for (let k = n - 1; k >= 0; k--) {
+    unsafeSuffix[k] = unsafeSuffix[k + 1] || unsafeLine[k];
   }
 
   let inFence = false;
@@ -712,7 +669,7 @@ function stripCursorReasoningLeak(text: string, adoptMode = false): string {
         const rule1Evidence = sentinelHeadingMatch
           && isSentinelRule1Evidence(bodyTrimmed, REASONING_EXPANDED_HEADING_WORDS.has(sentinelHeadingMatch[1]));
         if (!adoptMode && onlySentinelsSoFar && rule1Evidence
-            && !sentinelSpanUnsafe(text.slice(start))) {
+            && unsafeSuffix[i] === 0) {
           return text.slice(0, start).trimEnd();
         }
 
@@ -725,7 +682,7 @@ function stripCursorReasoningLeak(text: string, adoptMode = false): string {
         //    check applies so a real trailing report/alert is never deleted.
         if (!onlySentinelsSoFar && blankBefore >= 1 && blankAfter >= 1
             && REASONING_REPLY_HEADING_RE.test(heading) && INTERNAL_REASONING_BODY_RE.test(bodyTrimmed)
-            && !sentinelSpanUnsafe(text.slice(start))) {
+            && unsafeSuffix[i] === 0) {
           return text.slice(0, start).trimEnd();
         }
       }

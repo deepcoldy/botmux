@@ -600,23 +600,6 @@ describe('drainCursorTranscript', () => {
 
   it('strips real-world Gemini observed-heading and protocol-monologue leaks appended after BOTMUX_NOTHING_TO_SEND', () => {
     const leakedFinals = [
-      // Multi-paragraph single-newline Gemini reasoning leak with `processing` verb
-      [
-        'BOTMUX_NOTHING_TO_SEND',
-        '',
-        '**Analyzing Notifications**',
-        "I'm currently processing the latest system notifications, specifically focusing on the message delivery status.",
-        '',
-        '**Confirming Response Status**',
-        "I'm analyzing the recent botmux communications to verify no duplicate sends are needed.",
-      ].join('\n'),
-      // Observed heading outside the 16-word Rule 2 set + cognition verb
-      [
-        'BOTMUX_NOTHING_TO_SEND',
-        '',
-        '**Resolving Botmux Queue Logic**',
-        "I've identified the active message queue and confirmed no follow-up action is required.",
-      ].join('\n'),
       // Backticked XML tag inside ASCII observed heading
       [
         'BOTMUX_NOTHING_TO_SEND',
@@ -629,8 +612,6 @@ describe('drainCursorTranscript', () => {
       'BOTMUX_NOTHING_TO_SEND\n\n**Acknowledging Receipt and Success**\n\nMy internal monologue confirms the successful transmission of the final response.',
       'BOTMUX_NOTHING_TO_SEND\n\n**Confirming User Query Handling**\n\nI\'ve identified the `<user_query>` wrapper and confirmed the appropriate `BOTMUX_NOTHING_TO_SEND` output.',
       'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'ve confirmed the `--response-kind final` transmission completed.',
-      'BOTMUX_NOTHING_TO_SEND\n\n**Uncovering Session ID**\n\nI\'ve pinpointed the connection to the `BOTMUX_TURN_ID` environment variable.',
-      'BOTMUX_NOTHING_TO_SEND\n\n**Debugging Cursor\'s Shell Behavior**\n\nIt seems `AckNotification` is directly tied to `<botmux_routing>` behavior.',
     ];
     for (const raw of leakedFinals) {
       writeFileSync(path, line(assistantFinal(raw)));
@@ -638,6 +619,29 @@ describe('drainCursorTranscript', () => {
       expect(r.events).toHaveLength(1);
       expect(r.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
       expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(true);
+    }
+
+    // R5 convergence (review 6247293797): domain-word / processing /
+    // protocol-identifier-only shapes are often the real technical answer; the
+    // expanded heading tier now strips only explicit meta/self-silence
+    // signatures. These observed samples are intentionally fail-open.
+    const convergedPreserve = [
+      [
+        'BOTMUX_NOTHING_TO_SEND', '', '**Analyzing Notifications**',
+        "I'm currently processing the latest system notifications, specifically focusing on the message delivery status.",
+        '', '**Confirming Response Status**',
+        "I'm analyzing the recent botmux communications to verify no duplicate sends are needed.",
+      ].join('\n'),
+      'BOTMUX_NOTHING_TO_SEND\n\n**Resolving Botmux Queue Logic**\n\nI\'ve identified the active message queue and confirmed no follow-up action is required.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Uncovering Session ID**\n\nI\'ve pinpointed the connection to the `BOTMUX_TURN_ID` environment variable.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Debugging Cursor\'s Shell Behavior**\n\nIt seems `AckNotification` is directly tied to `<botmux_routing>` behavior.',
+    ];
+    for (const raw of convergedPreserve) {
+      writeFileSync(path, line(assistantFinal(raw)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe(raw);
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(false);
     }
   });
 
@@ -752,15 +756,15 @@ describe('drainCursorTranscript', () => {
       )).toBe(false);
     }
 
-    // Recall guard: the observed expanded-tier leak samples that motivated the
-    // PR must still strip under the strict conjunction.
+    // Recall guard: the high-confidence expanded-tier signatures (explicit
+    // meta-monologue / self-silence protocol markers) still strip under the
+    // R5-converged contract. Domain-only samples were moved to preserve
+    // expectations in the original Gemini test's convergedPreserve list.
     const stillLeaks = [
-      'BOTMUX_NOTHING_TO_SEND\n\n**Resolving Botmux Queue Logic**\n\nI\'ve identified the active message queue and confirmed no follow-up action is required.',
       'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Task Completion**\n\nI\'ve confirmed the synthetic background task for `980538` has finished.',
       'BOTMUX_NOTHING_TO_SEND\n\n**Acknowledging Receipt and Success**\n\nMy internal monologue confirms the successful transmission of the final response.',
       'BOTMUX_NOTHING_TO_SEND\n\n**Confirming User Query Handling**\n\nI\'ve identified the `<user_query>` wrapper and confirmed the appropriate `BOTMUX_NOTHING_TO_SEND` output.',
       'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'ve confirmed the `--response-kind final` transmission completed.',
-      'BOTMUX_NOTHING_TO_SEND\n\n**Uncovering Session ID**\n\nI\'ve pinpointed the connection to the `BOTMUX_TURN_ID` environment variable.',
     ];
     for (const raw of stillLeaks) {
       writeFileSync(path, line(assistantFinal(raw)));
@@ -811,12 +815,10 @@ describe('drainCursorTranscript', () => {
     }
 
     // P3: ordinary debug-topic wording ("error handling") is not an alert and
-    // the existing cleanup must keep stripping it.
+    // the legacy broad gate keeps stripping it. The domain/processing recall
+    // samples were moved to fail-open expectations under the R5 convergence.
     const stillLeaks = [
       'BOTMUX_NOTHING_TO_SEND\n\n**Debugging Parser**\n\nI\'m reviewing the error handling flow.',
-      // The real observed samples that anchor the PR's recall still strip.
-      'BOTMUX_NOTHING_TO_SEND\n\n**Resolving Botmux Queue Logic**\n\nI\'ve identified the active message queue and confirmed no follow-up action is required.',
-      'BOTMUX_NOTHING_TO_SEND\n\n**Analyzing Notifications**\n\nI\'m currently processing the latest system notifications, specifically focusing on the message delivery status.',
     ];
     for (const raw of stillLeaks) {
       writeFileSync(path, line(assistantFinal(raw)));
@@ -825,6 +827,63 @@ describe('drainCursorTranscript', () => {
       expect(r.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
       expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(true);
     }
+  });
+
+  it('R5 review 6247293797: converged strict signatures, bounded scope, O(n) safety', () => {
+    // Fifth independent review probes. Under the R5 convergence the 22 expanded
+    // heading words strip only on explicit meta/self-silence signatures; the
+    // legacy tier keeps the released broad gate. All message-loss probes below
+    // must stay verbatim with gate suppress=false.
+    const realReplies = [
+      // P2-1: a clean answer value in a later paragraph must not be deleted.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Session ID**\n\nI\'ve identified the session id.\n\nThe session id is abc-123.',
+      // P2-2: direct technical answers via legacy / expanded / additive shapes.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nJSONL stores one JSON object per line; each line is independent.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nHere is a `<user_query>` example:\n\n<user_query>hello world</user_query>',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Resolving Botmux Queue Logic**\n\nI\'ve analyzed the message queue; 12 entries remain.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'ve confirmed BOTMUX_TURN_ID is turn-123.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nI\'m currently processing the message queue; 12 entries remain.',
+      // P2-3: guard gaps (numeric status without HTTP literal; Chinese not-sent).
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'ve checked the delivery status.\n\nThe API returned status 500.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'m checking the delivery status.\n\n最终回复没有发送成功。',
+    ];
+    for (const raw of realReplies) {
+      writeFileSync(path, line(assistantFinal(raw)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe(raw);
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(false);
+      expect(shouldSuppressBridgeEmit(
+        { markTimeMs: Date.now(), isLocal: false, finalText: r.events[0].text },
+        undefined,
+        [],
+        false,
+        'send',
+      )).toBe(false);
+    }
+
+    // P3: a debug-topic body containing the bare noun "bug" still matches the
+    // legacy broad gate and must keep stripping (engineering veto is not a
+    // bare-noun denylist).
+    const debugLeaks = [
+      'BOTMUX_NOTHING_TO_SEND\n\n**Debugging Parser**\n\nI\'m reviewing the parser bug.',
+    ];
+    for (const raw of debugLeaks) {
+      writeFileSync(path, line(assistantFinal(raw)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(true);
+    }
+
+    // Rule 2 span-safety wiring (R5 coverage gap): when the Rule 2 body gate
+    // matches but the deleted reasoning span contains a real failure alert,
+    // Rule 2 must fail open and preserve the whole text.
+    const rule2Alert = 'Here is the answer.\n\n**Considering user response**\n\nThis paragraph is internal reasoning.\n\nBut the delivery failed with an error. Please retry.';
+    writeFileSync(path, line(assistantFinal(rule2Alert)));
+    const r2 = drainCursorTranscript(path, 0);
+    expect(r2.events).toHaveLength(1);
+    expect(r2.events[0].text).toBe(rule2Alert);
   });
 
   it('keeps sentinel-prefixed real delivery/status answers visible in non-adopt and adopt post text', () => {
