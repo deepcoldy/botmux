@@ -132,9 +132,9 @@ describe('Oncall analyzer boundary', () => {
   it.each<Partial<BotConfig>>([
     { sandboxNetwork: false },
     { sandboxNetworkPolicy: { version: 1, public: { mode: 'allow' }, private: { mode: 'block' } } },
-  ])('blocks a local CLI review before choosing a runtime when a network policy applies', restrictions => {
+  ])('blocks an isolated review before choosing a runtime when a network policy applies', restrictions => {
     const bot = { larkAppId: 'cli_fixture', cliId: 'codex', ...restrictions } as BotConfig;
-    expect(() => analyzerFor({ kind: 'bot-cli' }, bot, tmpdir())).toThrow('analyzer_network_policy_unsupported');
+    expect(() => analyzerFor({ kind: 'isolated-cli' }, bot, tmpdir())).toThrow('analyzer_network_policy_unsupported');
   });
 
   it('keeps chat instructions as data and generates the displayed diff on the server', async () => {

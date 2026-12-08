@@ -175,12 +175,6 @@ export interface BotOneShotExecOptions {
   argv: readonly string[];
   env: NodeJS.ProcessEnv;
   timeoutMs: number;
-  /** Written to the child's stdin, then closed. Without it stdin is ignored. */
-  stdin?: string;
-  /** Defaults to the OS temp directory. */
-  cwd?: string;
-  /** Abort kills the process tree like a timeout does. */
-  signal?: AbortSignal;
 }
 
 export type BotOneShotRunner = (
@@ -199,7 +193,7 @@ function killProcessTree(pid: number | undefined, signal: NodeJS.Signals, child:
   try { child.kill(signal); } catch { /* already exited */ }
 }
 
-export function runBotOneShotProcess(options: BotOneShotExecOptions): Promise<
+function defaultRunOneShot(options: BotOneShotExecOptions): Promise<
   { ok: true; stdout: string } | { ok: false; errorCode: string; detail: string }
 > {
   return new Promise(resolve => {
@@ -215,7 +209,6 @@ export function runBotOneShotProcess(options: BotOneShotExecOptions): Promise<
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      options.signal?.removeEventListener('abort', onAbort);
       resolve(result);
     };
 
@@ -223,17 +216,12 @@ export function runBotOneShotProcess(options: BotOneShotExecOptions): Promise<
       options.argv[0]!,
       options.argv.slice(1),
       {
-        cwd: options.cwd ?? tmpdir(),
+        cwd: tmpdir(),
         env: options.env,
-        stdio: [options.stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+        stdio: ['ignore', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
       },
     );
-    if (options.stdin !== undefined && child.stdin) {
-      // A CLI that exits without reading its input closes the pipe (EPIPE).
-      child.stdin.on('error', () => {});
-      child.stdin.end(options.stdin);
-    }
 
     child.stdout?.on('data', (chunk: Buffer) => {
       if (stdoutBytes >= MAX_ONE_SHOT_OUTPUT_BYTES) return;
@@ -278,20 +266,16 @@ export function runBotOneShotProcess(options: BotOneShotExecOptions): Promise<
       finish({ ok: true, stdout });
     });
 
-    const stop = (errorCode: string, detail: string) => {
+    const timer = setTimeout(() => {
       timedOut = true;
-      finish({ ok: false, errorCode, detail });
+      finish({ ok: false, errorCode: 'matcher_timeout', detail: `timeout after ${options.timeoutMs}ms` });
       killProcessTree(child.pid, 'SIGTERM', child);
       reapTimer = setTimeout(() => {
         killProcessTree(child.pid, 'SIGKILL', child);
       }, 1_000);
       reapTimer.unref?.();
-    };
-    const timer = setTimeout(() => stop('matcher_timeout', `timeout after ${options.timeoutMs}ms`), options.timeoutMs);
+    }, options.timeoutMs);
     timer.unref?.();
-    function onAbort() { if (!settled) stop('matcher_aborted', 'aborted'); }
-    if (options.signal?.aborted) onAbort();
-    else options.signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -342,7 +326,7 @@ export async function runBotOneShotMatcher(
     Math.min(TASK_ROUTING_LIMITS.maxMatcherTimeoutMs, options.timeoutMs ?? TASK_ROUTING_LIMITS.defaultMatcherTimeoutMs),
   );
 
-  const runner = options.runner ?? runBotOneShotProcess;
+  const runner = options.runner ?? defaultRunOneShot;
   const execResult = await runner({ argv, env, timeoutMs });
   if (!execResult.ok) return execResult;
 

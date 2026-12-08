@@ -6544,7 +6544,6 @@ interface ImprovementView {
   pendingCount?: number;
   chatNames?: Record<string, string>;
   candidates: Array<{ name: string; path: string; scope?: 'project' | 'user'; sourceLabel?: string }>;
-  cliSources?: BotCliOptionsView;
   run: { id?: string; date?: string; startedAt?: number; state: string; error?: string; coverage?: ImprovementCoverage;
     progress?: { stage: 'reading' | 'analyzing'; done?: number; total?: number } } | null;
   nextCursor?: string;
@@ -6630,6 +6629,7 @@ const improvementRunErrorLabels = {
   isolated_cli_login_required: 'botDefaults.oncallImproveRunError.isolated_cli_login_required',
   isolated_cli_failed: 'botDefaults.oncallImproveRunError.isolated_cli_failed',
   isolated_cli_file_unsupported: 'botDefaults.oncallImproveRunError.isolated_cli_file_unsupported',
+  analyzer_unsupported: 'botDefaults.oncallImproveRunError.analyzer_unsupported',
   analyzer_network_policy_unsupported: 'botDefaults.oncallImproveRunError.analyzer_network_policy_unsupported',
   model_key_unavailable: 'botDefaults.oncallImproveRunError.model_key_unavailable',
   model_request_failed: 'botDefaults.oncallImproveRunError.model_request_failed',
@@ -6644,10 +6644,6 @@ const improvementRunErrorLabels = {
   invalid_analyzer_edit_hidden_characters: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_hidden_characters',
   invalid_analyzer_edit_evidence: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_evidence',
   invalid_analyzer_edit_context_only: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_context_only',
-  bot_cli_failed: 'botDefaults.oncallImproveRunError.bot_cli_failed',
-  bot_cli_timeout: 'botDefaults.oncallImproveRunError.bot_cli_timeout',
-  bot_cli_unsupported: 'botDefaults.oncallImproveRunError.bot_cli_unsupported',
-  bot_cli_source_missing: 'botDefaults.oncallImproveRunError.bot_cli_source_missing',
   sensitive_target_content: 'botDefaults.oncallImproveRunError.sensitive_target_content',
   unsafe_analyzer_edit: 'botDefaults.oncallImproveRunError.unsafe_analyzer_edit',
   analyzer_input_too_large: 'botDefaults.oncallImproveRunError.analyzer_input_too_large',
@@ -6655,16 +6651,6 @@ const improvementRunErrorLabels = {
   lark_temporarily_unavailable: 'botDefaults.oncallImproveRunError.lark_temporarily_unavailable',
   authority_changed: 'botDefaults.oncallImproveRunError.authority_changed',
 } as const;
-
-const isolatedCliRunErrors = new Set([
-  'isolated_cli_unsupported',
-  'isolated_cli_native_required',
-  'isolated_cli_no_tool_mode_unverified',
-  'isolated_cli_unavailable',
-  'isolated_cli_login_required',
-  'isolated_cli_failed',
-  'isolated_cli_file_unsupported',
-]);
 
 function formatImprovementRunStatus(tr: ReturnType<typeof useT>, status: string): string {
   const key = improvementRunStatusLabels[status as keyof typeof improvementRunStatusLabels];
@@ -6687,22 +6673,6 @@ function sameRunIdentity(a: ImprovementView['run'], b: ImprovementView['run']): 
 interface ImprovementAuthorizationResponse {
   readiness: ImprovementReadiness;
   diagnostics?: AuthorizationDiagnostics;
-}
-
-type BotCliSourceView = { appId: string; cliId: string; launcher: string; model?: string; usedBy: string[]; appIds: string[] };
-type BotCliOptionsView = { installed: string[]; setups: BotCliSourceView[] };
-const botCliNames: Record<string, string> = {
-  'claude-code': 'Claude Code', codex: 'Codex', traex: 'TraeX', opencode: 'OpenCode', antigravity: 'Antigravity',
-};
-// CLI first, then what tells two setups of one CLI apart: the executable and model.
-function botCliSetupLabel(source: Pick<BotCliSourceView, 'cliId' | 'launcher' | 'model'>): string {
-  return [botCliNames[source.cliId] ?? source.cliId, source.launcher, source.model].filter(Boolean).join(' · ');
-}
-
-// Keep the option short enough to read: at most two names, then a count.
-function botCliUsedBy(names: string[], tr: (key: string, params?: Record<string, string | number>) => string): string {
-  return names.length <= 2 ? names.join(' / ')
-    : tr('botDefaults.oncallImproveBotCliUsedByMore', { names: names.slice(0, 2).join(' / '), count: names.length });
 }
 
 /** Blank and the default text both mean "use the default", as the server stores them. */
@@ -7058,20 +7028,8 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     { id: 'all', label: tV2('All'), help: tV2('AllHelp'), badge: tV2('Recommended') },
     { id: 'rules', label: tV2('Rules'), help: tV2('RulesHelp') },
   ] as const;
-  const cliOptions = view?.cliSources ?? { installed: [], setups: [] };
-  const ownCliSetup = cliOptions.setups.find(setup => setup.appIds.includes(bot.larkAppId));
-  const otherCliSetups = cliOptions.setups.filter(setup => setup !== ownCliSetup);
-  const cliChoice = draft.analyzer.kind !== 'bot-cli' ? '' : draft.analyzer.cliId ? `cli:${draft.analyzer.cliId}`
-    : draft.analyzer.fromBot && draft.analyzer.fromBot !== bot.larkAppId ? `bot:${draft.analyzer.fromBot}` : '';
-  // A saved setup that left the list stays selectable.
-  const missingSetup = cliChoice.startsWith('bot:') && !otherCliSetups.some(setup => `bot:${setup.appId}` === cliChoice)
-    ? cliChoice.slice(4) : undefined;
   const analyzerLabel = tr(draft.analyzer.kind === 'isolated-cli' ? 'botDefaults.oncallV2LocalAnalyzer'
-    : draft.analyzer.kind === 'bot-cli' ? 'botDefaults.oncallImproveBotCli' : 'botDefaults.oncallImproveHttp');
-  const switchToBotCliAnalyzer = () => {
-    setDraft(current => (current.analyzer.kind === 'bot-cli' ? current : { ...current, analyzer: { kind: 'bot-cli' } }));
-    setAdvancedOpen(true);
-  };
+    : draft.analyzer.kind === 'unsupported' ? 'botDefaults.oncallImproveUnsupportedAnalyzer' : 'botDefaults.oncallImproveHttp');
   const latestRun = working ? view?.run ?? null : null;
   const showRunStatusCard = Boolean(
     latestRun && (
@@ -7084,11 +7042,6 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const runTimeLabel = latestRun?.startedAt
     ? new Date(latestRun.startedAt).toLocaleString()
     : latestRun?.date ?? '';
-  const canSwitchToBotCli = Boolean(
-    latestRun?.state === 'failed'
-    && isolatedCliRunErrors.has(latestRun.error ?? '')
-    && draft.analyzer.kind === 'isolated-cli',
-  );
   const run = () => { const key = manualKey ?? oncallRequestId(); setManualKey(key); void action('run', { key }); };
   const authorize = () => void action('authorize', { config: draft });
   const editName = (name: string) => setDraft(current => ({ ...current, playbookSkillName: name,
@@ -7316,29 +7269,14 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
             <select value={draft.analyzer.kind} disabled={disabled} onChange={event => {
               const kind = event.currentTarget.value;
               setDraft({ ...draft, analyzer: kind === 'isolated-cli' ? { kind: 'isolated-cli' }
-                : kind === 'bot-cli' ? { kind: 'bot-cli' } : { kind: 'openai-compatible', endpoint: '', model: '' } });
+                : { kind: 'openai-compatible', endpoint: '', model: '' } });
             }}>
               <option value="isolated-cli">{tr('botDefaults.oncallImproveIsolated')}</option>
-              <option value="bot-cli">{tr('botDefaults.oncallImproveBotCli')}</option>
+              {draft.analyzer.kind === 'unsupported' && <option value="unsupported" disabled>
+                {tr('botDefaults.oncallImproveUnsupportedAnalyzer')}
+              </option>}
               <option value="openai-compatible">{tr('botDefaults.oncallImproveHttp')}</option>
             </select></label>
-          {draft.analyzer.kind === 'bot-cli' && <label><FieldTitle>{tr('botDefaults.oncallImproveBotCliPick')}</FieldTitle>
-            <select value={cliChoice} disabled={disabled} onChange={event => {
-              const value = event.currentTarget.value;
-              setDraft({ ...draft, analyzer: value.startsWith('cli:') ? { kind: 'bot-cli', cliId: value.slice(4) as never }
-                : value.startsWith('bot:') ? { kind: 'bot-cli', fromBot: value.slice(4) } : { kind: 'bot-cli' } });
-            }}>
-              <option value="">{tr('botDefaults.oncallImproveBotCliFollow', { cli: ownCliSetup ? botCliSetupLabel(ownCliSetup) : (bot.cliId ?? '') })}</option>
-              {cliOptions.installed.length > 0 && <optgroup label={tr('botDefaults.oncallImproveBotCliDefaults')}>
-                {cliOptions.installed.map(cli => <option key={cli} value={`cli:${cli}`}>{tr('botDefaults.oncallImproveBotCliDefault', { cli: botCliNames[cli] ?? cli })}</option>)}
-              </optgroup>}
-              {(otherCliSetups.length > 0 || missingSetup) && <optgroup label={tr('botDefaults.oncallImproveBotCliSetups')}>
-                {otherCliSetups.map(setup => <option key={setup.appId} value={`bot:${setup.appId}`}>
-                  {tr('botDefaults.oncallImproveBotCliSetup', { setup: botCliSetupLabel(setup), bots: botCliUsedBy(setup.usedBy, tr) })}</option>)}
-                {missingSetup && <option value={`bot:${missingSetup}`}>{missingSetup}</option>}
-              </optgroup>}
-            </select>
-            <small>{tr('botDefaults.oncallImproveBotCliHelp')}</small></label>}
         </div>
         {draft.analyzer.kind === 'openai-compatible' && <div className="oncall-improve-fields">
           {(['endpoint', 'model', 'apiKeyEnv'] as const).map(key => <label key={key}><FieldTitle>{tr(key === 'endpoint' ? 'botDefaults.oncallImproveEndpoint'
@@ -7382,10 +7320,6 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
             </div>
             <p>{formatImprovementRunError(tr, latestRun.error)}</p>
           </div>
-          {canSwitchToBotCli && <div className="oncall-v2-actions">
-            <button type="button" className="btn-sm oncall-v2-amber" data-action="switch-oncall-bot-cli-analyzer"
-              disabled={disabled} onClick={switchToBotCliAnalyzer}>{tr('botDefaults.oncallImproveRunSwitchBotCli')}</button>
-          </div>}
         </div>
       </section>
     ) : latestRun.state === 'running' ? (

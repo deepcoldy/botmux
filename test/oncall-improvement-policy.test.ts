@@ -71,19 +71,6 @@ describe('Oncall improvement policy', () => {
     })).toThrow('invalid_analyzer');
   });
 
-  it('accepts the bot-cli analyzer with an optional source bot and rejects anything else', () => {
-    expect(normalizeOncallSelfImprovementConfig({ ...settings, analyzer: { kind: 'bot-cli' } })!.analyzer).toEqual({ kind: 'bot-cli' });
-    expect(normalizeOncallSelfImprovementConfig({ ...settings, analyzer: { kind: 'bot-cli', fromBot: 'cli_source' } })!.analyzer)
-      .toEqual({ kind: 'bot-cli', fromBot: 'cli_source' });
-    expect(normalizeOncallSelfImprovementConfig({ ...settings, analyzer: { kind: 'bot-cli', cliId: 'antigravity' } })!.analyzer)
-      .toEqual({ kind: 'bot-cli', cliId: 'antigravity' });
-    for (const analyzer of [{ kind: 'bot-cli', cliId: 'unknown-cli' }, { kind: 'bot-cli', fromBot: 'cli_source', cliId: 'codex' },{ kind: 'bot-cli', fromBot: '../etc' }, { kind: 'bot-cli', fromBot: 7 }, { kind: 'bot-cli', model: 'x' },
-      { kind: 'isolated-cli', fromBot: 'cli_source' },
-      { kind: 'openai-compatible', endpoint: 'https://example.test/v1/chat/completions', model: 'x', fromBot: 'cli_source' }]) {
-      expect(() => normalizeOncallSelfImprovementConfig({ ...settings, analyzer })).toThrow();
-    }
-  });
-
   it('keeps a disabled saved configuration visible when offline and in modified-only', () => {
     const saved = normalizeOncallSelfImprovementConfig({ ...settings, enabled: false });
     const offline = sparseOverridesFromRawBotConfig({ oncallSelfImprovement: saved });

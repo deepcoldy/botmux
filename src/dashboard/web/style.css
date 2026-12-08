@@ -38382,25 +38382,6 @@ dialog.onboarding-dialog .onboarding-field > input[type="password"] { box-sizing
   width: 100%;
 }
 
-/* Title above the control in every column; a select sized by its longest
-   option must not push past the grid cell. */
-.oncall-improve-fields > label {
-  display: grid;
-  gap: 4px;
-  align-content: start;
-  min-width: 0;
-}
-.oncall-improve-fields > label > select {
-  width: 100%;
-  min-width: 0;
-  max-width: 100%;
-  text-overflow: ellipsis;
-}
-.oncall-improve-fields > label > small {
-  color: var(--muted);
-  line-height: 1.5;
-}
-
 .oncall-improve-actions,
 .oncall-improve-check {
   display: flex;

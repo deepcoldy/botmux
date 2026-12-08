@@ -3,25 +3,12 @@ import { isValidTimeZone, zonedDateParts } from '../../utils/timezone.js';
 import { DEFAULT_ONCALL_REVIEW_PROMPT, MAX_ONCALL_REVIEW_PROMPT_CHARS } from './review-prompt.js';
 import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from '../owner-group-follow-policy.js';
 
-/** CLIs the `bot-cli` analyzer can drive in one-shot mode. */
-export const BOT_CLI_ANALYZER_CLIS = ['claude-code', 'codex', 'traex', 'opencode', 'antigravity'] as const;
-export type BotCliAnalyzerCli = typeof BOT_CLI_ANALYZER_CLIS[number];
-
 export type AnalyzerConfig = { kind: 'isolated-cli' } | {
   kind: 'openai-compatible';
   endpoint: string;
   model: string;
   apiKeyEnv?: string;
-} | {
-  /** Run the review as a one-shot call of a local CLI, launched exactly like
-   *  the bot `fromBot` (default: this bot) launches its CLI: same wrapper or
-   *  executable, model, per-bot env and profile. A machine with several Codex
-   *  or Claude setups picks one by picking the bot that uses it. `cliId`
-   *  instead runs that CLI's default local install (PATH, default login). */
-  kind: 'bot-cli';
-  fromBot?: string;
-  cliId?: BotCliAnalyzerCli;
-};
+} | { kind: 'unsupported' };
 
 export function validatePlaybookSkillName(name: string): boolean {
   return /^[a-z0-9][a-z0-9-]{0,47}$/.test(name);
@@ -100,17 +87,15 @@ export function normalizeOncallSelfImprovementConfig(raw: unknown): OncallSelfIm
   }
   if (enabled && !teamRole && !paths.length && !playbookSkillName) throw new Error('target_required');
 
-  const a = record(value.analyzer ?? { kind: 'isolated-cli' }, ['kind', 'endpoint', 'model', 'apiKeyEnv', 'fromBot', 'cliId']);
+  const rawAnalyzer = value.analyzer ?? { kind: 'isolated-cli' };
+  // Keep configurations written by the preview readable without running another analyzer.
+  const legacy = typeof rawAnalyzer === 'object' && !Array.isArray(rawAnalyzer)
+    && (rawAnalyzer as Record<string, unknown>).kind === 'bot-cli';
+  const a = legacy ? { kind: 'unsupported' } : record(rawAnalyzer, ['kind', 'endpoint', 'model', 'apiKeyEnv']);
   let analyzer: AnalyzerConfig;
-  if (a.kind === 'isolated-cli' && Object.keys(a).length === 1) {
-    analyzer = { kind: 'isolated-cli' };
-  } else if (a.kind === 'bot-cli' && Object.keys(a).every(key => key === 'kind' || key === 'fromBot' || key === 'cliId')
-    && (a.fromBot === undefined || a.cliId === undefined)
-    && (a.fromBot === undefined || (typeof a.fromBot === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(a.fromBot)))
-    && (a.cliId === undefined || (BOT_CLI_ANALYZER_CLIS as readonly unknown[]).includes(a.cliId))) {
-    analyzer = { kind: 'bot-cli', ...(a.fromBot ? { fromBot: a.fromBot as string } : {}),
-      ...(a.cliId ? { cliId: a.cliId as BotCliAnalyzerCli } : {}) };
-  } else if (a.kind === 'openai-compatible' && a.fromBot === undefined && a.cliId === undefined && typeof a.endpoint === 'string' && a.endpoint.length <= 2048
+  if ((a.kind === 'isolated-cli' || a.kind === 'unsupported') && Object.keys(a).length === 1) {
+    analyzer = { kind: a.kind };
+  } else if (a.kind === 'openai-compatible' && typeof a.endpoint === 'string' && a.endpoint.length <= 2048
     && typeof a.model === 'string' && a.model.trim().length > 0 && a.model.length <= 150
     && (a.apiKeyEnv === undefined || (typeof a.apiKeyEnv === 'string' && /^BOTMUX_ONCALL_MODEL_[A-Z0-9_]+$/.test(a.apiKeyEnv)))) {
     const url = new URL(a.endpoint);

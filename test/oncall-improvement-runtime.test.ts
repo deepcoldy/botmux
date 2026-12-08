@@ -2,8 +2,9 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import type { BotConfig } from '../src/bot-registry.js';
+import { parseBotConfigsFromText, type BotConfig } from '../src/bot-registry.js';
 import { readTeamRoleStrict } from '../src/core/role-resolver.js';
+import { analyzerFor } from '../src/services/oncall-improvement/analyzer.js';
 import { oncallAuthorizationDiagnostics } from '../src/services/oncall-improvement/authorization-diagnostics.js';
 import { createOncallImprovementRuntime, improvementDashboardUrl } from '../src/services/oncall-improvement/runtime.js';
 import { ImprovementStore, type ImprovementProposal } from '../src/services/oncall-improvement/store.js';
@@ -35,23 +36,23 @@ async function waitForRunToSettle(runtime: ReturnType<typeof createOncallImprove
   });
 }
 
-function fixture() {
+function fixture(makeAnalyzer?: typeof analyzerFor) {
   const dataDir = realpathSync(mkdtempSync(join(tmpdir(), 'oncall-runtime-')));
   let now = day + 40 * 60_000;
   let currentOwner = owner;
   let ready = true;
   let deferredAnalysis: ReturnType<typeof heldOperation> | undefined;
   let deferredNotification: ReturnType<typeof heldOperation> | undefined;
-  let deferredSwitch: ReturnType<typeof heldOperation> | undefined;
+  let deferredFailureNotice: ReturnType<typeof heldOperation> | undefined;
   let deferredPair: ReturnType<typeof heldOperation> | undefined;
   let notifications = 0;
   let analysisError: Error | undefined;
   let analysisOutput: string | undefined;
   let lastInstructions = '';
-  const switchSuggestions: string[] = [];
-  const switchAttempts: string[] = [];
+  const failureNotices: string[] = [];
+  const failureAttempts: string[] = [];
   const collectionWindows: Array<{ from: number; to: number }> = [];
-  let failSwitch = false;
+  let failFailureNotice = false;
   const startNotices: string[] = [];
   let pairingNonce = '';
   const refreshed: ImprovementProposal[] = [];
@@ -73,14 +74,14 @@ function fixture() {
       return { coverage: { chatsRead: 1, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false },
         evidence: [{ id: 'observed', source: 'oncall', text: 'Please repeat the reproduction step.', at: to }] };
     },
-    analyzer: () => ({ analyze: async (system: string) => {
+    analyzer: makeAnalyzer ?? (() => ({ analyze: async (system: string) => {
       lastInstructions = system;
       await deferredAnalysis?.wait();
       if (analysisError) throw analysisError;
       if (analysisOutput !== undefined) return analysisOutput;
       return JSON.stringify({ edits: [{ targetId: 'team-role', evidenceIds: ['observed'], rationale: 'Avoid repeat questions.',
         content: 'Record the reproduction steps.' }] });
-    } }),
+    } })),
     notify: async (_proposal, current) => {
       if (!current()) throw new Error('stale');
       const id = 'om_fixture_' + ++notifications;
@@ -96,12 +97,12 @@ function fixture() {
     refreshCard: async (proposal, current) => {
       if (current()) refreshed.push(proposal);
     },
-    suggestSwitch: async (recipient, error, runId, current) => {
+    notifyFailure: async (recipient, error, runId, current) => {
       if (!current()) throw new Error('stale');
-      switchAttempts.push(runId);
-      if (failSwitch) throw new Error('send_failed');
-      switchSuggestions.push(`${recipient}:${error}`);
-      await deferredSwitch?.wait();
+      failureAttempts.push(runId);
+      if (failFailureNotice) throw new Error('send_failed');
+      failureNotices.push(`${recipient}:${error}`);
+      await deferredFailureNotice?.wait();
     },
     notifyStarted: async (recipient, runId, current) => {
       if (current()) startNotices.push(`${recipient}:${runId}`);
@@ -109,10 +110,10 @@ function fixture() {
   });
   const runtime = create();
   const store = new ImprovementStore(dataDir, appId, () => now);
-  return { dataDir, runtime, store, create, bot, config, refreshed, pairOwners, switchSuggestions, switchAttempts, startNotices, collectionWindows,
+  return { dataDir, runtime, store, create, bot, config, refreshed, pairOwners, failureNotices, failureAttempts, startNotices, collectionWindows,
     failAnalysis: (error: Error | undefined) => { analysisError = error; },
-    failSwitch: (value: boolean) => { failSwitch = value; },
-    blockSwitch: () => deferredSwitch = heldOperation(),
+    failFailureNotice: (value: boolean) => { failFailureNotice = value; },
+    blockFailureNotice: () => deferredFailureNotice = heldOperation(),
     answerWith: (output: string | undefined) => { analysisOutput = output; },
     lastInstructions: () => lastInstructions,
     setTime: (value: number) => { now = value; }, setOwner: (value: string) => { currentOwner = value; },
@@ -122,7 +123,7 @@ function fixture() {
       runtime.stop();
       deferredAnalysis?.complete();
       deferredNotification?.complete();
-      deferredSwitch?.complete();
+      deferredFailureNotice?.complete();
       deferredPair?.complete();
       rmSync(dataDir, { recursive: true, force: true });
     },
@@ -397,21 +398,21 @@ async function claimRun(runtime: ReturnType<typeof createOncallImprovementRuntim
   await vi.waitFor(async () => expect((await runtime.run(key, owner)).status).toBe('claimed'));
 }
 
-it('offers the bot-cli switch once per isolated-analyzer refusal and stays quiet on repeats or transient failures', async () => {
+it('notifies the owner once for consecutive isolated analyzer failures with the same cause', async () => {
   const f = fixture();
   try {
     f.failAnalysis(new Error('isolated_cli_native_required'));
     await claimRun(f.runtime, 'refused-1');
     await waitForRunToSettle(f.runtime);
     expect(f.store.read().run).toMatchObject({ state: 'failed', error: 'isolated_cli_native_required' });
-    await vi.waitFor(() => expect(f.switchSuggestions).toEqual([`${owner}:isolated_cli_native_required`]));
+    await vi.waitFor(() => expect(f.failureNotices).toEqual([`${owner}:isolated_cli_native_required`]));
 
     // Same cause again (a nightly rerun): no second card.
     await claimRun(f.runtime, 'refused-2');
     await waitForRunToSettle(f.runtime);
     expect(f.store.read().run?.error).toBe('isolated_cli_native_required');
 
-    // A CLI crash is not a configuration refusal.
+    // An execution failure is a different cause.
     f.failAnalysis(new Error('isolated_cli_failed'));
     await claimRun(f.runtime, 'crash');
     await waitForRunToSettle(f.runtime);
@@ -421,78 +422,99 @@ it('offers the bot-cli switch once per isolated-analyzer refusal and stays quiet
     f.failAnalysis(new Error('isolated_cli_unsupported'));
     await claimRun(f.runtime, 'refused-3');
     await waitForRunToSettle(f.runtime);
-    await vi.waitFor(() => expect(f.switchSuggestions).toHaveLength(2));
-    expect(f.switchSuggestions[1]).toBe(`${owner}:isolated_cli_unsupported`);
+    await vi.waitFor(() => expect(f.failureNotices).toHaveLength(3));
+    expect(f.failureNotices[2]).toBe(`${owner}:isolated_cli_unsupported`);
   } finally { f.dispose(); }
 });
 
-it('does not offer the switch when the bot already reviews with its CLI', async () => {
+it('does not send isolation guidance for a different analyzer', async () => {
   const f = fixture();
   try {
-    f.bot.oncallSelfImprovement = { ...f.config, analyzer: { kind: 'bot-cli' } };
+    f.bot.oncallSelfImprovement = { ...f.config, analyzer: { kind: 'openai-compatible', endpoint: 'https://model.example.test/v1/chat/completions', model: 'fixture' } };
     f.runtime.configChanged();
     f.failAnalysis(new Error('isolated_cli_unsupported'));
-    await claimRun(f.runtime, 'bot-cli-run');
+    await claimRun(f.runtime, 'http-run');
     await waitForRunToSettle(f.runtime);
     expect(f.store.read().run?.state).toBe('failed');
-    expect(f.switchSuggestions).toEqual([]);
+    expect(f.failureNotices).toEqual([]);
   } finally { f.dispose(); }
 });
 
-it('retries a failed switch delivery after restart and reuses its delivery ID', async () => {
+it('retries a failed notification delivery after restart and reuses its delivery ID', async () => {
   const f = fixture();
   let resumed: ReturnType<typeof f.create> | undefined;
   try {
     f.failAnalysis(new Error('isolated_cli_unsupported'));
-    f.failSwitch(true);
+    f.failFailureNotice(true);
     await claimRun(f.runtime, 'switch-first');
     await waitForRunToSettle(f.runtime);
-    expect(f.switchSuggestions).toEqual([]);
-    const noticeId = f.switchAttempts[0];
+    expect(f.failureNotices).toEqual([]);
+    const noticeId = f.failureAttempts[0];
     expect(noticeId).toBeTruthy();
     f.runtime.stop();
 
-    f.failSwitch(false);
+    f.failFailureNotice(false);
     resumed = f.create();
     await claimRun(resumed, 'switch-retry');
     await waitForRunToSettle(resumed);
     await claimRun(resumed, 'switch-repeat');
     await waitForRunToSettle(resumed);
-    expect(f.switchAttempts).toEqual([noticeId, noticeId]);
-    expect(f.switchSuggestions).toEqual([`${owner}:isolated_cli_unsupported`]);
+    expect(f.failureAttempts).toEqual([noticeId, noticeId]);
+    expect(f.failureNotices).toEqual([`${owner}:isolated_cli_unsupported`]);
   } finally { resumed?.stop(); f.dispose(); }
 });
 
-it('allows a manual rerun while the switch card delivery awaits its receipt', async () => {
+it('allows a manual rerun while the failure card delivery awaits its receipt', async () => {
   const f = fixture();
   try {
-    const delivery = f.blockSwitch();
+    const delivery = f.blockFailureNotice();
     f.failAnalysis(new Error('isolated_cli_unsupported'));
     await claimRun(f.runtime, 'before-switch');
     await delivery.entered;
-    f.bot.oncallSelfImprovement = { ...f.config, analyzer: { kind: 'bot-cli' } };
+    f.bot.oncallSelfImprovement = { ...f.config, analyzer: { kind: 'openai-compatible', endpoint: 'https://model.example.test/v1/chat/completions', model: 'fixture' } };
     f.runtime.configChanged();
     f.failAnalysis(undefined);
     await vi.waitFor(async () => expect((await f.runtime.run('after-switch')).status).toBe('claimed'));
     await waitForRunToSettle(f.runtime);
     expect(f.store.read().run).toMatchObject({ key: 'after-switch', state: 'done' });
     delivery.complete();
-    await vi.waitFor(() => expect(f.store.read().switchNotice?.sent).toBe(true));
+    await vi.waitFor(() => expect(f.store.read().failureNotice?.sent).toBe(true));
   } finally { f.dispose(); }
 });
 
-it('reports busy synchronously when the switch card encounters a run still unwinding', async () => {
+it('sends a settings notice even when an older switch card already has a delivery receipt', async () => {
   const f = fixture();
   try {
-    const analysis = f.blockAnalyzer();
-    await claimRun(f.runtime, 'before-switch');
-    await analysis.entered;
-    f.bot.oncallSelfImprovement = { ...f.config, analyzer: { kind: 'bot-cli' } };
-    f.runtime.configChanged();
-    expect(f.runtime.requestManualRun('after-switch', owner)).toBe('busy');
-    analysis.complete();
+    await f.runtime.check();
+    const error = 'isolated_cli_unsupported';
+    f.store.transaction(state => {
+      Object.assign(state, { switchNotice: { epoch: state.configEpoch, error, runId: 'old-card', sent: true } });
+      return { value: undefined };
+    });
+    f.failAnalysis(new Error(error));
+    await claimRun(f.runtime, 'new-settings-notice');
     await waitForRunToSettle(f.runtime);
-    expect(f.store.manualRun('after-switch')).toBeUndefined();
+    expect(f.failureNotices).toEqual([`${owner}:${error}`]);
+    expect(f.store.read().failureNotice).toMatchObject({ runId: f.store.read().run?.id, sent: true });
+  } finally { f.dispose(); }
+});
+
+it('loads a legacy analyzer from bots.json and records its run as unsupported without collecting evidence', async () => {
+  const f = fixture(analyzerFor);
+  try {
+    const [saved] = parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: appId, larkAppSecret: 'fixture-secret', cliId: 'grok', allowedUsers: [owner],
+      oncallSelfImprovement: { ...f.config, analyzer: { kind: 'bot-cli', fromBot: 'cli_legacy' } },
+    }]));
+    f.bot.cliId = saved.cliId;
+    f.bot.oncallSelfImprovement = saved.oncallSelfImprovement;
+    await claimRun(f.runtime, 'legacy-analyzer');
+    await waitForRunToSettle(f.runtime);
+    expect(f.runtime.status(owner)).toMatchObject({
+      config: { analyzer: { kind: 'unsupported' } },
+      run: { state: 'failed', error: 'analyzer_unsupported' },
+    });
+    expect(f.collectionWindows).toEqual([]);
   } finally { f.dispose(); }
 });
 

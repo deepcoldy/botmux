@@ -1,6 +1,6 @@
 import { sessionCliPathOverride } from '../../core/cli-selection-snapshot.js';
-import { ONCALL_IMPROVEMENT_ACTION, ONCALL_IMPROVEMENT_PAIR_ACTION, ONCALL_IMPROVEMENT_SWITCH_ACTION } from './oncall-improvement-card.js';
-import { getOncallImprovementRuntime, switchOncallImprovementToBotCli } from '../../services/oncall-improvement/runtime.js';
+import { ONCALL_IMPROVEMENT_ACTION, ONCALL_IMPROVEMENT_PAIR_ACTION } from './oncall-improvement-card.js';
+import { getOncallImprovementRuntime } from '../../services/oncall-improvement/runtime.js';
 import { recentRepoChoices } from '../../core/recent-repo-choices.js';
 import { answerDispatchTaskConsent, TASK_CONSENT_ACTION } from './dispatch-task-consent.js';
 import { readDispatchReportBindingSecret } from '../../core/dispatch-report-binding.js';
@@ -1811,25 +1811,6 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
   // Use the receiving bot's allowedUsers — the operator open_id in card actions
   // is scoped to the app that received the callback.
   const operatorOpenId = data?.operator?.open_id;
-  if (value?.action === ONCALL_IMPROVEMENT_SWITCH_ACTION) {
-    const english = larkAppId && localeForBot(larkAppId) === 'en';
-    if (!larkAppId || !operatorOpenId) return { toast: { type: 'warning', content: english ? 'Owner required' : '仅主人可操作' } };
-    try {
-      const result = await switchOncallImprovementToBotCli(larkAppId, operatorOpenId);
-      if (result === 'switched_busy') {
-        return { toast: { type: 'info', content: english
-          ? 'Switched to Review with CLI. Try again in the Dashboard after the current run ends.'
-          : '已改用 CLI 复盘。请等当前复盘结束，再到 Dashboard 试跑。' } };
-      }
-      return { toast: result === 'switched'
-        ? { type: 'success', content: english ? 'Switched to Review with CLI. Rerun requested.' : '已改用 CLI 复盘，已请求重跑' }
-        : { type: 'info', content: english ? 'Analyzer was already changed' : '分析方式已经改过了' } };
-    } catch (error) {
-      const owner = error instanceof Error && error.message === 'owner_required';
-      return { toast: { type: 'warning', content: owner ? (english ? 'Owner required' : '仅主人可操作')
-        : (english ? 'Could not switch. Change it in the Dashboard.' : '切换失败，请到 Dashboard 修改') } };
-    }
-  }
   if (value?.action === ONCALL_IMPROVEMENT_ACTION || value?.action === ONCALL_IMPROVEMENT_PAIR_ACTION) {
     const runtime = larkAppId ? getOncallImprovementRuntime(larkAppId) : undefined;
     const english = larkAppId && localeForBot(larkAppId) === 'en';

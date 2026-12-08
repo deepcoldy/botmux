@@ -4,7 +4,6 @@ import type { EvidenceRef, ImprovementProposal } from '../../services/oncall-imp
 
 export const ONCALL_IMPROVEMENT_PAIR_ACTION = 'oncall_improvement_pair';
 export const ONCALL_IMPROVEMENT_ACTION = 'oncall_improvement_decision';
-export const ONCALL_IMPROVEMENT_SWITCH_ACTION = 'oncall_improvement_switch_bot_cli';
 
 function markdown(text: string): string {
   return text.replace(/[&<>]/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[char]!))
@@ -96,8 +95,8 @@ const isolatedFailureReasons: Record<string, [zh: string, en: string]> = {
     '这个 Bot 的配置不在隔离模式的支持范围内（比如用了独立 Codex 登录、包装脚本、实例池，或者不是 Linux 上的 Codex / Claude Code）。',
     'This bot\'s setup is outside what isolated mode supports (for example a private Codex login, a wrapper, an instance pool, or not Codex / Claude Code on Linux).'],
   isolated_cli_native_required: [
-    'CLI 程序是一个脚本（比如 todex 的包装脚本），隔离模式只接受官方原生二进制。',
-    'The CLI executable is a script (such as a todex wrapper); isolated mode only accepts the official native binary.'],
+    '当前 CLI 是包装脚本，隔离模式需要原生二进制。',
+    'The configured CLI is a wrapper script. Isolated mode requires a native binary.'],
   isolated_cli_no_tool_mode_unverified: [
     '本机这个 CLI 版本没有隔离模式需要的「无工具」参数。',
     'This CLI version lacks the no-tools flags isolated mode needs.'],
@@ -107,26 +106,25 @@ const isolatedFailureReasons: Record<string, [zh: string, en: string]> = {
   isolated_cli_unavailable: [
     '本机找不到隔离模式需要的 CLI 或 bwrap。',
     'The CLI or bwrap needed by isolated mode is not available on this machine.'],
+  isolated_cli_failed: ['隔离 CLI 执行异常退出。', 'The isolated CLI exited unexpectedly.'],
+  isolated_cli_file_unsupported: ['CLI 凭据文件格式不受支持或超出大小限制。', 'The CLI credential file is unsupported or too large.'],
 };
 
-/** DM sent when the strict isolated analyzer cannot run for this bot: says
- *  why in plain words and offers a one-click switch to the bot's own CLI. */
-export function buildOncallImprovementSwitchCard(error: string, english: boolean, dashboardUrl?: string): string {
+/** Explain the isolated analyzer failure and direct the owner to its settings. */
+export function buildOncallImprovementFailureCard(error: string, english: boolean, dashboardUrl?: string): string {
   const reason = isolatedFailureReasons[error]?.[english ? 1 : 0] ?? (english ? `Error: ${error}` : `错误：${error}`);
   const body = english
-    ? `**Why:** ${reason}\n\nYou can switch to **Review with CLI**: the review runs on this bot's own CLI and settings (proxy, model, login included). Proposed changes still come to you as an approval card first.`
-    : `**原因：**${reason}\n\n可以改用 **「用 CLI 复盘」**：直接用这个 Bot 平时的 CLI 和配置（代理、模型、登录都照旧）来复盘。生成的修改建议照样先发审批卡给你确认。`;
+    ? `${reason}\n\nOpen Advanced settings in the Dashboard to check the isolated analyzer or choose OpenAI-compatible HTTP.`
+    : `${reason}\n\n可在 Dashboard 的高级设置中检查隔离分析器，或选择 OpenAI-compatible HTTP。`;
   return JSON.stringify({
     config: { wide_screen_mode: true },
     header: { template: 'orange', title: { tag: 'plain_text', content: english ? 'Oncall self-improvement did not run' : 'Oncall 自我改进没跑成' } },
     elements: [
       { tag: 'markdown', content: body },
-      { tag: 'action', actions: [
-        { tag: 'button', type: 'primary', text: { tag: 'plain_text', content: english ? 'Switch and run again' : '改用 CLI 复盘并重跑' },
-          value: { action: ONCALL_IMPROVEMENT_SWITCH_ACTION } },
-        ...(dashboardUrl ? [{ tag: 'button', type: 'default', url: dashboardUrl,
-          text: { tag: 'plain_text', content: english ? 'Open settings' : '打开设置' } }] : []),
-      ] },
+      ...(dashboardUrl ? [{ tag: 'action', actions: [{
+        tag: 'button', type: 'primary', url: dashboardUrl,
+        text: { tag: 'plain_text', content: english ? 'Open settings' : '去设置' },
+      }] }] : []),
     ],
   });
 }

@@ -92,7 +92,8 @@ export interface ImprovementState {
   readySource?: 'local' | 'platform';
   daily: Record<string, string>;
   run?: ImprovementRun;
-  switchNotice?: { epoch: number; error: string; runId: string; sent?: true };
+  // The settings-link card has its own delivery receipt, independent of older switch cards.
+  failureNotice?: { epoch: number; error: string; runId: string; sent?: true };
   manual: ManualClaim[];
   proposals: ProposalIndex[];
 }

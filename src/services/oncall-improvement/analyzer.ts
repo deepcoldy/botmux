@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { loopbackFetch } from '../../core/loopback-fetch.js';
@@ -9,14 +9,10 @@ import { locateExecutable } from '../../utils/executable.js';
 import { readSkillFrontmatter, skillFrontmatterHeader } from '../../core/skills/frontmatter.js';
 import { MAX_ROLE_BYTES, normalizeRoleContent } from '../../core/role-resolver.js';
 import { scrubSecrets } from '../insight/scrub.js';
-import { loadBotConfigsCached, type BotConfig } from '../../bot-registry.js';
+import type { BotConfig } from '../../bot-registry.js';
 import type { ImprovementTarget } from './apply.js';
 import type { Evidence } from './collector.js';
-import { runBotOneShotProcess, type BotOneShotRunner } from '../../core/task-routing/bot-matcher.js';
-import { buildOneShotEnv, ONE_SHOT_ARGV, oneShotProfileEnv, resolveOneShotCommand } from '../session-group-title.js';
-import { botHomeForSessionDataDir, botUsesIsolatedCodexHome } from '../codex-isolated-config.js';
-import { logger } from '../../utils/logger.js';
-import { BOT_CLI_ANALYZER_CLIS, type AnalyzerConfig, type BotCliAnalyzerCli } from './policy.js';
+import type { AnalyzerConfig } from './policy.js';
 import { oncallReviewSystemPrompt } from './review-prompt.js';
 import type { ImprovementEdit } from './store.js';
 
@@ -511,119 +507,8 @@ export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string): AnalyzerPr
   };
 }
 
-/**
- * Pull the `{"edits": …}` object out of a CLI's final answer. Print modes add
- * prose, code fences or progress lines around it; the last parseable object
- * wins so a quoted example earlier in the answer cannot shadow the result.
- */
-export function extractEditsJson(stdout: string): string {
-  const text = stdout.trim();
-  try { JSON.parse(text); return text; } catch { /* look inside */ }
-  const starts = [...text.matchAll(/\{\s*"edits"\s*:/g)].map(match => match.index!).reverse();
-  for (const start of starts) {
-    let depth = 0, inString = false, escaped = false;
-    for (let i = start; i < text.length; i++) {
-      const ch = text[i];
-      if (inString) {
-        if (escaped) escaped = false;
-        else if (ch === '\\') escaped = true;
-        else if (ch === '"') inString = false;
-      } else if (ch === '"') inString = true;
-      else if (ch === '{') depth++;
-      else if (ch === '}' && --depth === 0) {
-        const candidate = text.slice(start, i + 1);
-        try { JSON.parse(candidate); return candidate; } catch { break; }
-      }
-    }
-  }
-  throw new Error('invalid_model_response');
-}
-
-const botCliTimeoutMs = 10 * 60_000;
-
-function botCliModelArgs(cliId: BotCliAnalyzerCli, model: string | undefined): string[] {
-  const value = model?.trim();
-  if (!value) return [];
-  return cliId === 'claude-code' || cliId === 'antigravity' ? ['--model', value] : ['-m', value];
-}
-
-export function supportsBotCliAnalyzer(bot: Pick<BotConfig, 'cliId'>): boolean {
-  return (BOT_CLI_ANALYZER_CLIS as readonly string[]).includes(bot.cliId);
-}
-
-/**
- * Review through a local CLI's one-shot print mode, launched the way botmux
- * launches the source bot's own one-shot calls (wrapper / cliPathOverride,
- * per-bot env, profile dir, model). The source is `config.fromBot`, or this
- * bot. The model's answer still goes through validateImprovementOutput and
- * the owner's approval card.
- */
-export function botCliAnalyzer(config: Extract<AnalyzerConfig, { kind: 'bot-cli' }>, bot: BotConfig, dataDir: string,
-  run: BotOneShotRunner = runBotOneShotProcess,
-  // Each bot runs in its own daemon: another bot is only known from bots.json.
-  resolveBot: (appId: string) => BotConfig | undefined = appId => loadBotConfigsCached().find(entry => entry.larkAppId === appId),
-): AnalyzerProvider {
-  return {
-    async analyze(system, input, signal) {
-      let cli: BotCliAnalyzerCli;
-      let argv: string[];
-      let env: NodeJS.ProcessEnv;
-      if (config.cliId) {
-        // The CLI's default local install: PATH executable, default login, no bot overlay.
-        cli = config.cliId;
-        argv = [...ONE_SHOT_ARGV[cli]!];
-        env = buildOneShotEnv({});
-      } else {
-        const source = config.fromBot && config.fromBot !== bot.larkAppId ? resolveBot(config.fromBot) : bot;
-        if (!source) throw new Error('bot_cli_source_missing');
-        if (!supportsBotCliAnalyzer(source)) throw new Error('bot_cli_unsupported');
-        cli = source.cliId as BotCliAnalyzerCli;
-        const launch = resolveOneShotCommand(source, ONE_SHOT_ARGV[cli]!);
-        argv = [...launch.argv, ...botCliModelArgs(cli, source.model)];
-        env = { ...buildOneShotEnv(source), ...launch.env, ...oneShotProfileEnv(source) };
-        // Sessions of that bot read a per-bot CODEX_HOME the worker seeds.
-        if (cli === 'codex' && botUsesIsolatedCodexHome(source)) {
-          env.CODEX_HOME = join(botHomeForSessionDataDir(process.env.SESSION_DATA_DIR || dataDir, source.larkAppId), 'codex');
-        }
-        // Wrappers shared by several bots pick a route by the bot they run for,
-        // as they do in that bot's sessions.
-        env.BOTMUX_LARK_APP_ID = source.larkAppId;
-      }
-      if (cli === 'antigravity') env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
-      if (!isAbsolute(dataDir)) throw new Error('invalid_data_directory');
-      await mkdir(dataDir, { recursive: true, mode: 0o700 });
-      const scratch = await mkdtemp(join(dataDir, 'oncall-analyzer-'));
-      try {
-        // The payload can exceed one argv string (128 KiB on Linux). Codex,
-        // TraeX and Claude Code read it from stdin; OpenCode takes an attached
-        // file; Antigravity reads stdin only in stream-json mode, so it reads
-        // the file from its working directory.
-        const viaFile = cli === 'opencode' || cli === 'antigravity';
-        const where = cli === 'opencode' ? 'in the attached file input.json'
-          : cli === 'antigravity' ? 'in the file input.json in the current directory (read it first)' : 'given on stdin';
-        argv.push(`${system}\n\nThe review input (targets and evidence) is the JSON ${where}. Reply with the JSON object only.`);
-        let stdin: string | undefined = input;
-        if (viaFile) {
-          const file = join(scratch, 'input.json');
-          await writeFile(file, input, { mode: 0o600 });
-          // `-f` takes an array: it must come after the message or it swallows it.
-          if (cli === 'opencode') argv.push('-f', file);
-          stdin = undefined;
-        }
-        const result = await run({ argv, env, stdin, cwd: scratch, signal, timeoutMs: botCliTimeoutMs });
-        if (!result.ok) {
-          logger.warn(`[oncall-improvement] ${bot.larkAppId} ${cli} (${config.cliId ? 'default install' : config.fromBot ?? 'own'}) one-shot review failed: ${result.errorCode} ${result.detail}`);
-          if (result.errorCode === 'matcher_aborted') signal.throwIfAborted();
-          throw new Error(result.errorCode === 'matcher_timeout' ? 'bot_cli_timeout' : 'bot_cli_failed');
-        }
-        return extractEditsJson(result.stdout);
-      } finally { await rm(scratch, { recursive: true, force: true }); }
-    },
-  };
-}
-
 export function analyzerFor(config: AnalyzerConfig, bot: BotConfig, dataDir: string): AnalyzerProvider {
+  if (config.kind === 'unsupported') throw new Error('analyzer_unsupported');
   if (bot.sandboxNetwork === false || bot.sandboxNetworkPolicy) throw new Error('analyzer_network_policy_unsupported');
-  if (config.kind === 'bot-cli') return botCliAnalyzer(config, bot, dataDir);
   return config.kind === 'openai-compatible' ? httpAnalyzer(config) : isolatedCliAnalyzer(bot, dataDir);
 }
