@@ -139,6 +139,7 @@ import {
   isApiTokenLive,
   parseApiTokenAuthSessionId,
   resolveApiTokenRequestGate,
+  resolveApiTokenRequestGateAsync,
   resolveApiTokensPath,
 } from './dashboard/api-tokens.js';
 import { BOT_PROXY_ROUTES, handleDaemonProxyRoute, handleOncallImprovementProxy, type DaemonProxyDeps } from './dashboard/daemon-proxy-routes.js';
@@ -507,6 +508,10 @@ import {
 } from './services/durable-dashboard-session.js';
 import { startDurableAuxiliaryGcRuntime } from './services/durable-auxiliary-gc.js';
 import { createDurableWebhookIdempotency } from './services/durable-webhook-idempotency.js';
+import {
+  createDurableApiTokenStore,
+  type DurableApiTokenStore,
+} from './services/durable-api-token-store.js';
 import { readPluginRegistry } from './services/plugin-registry-store.js';
 import { pluginRuntimeDir, resolvePluginPath } from './core/plugins/paths.js';
 import { isValidPluginId, normalizePluginIdList } from './core/plugins/ids.js';
@@ -613,6 +618,7 @@ const dashboardSessions = new DashboardSessionStore({
   acceptIdentity: identity => dashboardH5SessionPolicyAllows(dashboardH5AuthConfig, identity),
 });
 let durableDashboardSessionSync: DurableDashboardSessionSync | undefined;
+let durableApiTokenStore: DurableApiTokenStore | undefined;
 const dashboardH5Auth = createDashboardH5AuthController({
   config: dashboardH5AuthConfig,
   sessions: dashboardSessions,
@@ -700,7 +706,11 @@ function terminalAuthSessionLive(authSessionId: string): boolean {
   if (dashboardSessions.isRevoked(authSessionId)) return false;
   if (revokedLegacyPlatformAuthSessions.has(authSessionId)) return false;
   const apiTokenId = parseApiTokenAuthSessionId(authSessionId);
-  if (apiTokenId) return isApiTokenLive(apiTokenId, { tokensPath: API_TOKENS_PATH });
+  if (apiTokenId) {
+    return durableApiTokenStore
+      ? durableApiTokenStore.isCachedTokenLive(apiTokenId)
+      : isApiTokenLive(apiTokenId, { tokensPath: API_TOKENS_PATH });
+  }
   if (dashboardSessions.liveAuthSession(authSessionId)) return true;
   const activeToken = currentDashboardToken();
   if (activeToken && authSessionId === legacyDashboardAuthSessionId(activeToken)) return true;
@@ -762,6 +772,10 @@ const controlCsrfTokens = new ControlCsrfTokens();
  * P1-11 作废该会话签出的 CSRF 票据）。
  */
 function endDashboardAuthSession(authSessionId: string): void {
+  const apiTokenId = parseApiTokenAuthSessionId(authSessionId);
+  if (apiTokenId) {
+    durableApiTokenStore?.markRevokedLocally(apiTokenId);
+  }
   terminalControl.releaseByAuthSession(authSessionId);
   wecom.releaseAuthSession(authSessionId);
   previewInteraction.relockAuthSession(authSessionId);
@@ -1268,6 +1282,25 @@ durableDashboardSessionSync = dashboardCoordinationRuntime?.mode === 'primary'
     })
   : undefined;
 durableDashboardSessionSync?.startPolling();
+durableApiTokenStore = dashboardCoordinationRuntime?.mode === 'primary'
+  ? createDurableApiTokenStore({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `api-token-dashboard:${replicaPoolConfig.replicaId}:${process.pid}`,
+      sourceReplicaId: replicaPoolConfig.replicaId,
+      onWarn: message => logger.warn(`[api-token-store] ${message}`),
+    })
+  : undefined;
+durableApiTokenStore?.startPolling({
+  listActiveTokenIds: () => {
+    const ids: string[] = [];
+    for (const authSessionId of authSessionConnections.authSessionIds()) {
+      const tokenId = parseApiTokenAuthSessionId(authSessionId);
+      if (tokenId) ids.push(tokenId);
+    }
+    return ids;
+  },
+  onInactive: tokenId => endDashboardAuthSession(apiTokenAuthSessionId(tokenId)),
+});
 const terminalFrontProxy = createTerminalFrontProxy({
   resolvePort: sessionId => (
     aggregator.terminalProxyPortOf(sessionId) ?? liveV3TerminalPortForSession(v3RunsDir(), sessionId)
@@ -5079,21 +5112,40 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/__cli/sync-api-tokens') {
       const gate = verifyCliRequest(req, url.pathname);
       if (!gate.ok) return jsonRes(res, gate.status, gate.body);
-      for (const authSessionId of authSessionConnections.authSessionIds()) {
-        const apiTokenId = parseApiTokenAuthSessionId(authSessionId);
-        if (apiTokenId && !isApiTokenLive(apiTokenId, { tokensPath: API_TOKENS_PATH })) {
-          endDashboardAuthSession(authSessionId);
+      if (durableApiTokenStore) {
+        await durableApiTokenStore.pollNow();
+      } else {
+        for (const authSessionId of authSessionConnections.authSessionIds()) {
+          const apiTokenId = parseApiTokenAuthSessionId(authSessionId);
+          if (apiTokenId && !isApiTokenLive(apiTokenId, { tokensPath: API_TOKENS_PATH })) {
+            endDashboardAuthSession(authSessionId);
+          }
         }
       }
       return jsonRes(res, 200, { ok: true });
     }
 
-    const apiTokenGate = resolveApiTokenRequestGate({
-      method: req.method ?? 'GET',
-      pathname: url.pathname,
-      authorizationHeader: req.headers.authorization,
-      tokensPath: API_TOKENS_PATH,
-    });
+    const apiTokenGate = durableApiTokenStore
+      ? await resolveApiTokenRequestGateAsync({
+          method: req.method ?? 'GET',
+          pathname: url.pathname,
+          authorizationHeader: req.headers.authorization,
+          backend: durableApiTokenStore,
+        })
+      : resolveApiTokenRequestGate({
+          method: req.method ?? 'GET',
+          pathname: url.pathname,
+          authorizationHeader: req.headers.authorization,
+          tokensPath: API_TOKENS_PATH,
+        });
+    if (apiTokenGate.kind === 'deny503') {
+      res.writeHead(503, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+      });
+      res.end(JSON.stringify({ ok: false, error: apiTokenGate.error }));
+      return;
+    }
     if (apiTokenGate.kind === 'deny401') {
       res.writeHead(401, {
         'content-type': 'application/json; charset=utf-8',
@@ -5233,6 +5285,7 @@ const server = createServer(async (req, res) => {
     if (await handleDashboardApiTokensRoute(req, res, url, {
       legacyOwner: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
       csrfValid: () => Boolean(requestIdentity && enforceControlCsrf(req, res, requestIdentity)),
+      backend: durableApiTokenStore,
       tokensPath: API_TOKENS_PATH,
       onRevoked: async (tokenId) => {
         const authSessionId = apiTokenAuthSessionId(tokenId);
@@ -10100,6 +10153,7 @@ async function shutdown(): Promise<void> {
   replicaReadinessProbe.invalidate();
   triggerPeerRouter?.invalidate();
   durableDashboardSessionSync?.stop();
+  durableApiTokenStore?.stop();
   await auxiliaryGcRuntime?.stop();
   codexNotifierAbort.abort();
   stopAutoCleanup();

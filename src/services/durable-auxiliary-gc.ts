@@ -5,6 +5,11 @@ import type {
   DurableJson,
   SessionLease,
 } from './durable-coordination.js';
+import { API_TOKEN_RETENTION_MS } from '../dashboard/api-tokens.js';
+import {
+  DURABLE_API_TOKEN_PREFIX,
+  parseDurableApiTokenRecord,
+} from './durable-api-token-store.js';
 import { normalizeReplicaId } from './durable-replica-pool.js';
 import {
   durableTerminalRouteSessionKey,
@@ -38,6 +43,7 @@ export const PEER_ENDPOINT_RETENTION_GRACE_MS = 10 * 60_000;
 export const DASHBOARD_SESSION_RETENTION_GRACE_MS = 15 * 60_000;
 export const WEBHOOK_IDEMPOTENCY_RETENTION_GRACE_MS = 10 * 60_000;
 export const TRIGGER_SESSION_RETENTION_GRACE_MS = 10 * 60_000;
+export const API_TOKEN_RETENTION_GRACE_MS = API_TOKEN_RETENTION_MS;
 
 export const TERMINAL_ROUTE_GC_PREFIX = 'auxiliary::terminal-route::session::' as const;
 export const PEER_ENDPOINT_GC_PREFIX = 'auxiliary::replica-pool::peer::' as const;
@@ -45,6 +51,7 @@ export const TRIGGER_SESSION_GC_PREFIX = 'auxiliary::replica-pool::trigger-sessi
 export const DASHBOARD_SESSION_TOK_GC_PREFIX = 'auxiliary::dashboard-session::tok::' as const;
 export const DASHBOARD_SESSION_SID_GC_PREFIX = 'auxiliary::dashboard-session::sid::' as const;
 export const WEBHOOK_IDEMPOTENCY_GC_PREFIX = 'auxiliary::webhook-idempotency::' as const;
+export const API_TOKEN_GC_PREFIX = DURABLE_API_TOKEN_PREFIX;
 
 export type DeleteAuxiliaryStateFn = (input: {
   lease: SessionLease;
@@ -279,6 +286,27 @@ function webhookIdempotencyExpiry(record: DurableAuxiliaryStateRecord, now: numb
   return expiresAt + graceMs <= now;
 }
 
+function apiTokenExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: number, corruptMs: number): boolean {
+  if (!record.stateKey.startsWith(API_TOKEN_GC_PREFIX)) {
+    return corruptExpired(record, now, corruptMs);
+  }
+  const expectedId = record.stateKey.slice(API_TOKEN_GC_PREFIX.length);
+  let parsed;
+  try {
+    parsed = parseDurableApiTokenRecord(record.value, expectedId);
+  } catch {
+    return corruptExpired(record, now, corruptMs);
+  }
+  // Never prune active credentials (including non-expiring tokens with expiresAt === null).
+  if (parsed.revokedAt !== null && parsed.revokedAt + graceMs <= now) {
+    return true;
+  }
+  if (parsed.expiresAt !== null && parsed.expiresAt + graceMs <= now) {
+    return true;
+  }
+  return false;
+}
+
 export function createDefaultAuxiliaryGcNamespaces(options?: {
   corruptRetentionMs?: number;
 }): DurableAuxiliaryGcNamespacePolicy[] {
@@ -325,6 +353,13 @@ export function createDefaultAuxiliaryGcNamespaces(options?: {
       retentionGraceMs: WEBHOOK_IDEMPOTENCY_RETENTION_GRACE_MS,
       corruptRetentionMs,
       isExpired: (rec, now, policy) => webhookIdempotencyExpiry(rec, now, policy.retentionGraceMs, policy.corruptRetentionMs),
+    },
+    {
+      name: 'api-token',
+      prefix: API_TOKEN_GC_PREFIX,
+      retentionGraceMs: API_TOKEN_RETENTION_GRACE_MS,
+      corruptRetentionMs,
+      isExpired: (rec, now, policy) => apiTokenExpiry(rec, now, policy.retentionGraceMs, policy.corruptRetentionMs),
     },
   ];
 }
