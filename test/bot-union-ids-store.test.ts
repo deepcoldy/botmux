@@ -3,14 +3,14 @@
  * (the platform roster's source of truth).
  * Run: pnpm vitest run test/bot-union-ids-store.test.ts
  */
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { ChildProcess } from 'node:child_process';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 
-import { getBotUnionId, recordBotUnionId, recordBotUnionIdFromMentions } from '../src/services/bot-union-ids-store.js';
+import { getBotUnionId, recordBotUnionId, recordBotUnionIdSafely, recordBotUnionIdFromMentions } from '../src/services/bot-union-ids-store.js';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 let dataDir: string;
@@ -108,6 +108,48 @@ describe('bot-union-ids-store', () => {
       expect(stored[app].unionId).toBe(`on_w${match![1]}_r${match![2]}`);
     }
   }, 120_000);
+
+  it('returns the idempotent no-op before the lock when another process holds it', async () => {
+    // R2 P2 regression: re-learning the SAME app/union on the hot event path
+    // must not queue on the cross-process lock. A holder child keeps the lock
+    // longer than the 5s lock timeout; the lock-free fast path returns false
+    // immediately. Without the fast path the call blocks ~5s and throws
+    // FileLockTimeoutError (or returns only after the holder releases).
+    recordBotUnionId(dataDir, 'cli_a', 'on_a');
+    const jsonPath = join(dataDir, 'bot-union-ids.json');
+    const lockPath = `${jsonPath}.lock`;
+    const lockModuleUrl = pathToFileURL(resolve('src/utils/file-lock.ts')).href;
+    const holder = spawnTsEvalWithRepoImports(`
+      import { acquireFileLockSync } from ${JSON.stringify(lockModuleUrl)};
+      const lease = acquireFileLockSync(${JSON.stringify(jsonPath)});
+      await new Promise(resolveExit => setTimeout(resolveExit, 8000));
+      lease.release();
+    `, { stdio: 'ignore' });
+    try {
+      const deadline = Date.now() + 5000;
+      while (!existsSync(lockPath) && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 20));
+      }
+      expect(existsSync(lockPath)).toBe(true);
+      const started = Date.now();
+      expect(recordBotUnionId(dataDir, 'cli_a', 'on_a')).toBe(false);
+      expect(Date.now() - started).toBeLessThan(1000);
+    } finally {
+      if (holder.exitCode === null) holder.kill('SIGKILL');
+      await waitForExit(holder);
+    }
+  }, 30_000);
+
+  it('recordBotUnionIdSafely contains store failures instead of throwing', () => {
+    // Fault injection without mocks: dataDir is a regular file, so lock open
+    // fails with ENOTDIR. The primitive throws; the best-effort wrapper used
+    // by the event path logs and returns false so a learning failure cannot
+    // abort message routing.
+    const blockedParent = join(dataDir, 'not-a-directory');
+    writeFileSync(blockedParent, 'x');
+    expect(() => recordBotUnionId(blockedParent, 'cli_a', 'on_a')).toThrow();
+    expect(recordBotUnionIdSafely(blockedParent, 'cli_a', 'on_a')).toBe(false);
+  });
 
   it('learns own union_id from a self @mention', () => {
     const mentions = [

@@ -21,6 +21,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
+import { logger } from '../utils/logger.js';
 
 type FileEntry = { unionId: string; learnedAt: number };
 type FileShape = Record<string, FileEntry>;
@@ -50,6 +51,12 @@ export function getBotUnionId(dataDir: string, larkAppId: string): string | unde
  * Persist a bot's own union_id learned from its message echo. Returns true iff
  * the store changed (first learn or a corrected value), so callers can log
  * exactly once. No-op on empty ids.
+ *
+ * The identical-mapping case returns BEFORE taking the cross-process lock:
+ * learning runs on the hot message path (every self-@mention / self echo), and
+ * an idempotent re-learn must not queue behind another process's lock or turn a
+ * lock-timeout into a thrown error. The locked section re-reads and re-checks,
+ * so concurrent writers still serialize the read-modify-write.
  */
 export function recordBotUnionId(
   dataDir: string,
@@ -61,6 +68,7 @@ export function recordBotUnionId(
   const uid = (unionId ?? '').trim();
   if (!app || !uid) return false;
   const fp = filePath(dataDir);
+  if (readFile(dataDir)[app]?.unionId === uid) return false;
   return withFileLockSync(fp, () => {
     const data = readFile(dataDir);
     const current = data[app];
@@ -69,6 +77,29 @@ export function recordBotUnionId(
     atomicWriteFileSync(fp, JSON.stringify(data, null, 2) + '\n');
     return true;
   });
+}
+
+/**
+ * Best-effort variant for the event-ingest path: union-id learning is an
+ * identity cache write, never part of message routing. A lock timeout or disk
+ * error is logged and reported as "no change" instead of propagating into
+ * processMessageEvent and aborting that message's routing.
+ */
+export function recordBotUnionIdSafely(
+  dataDir: string,
+  larkAppId: string,
+  unionId: string,
+  now: number = Date.now(),
+): boolean {
+  try {
+    return recordBotUnionId(dataDir, larkAppId, unionId, now);
+  } catch (err) {
+    logger.warn(
+      `[bot-union-ids] failed to record union_id for app ${(larkAppId ?? '').trim()}: `
+      + `${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
 }
 
 /** A mention entry from a Lark message event (shape-tolerant subset). */
@@ -91,7 +122,7 @@ export function recordBotUnionIdFromMentions(
   for (const m of mentions) {
     const id = m && typeof m.id === 'object' ? m.id : undefined;
     if (id?.open_id === selfOpenId && typeof id.union_id === 'string' && id.union_id.trim()) {
-      return recordBotUnionId(dataDir, larkAppId, id.union_id, now);
+      return recordBotUnionIdSafely(dataDir, larkAppId, id.union_id, now);
     }
   }
   return false;
