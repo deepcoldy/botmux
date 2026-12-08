@@ -263,8 +263,10 @@ export type JsonlDrainStep =
    *  have idle-time work (releasing a held candidate) branch on this. */
   | { kind: 'idle'; start: number; reset: boolean; window: JsonlDrainWindow; newOffset: number }
   /** Nothing readable: file missing, stat failed, or shrunk under 'hold'.
-   *  `newOffset` is the offset the caller should report back. */
-  | { kind: 'skip'; reason: 'missing' | 'unreadable' | 'shrunk'; newOffset: number };
+   *  `newOffset` is the offset the caller should report back. When identity
+   *  tracking is requested, a successfully statted shrunk file also reports
+   *  its device/inode so a driver can distinguish replacement from truncation. */
+  | { kind: 'skip'; reason: 'missing' | 'unreadable' | 'shrunk'; newOffset: number; fileIdentity?: string };
 
 /** Shared preamble of the `drain*` functions: existence check, stat, shrink
  *  policy, then {@link readJsonlWindow}. fs errors from the read propagate. */
@@ -282,7 +284,12 @@ export function beginJsonlDrain(path: string, fromOffset: number, opts: JsonlDra
   let start = fromOffset;
   let reset = false;
   if (size < start) {
-    if (opts.onShrink === 'hold') return { kind: 'skip', reason: 'shrunk', newOffset: fromOffset };
+    if (opts.onShrink === 'hold') {
+      return {
+        kind: 'skip', reason: 'shrunk', newOffset: fromOffset,
+        ...(opts.trackFileIdentity ? { fileIdentity: jsonlFileIdentity(stat) } : {}),
+      };
+    }
     start = 0;
     reset = true;
   }
