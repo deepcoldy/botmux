@@ -206,6 +206,34 @@ describe('daemon quota fallback handoff', () => {
     },
   );
 
+  it.each(['current', 'old-attempt', 'missing-attempt', 'steered', 'wrong-steer-dispatch'] as const)(
+    'requires exact Codex App limit ownership (%s)', async scenario => {
+      const sessionReply = vi.fn(async () => 'om_out');
+      setup(sessionReply);
+      const worker = fakeWorker();
+      const ds = makeDs({ worker, workerPort: 9999,
+        turnDispatchAttemptHighWater: { turnId: TURN, dispatchAttempt: 2 } });
+      const steered = scenario === 'steered' || scenario === 'wrong-steer-dispatch';
+      const turnId = steered ? 'om_final_steer' : TURN;
+      const dispatchAttempt = scenario === 'old-attempt' ? 1 : scenario === 'missing-attempt' ? undefined : 2;
+      ds.session.cliId = 'codex-app';
+      ds.session.codexAppDispatchLedger = [
+        { dispatchId: 'dispatch-rate', turnId, dispatchAttempt, content: 'check', state: 'prepared', deliverySink: 'lark' },
+      ];
+      __testOnly_setupWorkerHandlers(ds, worker);
+      worker.emit('message', {
+        type: 'screen_update', content: '', status: 'limited', turnId, dispatchAttempt,
+        codexAppSteerDispatchId: scenario === 'steered' ? 'dispatch-rate'
+          : scenario === 'wrong-steer-dispatch' ? 'old-dispatch' : undefined,
+        structuredNativeGatewayLimit: true, usageLimit: { ...limit(), source: 'codex-app-terminal' },
+      });
+      await flush();
+      const accepted = scenario === 'current' || scenario === 'steered';
+      expect(ds.usageLimit?.source).toBe(accepted ? 'codex-app-terminal' : undefined);
+      expect(fallbackReplies(sessionReply)).toHaveLength(accepted ? 1 : 0);
+    },
+  );
+
   it.each([
     { scope: 'chat' as const, backendType: 'pty' as const, disableStreamingCard: true },
     { scope: 'thread' as const, backendType: 'tmux' as const, disableStreamingCard: false },

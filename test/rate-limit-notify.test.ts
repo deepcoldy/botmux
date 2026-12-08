@@ -182,7 +182,7 @@ describe('rate-limit proactive notification', () => {
     expect(ds.rateLimitNotifiedKey).toBe(usageLimitStateKey(limit));
   });
 
-  it('keeps the signed Codex App cooldown without a second owner notice', async () => {
+  it('ignores a Codex App limit without a turn identity', async () => {
     const reply = vi.fn(async () => 'om_reply');
     setupPool(reply);
     const worker = makeFakeWorker();
@@ -191,7 +191,7 @@ describe('rate-limit proactive notification', () => {
     const usageLimit = rateLimitState({ source: 'codex-app-terminal' });
     worker.emit('message', { type: 'screen_update', status: 'limited', content: '', usageLimit });
     await flush();
-    expect(ds.usageLimit).toMatchObject({ retryAtMs: usageLimit.retryAtMs, kind: 'rate' });
+    expect(ds.usageLimit).toBeUndefined();
     expect(textReplies(reply)).toEqual([]);
   });
 

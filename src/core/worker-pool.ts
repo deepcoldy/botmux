@@ -28868,6 +28868,27 @@ function setupWorkerHandlers(
       && sessionController.store.execution(sessionController.ref, openingExecution.executionId)?.phase === 'queued') return turnId;
     return undefined;
   };
+  const provenCodexAppRateLimitTurn = (
+    frame: Extract<WorkerToDaemon, { type: 'screen_update' }>,
+  ): string | undefined => {
+    const { turnId, dispatchAttempt, codexAppSteerDispatchId } = frame;
+    if (!turnId) return undefined;
+    const highWater = ds.turnDispatchAttemptHighWater;
+    if (highWater?.turnId === turnId && highWater.dispatchAttempt !== dispatchAttempt) return undefined;
+    const admitted = sessionController?.admittedExecution();
+    if (admitted?.turnId === turnId) return admitted.dispatchAttempt === dispatchAttempt ? turnId : undefined;
+    const opening = ds.initConfig?.sessionCommand?.execution;
+    if (sessionController && opening?.turnId === turnId && opening.dispatchAttempt === dispatchAttempt
+        && provenScreenTurnId(turnId, dispatchAttempt)) return turnId;
+    if (!sessionController && ds.currentTurnId === turnId) return turnId;
+    // The ordered steer group can still be displaying the root's capture.
+    // Its real final must match the daemon's prepared FIFO head exactly.
+    const head = ds.session.codexAppDispatchLedger?.[0];
+    if (codexAppSteerDispatchId && head?.state === 'prepared'
+        && head.dispatchId === codexAppSteerDispatchId && head.turnId === turnId
+        && head.dispatchAttempt === dispatchAttempt) return turnId;
+    return undefined;
+  };
   /** Whether a `screen_update` frame's `turnId` may update starting-card health.
    *  Unlike `provenScreenTurnId` (which restricts topic routing to bound/admitted
    *  executions), starting-card health must also observe queued/current/pending
@@ -29418,6 +29439,7 @@ function setupWorkerHandlers(
     triggerEdge: UsageLimitTriggerEdge | undefined,
     frameTurnId?: string,
     dispatchAttempt?: number,
+    codexAppTerminalTurn?: string,
   ): void => {
     const limit = ds.usageLimit;
     if (!triggerEdge || ds.lastScreenStatus !== 'limited' || !limit || ds.suppressRecoveryCard) return;
@@ -29426,14 +29448,14 @@ function setupWorkerHandlers(
     const provenTurn = provenScreenTurnId(frameTurnId, dispatchAttempt);
     const admittedExecution = sessionController?.admittedExecution();
     const currentTurn = admittedExecution?.turnId ?? ds.currentTurnId ?? fallbackTurnId(ds, undefined);
-    const turnId = sessionController ? provenTurn ?? currentTurn : currentTurn ?? provenTurn;
+    const turnId = codexAppTerminalTurn ?? (sessionController ? provenTurn ?? currentTurn : currentTurn ?? provenTurn);
     if (limit.source === 'codex-app-terminal') {
       // Keep the cooldown visible, but never hand private/older work to a bot in this chat.
-      if (!frameTurnId || turnId !== frameTurnId || ds.session.vcMeetingReceiver) return;
+      if (!codexAppTerminalTurn || ds.session.vcMeetingReceiver) return;
       const entry = ds.session.codexAppDispatchLedger?.find(item =>
-        item.turnId === frameTurnId && item.dispatchAttempt === dispatchAttempt);
+        item.turnId === codexAppTerminalTurn && item.dispatchAttempt === dispatchAttempt);
       const sink = entry?.deliverySink ?? virtualDeliverySinkForChatId(ds.chatId)
-        ?? codexAppDeliverySinkForTurn(ds, frameTurnId, dispatchAttempt);
+        ?? codexAppDeliverySinkForTurn(ds, codexAppTerminalTurn, dispatchAttempt);
       if (sink !== 'lark') return;
     }
     if (turnId && turnId !== frameTurnId) {
@@ -33366,11 +33388,14 @@ function setupWorkerHandlers(
         // Any real screen frame supersedes the post-terminal fallback: the card
         // is once again driven by live worker evidence.
         if (!ownsLifecycleMutation()) break;
+        const codexAppTerminalTurn = msg.usageLimit?.source === 'codex-app-terminal'
+          ? provenCodexAppRateLimitTurn(msg) : undefined;
+        if (msg.usageLimit?.source === 'codex-app-terminal' && !codexAppTerminalTurn) break;
         // Explicit human work outranks warm-reattach inference. Reset even if an
         // earlier frame already rebound the old marker to this worker generation.
         if (msg.directSubmit === true) resetPromptCacheKeepalive(ds);
         else notePromptCacheKeepalivePersistentReattach(ds, msg.persistentReattach);
-        let screenTurnId = provenScreenTurnId(msg.turnId, msg.dispatchAttempt);
+        let screenTurnId = codexAppTerminalTurn ?? provenScreenTurnId(msg.turnId, msg.dispatchAttempt);
         // Wait for worker init, independently of Web Terminal availability.
         // ZMX intentionally reports ready with port=0, but its plain-history
         // screenshots and idle/status transitions must keep flowing.
@@ -33857,7 +33882,8 @@ function setupWorkerHandlers(
             { owns: ownsLifecycleMutation }).catch(error => logger.warn(`[${t}] reply-card status: ${error.message}`));
         }
 
-        notifyUsageLimitEdge(ul.triggerEdge, msg.turnId, msg.dispatchAttempt);
+        notifyUsageLimitEdge(ul.triggerEdge, msg.turnId, msg.dispatchAttempt,
+          msg.structuredNativeGatewayLimit ? codexAppTerminalTurn : undefined);
 
         // Bot opted out of the streaming card — dashboard SSE above already got
         // the status patch; just don't touch any Lark card. Turn-exact: a
