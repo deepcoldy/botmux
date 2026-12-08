@@ -18,7 +18,7 @@ export interface SettingsSection {
  * settings 页新增区块 / 字段时同步这里（单测校验 key 都有译文）。
  */
 export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
-  { id: 'settings-access', module: 'settings.moduleGeneral', section: 'settings.sectionAccess', fields: ['settings.publicReadOnly', 'settings.remoteAccess', 'settings.oauthRedirectBase'] },
+  { id: 'settings-access', module: 'settings.moduleGeneral', section: 'settings.sectionAccess', fields: ['settings.publicReadOnly', 'settings.trustLocalPeer', 'settings.remoteAccess', 'settings.oauthRedirectBase'] },
   { id: 'settings-lark-openapi', module: 'settings.moduleGeneral', section: 'settings.sectionLarkOpenApi', fields: ['settings.feishuOpenApiBaseUrl', 'settings.larkOpenApiBaseUrl'] },
   { id: 'settings-cards', module: 'settings.moduleGeneral', section: 'settings.sectionCards', fields: ['settings.modelQueueNotify', 'settings.cardBrandLabel', 'settings.openTerminalInFeishu', 'settings.taskProgressInCard', 'settings.taskProgressMinSteps', 'settings.stuckCardInitiatorKeys', 'settings.enableLocalCliOpen', 'settings.localCliOpenMode'] },
   { id: 'settings-group-creation', module: 'settings.moduleGeneral', section: 'settings.sectionGroupCreation', fields: ['settings.groupNamePrefix', 'settings.groupOwnerNotice'] },

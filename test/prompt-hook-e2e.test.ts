@@ -585,4 +585,169 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
 
     expect(existsSync(join(dataDir, 'prompt-ctx', sessionId))).toBe(false);
   });
+
+  it('claims a <pasted_content>-wrapped hook prompt via the real hook subprocess with raw+unwrapped candidates', async () => {
+    // PR #4818 R4：hook 单次请求携带 raw 主身份 + 一层 unwrapped 候选；宿主候选
+    // 消歧让带 outer 壳的普通多行 paste 命中写侧逻辑正文键，worker 收到同一组候选。
+    const sessionId = 'e2e-pasted-wrap';
+    const turnId = 'om_pasted_turn';
+    const logical = '<role context="team" chat_id="oc_e2e">\n团队规则正文\n</role>\n\n@Bot 验证 wrapped claim';
+    const wrapped = `\n\n<pasted_content id="b8b1">\n${logical}\n</pasted_content id="b8b1">\n`;
+    const envelope = '<mentions><mention name="bot" /></mentions>';
+
+    const worker = new EventEmitter();
+    const send = vi.fn((message: unknown, callback?: (error?: Error | null) => void) => {
+      callback?.(null);
+    });
+    const ds = {
+      session: { sessionId, status: 'active', cliId: 'claude-code' },
+      worker: Object.assign(worker, { connected: true, killed: false, send }),
+      managedTurnOrigin: { turnId, capability: CAPABILITY },
+      workerGeneration: 1,
+    } as unknown as DaemonSession;
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+
+    expect(writePromptContext(sessionId, turnId, logical, envelope)).toBe('written');
+
+    const daemonRegistry = join(dataDir, 'dashboard-daemons');
+    mkdirSync(daemonRegistry, { recursive: true });
+    writeFileSync(join(daemonRegistry, `${APP_ID}.json`), JSON.stringify({
+      larkAppId: APP_ID, ipcPort: handle!.port, lastHeartbeat: Date.now(),
+    }));
+
+    const res = await runUserPromptHook({
+      homeDir,
+      dataDir,
+      sessionId,
+      ipcPort: handle!.port,
+      prompt: wrapped,
+    });
+    expect(res.status).toBe(0);
+    const out = JSON.parse(res.stdout) as { hookSpecificOutput: { additionalContext: string } };
+    expect(out.hookSpecificOutput.hookEventName).toBe('UserPromptSubmit');
+    expect(out.hookSpecificOutput.additionalContext).toBe(envelope);
+    expect(send.mock.calls[0]?.[0]).toEqual({
+      type: 'prompt_submitted',
+      fingerprint: fingerprintPromptText(wrapped),
+      prefix: prefixOf(wrapped),
+      keyCandidates: [
+        { fingerprint: fingerprintPromptText(wrapped), prefix: prefixOf(wrapped) },
+        { fingerprint: fingerprintPromptText(logical), prefix: prefixOf(logical) },
+      ],
+    });
+
+    removePromptContextDir(sessionId);
+  });
+
+  it('claims a literal wrapper received without an outer shell to its own turn amid a plain turn (R3)', async () => {
+    // 真实 hook 子进程把字面包装原文作为 prompt 送入（无传输壳）；候选集 raw
+    // 优先，宿主在 [字面轮, 普通 foo 排队轮] 候选集里必须领取字面轮的 envelope，
+    // 而不是被 unwrapped 候选带到普通 foo 轮。
+    const sessionId = 'e2e-pasted-literal-raw';
+    const turnLiteral = 'om_literal_turn';
+    const turnPlain = 'om_plain_turn';
+    const literal = '<pasted_content id="literal">\nfoo\n</pasted_content id="literal">';
+
+    const worker = new EventEmitter();
+    const send = vi.fn((message: unknown, callback?: (error?: Error | null) => void) => {
+      callback?.(null);
+    });
+    const ds = {
+      session: { sessionId, status: 'active', cliId: 'claude-code' },
+      worker: Object.assign(worker, { connected: true, killed: false, send }),
+      managedTurnOrigin: { turnId: turnLiteral, capability: CAPABILITY },
+      typeAheadPromptTurnIds: [turnPlain],
+      workerGeneration: 1,
+    } as unknown as DaemonSession;
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+
+    expect(writePromptContext(sessionId, turnLiteral, literal, 'ENV-LITERAL')).toBe('written');
+    expect(writePromptContext(sessionId, turnPlain, 'foo', 'ENV-PLAIN')).toBe('written');
+
+    const daemonRegistry = join(dataDir, 'dashboard-daemons');
+    mkdirSync(daemonRegistry, { recursive: true });
+    writeFileSync(join(daemonRegistry, `${APP_ID}.json`), JSON.stringify({
+      larkAppId: APP_ID, ipcPort: handle!.port, lastHeartbeat: Date.now(),
+    }));
+
+    const res = await runUserPromptHook({
+      homeDir,
+      dataDir,
+      sessionId,
+      ipcPort: handle!.port,
+      prompt: literal,
+    });
+    expect(res.status).toBe(0);
+    const out = JSON.parse(res.stdout) as { hookSpecificOutput: { additionalContext: string } };
+    expect(out.hookSpecificOutput.additionalContext).toBe('ENV-LITERAL');
+
+    const forwarded = send.mock.calls[0]?.[0] as {
+      fingerprint?: string;
+      keyCandidates?: Array<{ fingerprint: string }>;
+    };
+    expect(forwarded.fingerprint).toBe(fingerprintPromptText(literal));
+    expect(forwarded.keyCandidates?.map(c => c.fingerprint)).toEqual([
+      fingerprintPromptText(literal),
+      fingerprintPromptText('foo'),
+    ]);
+
+    removePromptContextDir(sessionId);
+  });
+
+  it('keeps a replayed consumed literal wrapper from consuming the later plain turn through the real hook', async () => {
+    // R4 复审 P2 完整序列（真实 hook 子进程 + 真实 IPC + store 墓碑）：
+    // 旧字面轮首次提交成功 → 普通 foo 轮成为当前轮 → 重放旧字面正文必须 miss
+    // （墓碑拦截 unwrapped 降级，hook 空输出）且不消费普通轮 → 普通轮真实提交成功。
+    const sessionId = 'e2e-pasted-replay';
+    const turnOld = 'om_old_literal';
+    const turnNew = 'om_new_plain';
+    const literal = '<pasted_content id="literal">\nfoo\n</pasted_content id="literal">';
+
+    const worker = new EventEmitter();
+    const send = vi.fn((message: unknown, callback?: (error?: Error | null) => void) => {
+      callback?.(null);
+    });
+    const ds = {
+      session: { sessionId, status: 'active', cliId: 'claude-code' },
+      worker: Object.assign(worker, { connected: true, killed: false, send }),
+      managedTurnOrigin: { turnId: turnOld, capability: CAPABILITY },
+      typeAheadPromptTurnIds: [],
+      workerGeneration: 1,
+    } as unknown as DaemonSession;
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+
+    const daemonRegistry = join(dataDir, 'dashboard-daemons');
+    mkdirSync(daemonRegistry, { recursive: true });
+    writeFileSync(join(daemonRegistry, `${APP_ID}.json`), JSON.stringify({
+      larkAppId: APP_ID, ipcPort: handle!.port, lastHeartbeat: Date.now(),
+    }));
+
+    // 1. 旧字面轮首次提交：raw 候选命中并消费。
+    expect(writePromptContext(sessionId, turnOld, literal, 'ENV-OLD-LITERAL')).toBe('written');
+    const first = await runUserPromptHook({
+      homeDir, dataDir, sessionId, ipcPort: handle!.port, prompt: literal,
+    });
+    expect(first.status).toBe(0);
+    expect(JSON.parse(first.stdout).hookSpecificOutput.additionalContext).toBe('ENV-OLD-LITERAL');
+
+    // 2. 普通 foo 轮接管（成为 managedTurnOrigin），写入自己的 sidecar。
+    (ds as { managedTurnOrigin: unknown }).managedTurnOrigin = { turnId: turnNew, capability: CAPABILITY };
+    expect(writePromptContext(sessionId, turnNew, 'foo', 'ENV-NEW-PLAIN')).toBe('written');
+
+    // 3. Up-arrow 重放旧字面正文：raw 身份已 spent（墓碑），候选降级被拦截 → 空输出。
+    const replay = await runUserPromptHook({
+      homeDir, dataDir, sessionId, ipcPort: handle!.port, prompt: literal,
+    });
+    expect(replay.status).toBe(0);
+    expect(replay.stdout).toBe('');
+
+    // 4. 普通轮自己的真实提交仍领取到自己的 envelope（未被重放消费）。
+    const plain = await runUserPromptHook({
+      homeDir, dataDir, sessionId, ipcPort: handle!.port, prompt: 'foo',
+    });
+    expect(plain.status).toBe(0);
+    expect(JSON.parse(plain.stdout).hookSpecificOutput.additionalContext).toBe('ENV-NEW-PLAIN');
+
+    removePromptContextDir(sessionId);
+  });
 });

@@ -1,3 +1,4 @@
+import { selectOncallCategory } from './helpers/oncall-category.js';
 /**
  * Native Oncall review & lifecycle tests:
  *  - prepared native confirmation review (rollback, late ACK, SDK retry recheck)
@@ -525,9 +526,10 @@ describe('native submission snapshot history', () => {
       context: { open_chat_id: source.chatId, open_message_id: source.messageId },
       action: { value: { action: 'oncall_group_create' } },
     } as any, 'app');
+    await selectOncallCategory(mocks.reply.mock.calls.at(-1)![2], 'app', 'ou_actor', source.chatId, 'om_form', '34');
     return new OncallFormStore(dir).pendingNativeSubmissions('app')[0]!;
   }
-  async function changeRegion(draft: any, region: string) {
+  async function changeRegion(draft: any, region: keyof typeof choices.regions) {
     const changed = await handleOncallFormAction({
       operator: { open_id: 'ou_actor' },
       context: { open_chat_id: source.chatId, open_message_id: draft.messageId },
@@ -535,6 +537,7 @@ describe('native submission snapshot history', () => {
     } as any, 'app');
     expect(changed.toast.type).toBe('info');
     await changed.afterAck();
+    await selectOncallCategory(mocks.update.mock.calls.at(-1)![2], 'app', 'ou_actor', source.chatId, draft.messageId, String(choices.regions[region][0]!.id));
   }
   function submitted(attempt: OncallNativeSubmissionAttempt, id: number, launchedAtMs: number) {
     return {

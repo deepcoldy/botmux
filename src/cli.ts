@@ -220,7 +220,7 @@ import {
 } from './core/dispatch-launch-contract.js';
 import { createDispatchLaunchOperationStore } from './core/dispatch-launch-operation-store.js';
 import { createDispatchLaunchSourceCoordinator } from './core/dispatch-launch-source.js';
-import { isColdResumeDormant, isRealManagedSession, sessionListDisposition } from './cli/session-list-liveness.js';
+import { isColdResumeDormant, isPruneProtectedSession, isRealManagedSession, sessionListDisposition } from './cli/session-list-liveness.js';
 import { deferredSuspendNote, DRY_RUN_DEFER_NOTE } from './cli/suspend-output.js';
 import {
   computeSessionPickerLayout,
@@ -7104,6 +7104,7 @@ async function cmdList(): Promise<void> {
   // and crashed, which is exactly the confusing output users hit after /adopt.
   const prunedScratch: SessionData[] = [];
   const live: SessionData[] = [];
+  const listNowMs = Date.now();
   for (const s of active) {
     if (isAdoptedSession(s)) {
       // A sandbox can deny signal-zero probes of the external CLI with EPERM.
@@ -7115,7 +7116,7 @@ async function cmdList(): Promise<void> {
 
     const hasPid = !!(s.pid && isProcessAlive(s.pid));
     const hasBackingSession = hasRecoverableBackingSession(s, probeSnapshot);
-    const disposition = sessionListDisposition(s, { hasPid, hasBackingSession });
+    const disposition = sessionListDisposition(s, { hasPid, hasBackingSession }, listNowMs);
     // Non-adopt sessions are only ever kept or pruned-as-scratch now: a real
     // managed session with a missing backing is dormant-recoverable, never
     // auto-closed by this read command (see sessionListDisposition).
@@ -7213,7 +7214,10 @@ async function cmdDelete(): Promise<void> {
         return pid ? !isProcessAlive(pid) : !(s.pid && isProcessAlive(s.pid));
       }
       const hasPid = !!(s.pid && isProcessAlive(s.pid));
-      return !hasPid && !isRealManagedSession(s);
+      // `delete stopped` shares the prune/stopped discriminator (broad: keeps
+      // pending /cli launch selections); the picker wake path uses the narrow
+      // transcript-backed isRealManagedSession instead.
+      return !hasPid && !isPruneProtectedSession(s);
     });
     if (toDelete.length === 0) {
       console.log('没有 stopped 状态的会话。');
