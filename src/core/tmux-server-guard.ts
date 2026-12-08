@@ -37,13 +37,16 @@
  * (verified: "unknown option -- N"), so use it only when the client is ≥ 3.2.
  *
  * On older clients (< 3.2) there is no -N. Linux is still safe while merely
- * busy (connect blocks), so bounded waiting suffices. The remaining Linux-only
- * orphan case is "socket file unlinked under a live botmux server": tmux
- * recreates its socket on SIGUSR1 (man tmux; verified on 3.0a — display then
- * returns the SAME pid, sessions survive, a new inode is bound). USR1 first
- * unlinks then binds, so it may only target the single, botmux-fingerprinted
- * listener when the path is provably ENOENT — otherwise it could steal a
- * freshly booted successor's path.
+ * busy (connect blocks), so bounded waiting suffices. The remaining orphan case
+ * is "socket file unlinked under a live botmux server": tmux recreates its
+ * socket on SIGUSR1 (man tmux; verified on Linux 3.0a/3.5a and macOS 3.4 —
+ * display then returns the SAME pid, sessions survive, a new inode is bound).
+ * USR1 first unlinks then binds, so it may only target a botmux-fingerprinted
+ * listener when the path is provably ENOENT and the generation is attested —
+ * Linux orders multiple generations by monotonic start ticks; macOS requires a
+ * non-null libproc birth identity and a UNIQUE candidate (wall-clock birth ids
+ * cannot order across clock steps) — otherwise it could steal a freshly booted
+ * successor's path.
  *
  * Decision before every server-booting command:
  *
@@ -55,8 +58,9 @@
  *       client ≥ 3.2              → bounded wait; the eventual spawn carries
  *                                   -N, so an ECONNREFUSED during the race
  *                                   errors instead of forking;
- *       client < 3.2, path ENOENT,
- *       exactly one bmx listener  → SIGUSR1 it to recreate the socket, then
+ *       client < 3.2, path ENOENT, generation attested and
+ *       (Linux: strictly newest bmx listener; macOS: unique bmx listener)
+ *                                  → SIGUSR1 it to recreate the socket, then
  *                                   re-probe and attach;
  *       otherwise                 → bounded wait (never boot, never unlink,
  *                                   never signal a non-botmux server).
@@ -165,7 +169,8 @@ export type BootDirective =
    *  command can never boot a server (attach only). Cold boots use false. */
   | { mode: 'spawn'; noFork: boolean }
   /** Send SIGUSR1 to this single botmux listener to recreate an ENOENT socket,
-   *  then re-evaluate. Linux, client < 3.2 only. */
+   *  then re-evaluate. Linux orders generations by monotonic start ticks;
+   *  macOS requires a non-null birth attestation and a unique candidate. */
   | { mode: 'recreate-socket'; pid: number }
   /** A live listener is bound but unreachable; sleep and probe again.
    *  `unprotected` marks a platform/tmux with NEITHER -N NOR SIGUSR1 recovery
@@ -184,12 +189,18 @@ export interface GuardInputs {
   filePresent: boolean | null;
   /** Client supports the -N flag (tmux ≥ 3.2). */
   supportsNoFork: boolean;
-  /** Whether SIGUSR1 socket recovery is usable (Linux: strong pid/census proof). */
+  /** Whether SIGUSR1 socket recovery is usable (Linux /proc; macOS lsof +
+   *  libproc birth identity + ps argv fingerprint). */
   canSignalRecovery: boolean;
   /** Whether a pid's booting argv carries the botmux bmx-* fingerprint. */
   isBotmuxListener: (pid: number) => boolean;
-  /** Process start time (clock ticks since boot); newest listener wins USR1. */
+  /** Process start time (Linux: clock ticks since boot, monotonic; Darwin:
+   *  birth micros from wall-clock timestamps, used for identity equality). */
   startTicks: (pid: number) => number | null;
+  /** How to pick among multiple fingerprinted listeners: Linux orders by
+   *  monotonic start ticks; Darwin only accepts a unique attested listener
+   *  (wall-clock birth ids cannot order generations across clock steps). */
+  ordering?: 'start-ticks' | 'unique';
 }
 
 export interface TmuxServerGuardSeam {
@@ -540,9 +551,13 @@ export function decideBootDirective(i: GuardInputs): BootDirective {
   if (i.canSignalRecovery && i.filePresent === false) {
     // Multi-orphan shape: the socket file is gone but one or several botmux server
     // generations still LISTEN on the pathname at the same time.
-    // Recover the NEWEST by start time instead of deadlocking. The caller
+    // Recover the NEWEST by start time on Linux; on Darwin the wall-clock birth
+    // ids cannot order generations across clock steps, so only a unique attested
+    // listener is recovered (otherwise fall through to bounded wait). The caller
     // re-runs the census before signalling; older generations go to the reaper.
-    const chosen = newestBotmuxListener(i.listeners, i.isBotmuxListener, i.startTicks);
+    const chosen = newestBotmuxListener(i.listeners, i.isBotmuxListener, i.startTicks, {
+      requireUnique: i.ordering === 'unique',
+    });
     if (chosen !== null) return { mode: 'recreate-socket', pid: chosen };
   }
 
@@ -600,6 +615,7 @@ export function resolveBootDirective(
 
   const directive = decideBootDirective({
     owner, listeners, filePresent, supportsNoFork, canSignalRecovery, isBotmuxListener, startTicks,
+    ordering: platform === 'darwin' ? 'unique' : 'start-ticks',
   });
   if (directive.mode === 'recreate-socket') {
     const expectedStartTicks = startTicks(directive.pid);
@@ -673,8 +689,19 @@ export function recoverNewestBotmuxSocket(
     return false;
   }
 
-  if (newestBotmuxListener(fresh, isBotmuxListener, startTicks) !== expectedPid) return false;
-  recreate(expectedPid);
+  if (newestBotmuxListener(fresh, isBotmuxListener, startTicks, {
+    requireUnique: platform === 'darwin',
+  }) !== expectedPid) return false;
+  try {
+    recreate(expectedPid);
+  } catch (err) {
+    // The last census/fingerprint/generation checks and the signal are not
+    // atomic: the target may exit in the gap (ESRCH) or be un-signalable
+    // (EPERM). An exception here must not escape into the caller — the reaper
+    // runs inside daemon startup and an uncaught throw exits the daemon. Report
+    // "signal not sent"; callers take their bounded wait/fallback path.
+    return false;
+  }
   return true;
 }
 
@@ -689,10 +716,22 @@ export function newestBotmuxListener(
   listeners: number[],
   isBotmuxListener: (pid: number) => boolean,
   startTicks: (pid: number) => number | null,
+  opts: {
+    /**
+     * Require exactly one fingerprinted candidate before selecting it. Used on
+     * Darwin, where the start identity is a wall-clock birth timestamp
+     * (`pbi_start_tvsec/usec`) rather than a monotonic clock: a clock step-back
+     * can make an older generation carry a larger value, so tick ordering is not
+     * a valid "newest" proof there. With multiple candidates the caller fails
+     * closed to wait instead of recovering the wrong generation.
+     */
+    requireUnique?: boolean;
+  } = {},
 ): number | null {
   const botmux = listeners.filter(p => isBotmuxListener(p));
   if (botmux.length === 0) return null;
   if (botmux.length === 1) return botmux[0]!;
+  if (opts.requireUnique) return null;
   let chosen: number | null = null;
   let newestTicks = -1;
   let tied = false;

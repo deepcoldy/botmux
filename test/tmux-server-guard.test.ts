@@ -139,6 +139,20 @@ describe('decideBootDirective', () => {
     expect(newestBotmuxListener([9], () => false, () => 5)).toBeNull();
   });
 
+  it('newestBotmuxListener requireUnique: Darwin wall-clock birth ids never order multiple generations (R2 P2-4)', () => {
+    // Clock step-back shape from the R2 probe: the older pid 101 carries the
+    // LARGER wall-clock birth micros value (2_000_000) than the newer pid 102
+    // (1_000_000). Monotonic Linux ticks keep the strict ordering; the Darwin
+    // unique-only mode must refuse to choose between candidates.
+    const rewoundTicks = (p: number) => (p === 101 ? 2_000_000 : 1_000_000);
+    expect(newestBotmuxListener([101, 102], () => true, rewoundTicks)).toBe(101);
+    expect(newestBotmuxListener([101, 102], () => true, rewoundTicks, { requireUnique: true })).toBeNull();
+    expect(newestBotmuxListener([1, 2, 3], () => true, p => p * 100, { requireUnique: true })).toBeNull();
+    // A single attested candidate is always recoverable without ordering.
+    expect(newestBotmuxListener([25514], () => true, () => 123, { requireUnique: true })).toBe(25514);
+    expect(newestBotmuxListener([9], () => false, () => 5, { requireUnique: true })).toBeNull();
+  });
+
   it('socket file PRESENT + silent listener → wait, never cold-boot', () => {
     expect(decideBootDirective({ ...base, listeners: [7], filePresent: true }).mode).toBe('wait');
   });
@@ -431,6 +445,19 @@ describe('recoverNewestBotmuxSocket (re-census immediately before SIGUSR1)', () 
     })).toBe(false);
     expect(sent).toEqual([]);
   });
+
+  it('returns false instead of throwing when the SIGUSR1 send fails with ESRCH/EPERM (R2 P2-2)', () => {
+    for (const code of ['ESRCH', 'EPERM']) {
+      expect(recoverNewestBotmuxSocket('/tmp/missing-sock', 'linux', 4202, {
+        listeningServerPids: () => [4202],
+        socketFilePresent: () => false,
+        isBotmuxListener: () => true,
+        startTicks: () => 200,
+        expectedStartTicks: 200,
+        recreateSocket: () => { throw Object.assign(new Error(`kill failed: ${code}`), { code }); },
+      })).toBe(false);
+    }
+  });
 });
 
 describe('linuxListeningServerPids fail-closed on unmapped LISTEN inodes', () => {
@@ -536,6 +563,23 @@ describe('darwin SIGUSR1 recovery & birth-identity parsing', () => {
       socketFilePresent: () => false,
       isBotmuxListener: p => p === 25514,
       startTicks: () => null,
+      recreateSocket: p => sent.push(p),
+    });
+    expect(directive.mode).toBe('wait');
+    expect(sent).toEqual([]);
+  });
+
+  it('resolveBootDirective on darwin with multiple listeners waits instead of ordering by wall-clock birth ids (R2 P2-4)', () => {
+    const sent: number[] = [];
+    const directive = resolveBootDirective('botmux', {
+      platform: 'darwin',
+      owner: { kind: 'connect-error' },
+      supportsNoFork: true,
+      listeningServerPids: () => [101, 102],
+      socketFilePresent: () => false,
+      isBotmuxListener: () => true,
+      // Clock step-back: older pid 101 has the larger wall-clock birth value.
+      startTicks: p => (p === 101 ? 2_000_000 : 1_000_000),
       recreateSocket: p => sent.push(p),
     });
     expect(directive.mode).toBe('wait');
