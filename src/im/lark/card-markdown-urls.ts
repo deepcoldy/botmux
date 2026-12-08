@@ -44,7 +44,15 @@ const DEST_ENCODE_RE = /[_*~()[\]{}\\|^\s<>"`]/g;
 const AUTHORITY_ENCODE_RE = /[\s_*~(){}|\\^<>"`]/g;
 
 function percentEncodeChar(ch: string): string {
-  return `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`;
+  const code = ch.charCodeAt(0);
+  if (code < 0x80) {
+    return `%${code.toString(16).toUpperCase().padStart(2, '0')}`;
+  }
+  // Non-ASCII matches (e.g. Unicode whitespace matched by `\s`) must be
+  // percent-encoded as UTF-8 bytes: NBSP is `%C2%A0`, not the truncated
+  // UTF-16 unit `%A0` (which makes decodeURIComponent throw).
+  return Array.from(new TextEncoder().encode(ch), byte =>
+    `%${byte.toString(16).toUpperCase().padStart(2, '0')}`).join('');
 }
 
 /** For every offset `i`, the nearest hard-terminator offset strictly before
@@ -84,8 +92,16 @@ const CLOSING_TO_OPENING = new Map([
   [']', '['],
   ['}', '{'],
 ]);
+const OPENING_TO_CLOSING = new Map([
+  ['(', ')'],
+  ['[', ']'],
+  ['{', '}'],
+]);
 const TAG_OR_AUTOLINK_RE = /<https?:\/\/[^<>\s]+>|<\/?[a-zA-Z][a-zA-Z0-9_-]*(?:\s+[^<>]*)?>/gi;
-const LINK_REF_DEF_RE = /^ {0,3}\[((?:\\.|[^\]\n])+)\]:[ \t]*(?:\S[^\n]*|\r?\n[ \t]*\S[^\n]*)/gm;
+/** Reference-definition label header after block-container/indent prefixes. */
+const REF_DEF_HEADER_RE = /^\[((?:\\.|[^\]\n])+)\]:/;
+/** A line that continues a reference definition (wrapped destination/title). */
+const REF_DEF_CONTINUATION_RE = /^[ \t]|^\s*(?:> ?|[-*+][ \t]+|\d{1,9}[.)][ \t]+)/;
 
 interface Range {
   start: number;
@@ -145,10 +161,35 @@ function lineStarts(text: string): number[] {
   return starts;
 }
 
-function lineRangeToOffsets(text: string, starts: readonly number[], map: [number, number]): Range {
-  const start = starts[map[0]] ?? text.length;
-  const end = map[1] < starts.length ? starts[map[1]]! : text.length;
+function lineRangeToOffsets(starts: readonly number[], map: [number, number], totalLength: number): Range {
+  const start = starts[map[0]] ?? totalLength;
+  const end = map[1] < starts.length ? starts[map[1]]! : totalLength;
   return { start, end };
+}
+
+/** All token line-map ranges from markdown-it's flat block stream (open tokens
+ *  and the `inline` token share the block map; containers stay as level-nested
+ *  siblings). Returned unmerged so `smallestBlockContaining` can pick the
+ *  innermost block. */
+function collectBlockRanges(tokens: readonly Token[], starts: readonly number[], totalLength: number): Range[] {
+  const ranges: Range[] = [];
+  for (const token of tokens) {
+    if (token.map) ranges.push(lineRangeToOffsets(starts, token.map as [number, number], totalLength));
+  }
+  return ranges;
+}
+
+/** Tightest mapped block range containing `index` (innermost block). */
+function smallestBlockContaining(ranges: readonly Range[], index: number): Range | undefined {
+  let best: Range | undefined;
+  for (const range of ranges) {
+    if (index >= range.start && index < range.end) {
+      if (!best || range.start > best.start || (range.start === best.start && range.end < best.end)) {
+        best = range;
+      }
+    }
+  }
+  return best;
 }
 
 function blankLineEndAt(text: string, newlineIdx: number): number {
@@ -159,8 +200,15 @@ function blankLineEndAt(text: string, newlineIdx: number): number {
 }
 
 /** CommonMark §6.1 backtick code-span scanner (linear O(n), supports multi-line
- *  spans within a paragraph and backslash-escaped opening backticks). */
-function collectInlineCodeRanges(text: string, codeBlocks: readonly Range[]): Range[] {
+ *  spans within one block and backslash-escaped opening backticks). The closing
+ *  run is never searched past the end of the block that owns the opening tick,
+ *  so a backtick opened in a paragraph cannot swallow a later ATX heading/list
+ *  line that the block parser split into another block. */
+function collectInlineCodeRanges(
+  text: string,
+  codeBlocks: readonly Range[],
+  blockRanges: readonly Range[],
+): Range[] {
   const ranges: Range[] = [];
   const failedLengths = new Set<number>();
   const len = text.length;
@@ -197,9 +245,11 @@ function collectInlineCodeRanges(text: string, codeBlocks: readonly Range[]): Ra
       continue;
     }
 
+    const hostBlock = smallestBlockContaining(blockRanges, i);
+    const scanLimit = hostBlock ? hostBlock.end : len;
     let closeEnd = -1;
     let j = runEnd;
-    while (j < len) {
+    while (j < len && j < scanLimit) {
       if (findContainingRange(codeBlocks, j)) break;
       if (text[j] === '\n' && blankLineEndAt(text, j) >= 0) break;
       if (text[j] === '`') {
@@ -226,20 +276,62 @@ function collectInlineCodeRanges(text: string, codeBlocks: readonly Range[]): Ra
   return ranges;
 }
 
+/** Strip CommonMark block-container prefixes (indent, blockquote `>`, list
+ *  markers) from one source line, returning the remaining content and the
+ *  offset where that content starts. */
+function stripContainerPrefix(line: string, lineStart: number): { content: string; contentStart: number } {
+  let rest = line;
+  let stripped = 0;
+  const stripIndent = (): void => {
+    const m = /^ {0,3}/.exec(rest);
+    if (m) { rest = rest.slice(m[0].length); stripped += m[0].length; }
+  };
+  stripIndent();
+  for (;;) {
+    const marker = /^(?:> ?|[-*+][ \t]+|\d{1,9}[.)][ \t]+)/.exec(rest);
+    if (!marker) break;
+    rest = rest.slice(marker[0].length);
+    stripped += marker[0].length;
+    stripIndent();
+  }
+  return { content: rest, contentStart: lineStart + stripped };
+}
+
+/** Reference-definition ranges, container-aware (blockquotes/lists) and
+ *  including wrapped destination/title continuation lines. Only headers whose
+ *  normalized label markdown-it actually registered in `references` are
+ *  masked, so real reference uses are never touched. */
 function collectLinkRefDefRanges(
   text: string,
   codeBlocks: readonly Range[],
   references: Record<string, { href: string; title: string }> | undefined,
+  starts: readonly number[],
 ): Range[] {
   if (!references) return [];
   const ranges: Range[] = [];
-  LINK_REF_DEF_RE.lastIndex = 0;
-  for (const match of text.matchAll(LINK_REF_DEF_RE)) {
-    const start = match.index;
-    if (findContainingRange(codeBlocks, start)) continue;
-    const normalized = md.utils.normalizeReference(match[1]!);
+  const lineCount = starts.length;
+  for (let lineIdx = 0; lineIdx < lineCount; lineIdx += 1) {
+    const lineStart = starts[lineIdx]!;
+    const lineEnd = lineIdx + 1 < lineCount ? starts[lineIdx + 1]! : text.length;
+    const line = text.slice(lineStart, lineEnd).replace(/\n$/, '').replace(/\r$/, '');
+    if (findContainingRange(codeBlocks, lineStart)) continue;
+    const { content } = stripContainerPrefix(line, lineStart);
+    const header = REF_DEF_HEADER_RE.exec(content);
+    if (!header) continue;
+    const normalized = md.utils.normalizeReference(header[1]!);
     if (!Object.hasOwn(references, normalized)) continue;
-    ranges.push({ start, end: start + match[0].length });
+
+    let endLineIdx = lineIdx;
+    for (let k = lineIdx + 1; k < lineCount; k += 1) {
+      const nextStart = starts[k]!;
+      const nextEnd = k + 1 < lineCount ? starts[k + 1]! : text.length;
+      const next = text.slice(nextStart, nextEnd).replace(/[\r\n]+$/, '');
+      if (next.trim() === '') break;
+      if (!REF_DEF_CONTINUATION_RE.test(next)) break;
+      endLineIdx = k;
+    }
+    const end = endLineIdx + 1 < lineCount ? starts[endLineIdx + 1]! : text.length;
+    ranges.push({ start: lineStart, end });
   }
   return ranges;
 }
@@ -256,60 +348,28 @@ function collectTagAndAutolinkRanges(text: string, codeRanges: readonly Range[])
 }
 
 /** True when `[` at `index` sits inside an active bare HTTP(S) URL token
- *  (e.g. `https://example.com/plot#a[y](z)`), so `[y](z)` must not be treated
- *  as a separate Markdown link.
+ *  (e.g. `https://example.com/plot#a[y](z)`), so a non-HTTP `[y](z)` pseudo
+ *  link must not be claimed by the Markdown link collector.
  *
- *  Fast path: the token starts right after the nearest hard terminator and a
- *  scheme start in that interval proves the URL. The precomputed arrays make
- *  this O(log n) per `[` instead of walking back across a long terminator-free
- *  run (the old walk was O(n^2) on inputs like 200k consecutive `[`).
- *  When an exclusion span (code/tag/earlier link) lies inside the interval,
- *  fall back to the original character walk to preserve its heuristic. */
+ *  The token starts right after the nearest hard terminator; a scheme start
+ *  in that interval proves the URL. Precomputed arrays make this O(log n) per
+ *  `[` with no backward character walk (the previous fallback was quadratic on
+ *  long bracket runs after an excluded tag). Real absolute HTTP links are
+ *  claimed by the caller before this heuristic is consulted. */
 function insideBareUrlPrefix(
-  text: string,
   index: number,
-  excludedLists: readonly (readonly Range[])[],
   prevHardTerminator: readonly number[],
   schemeStarts: readonly number[],
 ): boolean {
   const termPos = prevHardTerminator[index] ?? -1;
-
-  // Each exclusion list is sorted and non-overlapping. The only range in a
-  // list that can intersect (termPos, index) is its last range starting
-  // before `index`.
-  const segmentHasRange = (list: readonly Range[]): boolean => {
-    let lo = 0;
-    let hi = list.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (list[mid]!.start < index) lo = mid + 1;
-      else hi = mid;
-    }
-    const candidateRange = list[lo - 1];
-    return !!candidateRange && candidateRange.end > termPos;
-  };
-
-  if (excludedLists.some(segmentHasRange)) {
-    // Preserve the original character walk when an exclusion span (code/tag/
-    // earlier link) sits inside the current token.
-    let cursor = index - 1;
-    while (cursor >= 0) {
-      if (HARD_TERMINATOR_RE.test(text[cursor]!)) break;
-      if (excludedLists.some(list => findContainingRange(list, cursor) !== undefined)) break;
-      cursor -= 1;
-    }
-    const prefix = text.slice(cursor + 1, index);
-    return /https?:\/\//i.test(prefix);
+  let lo = 0;
+  let hi = schemeStarts.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (schemeStarts[mid]! < index) lo = mid + 1;
+    else hi = mid;
   }
-
-  let sLo = 0;
-  let sHi = schemeStarts.length;
-  while (sLo < sHi) {
-    const mid = (sLo + sHi) >>> 1;
-    if (schemeStarts[mid]! < index) sLo = mid + 1;
-    else sHi = mid;
-  }
-  const schemeStart = schemeStarts[sLo - 1];
+  const schemeStart = schemeStarts[lo - 1];
   return schemeStart !== undefined && schemeStart > termPos;
 }
 
@@ -324,15 +384,27 @@ function isValidHttpUrl(value: string): boolean {
 }
 
 function splitUrlAuthority(url: string): { authority: string; rest: string } {
-  const authorityMatch = /^https?:\/\/[^/?#]*/iu.exec(url);
+  // For http(s) (WHATWG special schemes) a backslash is also an authority/path
+  // separator, so it terminates the authority just like `/`.
+  const authorityMatch = /^https?:\/\/[^/?#\\]*/iu.exec(url);
   const authority = authorityMatch ? authorityMatch[0] : '';
   return { authority, rest: url.slice(authority.length) };
+}
+
+/** Normalize backslashes acting as path separators in an http(s) URL to `/`
+ *  (matching `new URL()` for special schemes, e.g. `https://h\a_b` ->
+ *  `/a_b`). Backslashes in the query/fragment stay for percent-encoding as
+ *  literal characters. */
+function normalizePathBackslashes(rest: string): string {
+  const boundary = rest.search(/[?#]/);
+  if (boundary < 0) return rest.replace(/\\/g, '/');
+  return rest.slice(0, boundary).replace(/\\/g, '/') + rest.slice(boundary);
 }
 
 function encodeLinkDestination(url: string): string {
   const { authority, rest } = splitUrlAuthority(url);
   const encodedAuthority = authority.replace(AUTHORITY_ENCODE_RE, percentEncodeChar);
-  const encodedRest = rest.replace(DEST_ENCODE_RE, percentEncodeChar);
+  const encodedRest = normalizePathBackslashes(rest).replace(DEST_ENCODE_RE, percentEncodeChar);
   return encodedAuthority + encodedRest;
 }
 
@@ -387,6 +459,7 @@ export function formatShortUrlLabel(url: string): string {
 function collectMarkdownLinks(
   text: string,
   baseExcluded: readonly Range[],
+  blockRanges: readonly Range[],
   env: MarkdownEnv,
   prevHardTerminator: readonly number[],
   schemeStarts: readonly number[],
@@ -400,7 +473,6 @@ function collectMarkdownLinks(
   // of links).
   const ranges: Range[] = [];
   const edits: TextEdit[] = [];
-  const excludedLists: readonly (readonly Range[])[] = [baseExcluded, ranges];
 
   for (let i = 0; i < text.length; i += 1) {
     const blocked = findContainingRange(baseExcluded, i)
@@ -410,7 +482,6 @@ function collectMarkdownLinks(
       continue;
     }
     if (text[i] !== '[' || isEscaped(text, i)) continue;
-    if (insideBareUrlPrefix(text, i, excludedLists, prevHardTerminator, schemeStarts)) continue;
 
     const labelEnd = md.helpers.parseLinkLabel(state, i, true);
     if (labelEnd < 0) continue;
@@ -421,6 +492,7 @@ function collectMarkdownLinks(
     const linkStart = isImage ? i - 1 : i;
     let end = -1;
     let inlineDest: { start: number; end: number; url: string } | undefined;
+    let isRefLink = false;
 
     if (text[labelEnd + 1] === '(') {
       let pos = labelEnd + 2;
@@ -455,52 +527,78 @@ function collectMarkdownLinks(
         const refLabel = text.slice(labelEnd + 2, refEnd) || text.slice(i + 1, labelEnd);
         if (Object.hasOwn(references, md.utils.normalizeReference(refLabel))) {
           end = refEnd + 1;
+          isRefLink = true;
         }
       }
     } else if (references) {
       const label = text.slice(i + 1, labelEnd);
       if (Object.hasOwn(references, md.utils.normalizeReference(label))) {
         end = labelEnd + 1;
+        isRefLink = true;
       }
     }
 
-    if (end > linkStart) {
-      ranges.push({ start: linkStart, end });
-      if (inlineDest && isValidHttpUrl(inlineDest.url) && destinationNeedsEncoding(inlineDest.url)) {
-        const encoded = encodeLinkDestination(inlineDest.url);
-        const rawSlice = text.slice(inlineDest.start, inlineDest.end);
-        if (encoded !== rawSlice) {
-          edits.push({ start: inlineDest.start, end: inlineDest.end, replacement: encoded });
-        }
-      }
-      i = end - 1;
+    if (end <= linkStart) continue;
+
+    // A span crossing a block boundary (blank line, ATX heading/list
+    // interruption) is not a real Markdown link; leave it to the plain scan.
+    const hostBlock = smallestBlockContaining(blockRanges, i);
+    if (hostBlock && end > hostBlock.end) continue;
+
+    const isAbsoluteHttpLink = !isImage && !isRefLink
+      && !!inlineDest && isValidHttpUrl(inlineDest.url);
+    // Bracket/paren junk that is part of a bare URL token (e.g. the `[y](z)`
+    // inside a monitoring URL) is owned by the bare-URL rewriter. Only
+    // non-HTTP pseudo-links are suppressed here; a real absolute HTTP link
+    // after punctuation (e.g. `https://a.com/a,[y](https://b.com/x)`) is
+    // always claimed even though a scheme appears earlier in the same token.
+    if (!isImage && !isRefLink && !isAbsoluteHttpLink && inlineDest
+      && insideBareUrlPrefix(i, prevHardTerminator, schemeStarts)) {
+      continue;
     }
+
+    ranges.push({ start: linkStart, end });
+    if (inlineDest && isValidHttpUrl(inlineDest.url) && destinationNeedsEncoding(inlineDest.url)) {
+      const encoded = encodeLinkDestination(inlineDest.url);
+      const rawSlice = text.slice(inlineDest.start, inlineDest.end);
+      if (encoded !== rawSlice) {
+        edits.push({ start: inlineDest.start, end: inlineDest.end, replacement: encoded });
+      }
+    }
+    i = end - 1;
   }
   return { ranges, edits };
 }
 
-function occurrences(value: string, needle: string): number {
-  let count = 0;
-  for (const ch of value) {
-    if (ch === needle) count += 1;
-  }
-  return count;
-}
-
 function trimExternalSuffix(candidate: string): string {
   let url = candidate;
+  // Maintain bracket counts incrementally: recounting the whole candidate for
+  // every stripped char made this O(n^2) on long runs of trailing closers.
+  const counts = new Map<string, number>();
+  for (const ch of url) counts.set(ch, (counts.get(ch) ?? 0) + 1);
   while (url.length > 0) {
     const last = url.at(-1)!;
-    const opening = CLOSING_TO_OPENING.get(last);
-    if (opening && occurrences(url, last) > occurrences(url, opening)) {
+    const closingOpening = CLOSING_TO_OPENING.get(last);
+    const openingClosing = OPENING_TO_CLOSING.get(last);
+    let stripped = false;
+    if (closingOpening && (counts.get(last) ?? 0) > (counts.get(closingOpening) ?? 0)) {
+      // Trailing unmatched closing bracket: external wrapper punctuation.
       url = url.slice(0, -1);
-      continue;
-    }
-    if (TRAILING_PUNCT_RE.test(last)) {
+      counts.set(last, (counts.get(last) ?? 1) - 1);
+      stripped = true;
+    } else if (openingClosing && (counts.get(last) ?? 0) > (counts.get(openingClosing) ?? 0)) {
+      // Trailing unmatched opening bracket: a junk run (e.g. `url[[[[`) that
+      // is not part of the URL; otherwise it would be percent-encoded into
+      // the generated href and bloat the link target.
       url = url.slice(0, -1);
-      continue;
+      counts.set(last, (counts.get(last) ?? 1) - 1);
+      stripped = true;
+    } else if (TRAILING_PUNCT_RE.test(last)) {
+      url = url.slice(0, -1);
+      counts.set(last, (counts.get(last) ?? 1) - 1);
+      stripped = true;
     }
-    break;
+    if (!stripped) break;
   }
   return url;
 }
@@ -552,22 +650,23 @@ export function protectCardMarkdownUrls(input: string): string {
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i]!;
     if ((token.type === 'fence' || token.type === 'code_block') && token.map) {
-      codeBlocks.push(lineRangeToOffsets(input, starts, token.map as [number, number]));
+      codeBlocks.push(lineRangeToOffsets(starts, token.map as [number, number], input.length));
     } else if (token.type === 'table_open' && token.map) {
-      tableRanges.push(lineRangeToOffsets(input, starts, token.map as [number, number]));
+      tableRanges.push(lineRangeToOffsets(starts, token.map as [number, number], input.length));
     }
   }
+  const blockRanges = collectBlockRanges(tokens, starts, input.length);
 
   const mergedCodeBlocks = mergeRanges(codeBlocks);
-  const inlineCode = collectInlineCodeRanges(input, mergedCodeBlocks);
+  const inlineCode = collectInlineCodeRanges(input, mergedCodeBlocks, blockRanges);
   const codeRanges = mergeRanges([...mergedCodeBlocks, ...inlineCode]);
-  const refDefs = collectLinkRefDefRanges(input, mergedCodeBlocks, env.references);
+  const refDefs = collectLinkRefDefRanges(input, mergedCodeBlocks, env.references, starts);
   const tagsAndAutolinks = collectTagAndAutolinkRanges(input, codeRanges);
   const baseExcluded = mergeRanges([...codeRanges, ...refDefs, ...tagsAndAutolinks]);
   const prevHardTerminator = buildPrevHardTerminator(input);
   const schemeStarts = collectSchemeStarts(input);
   const { ranges: markdownLinks, edits } = collectMarkdownLinks(
-    input, baseExcluded, env, prevHardTerminator, schemeStarts,
+    input, baseExcluded, blockRanges, env, prevHardTerminator, schemeStarts,
   );
   const excluded = mergeRanges([...baseExcluded, ...markdownLinks]);
 
@@ -606,7 +705,31 @@ export function protectCardMarkdownUrls(input: string): string {
     const end = start + rawSlice.length;
     const label = formatShortUrlLabel(canonicalUrl);
     const href = encodeLinkDestination(canonicalUrl);
-    edits.push({ start, end, replacement: `[${label}](${href})` });
+    const linkMarkdown = `[${label}](${href})`;
+    // Prefix-aware insertion: an unescaped `!` directly before the scheme would
+    // make the generated `[label](href)` parse as an image; an odd run of
+    // backslashes would make the generated opening bracket escaped (pseudo-link)
+    // and can cause nested rewrites on the next pass. Extend the edit over the
+    // prefix and re-emit it in a form that preserves the rendered prefix while
+    // keeping the link a real, idempotent Markdown link.
+    let editStart = start;
+    let replacement = linkMarkdown;
+    if (start > 0 && input[start - 1] === '!' && !isEscaped(input, start - 1)) {
+      editStart = start - 1;
+      replacement = `\\!${linkMarkdown}`;
+    } else if (start > 0 && input[start - 1] === '\\') {
+      let backslashes = 0;
+      while (start - 1 - backslashes >= 0 && input[start - 1 - backslashes] === '\\') {
+        backslashes += 1;
+      }
+      if (backslashes % 2 === 1) {
+        editStart = start - backslashes;
+        // An even run before `[` pairs into the same number of literal
+        // backslashes the odd run rendered, while leaving `[` unescaped.
+        replacement = `${'\\'.repeat(backslashes + 1)}${linkMarkdown}`;
+      }
+    }
+    edits.push({ start: editStart, end, replacement });
   }
 
   if (edits.length === 0) return input;
