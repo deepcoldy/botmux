@@ -2121,8 +2121,146 @@ button.primary {
   flex-wrap: wrap;
 }
 
-.drawer-status-line .session-lock-badge {
+.drawer-status-line .session-lock-badge,
+.drawer-status-line .session-runtime-mode-badge {
   margin-left: 0;
+}
+
+.session-runtime-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
+  margin-left: 6px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.session-runtime-mode-badge[data-runtime-mode-tone="yolo"] {
+  border-color: color-mix(in srgb, var(--danger) 38%, var(--border-soft));
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface-muted));
+  color: var(--danger);
+}
+
+.session-runtime-mode-badge[data-runtime-mode-tone="warning"] {
+  border-color: color-mix(in srgb, var(--warning) 38%, var(--border-soft));
+  background: color-mix(in srgb, var(--warning) 10%, var(--surface-muted));
+  color: var(--warning);
+}
+
+.session-runtime-mode-badge[data-runtime-mode-tone="accent"] {
+  border-color: color-mix(in srgb, var(--accent) 38%, var(--border-soft));
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface-muted));
+  color: var(--accent-strong);
+}
+
+.kanban-card-head .session-runtime-mode-badge {
+  margin-left: 0;
+}
+
+.drawer-qoder-commands {
+  margin-top: var(--sp-2);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: var(--surface-muted);
+  padding: var(--sp-2) var(--sp-3);
+}
+
+.drawer-qoder-commands-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  cursor: pointer;
+  font-size: var(--fs-12);
+  font-weight: 700;
+  color: var(--fg);
+  list-style: none;
+}
+
+.drawer-qoder-commands-summary::-webkit-details-marker {
+  display: none;
+}
+
+.drawer-qoder-commands-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--radius-full);
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.drawer-qoder-commands-note {
+  margin: var(--sp-2) 0 0;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.drawer-qoder-commands-empty {
+  margin: var(--sp-2) 0 0;
+  font-size: var(--fs-12);
+  color: var(--muted);
+}
+
+.drawer-qoder-commands-list {
+  margin: var(--sp-2) 0 0;
+  padding: 0;
+  list-style: none;
+  max-height: 260px;
+  overflow-y: auto;
+  display: grid;
+  gap: 6px;
+}
+
+.drawer-qoder-cmd-item {
+  display: grid;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-soft);
+  background: var(--surface);
+}
+
+.drawer-qoder-cmd-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.drawer-qoder-cmd-name {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent-strong);
+}
+
+.drawer-qoder-cmd-hint {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.drawer-qoder-cmd-desc {
+  font-size: 11px;
+  color: var(--fg);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 /* 任务态徽标：告诉人「这张卡为什么在待办列」——机器空闲但还有未完成 TODO。

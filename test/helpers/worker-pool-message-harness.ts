@@ -15,6 +15,11 @@ import {
   notifyExternalAuthorizationWaitCard,
   recordExternalAuthorizationWaitCard,
 } from '../../src/core/external-authorization-wait-footer.js';
+import { dashboardEventBus } from '../../src/core/dashboard-events.js';
+import {
+  boundQoderAvailableCommands,
+  sanitizeQoderRuntimeMode,
+} from '../../src/services/qoder-live-notifications.js';
 
 // Execute the pool's actual IPC branches without starting a daemon/fleet.
 export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<string, unknown>, asynchronous = false) {
@@ -123,6 +128,10 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('notifyExternalAuthorizationWaitCard' in scope)) {
     scope.notifyExternalAuthorizationWaitCard = notifyExternalAuthorizationWaitCard;
   }
+  if (!('dashboardEventBus' in scope)) scope.dashboardEventBus = dashboardEventBus;
+  if (!('sanitizeQoderRuntimeMode' in scope)) scope.sanitizeQoderRuntimeMode = sanitizeQoderRuntimeMode;
+  if (!('boundQoderAvailableCommands' in scope)) scope.boundQoderAvailableCommands = boundQoderAvailableCommands;
+  if (!('clearQoderLiveMetadata' in scope)) scope.clearQoderLiveMetadata = loadWorkerPoolFunction('clearQoderLiveMetadata', scope);
   const pool = ts.createSourceFile('worker-pool.ts', readFileSync(new URL('../../src/core/worker-pool.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
   const clauses: string[] = [];
   function visit(node: ts.Node) {
