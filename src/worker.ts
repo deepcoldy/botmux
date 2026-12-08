@@ -14993,6 +14993,11 @@ interface AntigravityFooterTurnBaseline {
   transcriptIno?: bigint;
   observedCurrentPending: boolean;
   sawIncrease: boolean;
+  /** Standing `IsDaemon: true` task IDs already recorded when this turn started. */
+  daemonIdsAtStart?: readonly string[];
+  /** Standing `IsDaemon: true` task IDs observed in this turn's direct disk scan
+   *  (used in send mode when the structured bridge is not active). */
+  observedTurnDaemonIds?: readonly string[];
 }
 let antigravityFooterTurnBaseline: AntigravityFooterTurnBaseline | undefined;
 let antigravityFooterBackgroundTasks = 0;
@@ -15033,6 +15038,7 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
   }
   let count = Math.max(0, antigravityFooterBackgroundTasks - (typeof antigravityFooterSubagents === 'number' ? antigravityFooterSubagents : 0));
   let totalCount = antigravityFooterBackgroundTasks;
+  let parsedRawCount = false;
   if (backend && typeof backendScreenEvidenceIsAuthoritativeForMutation === 'function'
     && backendScreenEvidenceIsAuthoritativeForMutation()) {
     try {
@@ -15044,12 +15050,14 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
         if (counts) {
           count = counts.tasks;
           totalCount = counts.tasks + counts.subagents;
+          parsedRawCount = true;
         }
       } else {
         const parsed = parseAntigravityFooterBackgroundTasks(footerScreen);
         if (parsed !== undefined) {
           count = parsed;
           totalCount = parsed;
+          parsedRawCount = true;
         }
       }
     } catch { /* Use the latest display count when a one-shot capture fails. */ }
@@ -15068,7 +15076,23 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
       transcriptIno = stat?.ino;
     }
   } catch { /* Discovery may lag the write; absence of an anchor stays conservative. */ }
-  antigravityFooterBackgroundTasks = totalCount;
+  const bridgeActive = typeof codexBridgeFallbackActive === 'function' && codexBridgeFallbackActive();
+  const bridgeActiveDaemons = typeof antigravityBridgeState === 'function'
+    ? (antigravityBridgeState()?.activeDaemonTaskIds ?? [])
+    : [];
+  const previousCarried = !bridgeActive
+    && (!parsedRawCount || count > 0)
+    && previous && previous.cliSpawnGeneration === cliSpawnGeneration
+    ? [...(previous.daemonIdsAtStart ?? []), ...(previous.observedTurnDaemonIds ?? [])]
+    : [];
+  const carriedDaemons = [...new Set([...bridgeActiveDaemons, ...previousCarried])];
+  if (parsedRawCount) {
+    const accountedAtStart = Math.min(count, carriedDaemons.length);
+    antigravityFooterBackgroundTasks = Math.max(0, count - accountedAtStart)
+      + Math.max(0, totalCount - count);
+  } else {
+    antigravityFooterBackgroundTasks = totalCount;
+  }
   antigravityFooterTurnBaseline = {
     cliSpawnGeneration,
     turnId: active.turnId,
@@ -15081,6 +15105,7 @@ function baselineAntigravityFooterTasksForActiveTurn(): void {
     transcriptIno,
     observedCurrentPending: false,
     sawIncrease: false,
+    ...(carriedDaemons.length ? { daemonIdsAtStart: carriedDaemons } : {}),
   };
 }
 
@@ -15111,6 +15136,42 @@ function antigravityFooterTaskEvidenceForActiveTurn(): boolean {
   return baseline.sawIncrease;
 }
 
+/**
+ * How many tasks in Antigravity's TUI footer (`rawFooterTasks`) are accounted
+ * for by standing `IsDaemon: true` tasks (dev servers / recurring crons) that
+ * intentionally outlive the turn and must not block idle or trailing-final flush.
+ *
+ * Pre-existing daemons are bounded by `baseline.count` at turn start so a daemon
+ * that silently exited before this turn cannot hide a newly launched ordinary
+ * background task; daemons launched during the current turn are added on top.
+ */
+function accountedAntigravityFooterDaemons(rawFooterTasks: number): number {
+  if (rawFooterTasks <= 0) return 0;
+  const currentBridgeDaemons = typeof antigravityBridgeState === 'function'
+    ? (antigravityBridgeState()?.activeDaemonTaskIds ?? [])
+    : [];
+  const baseline = antigravityFooterTurnBaseline;
+  const active = activeTurnAuthority?.snapshot?.();
+  const baselineMatchesCurrent = !!baseline
+    && baseline.cliSpawnGeneration === cliSpawnGeneration
+    && (active?.started !== true
+      || (baseline.turnId === active.turnId && baseline.dispatchAttempt === active.dispatchAttempt));
+  if (baselineMatchesCurrent) {
+    const startIds = baseline.daemonIdsAtStart ?? [];
+    const startSet = new Set(startIds);
+    const bridgeActive = typeof codexBridgeFallbackActive === 'function' && codexBridgeFallbackActive();
+    const survivingPreExisting = bridgeActive
+      ? currentBridgeDaemons.filter(id => startSet.has(id)).length
+      : startIds.length;
+    const newBridgeDaemons = currentBridgeDaemons.filter(id => !startSet.has(id)).length;
+    const newDiskDaemons = baseline.observedTurnDaemonIds?.length ?? 0;
+    const accounted = Math.min(baseline.count, survivingPreExisting)
+      + Math.max(newBridgeDaemons, newDiskDaemons);
+    return Math.min(rawFooterTasks, accounted);
+  }
+  return Math.min(rawFooterTasks, currentBridgeDaemons.length);
+}
+
 function observeAntigravityFooterBackgroundTasks(screen: string | undefined): void {
   if (lastInitConfig?.cliId !== 'antigravity' || !screen) return;
   if (!backendScreenEvidenceIsAuthoritativeForMutation()) return;
@@ -15134,7 +15195,10 @@ function observeAntigravityFooterBackgroundTasks(screen: string | undefined): vo
   if (typeof noteAntigravityFooterTaskObservation === 'function') {
     noteAntigravityFooterTaskObservation(tasksOnly);
   }
-  antigravityFooterBackgroundTasks = tasksAndSubagents;
+  const effectiveTasksOnly = typeof accountedAntigravityFooterDaemons === 'function'
+    ? Math.max(0, tasksOnly - accountedAntigravityFooterDaemons(tasksOnly))
+    : tasksOnly;
+  antigravityFooterBackgroundTasks = effectiveTasksOnly + (parsedSubagents ?? 0);
   let subagentCleared = false;
   if (parsedSubagents !== undefined) {
     const prevSubagents = typeof antigravityFooterSubagents === 'number' ? antigravityFooterSubagents : 0;
@@ -22518,6 +22582,17 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
     } catch { /* Missing viewport is not interruption evidence. */ }
   }
   if (screen && isAntigravityInterruptedScreen(screen)) return false;
+  let bridgeIngested = false;
+  if (codexBridgeFallbackActive()
+    && typeof codexBridgeIngest === 'function'
+    && codexBridgeRolloutPath
+    && codexBridgeBaselineDone) {
+    // Sync transcript state BEFORE inspecting footer task counts so standing
+    // `IsDaemon: true` tasks launched in this turn are already reflected in
+    // `activeDaemonTaskIds` and do not deadlock prompt_ready via the TUI footer.
+    try { codexBridgeIngest({ signalIdle: false }); } catch (err: any) { log(`Codex bridge ingest error: ${err.message}`); }
+    bridgeIngested = true;
+  }
   if (authoritativeScreen) {
     let footerTasksOnly: number | undefined;
     let footerTotal: number | undefined;
@@ -22555,7 +22630,42 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
       if (footerTasksOnly !== undefined && typeof noteAntigravityFooterTaskObservation === 'function') {
         noteAntigravityFooterTaskObservation(footerTasksOnly);
       }
-      antigravityFooterBackgroundTasks = footerTotal;
+    }
+    // In pure send mode (no structured bridge), inspect this turn's transcript
+    // tail before letting raw footer task counts veto idle so standing
+    // `IsDaemon: true` tasks launched in this turn are accounted for.
+    if (!bridgeIngested && activeTurnStarted && ((footerTasksOnly ?? 0) > 0 || (inconclusiveFooterCounts?.tasks ?? 0) > 0)) {
+      const probeBaseline = antigravityFooterTurnBaseline;
+      const probeActive = activeTurnAuthority.snapshot();
+      const probePath = resolveLiveAntigravityTranscriptPath() ?? probeBaseline?.transcriptPath;
+      if (probeBaseline && probeActive?.started === true
+        && probeBaseline.cliSpawnGeneration === cliSpawnGeneration
+        && probeBaseline.turnId === probeActive.turnId
+        && probeBaseline.dispatchAttempt === probeActive.dispatchAttempt
+        && probeBaseline.transcriptPath && probeBaseline.transcriptPath === probePath
+        && probeBaseline.transcriptOffset !== undefined) {
+        try {
+          const stat = statSync(probePath, { throwIfNoEntry: false, bigint: true });
+          const size = stat ? Number(stat.size) : -1;
+          if (stat && Number.isSafeInteger(size)
+            && stat.dev === probeBaseline.transcriptDev
+            && stat.ino === probeBaseline.transcriptIno
+            && size >= probeBaseline.transcriptOffset) {
+            const replay = drainAntigravityTranscript(probePath, probeBaseline.transcriptOffset, {}, {});
+            if (replay.pendingTail.length === 0) {
+              probeBaseline.observedTurnDaemonIds = replay.state.activeDaemonTaskIds;
+            }
+          }
+        } catch { /* Fail closed: keep observedTurnDaemonIds untouched. */ }
+      }
+    }
+    const effectiveFooterTasksOnly = footerTasksOnly !== undefined
+      ? (typeof accountedAntigravityFooterDaemons === 'function'
+        ? Math.max(0, footerTasksOnly - accountedAntigravityFooterDaemons(footerTasksOnly))
+        : footerTasksOnly)
+      : undefined;
+    if (footerTotal !== undefined) {
+      antigravityFooterBackgroundTasks = (effectiveFooterTasksOnly ?? 0) + (parsedSubagents ?? 0);
     }
     // An overlay can make the tail inconclusive without erasing the bounded
     // native footer evidence. Never rewrite display totals or task baselines
@@ -22567,7 +22677,10 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
         antigravityHeldForFooterSubagents = true;
         return true;
       }
-      if (inconclusiveFooterCounts.tasks > 0) return true;
+      const effectiveInconclusiveTasks = typeof accountedAntigravityFooterDaemons === 'function'
+        ? Math.max(0, inconclusiveFooterCounts.tasks - accountedAntigravityFooterDaemons(inconclusiveFooterCounts.tasks))
+        : inconclusiveFooterCounts.tasks;
+      if (effectiveInconclusiveTasks > 0) return true;
     }
     // Active subagents only appear while running (unlike standing daemon tasks),
     // and fail closed across transient unreadable frames when already observed.
@@ -22575,8 +22688,8 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
     if (activeTurnStarted && parsedSubagents === undefined
       && (prevSubagents > 0 || antigravityHeldForFooterSubagents)) return true;
     // The cached task count is for display and survives unparseable frames.
-    // Only the current viewport's task count may veto this ready edge.
-    if (activeTurnStarted && (footerTasksOnly ?? 0) > 0
+    // Only the current viewport's non-daemon task count may veto this ready edge.
+    if (activeTurnStarted && (effectiveFooterTasksOnly ?? 0) > 0
       && (typeof antigravityFooterTaskEvidenceForActiveTurn !== 'function' || antigravityFooterTaskEvidenceForActiveTurn())) {
       return true;
     }
@@ -22586,7 +22699,9 @@ function hasLiveAntigravityPendingTasks(preCapturedScreen?: string): boolean {
       // Ingest BEFORE emitting: if background work is still pending in the
       // transcript (e.g. a folded host running bg_task_2/3/4), emitting here
       // would prematurely close the host before its final reply is delivered.
-      try { codexBridgeIngest({ signalIdle: false }); } catch (err: any) { log(`Codex bridge ingest error: ${err.message}`); }
+      if (!bridgeIngested) {
+        try { codexBridgeIngest({ signalIdle: false }); } catch (err: any) { log(`Codex bridge ingest error: ${err.message}`); }
+      }
       if (hasAntigravityPendingTasks(antigravityBridgeState())) return true;
       if (typeof emitReadyCodexTurns === 'function') emitReadyCodexTurns();
     } else {
@@ -25592,6 +25707,7 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     if (!owner || !sameViewportOwner || !maySettle) return;
     const {
       ignoredDaemonTaskIds,
+      activeDaemonTaskIds,
       transcriptPath: cursorPath,
       transcriptFileIdentity,
       transcriptMaxStepIndex,
@@ -25603,6 +25719,7 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     } = state;
     structuredBridgeDriverState = {
       ...(ignoredDaemonTaskIds ? { ignoredDaemonTaskIds } : {}),
+      ...(activeDaemonTaskIds ? { activeDaemonTaskIds } : {}),
       ...(cursorPath ? { transcriptPath: cursorPath } : {}),
       ...(transcriptFileIdentity ? { transcriptFileIdentity } : {}),
       ...(transcriptMaxStepIndex !== undefined ? { transcriptMaxStepIndex } : {}),
@@ -25680,8 +25797,23 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     antigravityHeldForFooterSubagents = true;
   }
   const hasSubagentHold = antigravityFooterSubagents > 0 || antigravityHeldForFooterSubagents;
+  const rawFooterTaskCount = footerCounts?.tasks
+    ?? (footerTotal !== undefined ? Math.max(0, footerTotal - (parsedSubagents ?? 0)) : undefined);
+  const footerTaskCount = rawFooterTaskCount !== undefined
+    ? (typeof accountedAntigravityFooterDaemons === 'function'
+      ? Math.max(0, rawFooterTaskCount - accountedAntigravityFooterDaemons(rawFooterTaskCount))
+      : rawFooterTaskCount)
+    : undefined;
+  const effectiveInconclusiveTasks = inconclusiveVisibleCounts
+    ? (typeof accountedAntigravityFooterDaemons === 'function'
+      ? Math.max(0, inconclusiveVisibleCounts.tasks - accountedAntigravityFooterDaemons(inconclusiveVisibleCounts.tasks))
+      : inconclusiveVisibleCounts.tasks)
+    : 0;
+  const effectiveFooterTotal = footerTotal !== undefined
+    ? (footerTaskCount ?? 0) + (parsedSubagents ?? 0)
+    : undefined;
   const hasVisibleActiveWork = !!inconclusiveVisibleCounts
-    && inconclusiveVisibleCounts.tasks + inconclusiveVisibleCounts.subagents > 0;
+    && effectiveInconclusiveTasks + inconclusiveVisibleCounts.subagents > 0;
   // With no current, bounded or latched work evidence, retain the legacy
   // readyPattern quiet-flush contract (including a bare ready viewport). Any
   // active native footer evidence stays fail-closed until a fresh zero footer.
@@ -25693,15 +25825,13 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   const footerTasksBelongToTurn = typeof antigravityFooterTaskEvidenceForActiveTurn !== 'function'
     || antigravityFooterTaskEvidenceForActiveTurn();
   const transcriptWorkPending = hasAntigravityPendingTasks(state);
-  const footerTaskCount = footerCounts?.tasks
-    ?? (footerTotal !== undefined ? Math.max(0, footerTotal - (parsedSubagents ?? 0)) : undefined);
   if (owner) {
     const held = antigravityQuietFooterTaskHolds.get(owner);
     // transcript 已接管任务状态时，完成回调本身足以结束等待，不遗留屏幕侧锁存。
     if (transcriptWorkPending || !footerTasksBelongToTurn || footerTaskCount === 0
       || (held && held.settledUuid !== state.backgroundWorkSettledUuid)) antigravityQuietFooterTaskHolds.delete(owner);
     if (!transcriptWorkPending && footerTasksBelongToTurn
-      && (footerTaskCount ?? inconclusiveVisibleCounts?.tasks ?? 0) > 0) {
+      && (footerTaskCount ?? effectiveInconclusiveTasks) > 0) {
       antigravityQuietFooterTaskHolds.set(owner, { settledUuid: state.backgroundWorkSettledUuid });
     }
   }
@@ -25749,7 +25879,7 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   // 原有任务终态守卫保留：屏幕 footer 的任务/子代理证据仍阻止提前释放真终态。
   // 旧轮次留下的 footer task 数量不能阻塞没有新增后台工作的下一轮。
   if (transcriptWorkPending || blockedByFooterWorkEvidence || heldForFooterTasks
-    || ((footerTotal ?? 0) > 0 && footerTasksBelongToTurn)) {
+    || ((effectiveFooterTotal ?? 0) > 0 && footerTasksBelongToTurn)) {
     // 预览只在 transcript 自身证明后台工作未完成时发出：这条路径上任务完成的
     // 折叠记录会替换或丢弃当前候选，或由新显式输入结束旧轮，同一 uuid 不会再作为
     // 真终态 flush。纯屏幕 footer 证据清除时，同一候选会走下面的原有 flush 交付

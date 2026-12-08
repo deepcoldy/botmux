@@ -1719,6 +1719,82 @@ describe('hasAntigravityTranscriptPendingTasks & multi-task/daemon tracking', ()
     expect(drained.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
   });
 
+  it('tracks activeDaemonTaskIds across recurring cron wakeups and retires them on kill, terminal exit, or global cancel', () => {
+    const cron1 = `${convId}/task-8486`;
+    const cron2 = `${convId}/task-8487`;
+    writeFileSync(path, [
+      line(userRecord('配置两个常驻定时任务')),
+      line(plannerStep({
+        step: 1,
+        toolCalls: [
+          { name: 'schedule', args: { CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: '定时巡检' } },
+          { name: 'schedule', args: { CronExpression: '0 19 9 12 *', IsDaemon: true, Prompt: '放量提醒' } },
+        ],
+      })),
+      line(taskRunning(2, cron1, 'Cron: */30 * * * *, Prompt: 定时巡检')),
+      line(taskRunning(3, cron2, 'Cron: 0 19 9 12 *, Prompt: 放量提醒')),
+      line(plannerStep({ step: 4, content: '已为你配置好两个定时任务。' })),
+    ].join(''));
+    let d = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(hasAntigravityPendingTasks(d.state)).toBe(false);
+    expect(d.state.activeDaemonTaskIds).toEqual([cron1, cron2]);
+    expect(d.state.ignoredDaemonTaskIds).toEqual([cron1, cron2]);
+    expect(d.events.filter(e => e.kind === 'assistant_final').map(e => e.text))
+      .toEqual(['已为你配置好两个定时任务。']);
+
+    // Recurring cron wakeup notification carries the user prompt (not a terminal
+    // exit) — daemon remains active in `activeDaemonTaskIds`.
+    appendFileSync(path, [
+      line({
+        step_index: 5,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T12:01:26Z sender=${cron1} priority=MESSAGE_PRIORITY_HIGH content=【定时巡检】检查线上状态\n</SYSTEM_MESSAGE>`,
+      }),
+      line(userRecord('继续处理其他事')),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, d.state);
+    expect(d.state.activeDaemonTaskIds).toEqual([cron1, cron2]);
+
+    // Explicit `manage_task(Action="kill")` removes only the killed daemon from
+    // `activeDaemonTaskIds` while retaining `ignoredDaemonTaskIds`.
+    appendFileSync(path, [
+      line(plannerStep({
+        step: 7,
+        toolCalls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: cron1 } }],
+      })),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, d.state);
+    expect(d.state.activeDaemonTaskIds).toEqual([cron2]);
+    expect(d.state.ignoredDaemonTaskIds).toEqual([cron1, cron2]);
+
+    // Terminal exit SYSTEM_MESSAGE removes cron2 from `activeDaemonTaskIds`
+    // while retaining `ignoredDaemonTaskIds`.
+    appendFileSync(path, [
+      line(taskDoneMsg(8, cron2)),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, d.state);
+    expect(d.state.activeDaemonTaskIds).toBeUndefined();
+    expect(d.state.ignoredDaemonTaskIds).toEqual([cron1, cron2]);
+
+    // Global cancellation clears any remaining active daemons while preserving
+    // `ignoredDaemonTaskIds`.
+    const cron3 = `${convId}/task-8488`;
+    appendFileSync(path, [
+      line(plannerStep({ step: 9, toolCalls: [{ name: 'schedule', args: { CronExpression: '*/10 * * * *', IsDaemon: true, Prompt: '巡检' } }] })),
+      line(taskRunning(10, cron3, 'Cron: */10 * * * *, Prompt: 巡检')),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, d.state);
+    expect(d.state.activeDaemonTaskIds).toEqual([cron3]);
+    appendFileSync(path, [
+      line({ step_index: 11, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\nUser cancelled the request.\n</SYSTEM_MESSAGE>' }),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, d.state);
+    expect(d.state.activeDaemonTaskIds).toBeUndefined();
+    expect(d.state.ignoredDaemonTaskIds).toEqual([cron1, cron2, cron3]);
+  });
+
   it('does not block idle for IsDaemon: true dev servers or standing crons, while preserving normal sibling tasks', () => {
     writeFileSync(path, [
       line(userRecord('启动 dev server')),
@@ -1730,6 +1806,7 @@ describe('hasAntigravityTranscriptPendingTasks & multi-task/daemon tracking', ()
     const daemonDrain = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
     expect(daemonDrain.state.hasPendingTask).toBeUndefined();
     expect(daemonDrain.state.pendingTaskIds).toBeUndefined();
+    expect(daemonDrain.state.activeDaemonTaskIds).toEqual([`${convId}/task-20`]);
     expect(daemonDrain.events.filter(e => e.kind === 'assistant_final').map(e => e.text))
       .toEqual(['Dev server 已在后台启动。']);
 

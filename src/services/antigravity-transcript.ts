@@ -520,6 +520,11 @@ export interface AntigravityTranscriptState {
   /** Daemon task IDs intentionally excluded from turn-blocking waits. Their
    *  completion/scheduled notifications must not settle an anonymous command. */
   ignoredDaemonTaskIds?: string[];
+  /** Subset of `ignoredDaemonTaskIds` still believed to be running in
+   *  Antigravity's TUI footer (removed on explicit `manage_task(kill)`,
+   *  terminal exit `SYSTEM_MESSAGE`, or global cancellation, but retained
+   *  across recurring cron wakeup notifications). */
+  activeDaemonTaskIds?: string[];
   /** Ephemeral launch hints for `IsDaemon: true` background calls in the latest
    *  tool_calls batch so standing daemons (dev servers / standing crons) are
    *  not latched as turn-blocking waits. Mixed batches retain ordinary
@@ -1299,9 +1304,17 @@ function pendingState(state: AntigravityTranscriptState | undefined): Antigravit
 }
 
 function ignoredDaemonTaskState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
-  return state?.ignoredDaemonTaskIds?.length
-    ? { ignoredDaemonTaskIds: [...state.ignoredDaemonTaskIds] }
-    : {};
+  return {
+    ...(state?.ignoredDaemonTaskIds?.length ? { ignoredDaemonTaskIds: [...state.ignoredDaemonTaskIds] } : {}),
+    ...(state?.activeDaemonTaskIds?.length ? { activeDaemonTaskIds: [...state.activeDaemonTaskIds] } : {}),
+  };
+}
+
+function removeActiveDaemonTaskId(state: AntigravityTranscriptState, taskId: string | undefined): AntigravityTranscriptState {
+  if (!taskId || !state.activeDaemonTaskIds?.includes(taskId)) return state;
+  const remaining = state.activeDaemonTaskIds.filter(id => id !== taskId);
+  const { activeDaemonTaskIds: _prev, ...rest } = state;
+  return remaining.length ? { ...rest, activeDaemonTaskIds: remaining } : rest;
 }
 
 function commandWaitCount(state: AntigravityTranscriptState | undefined): number {
@@ -1956,6 +1969,12 @@ function abandonCommandWaits(state: AntigravityTranscriptState, toolCalls: any[]
     // Completion notifications retain their legacy recovery semantics, but an
     // explicit kill for another/unknown task must not erase that wait.
     const normalizedTaskId = taskId.trim();
+    if (state.activeDaemonTaskIds?.includes(normalizedTaskId)) {
+      state = removeActiveDaemonTaskId(state, normalizedTaskId);
+      const trackedAsOrdinary = state.pendingTaskIds?.includes(normalizedTaskId) === true
+        || state.taskRuns?.some(run => run.taskId === normalizedTaskId) === true;
+      if (!trackedAsOrdinary) continue;
+    }
     const hasKnownRun = state.taskRuns?.some(run => run.taskId === normalizedTaskId) === true;
     if (!state.pendingTaskIds?.length && state.hasPendingTask && !hasKnownRun) continue;
     state = removePendingTaskId(state, normalizedTaskId);
@@ -2241,7 +2260,10 @@ function foldRecord(
       const nextOrphanSteps = recordOrphanGenericStep(state.observedOrphanGenericSteps, state.toolCallBatches, step);
       const withDaemonId = {
         ...state,
-        ...(daemonTaskId ? { ignoredDaemonTaskIds: [...new Set([...(state.ignoredDaemonTaskIds ?? []), daemonTaskId])] } : {}),
+        ...(daemonTaskId ? {
+          ignoredDaemonTaskIds: [...new Set([...(state.ignoredDaemonTaskIds ?? []), daemonTaskId])],
+          activeDaemonTaskIds: [...new Set([...(state.activeDaemonTaskIds ?? []), daemonTaskId])],
+        } : {}),
         ...(nextOrphanSteps?.length ? { observedOrphanGenericSteps: nextOrphanSteps } : {}),
       };
       return {
@@ -2436,7 +2458,11 @@ function foldRecord(
     if (!header && !legacyTaskResult) {
       const trimmedPayload = payload.trim();
       if (!/^Reminder:/i.test(trimmedPayload) && SYSTEM_CANCEL_RE.test(trimmedPayload)) {
-        return { ...turn, ...ignoredDaemonTaskState(state), ...errorLatchState(state) };
+        return {
+          ...turn,
+          ...(state.ignoredDaemonTaskIds?.length ? { ignoredDaemonTaskIds: [...state.ignoredDaemonTaskIds] } : {}),
+          ...errorLatchState(state),
+        };
       }
       const pendingCommands = commandWaitCount(state);
       if (!/^Reminder:/i.test(trimmedPayload)
@@ -2465,18 +2491,27 @@ function foldRecord(
       return recordPendingWakeupSignal(state, wakingSender, step);
     }
     if (ignoredDaemonCompletion) {
-      const preempted = settlePreemptedTimers(state, wakingSender, step);
+      // A recurring cron wakeup carries its user-defined prompt (not a terminal
+      // task result) and keeps the daemon running in the TUI footer. Only a
+      // terminal exit notice removes the daemon from `activeDaemonTaskIds`.
+      const daemonId = taskSender && sender !== undefined && state.ignoredDaemonTaskIds?.includes(sender)
+        ? sender
+        : legacyTaskId;
+      const daemonState = LEGACY_TASK_RESULT_RE.test(payload.trim())
+        ? removeActiveDaemonTaskId(state, daemonId)
+        : state;
+      const preempted = settlePreemptedTimers(daemonState, wakingSender, step);
       if (preempted.settledCount === 0) {
-        return recordPendingWakeupSignal(state, wakingSender, step);
+        return recordPendingWakeupSignal(daemonState, wakingSender, step);
       }
       const nextDaemonState = recordPendingWakeupSignal(preempted.state, wakingSender, step);
       return {
         ...turn,
         ...commandState(nextDaemonState),
-        ...subagentState(state.pendingSubagentIds),
-        ...ignoredDaemonTaskState(state),
-        ...daemonHintState(state),
-        ...(adoptMode ? errorLatchState(state, step) : errorLatchState(state)),
+        ...subagentState(daemonState.pendingSubagentIds),
+        ...ignoredDaemonTaskState(daemonState),
+        ...daemonHintState(daemonState),
+        ...(adoptMode ? errorLatchState(daemonState, step) : errorLatchState(daemonState)),
       };
     }
     let nextState = taskCompletion || legacyTaskResult

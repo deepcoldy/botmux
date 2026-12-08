@@ -1175,4 +1175,70 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
       expectedAntigravityTrailingFinal: { uuid: 'u-next', offset: 100 },
     }));
   });
+
+  it('does not deadlock turn idle when the active turn itself launches standing IsDaemon tasks, and never subtracts silently exited daemons', () => {
+    const cleanScreen = '>\n────────\n? for shortcuts\n';
+    const twoTasksScreen = '>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
+    const oneTaskScreen = '>\n────────\n? for shortcuts · 1 task(s) · /tasks\n';
+    let currentScreen = cleanScreen;
+
+    // 1) Turn launching two IsDaemon: true crons (footer rises 0 -> 2 during
+    //    the turn itself) must settle cleanly to idle with backgroundTasks = 0.
+    const { h, cid: harnessCid, transcriptPath } = sendModeHarness({
+      screen: cleanScreen,
+      records: [],
+    });
+    h.captureBackendScreen = () => currentScreen;
+    h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+
+    loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+    expect(h.antigravityFooterTurnBaseline).toMatchObject({ turnId: 'turn-a', count: 0, sawIncrease: false });
+
+    appendFileSync(transcriptPath, [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n配两个定时巡检\n</USER_REQUEST>' },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [
+          { name: 'schedule', args: { CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: '每30分钟巡检' } },
+          { name: 'schedule', args: { CronExpression: '0 19 9 12 *', IsDaemon: true, Prompt: '明天19:00提醒' } },
+        ],
+      },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${harnessCid}/task-8486\nTask Description: Cron: */30 * * * *, Prompt: 每30分钟巡检\n` },
+      { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${harnessCid}/task-8487\nTask Description: Cron: 0 19 9 12 *, Prompt: 明天19:00提醒\n` },
+      { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '已为你配置好两个定时任务。' },
+    ].map(r => JSON.stringify(r) + '\n').join(''));
+
+    currentScreen = twoTasksScreen;
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(h.antigravityFooterBackgroundTasks).toBe(0);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('idle');
+    expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+
+    // 2) If a previous daemon silently exited before the next turn started
+    //    (footer dropped to 0 at Turn 2 start while bridge state still lists
+    //    that stale daemon ID), a newly launched ordinary task (footer 0 -> 1)
+    //    must NOT be masked by the dead daemon.
+    h.publishScreenStatus.mockClear();
+    h.releaseActiveTurnAuthority.mockClear();
+    h.antigravityBridgeState = () => ({ activeDaemonTaskIds: [`${harnessCid}/task-8486`] });
+    currentScreen = cleanScreen;
+    h.isPromptReady = false;
+    h.activeTurnAuthority.reserve({ turnId: 'turn-b' });
+    loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-b' });
+    expect(h.antigravityFooterTurnBaseline).toMatchObject({
+      turnId: 'turn-b',
+      count: 0,
+      daemonIdsAtStart: [`${harnessCid}/task-8486`],
+    });
+    currentScreen = oneTaskScreen;
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(false);
+    expect(h.antigravityFooterBackgroundTasks).toBe(1);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('working');
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+  });
 });
