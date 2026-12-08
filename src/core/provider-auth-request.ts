@@ -169,7 +169,10 @@ export async function offerSharedLoginConsent(
   const key = JSON.stringify(['consent', provider, openId, chatId ?? '']);
   const last = recent.get(key);
   if (last && now() - last.at < LINK_RESEND_MS) {
-    if (last.inflight) return await last.inflight;
+    // Each concurrent caller gets its own result object: the IPC layer appends
+    // per-call agent instructions to `message`, and sharing the mutable object
+    // would cross sessions/requests.
+    if (last.inflight) return { ...(await last.inflight) };
     return last.status === 'pending'
       ? { status: 'pending', continuationChannel: 'shared-consent-click', message: t('provider_auth.consent_pending', vars, locale) }
       : { status: 'undeliverable', delivery: 'dm_failed', message: t('provider_auth.consent_undeliverable', vars, locale) };
@@ -218,7 +221,9 @@ export async function deliverProviderLink(
   if (last && now() - last.at < LINK_RESEND_MS) {
     // A delivery still in flight shares its outcome; the claimed `pending`
     // state must not be read as "the link was delivered" by a concurrent caller.
-    if (last.inflight) return await last.inflight;
+    // Return a per-call copy so the IPC layer's per-call `message` augmentation
+    // cannot mutate the object another concurrent request serializes.
+    if (last.inflight) return { ...(await last.inflight) };
     if (last.status === 'out_of_range') {
       return withChannel({ status: 'undeliverable', delivery: 'out_of_range', message: t('provider_auth.out_of_range', vars, locale) });
     }

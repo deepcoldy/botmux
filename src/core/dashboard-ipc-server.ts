@@ -6511,6 +6511,11 @@ async function handleProviderAuthRequest(
   if (localBytecloudPolicyCurrent?.() === false) {
     return refuse('auth_policy_changed', 'the ByteCloud credential route changed; retry under the current policy');
   }
+  // The auto-continue instruction is composed into the RESPONSE object only;
+  // `result` may be a shared in-flight outcome object from the provider dedup
+  // layer, so mutating `result.message` would bleed the text into concurrent
+  // requests (including a non-arming BOTMUX_AS caller).
+  let autoContinueMessage: string | undefined;
   if (autoContinue && (result.status === 'delivered' || result.status === 'pending')) {
     const armed = meegoAuthorizationContinuation.register(ds, {
       openId,
@@ -6523,10 +6528,15 @@ async function handleProviderAuthRequest(
     // If a newer human input landed during the request window the wait is not
     // armed; do not tell the agent the turn continues by itself.
     if (armed) {
-      result.message = `${result.message}\n${t('provider_auth.meego_auto_continue', undefined, loc)}`;
+      autoContinueMessage = `${result.message}\n${t('provider_auth.meego_auto_continue', undefined, loc)}`;
     }
   }
-  return jsonRes(res, 200, { ok: true, provider, ...result });
+  return jsonRes(res, 200, {
+    ok: true,
+    provider,
+    ...result,
+    ...(autoContinueMessage ? { message: autoContinueMessage } : {}),
+  });
 }
 
 type PublishedIdentity = ((tool: TriggerUserAuthTool) => string | undefined) | undefined;

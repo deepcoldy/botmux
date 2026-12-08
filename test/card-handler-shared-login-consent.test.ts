@@ -31,7 +31,7 @@ describe('allowing a bot to use the shared Meego login', () => {
       larkAppId: APP,
       session: { sessionId: 'consent-session', status: 'active' },
     } as DaemonSession;
-    meegoAuthorizationContinuation.register(ds, { openId: PERSON, turnId: 'om_turn' });
+    meegoAuthorizationContinuation.register(ds, { openId: PERSON, turnId: 'om_turn', channel: 'shared-consent-click' });
     const card = JSON.stringify(await allow());
     expect(card).toContain(t('card.shared_login_consent.allowed_continuing', { provider: 'Meego' }, 'zh'));
   });

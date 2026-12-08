@@ -85,6 +85,7 @@ describe('requestProviderAuth — Meego login shared across bots', () => {
     expect(ra.status).toBe('undeliverable');
     expect(rb.status).toBe('undeliverable');
     expect(offered).toHaveBeenCalledTimes(1);
+    expect(ra).not.toBe(rb);
   });
 
   it('allowed: ready, nothing sent', async () => {
@@ -425,6 +426,11 @@ describe('deliverProviderLink — cancellation and claim ownership', () => {
     expect(ra.status).toBe('undeliverable');
     expect(rb.status).toBe('undeliverable');
     expect(send).toHaveBeenCalledTimes(1);
+    // Each caller must own its result object: the IPC layer augments `message`
+    // per call, so a shared mutable object would cross sessions (R3 P2-2).
+    expect(ra).not.toBe(rb);
+    ra.message = 'mutated-by-caller-a';
+    expect(rb.message).not.toBe('mutated-by-caller-a');
   });
 
   it('concurrent callers share a successful in-flight Meego delivery and its channel', async () => {
@@ -440,5 +446,6 @@ describe('deliverProviderLink — cancellation and claim ownership', () => {
     expect(ra).toMatchObject({ status: 'delivered', delivery: 'dm', continuationChannel: 'meego-login-event' });
     expect(rb).toMatchObject({ status: 'delivered', delivery: 'dm', continuationChannel: 'meego-login-event' });
     expect(send).toHaveBeenCalledTimes(1);
+    expect(ra).not.toBe(rb);
   });
 });

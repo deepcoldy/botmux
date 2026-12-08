@@ -287,4 +287,28 @@ describe('Meego authorization continuation', () => {
     await settle();
     expect(mocks.send).toHaveBeenCalledOnce();
   });
+
+  it('a consent-channel wait is not resumed by a later login completion; the consent click still resumes (R3 P2-1)', async () => {
+    const ds = session();
+    waits.register(ds, { openId: 'ou_actor', turnId: 'turn_one', channel: 'shared-consent-click' });
+    // An already-ready Meego login can emit another completion on a later request.
+    expect(waits.loginCompleted('ou_actor', undefined)).toBe(0);
+    await settle();
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(waits.consentGranted('cli_app', 'ou_actor')).toBe(1);
+    await settle();
+    expect(mocks.send).toHaveBeenCalledOnce();
+  });
+
+  it('a login-channel wait is not resumed by a bare consent grant; the login event still resumes (R3 P2-1)', async () => {
+    const ds = session();
+    waits.register(ds, { openId: 'ou_actor', turnId: 'turn_one', channel: 'meego-login-event' });
+    // An old still-valid shared-login consent card click must not trigger the link route.
+    expect(waits.consentGranted('cli_app', 'ou_actor')).toBe(0);
+    await settle();
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(waits.loginCompleted('ou_actor', undefined)).toBe(1);
+    await settle();
+    expect(mocks.send).toHaveBeenCalledOnce();
+  });
 });

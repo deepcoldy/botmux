@@ -40,6 +40,11 @@ interface Wait {
   turnId: string;
   humanAt: number | undefined;
   until: number;
+  /** Which completion may resume this wait. Undefined keeps the generic
+   *  factory semantics (either event channel); the production IPC caller always
+   *  passes an explicit channel so the login-event and consent-click paths
+   *  cannot trigger each other's waits. */
+  channel?: 'meego-login-event' | 'shared-consent-click';
   authorized?: true;
   timer?: NodeJS.Timeout;
 }
@@ -67,6 +72,13 @@ export function createMeegoAuthorizationContinuation(deps: {
   };
   const keyOf = (ds: DaemonSession, openId: string) => JSON.stringify([ds.larkAppId, ds.session.sessionId, openId]);
   const current = (wait: Wait) => waits.get(keyOf(wait.ds, wait.openId)) === wait;
+  // Channel isolation applies to post-registration events too: a login-link
+  // wait is only resumed by the login completion, a consent wait only by the
+  // consent click. Unchanneled waits (direct factory use / tests) accept both.
+  const loginEventMatchesChannel = (wait: Wait): boolean =>
+    wait.channel === undefined || wait.channel === 'meego-login-event';
+  const consentClickMatchesChannel = (wait: Wait): boolean =>
+    wait.channel === undefined || wait.channel === 'shared-consent-click';
   // Anything the session received after the blocked turn takes precedence over it.
   const superseded = ({ ds, turnId, humanAt }: Wait) => ds.lastCliInputTurnId !== turnId
     || ds.lastHumanMessageAt !== humanAt
@@ -152,6 +164,7 @@ export function createMeegoAuthorizationContinuation(deps: {
         ds, openId: input.openId, tenant, turnId: input.turnId,
         humanAt: input.humanAt ?? ds.lastHumanMessageAt,
         until: nowMs + MEEGO_AUTHORIZATION_CONTINUATION_MS,
+        ...(input.channel ? { channel: input.channel } : {}),
       };
       waits.set(key, wait);
       const since = input.since ?? nowMs;
@@ -170,11 +183,11 @@ export function createMeegoAuthorizationContinuation(deps: {
     loginCompleted(openId: string, tenant: MeegoTenant | undefined): number {
       const t = tenant ?? '';
       loginWatermarks.set(loginWatermarkKey(openId, t), now());
-      return authorize(wait => wait.openId === openId && wait.tenant === t);
+      return authorize(wait => wait.openId === openId && wait.tenant === t && loginEventMatchesChannel(wait));
     },
     consentGranted(larkAppId: string, openId: string): number {
       consentWatermarks.set(consentWatermarkKey(larkAppId, openId), now());
-      return authorize(wait => wait.ds.larkAppId === larkAppId && wait.openId === openId);
+      return authorize(wait => wait.ds.larkAppId === larkAppId && wait.openId === openId && consentClickMatchesChannel(wait));
     },
     dispose(): void {
       for (const wait of waits.values()) if (wait.timer) clearTimeout(wait.timer);
