@@ -324,6 +324,25 @@ describe('transcript terminal vs a held working report', () => {
       expect(detector.programStatusHeldBusy()).toBe(false);
       detector.dispose();
     });
+
+    it(`${cli}: releaseStaleStartupProgramStatus retires the startup busy report across the next inputCycle reset`, () => {
+      vi.useFakeTimers({ now: 0 });
+      const detector = new IdleDetector(adapterFor(cli));
+      // The first write cycle opens the followsInputCycle phase; the CLI's
+      // startup/turn working report is accepted into authority.
+      detector.reset({ inputCycle: true });
+      detector.observeProgramStatus(report('working'));
+      expect(detector.programStatusHeldWorking()).toBe(true);
+      // The first-prompt hard-cap fallback path releases the startup hold
+      // after a verified clean composer.
+      expect(detector.releaseStaleStartupProgramStatus()).toBe(true);
+      // The next write cycle (queued first message or a following report-less
+      // command such as /rename) must not resurrect the retired working report.
+      detector.reset({ inputCycle: true });
+      expect(detector.programStatusActive()).toBe(false);
+      expect(detector.programStatusHeldBusy()).toBe(false);
+      detector.dispose();
+    });
   }
 
   it('other CLIs keep the held working over a transcript terminal', () => {
