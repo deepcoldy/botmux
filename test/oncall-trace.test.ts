@@ -845,6 +845,49 @@ describe('Oncall session trace files', () => {
     } finally { closeSync(fd); }
   });
 
+  it('R10 P2-1: skips the Codex synthetic preamble so transcript-only recovery finds the real turn', () => {
+    appendTranscript([
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context>\n<workdir>/x</workdir>\n</environment_context>' }] } },
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'real incident prompt' }] } },
+      { type: 'response_item', payload: { type: 'function_call', call_id: 'c-real', name: 'shell', arguments: '{}' } },
+      { type: 'response_item', payload: { type: 'function_call_output', call_id: 'c-real', output: 'done' } },
+    ]);
+    const fd = openSync(transcript, 'r');
+    try {
+      const end = traceTranscriptEnd(transcript, fd);
+      const artifacts = readTranscriptArtifacts('codex', fd, end, undefined, 'om_codex_recover');
+      expect(artifacts.truncated).toBe(false);
+      expect(artifacts.prompt).toBe('real incident prompt');
+      expect(artifacts.tools.map(t => t.callId)).toEqual(['c-real']);
+    } finally { closeSync(fd); }
+  });
+
+  it('R10 P2-1b: a real Codex prompt mentioning preamble tags in prose is not skipped', () => {
+    appendTranscript([
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '请问 <environment_context> 标签怎么用？' }] } },
+      { type: 'response_item', payload: { type: 'function_call', call_id: 'c1', name: 'shell', arguments: '{}' } },
+    ]);
+    const fd = openSync(transcript, 'r');
+    try {
+      const end = traceTranscriptEnd(transcript, fd);
+      const artifacts = readTranscriptArtifacts('codex', fd, end, undefined, 'om_codex_prose');
+      expect(artifacts.prompt).toContain('<environment_context>');
+      expect(artifacts.tools.map(t => t.callId)).toEqual(['c1']);
+    } finally { closeSync(fd); }
+  });
+
+  it('R10 P2-2: detects a same-inode in-place rewrite after the EOF snapshot via timestamps', () => {
+    appendTranscript([user('original prompt'), ...claudeTool('orig-call', {}, 'old')]);
+    const fd = openSync(transcript, 'r');
+    try {
+      const end = traceTranscriptEnd(transcript, fd);
+      truncateSync(transcript, 0);
+      appendTranscript([user('replacement prompt ' + 'x'.repeat(2000)), ...claudeTool('replacement-call', {}, 'new')]);
+      const artifacts = readTranscriptArtifacts('claude', fd, end, undefined, 'om_rewrite');
+      expect(artifacts).toMatchObject({ boundaryChanged: true, truncated: true, tools: [] });
+    } finally { closeSync(fd); }
+  });
+
   it('P2-1: keeps the existing artifact cursor offset on refresh for the same transcript', async () => {
     const path = prepare();
     appendTranscript([user('settled prompt'), ...claudeTool('settled-call', { command: 'a' }, 'a')]);

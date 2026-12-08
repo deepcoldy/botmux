@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readlinkSync, readSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import type { ResolvedTranscriptPath } from './transcript-resolver.js';
@@ -14,6 +15,10 @@ export type ArtifactCursor = {
   // offsets. Revisit the unresolved turns without republishing assigned ones.
   revisitFrom?: number;
   assigned?: number[];
+  /** Snapshot timestamps (ms, fractional) used to detect same-inode rewrites during a scan. */
+  mtimeMs?: number; ctimeMs?: number;
+  /** Content fingerprint of the snapshot, used to detect in-place rewrites regardless of timestamp resolution. */
+  contentSha256?: string;
 };
 type NativeCall = { callId: string; toolName: string; input: unknown; output?: unknown; status: 'ok' | 'error' | 'pending' };
 type NativePrompt = { id?: string; text: string };
@@ -47,11 +52,30 @@ export function withTraceTranscript<T>(
   } finally { closeSync(fd); }
 }
 
+/** SHA-256 over up to `length` bytes of an open fd via positional reads (does not move the fd offset). */
+function hashFdRange(fd: number, start: number, length: number): string {
+  const hash = createHash('sha256');
+  const buf = Buffer.allocUnsafe(64 * 1024);
+  let pos = start;
+  let remaining = length;
+  while (remaining > 0) {
+    const want = Math.min(buf.length, remaining);
+    const n = readSync(fd, buf, 0, want, pos);
+    if (!n) break;
+    hash.update(buf.subarray(0, n));
+    pos += n;
+    remaining -= n;
+  }
+  return hash.digest('hex');
+}
+
 export function traceTranscriptEnd(path: string, fd: number): ArtifactCursor {
-  const { dev, ino, size: offset } = fstatSync(fd);
+  const stat = fstatSync(fd);
+  const { dev, ino, size: offset, mtimeMs, ctimeMs } = stat;
   const previous = Buffer.allocUnsafe(1);
   const skipLine = offset > 0 && readSync(fd, previous, 0, 1, offset - 1) === 1 && previous[0] !== 10;
-  return { path, dev, ino, offset, ...(skipLine ? { skipLine: true } : {}) };
+  const contentSha256 = hashFdRange(fd, 0, offset);
+  return { path, dev, ino, offset, mtimeMs, ctimeMs, contentSha256, ...(skipLine ? { skipLine: true } : {}) };
 }
 
 function textBlocks(value: unknown): string | undefined {
@@ -70,11 +94,33 @@ function unwrappedPrompt(text: string): string {
   return from >= 0 && to >= from + open.length ? text.slice(from + open.length, to).replace(/^\r?\n|\r?\n$/g, '') : text;
 }
 
+// Line-anchored Codex startup preamble markers; same canonical set as
+// SYNTHETIC_PREAMBLE_PATTERNS in resumable-session-discovery.ts (verified
+// against real rollouts). Anchoring at line start avoids rejecting real prompts
+// that merely mention these tags in prose.
+const SYNTHETIC_CODEX_PREAMBLE = [
+  /^<environment_context\b/,
+  /^<recommended_plugins\b/,
+  /^<permissions\b/,
+  /^# AGENTS\.md instructions\b/,
+];
+function isSyntheticCodexPreamble(text: string): boolean {
+  return SYNTHETIC_CODEX_PREAMBLE.some(re => re.test(text.trimStart()));
+}
+
 function isCurrentTraceSnapshot(fd: number, end: ArtifactCursor): boolean {
   try {
     const current = lstatSync(end.path);
-    return current.isFile() && current.nlink === 1 && current.dev === end.dev && current.ino === end.ino
-      && fstatSync(fd).size >= end.offset;
+    if (!current.isFile() || current.nlink !== 1 || current.dev !== end.dev || current.ino !== end.ino) return false;
+    if (fstatSync(fd).size < end.offset) return false;
+    // A same-inode truncate+rewrite padded to the same/larger size keeps
+    // dev/ino/nlink and the size floor; mtime/ctime change detects the write.
+    if (end.mtimeMs !== undefined && current.mtimeMs !== end.mtimeMs) return false;
+    if (end.ctimeMs !== undefined && current.ctimeMs !== end.ctimeMs) return false;
+    // Filesystem timestamp resolution may be too coarse for a rapid rewrite;
+    // the content fingerprint is the authoritative same-inode change signal.
+    if (end.contentSha256 !== undefined && hashFdRange(fd, 0, end.offset) !== end.contentSha256) return false;
+    return true;
   } catch {
     return false;
   }
@@ -119,6 +165,10 @@ export function readTranscriptArtifacts(
     const text = textBlocks(raw);
     if (!text) return;
     const prompt = { text: unwrappedPrompt(text), id: typeof id === 'string' ? id : undefined };
+    // The Codex startup preamble is a synthetic user-role item, not a real
+    // prompt; skipping it keeps transcript-only recovery (dispatch unavailable
+    // after a restart) to a single real turn group.
+    if (kind === 'codex' && isSyntheticCodexPreamble(prompt.text)) return;
     if (kind === 'codex' && mirror && !mirror.dialects.has(dialect) && mirror.text === prompt.text
       && (!mirror.id || !prompt.id || mirror.id === prompt.id)) {
       mirror.dialects.add(dialect);
