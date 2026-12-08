@@ -771,6 +771,62 @@ describe('drainCursorTranscript', () => {
     }
   });
 
+  it('R4 review 6245269741: deletion-scope safety and converged expanded evidence', () => {
+    // Fourth independent review probes, reproduced through the real drain +
+    // shouldSuppressBridgeEmit. Every negative must stay verbatim and the gate
+    // must not suppress the turn.
+    const realReplies = [
+      // P2-1: first-block evidence must not authorize deleting a later report paragraph.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Session ID**\n\nI\'ve identified the session id.\n\nImplemented the requested feature and added tests.',
+      // P2-2: protocol tokens / domain words can be the topic of a real answer.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Finalizing Configuration**\n\nMy final BOTMUX_TURN_ID configuration is below.\n\nUse BOTMUX_TURN_ID=turn-123.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'m reviewing the Cursor adapter; all 101 tests pass.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nI\'ve verified BOTMUX_TURN_ID is present in the configuration.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'m checking the delivery status; the package arrived.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nI\'ve checked the botmux service update; the fix is ready.',
+      // P2-3: legacy additive processing path must share the tightened standard.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nI\'m currently processing the Botmux release candidate.',
+      // P2-4: HTTP / English / Chinese failure signals and failure in the heading.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'ve checked the delivery status.\n\nThe API returned HTTP 500.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'ve checked the delivery status.\n\nThe response was unsuccessful.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'m checking the botmux delivery status.\n\n最终回复发送失败，请重试。',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Failed**\n\nI\'m checking the delivery status.',
+      // Span-scope engineering veto on the expanded protocol path (the coverage
+      // gap noted in R4: the expanded engineering veto must be behaviorally pinned).
+      'BOTMUX_NOTHING_TO_SEND\n\n**Confirming Response Status**\n\nI\'ve confirmed the `--response-kind final` transmission; the implementation fix and tests are done.',
+    ];
+    for (const raw of realReplies) {
+      writeFileSync(path, line(assistantFinal(raw)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe(raw);
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(false);
+      expect(shouldSuppressBridgeEmit(
+        { markTimeMs: Date.now(), isLocal: false, finalText: r.events[0].text },
+        undefined,
+        [],
+        false,
+        'send',
+      )).toBe(false);
+    }
+
+    // P3: ordinary debug-topic wording ("error handling") is not an alert and
+    // the existing cleanup must keep stripping it.
+    const stillLeaks = [
+      'BOTMUX_NOTHING_TO_SEND\n\n**Debugging Parser**\n\nI\'m reviewing the error handling flow.',
+      // The real observed samples that anchor the PR's recall still strip.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Resolving Botmux Queue Logic**\n\nI\'ve identified the active message queue and confirmed no follow-up action is required.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Analyzing Notifications**\n\nI\'m currently processing the latest system notifications, specifically focusing on the message delivery status.',
+    ];
+    for (const raw of stillLeaks) {
+      writeFileSync(path, line(assistantFinal(raw)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(true);
+    }
+  });
+
   it('keeps sentinel-prefixed real delivery/status answers visible in non-adopt and adopt post text', () => {
     // R2/R3 review findings: a genuine delivery or status report that happens
     // to use a Title Case bold heading plus first-person outcome / ongoing

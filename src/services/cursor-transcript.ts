@@ -511,18 +511,19 @@ const SENTINEL_NARRATION_FRAME_RE = new RegExp([
   ')',
 ].join(''), 'i');
 
-/** Bounded, genuinely botmux/Cursor-internal domain signals. The whole
- *  alternation is wrapped in word boundaries so a substring like `turn`
- *  inside `return` cannot match (R3 P2-2). Generic task nouns (`logs`,
- *  `events`, `context`, `parser`, bare `notification`/`prompt`) are excluded
- *  because they name ordinary external work objects. */
+/** Precise botmux/Cursor internal compounds used ONLY by the legacy
+ *  processing-class additive gate. Bare product names (`botmux`/`cursor`)
+ *  and generic nouns are excluded: they can be the topic of a real task
+ *  report ("processing the Botmux release candidate", R4 P2-3). The whole
+ *  alternation is word-bounded so substrings like `turn` in `return` cannot
+ *  match (R3 P2-2). */
 const SENTINEL_INTERNAL_DOMAIN_RE = new RegExp(
   '\\b(?:' + [
-    'botmux', 'acknotification', 'jsonl', 'agent-transcripts?', 'transcripts?',
-    'cursor', 'gemini', 'queues?',
-    'message\\s+queue', 'notification\\s+queue', 'queue\\s+logic',
+    'jsonl', 'agent-transcripts?', 'transcripts?', 'acknotification',
+    'message\\s+delivery\\s+status', 'delivery\\s+status', 'message\\s+status',
+    'system\\s+notifications?', 'message\\s+notifications?', 'notification\\s+queue',
+    'message\\s+queue', 'queue\\s+logic',
     'session\\s+id', 'turn\\s+id',
-    'delivery\\s+status', 'message\\s+delivery',
     'routing\\s+marker', 'spawn\\s+marker', 'opening\\s+prompt',
     'shell\\s+command(?:s)?\\s+timeout',
     'internal\\s+monologue', 'internal\\s+reasoning',
@@ -549,51 +550,51 @@ const SENTINEL_PROTOCOL_TOKEN_RE = new RegExp([
   '\\bsynthetic\\s+(?:background|notification|cursor)\\b',
 ].join('|'), 'i');
 
-/** Fail-open veto for Rule 1. Scans the immediate body line and every later
- *  line (the heading itself is excluded). Matches concrete negation /
- *  delivery-failure / pending-approval constructions with high precision:
- *  bare topic nouns such as `error handling` are NOT vetoed, and alert text
- *  is never deleted (the earlier topic-compound scrubber erased the only
- *  failure signal in "The API returned an error response." — R3 P2-4). */
+/** High-precision alert / failure constructions scanned over the EXACT span
+ *  that Rule 1/2 would delete (heading line through EOF). These require a
+ *  failure/negation predicate, an HTTP status, or a Chinese failure signal;
+ *  ordinary debug-topic wording such as "error handling" does not match
+ *  (R4 P3). The span includes the heading so a failure STATUS heading like
+ *  "**Confirming Response Failed**" is caught, while a topic heading like
+ *  "**Debugging Error Handling**" is not. */
 const SENTINEL_FAIL_OPEN_GUARD_RE =
-  /\b(?:not|never|cannot|wasn['’]t|weren['’]t|isn['’]t|aren['’]t|doesn['’]t|don['’]t|didn['’]t|couldn['’]t|shouldn['’]t|wouldn['’]t|haven['’]t|hasn['’]t|hadn['’]t|can['’]t|won['’]t)\b|\bno\s+(?:final\s+)?(?:response|reply|message|delivery|send|sends|notification|alert|report|result|output|turn|request|task)\b[^.\n]{0,60}?\b(?:delivered|sent|received|arrived|completed|succeeded|rejected|denied|failed|dropped|lost|undelivered)\b|\b(?:was|were|is|are|been|be|has|have|had)\s+(?:not\s+)?(?:rejected|denied|failed|dropped|lost|undelivered|errored|timed\s+out)\b|\b(?:was|were|is|are|been|be|has|have|had)\s+(?:not|n['’]t)\s+(?:delivered|sent|received|arrived|completed|succeeded|successful|acknowledged|finished)\b|\b(?:delivery|deliver|send|sending|response|reply|message|notification|alert|api|http|request|task|job|build|test|deploy|deployment|upload|download|publish|webhook|callback|queue|turn)\b[^.\n]{0,60}\b(?:fail(?:ed|ure|ures|ing)?|errors?|errored|reject(?:ed|ion)?|denied|timeout|timed\s+out|undelivered|exception|crash(?:ed)?|missing|unable)\b|\b(?:fail(?:ed|ure|ures|ing)?|errors?|errored|reject(?:ed|ion)?|denied|timeout|timed\s+out|undelivered|exception|crash(?:ed)?)\b[^.\n]{0,40}\b(?:delivery|response|reply|message|notification|send|request|task|job|build|deploy|api|http)\b|\b(?:an?|the)\s+(?:unexpected\s+)?(?:error|failure|exception)\b|\b(?:rejected|denied|undelivered|timeout|timed\s+out|exception|crashed?|crashing|retr(?:y|ies|ied|ying)|pending|approvals?|unable|missing)\b/i;
+  /\b(?:not|never|cannot|wasn['’]t|weren['’]t|isn['’]t|aren['’]t|doesn['’]t|don['’]t|didn['’]t|couldn['’]t|shouldn['’]t|wouldn['’]t|haven['’]t|hasn['’]t|hadn['’]t|can['’]t|won['’]t)\b|\bno\s+(?:final\s+)?(?:response|reply|message|delivery|send|sends|notification|alert|report|result|output|turn|request|task)\b[^.\n]{0,60}?\b(?:delivered|sent|received|arrived|completed|succeeded|rejected|denied|failed|dropped|lost|undelivered)\b|\b(?:was|were|is|are|been|be|has|have|had)\s+(?:not\s+)?(?:rejected|denied|failed|dropped|lost|undelivered|errored|unsuccessful|timed\s+out)\b|\b(?:was|were|is|are|been|be|has|have|had)\s+(?:not|n['’]t)\s+(?:delivered|sent|received|arrived|completed|succeeded|successful|acknowledged|finished)\b|\bHTTP\s*[45]\d{2}\b|\b(?:delivery|deliver|send|sending|response|reply|message|notification|alert|api|http|request|task|job|build|test|deploy|deployment|upload|download|publish|webhook|callback|queue|turn)\b[^.\n]{0,60}\b(?:fail(?:ed|ure|ures|ing)?|errors?|errored|unsuccessful|reject(?:ed|ion)?|denied|timeout|timed\s+out|undelivered|exception|crash(?:ed)?|missing|unable)\b|\b(?:fail(?:ed|ure|ures|ing)?|errors?|errored|unsuccessful|reject(?:ed|ion)?|denied|timeout|timed\s+out|undelivered|exception|crash(?:ed)?)\b[^.\n]{0,40}\b(?:delivery|response|reply|message|notification|send|request|task|job|build|deploy|api|http)\b|\b(?:rejected|denied|undelivered|timeout|timed\s+out|exception|crashed?|crashing|unsuccessful|retr(?:y|ies|ied|ying)|pending|approvals?|unable|missing)\b|发送失败|投递失败|发送出错|投递出错|发送异常|投递异常|发送不成功|未送达|无法送达|送达失败|请重试/i;
 
-/** Engineering / task-delivery report markers. An expanded-heading block
- *  whose body reports real implementation or delivery work ("I've checked the
- *  `<user_query>` parsing logic and fixed the bug.", "My analysis of
- *  `BOTMUX_TURN_ID` is complete; the requested documentation follows.") is
- *  not mirror monologue even when it names a protocol token (R3 P2-3). */
+/** Engineering / task-delivery report markers. Scanned over the WHOLE span
+ *  that would be deleted (every line, not just the candidate body), so a
+ *  qualifying first block cannot authorize deleting a later real report
+ *  paragraph (R4 P2-1). Any hit is fail-open: the original text is kept. */
 const SENTINEL_ENGINEERING_REPORT_RE =
-  /\b(?:fixed|fixes|fixing|bug|bugs|patch(?:ed|ing)?|implement(?:ed|ing|ation)?|added|adds|adding|wrote|written|rewrote|updated|updates|updating|modified|modifies|changed|changes|created|creates|built|builds|deployed|deploys|deploying|shipped|ships|merged|merges|committed|commits|pull\s+request|documentation|docs|readme|refund|refunds|customer|payment|payments|invoice|order|orders|audit\s+summary|requested\s+documentation|parsing\s+logic|code\s+fix|health\s+checks?\s+passed|all\s+checks\s+passed|configuration\s+issue|root\s+cause)\b/i;
+  /\b(?:fixed|fix|fixes|fixing|bug|bugs|patch(?:ed|ing)?|implement(?:ed|ing|ation)?|added|adds|adding|wrote|written|rewrote|updated|updates|updating|modified|modifies|changed|changes|created|creates|built|builds|deployed|deploys|deploying|shipped|ships|merged|merges|committed|commits|pull\s+request|documentation|docs|readme|refund|refunds|customer|payment|payments|invoice|order|orders|package|packages|packaged|arrived|shipment|release\s+candidate|service\s+update|configuration|config(?:uration)?\s+(?:is\s+)?(?:below|above|as\s+follows)|audit\s+summary|requested\s+documentation|parsing\s+logic|code\s+fix|health\s+checks?\s+passed|all\s+checks\s+passed|tests?\s+(?:pass|passed|fail|failed|green)|configuration\s+issue|root\s+cause)\b|[A-Z][A-Z0-9_]{2,}\s*=\s*\S+/i;
 
-function sentinelGuardVeto(suffixFromBody: string): boolean {
-  return SENTINEL_FAIL_OPEN_GUARD_RE.test(suffixFromBody);
+/** True when the exact deletion span contains a high-confidence real-report
+ *  or alert signal. Checked over `text.slice(headingStart)` — the same bytes
+ *  the strip would remove — so evidence scope is at least the deletion scope. */
+function sentinelSpanUnsafe(span: string): boolean {
+  return SENTINEL_FAIL_OPEN_GUARD_RE.test(span) || SENTINEL_ENGINEERING_REPORT_RE.test(span);
 }
 
-/** Rule 1 body evidence. `suffixFromBody` starts at the immediate body line
- *  and includes every later line (the heading itself is excluded).
+/** Rule 1 positive evidence on the candidate heading's immediate body line.
+ *  Tiered per the R4 convergence (review 6245269741):
+ *  - EXPANDED heading words (the 22 added by this PR): the v3 conjunction
+ *    (narration frame + strict protocol token OR a NARROWED word-bounded
+ *    internal compound) is kept, but bare product/domain words were removed
+ *    from the signal list and the whole deletion span is safety-checked by
+ *    the caller, so a real config/report answer named after a protocol token
+ *    or domain term still fails open.
  *  - LEGACY heading words (the original released 22): keep the released broad
- *    `INTERNAL_REASONING_BODY_RE` gate plus the additive processing-cognition
- *    and protocol-monologue gates (the protocol path also rejects engineering
- *    reports).
- *  - EXPANDED heading words (the 22 added by this PR): require the strict
- *    conjunction of a narration frame + a bounded internal/protocol signal,
- *    and reject engineering-report sentences (R3 review 6243185074).
- *  Every path is behind the fail-open alert guard. */
-function isSentinelReasoningBody(bodyTrimmed: string, suffixFromBody: string, expandedHeading: boolean): boolean {
-  if (sentinelGuardVeto(suffixFromBody)) {
-    return false;
-  }
+ *    internal-narration gate plus the precise processing-class and strict
+ *    protocol additive paths.
+ *  Whole-span safety (alerts + engineering reports across all deleted lines)
+ *  is enforced by the caller via {@link sentinelSpanUnsafe}. */
+function isSentinelRule1Evidence(bodyTrimmed: string, expandedHeading: boolean): boolean {
   if (expandedHeading) {
     return SENTINEL_NARRATION_FRAME_RE.test(bodyTrimmed)
-      && (SENTINEL_PROTOCOL_TOKEN_RE.test(bodyTrimmed) || SENTINEL_INTERNAL_DOMAIN_RE.test(bodyTrimmed))
-      && !SENTINEL_ENGINEERING_REPORT_RE.test(bodyTrimmed);
+      && (SENTINEL_PROTOCOL_TOKEN_RE.test(bodyTrimmed) || SENTINEL_INTERNAL_DOMAIN_RE.test(bodyTrimmed));
   }
   return INTERNAL_REASONING_BODY_RE.test(bodyTrimmed)
     || SENTINEL_GENERIC_COGNITION_BODY_RE.test(bodyTrimmed)
-    || (SENTINEL_NARRATION_FRAME_RE.test(bodyTrimmed)
-        && SENTINEL_PROTOCOL_TOKEN_RE.test(bodyTrimmed)
-        && !SENTINEL_ENGINEERING_REPORT_RE.test(bodyTrimmed));
+    || (SENTINEL_NARRATION_FRAME_RE.test(bodyTrimmed) && SENTINEL_PROTOCOL_TOKEN_RE.test(bodyTrimmed));
 }
 
 interface IndexedLine {
@@ -695,25 +696,23 @@ function stripCursorReasoningLeak(text: string, adoptMode = false): string {
 
         // 1) Sentinel-prefixed Cursor/Gemini reasoning leak (supports 1-block \n\n,
         //    2-block \n, and 3-block [sentinel, heading, body] joins). The heading
-        //    must match the finite observed heading set; body evidence is tiered:
-        //    the original 22 heading words keep the released broad
-        //    internal-narration gate, while the 22 new delivery-flavoured words
-        //    require the strict first-person cognition / protocol-narration
-        //    subset. Every evidence path is vetoed by the fail-open guard over
-        //    the body and later lines (the heading itself is excluded). Anything
-        //    unproven stays fail-open so a real status/plan/conclusion/alert
-        //    reply after a sentinel is not silenced (R2 review 6241971885).
+        //    must match the finite observed heading set. Positive evidence is
+        //    tiered (see isSentinelRule1Evidence): the original 22 heading
+        //    words keep the released broad gate; the 22 new words strip only on
+        //    explicit meta-monologue / strict protocol markers. Independently,
+        //    the EXACT span that would be deleted (heading through EOF) is
+        //    scanned for real-report / alert signals; any hit fails open so the
+        //    first block's evidence cannot authorize deleting later paragraphs
+        //    (R4 review 6245269741). Anything unproven stays visible.
         //    Disabled in adopt mode: there the leading sentinel is content, not
         //    a silence signal (see stripCursorReasoningLeak's adoptMode note).
         //    `onlySentinelsSoFar` turns false on the first non-sentinel line,
-        //    so the body suffix slice runs at most once per call (O(n) overall).
+        //    so the span slice runs at most once per call (O(n) overall).
         const sentinelHeadingMatch = REASONING_SENTINEL_HEADING_RE.exec(heading);
-        if (!adoptMode && onlySentinelsSoFar && sentinelHeadingMatch
-            && isSentinelReasoningBody(
-              bodyTrimmed,
-              text.slice(lines[bodyIdx].start),
-              REASONING_EXPANDED_HEADING_WORDS.has(sentinelHeadingMatch[1]),
-            )) {
+        const rule1Evidence = sentinelHeadingMatch
+          && isSentinelRule1Evidence(bodyTrimmed, REASONING_EXPANDED_HEADING_WORDS.has(sentinelHeadingMatch[1]));
+        if (!adoptMode && onlySentinelsSoFar && rule1Evidence
+            && !sentinelSpanUnsafe(text.slice(start))) {
           return text.slice(0, start).trimEnd();
         }
 
@@ -722,8 +721,11 @@ function stripCursorReasoningLeak(text: string, adoptMode = false): string {
         //    released conservative set) plus the original internal-narration
         //    body gate. Requires `!onlySentinelsSoFar` so a sentinel-prefixed
         //    block (including under adoptMode or with a mixed-language heading)
-        //    cannot bypass Rule 1 through Rule 2.
-        if (!onlySentinelsSoFar && blankBefore >= 1 && blankAfter >= 1 && REASONING_REPLY_HEADING_RE.test(heading) && INTERNAL_REASONING_BODY_RE.test(bodyTrimmed)) {
+        //    cannot bypass Rule 1 through Rule 2. The same whole-span safety
+        //    check applies so a real trailing report/alert is never deleted.
+        if (!onlySentinelsSoFar && blankBefore >= 1 && blankAfter >= 1
+            && REASONING_REPLY_HEADING_RE.test(heading) && INTERNAL_REASONING_BODY_RE.test(bodyTrimmed)
+            && !sentinelSpanUnsafe(text.slice(start))) {
           return text.slice(0, start).trimEnd();
         }
       }
