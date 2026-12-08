@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { realpathSync } from 'node:fs';
 import {
   reapOrphanTmuxServers,
   ensureServerThenReapOrphanTmuxServers,
@@ -6,6 +7,7 @@ import {
   reaperCandidateSocketNames,
   parseLsofSocketBindings,
   argvCarriesBotmuxSession,
+  classifyReaperOwnerProbeError,
   defaultSocketPath,
   type SocketBinding,
 } from '../src/core/orphan-tmux-reaper.js';
@@ -365,6 +367,7 @@ describe('ensureServerThenReapOrphanTmuxServers (multi-socket orchestrator)', ()
       uid: process.getuid(),
       probeOwner: () => ownerState.kind === 'down' ? { kind: 'down' } : { kind: 'reachable', pid: ownerState.pid },
       listeningServerPids: () => [200],
+      isBotmuxListener: (p) => p === 200,
       recreateSocket: (pid) => { recreated.push(pid); ownerState = { kind: 'reachable', pid }; },
       bootstrap: () => { booted.push('boot'); return true; },
       cleanupBootstrap: () => {},
@@ -400,6 +403,7 @@ describe('ensureServerThenReapOrphanTmuxServers (multi-socket orchestrator)', ()
         };
       })(),
       listeningServerPids: () => [200],
+      isBotmuxListener: (p) => p === 200,
       recreateSocket: (pid) => { recreated.push(pid); }, // server never comes back
       bootstrap: () => { booted.push('boot'); return true; },
       cleanupBootstrap: () => {},
@@ -409,6 +413,80 @@ describe('ensureServerThenReapOrphanTmuxServers (multi-socket orchestrator)', ()
     expect(recreated).toEqual([200]);     // recovery attempted first
     expect(booted).toEqual(['boot']);     // then the original bootstrap fallback
     expect(n).toBe(1);                    // displaced 200 reaped against owner 300
+  });
+
+  it('darwin: SIGUSR1 recovery succeeds when socket is ENOENT and generation is attested — no bootstrap, no kill', () => {
+    const PATH = namedSocket('botmux');
+    const booted: string[] = [];
+    const recreated: number[] = [];
+    const killed: number[] = [];
+    let ownerState: { kind: 'down' } | { kind: 'reachable'; pid: number } = { kind: 'down' };
+    const n = ensureServerThenReapOrphanTmuxServers({
+      socketNames: ['botmux'],
+      procs: [tmuxServer(200)],
+      socketBindings: [{ pid: 200, path: PATH }],
+      env: process.env,
+      platform: 'darwin',
+      uid: process.getuid(),
+      probeOwner: () => ownerState.kind === 'down' ? { kind: 'down' } : { kind: 'reachable', pid: ownerState.pid },
+      listeningServerPids: () => [200],
+      socketFilePresent: () => false,
+      startTicks: p => (p === 200 ? 1796614283000123 : null),
+      isBotmuxListener: (p) => p === 200,
+      recreateSocket: (pid) => { recreated.push(pid); ownerState = { kind: 'reachable', pid }; },
+      bootstrap: () => { booted.push('boot'); return true; },
+      cleanupBootstrap: () => {},
+      kill: (pid) => { killed.push(pid); },
+      ...DEAD_ON_SIGNAL,
+    });
+    expect(recreated).toEqual([200]);
+    expect(booted).toEqual([]);
+    expect(killed).toEqual([]);
+    expect(n).toBe(0);
+  });
+
+  it('darwin: inconclusive probe after SIGUSR1 recovery skips the socket — no bootstrap, no SIGTERM of the recovered server', () => {
+    // Overlap regression: SIGUSR1 was sent to the attested newest listener R
+    // (pid 200), but the 200 ms follow-up probe meets a busy server and is
+    // classified unknown (ECONNREFUSED / timeout). The stale pre-recovery
+    // `down` must not drive the bootstrap + reap chain, which would SIGTERM R
+    // — the server the recovery was meant to preserve.
+    const PATH = namedSocket('botmux');
+    const booted: string[] = [];
+    const recreated: number[] = [];
+    const killed: Array<[number, string]> = [];
+    let calls = 0;
+    const n = ensureServerThenReapOrphanTmuxServers({
+      socketNames: ['botmux'],
+      procs: [
+        tmuxServer(200),
+        { pid: 300, ppid: 1, cmd: 'tmux new-session -d -s bmx-reap-bootstrap-7 -x 80 -y 24' },
+      ],
+      socketBindings: [{ pid: 200, path: PATH }],
+      env: process.env,
+      platform: 'darwin',
+      uid: process.getuid(),
+      probeOwner: () => {
+        calls += 1;
+        if (calls === 1) return { kind: 'down' as const };      // initial probe: displaced listener
+        if (calls === 2) return { kind: 'unknown' as const };   // post-SIGUSR1: busy/inconclusive
+        return { kind: 'reachable' as const, pid: 300 };        // would-be bootstrap owner / reap TOCTOU
+      },
+      listeningServerPids: () => [200],
+      socketFilePresent: () => false,
+      startTicks: p => (p === 200 ? 1796614283000123 : null),
+      isBotmuxListener: (p) => p === 200,
+      recreateSocket: (pid) => { recreated.push(pid); },
+      bootstrap: () => { booted.push('boot'); return true; },
+      cleanupBootstrap: () => {},
+      kill: (pid, signal) => { killed.push([pid, signal]); },
+      ...DEAD_ON_SIGNAL,
+    });
+    expect(recreated).toEqual([200]); // non-destructive recovery was attempted
+    expect(calls).toBe(2);           // no post-bootstrap probe or reap TOCTOU re-probe
+    expect(booted).toEqual([]);       // inconclusive outcome never bootstraps a competitor
+    expect(killed).toEqual([]);       // the recovered server is never SIGTERM’d
+    expect(n).toBe(0);
   });
 
   it('skips a socket whose owner probe is unknown (never boots, never kills)', () => {
@@ -518,10 +596,157 @@ describe('orphan tmux reaper helpers', () => {
     ]);
   });
 
+  it('classifyReaperOwnerProbeError treats only no-server/ENOENT as down; ECONNREFUSED/timeout stay unknown', () => {
+    expect(classifyReaperOwnerProbeError({
+      status: 1, stderr: 'no server running on /private/tmp/tmux-501/botmux\n',
+    })).toEqual({ kind: 'down' });
+    expect(classifyReaperOwnerProbeError({
+      status: 1, stderr: 'error connecting to /private/tmp/tmux-501/botmux (No such file or directory)\n',
+    })).toEqual({ kind: 'down' });
+    expect(classifyReaperOwnerProbeError({
+      status: 1, stderr: 'error connecting to /private/tmp/tmux-501/botmux (Connection refused)\n',
+    })).toEqual({ kind: 'unknown' });
+    expect(classifyReaperOwnerProbeError({ code: 'ETIMEDOUT', status: null })).toEqual({ kind: 'unknown' });
+    expect(classifyReaperOwnerProbeError({ killed: true, status: 1, stderr: 'no server running' })).toEqual({ kind: 'unknown' });
+    // R2 P2-1: the socket PATH is interpolated into the error text. A path that
+    // itself contains the phrase "no such file or directory" must not spoof a
+    // authoritative down verdict when the trailing errno is ECONNREFUSED.
+    expect(classifyReaperOwnerProbeError({
+      status: 1,
+      stderr: 'error connecting to /tmp/no such file or directory/tmux-501/botmux (Connection refused)\n',
+    })).toEqual({ kind: 'unknown' });
+    expect(classifyReaperOwnerProbeError({
+      status: 1,
+      stderr: 'error connecting to /tmp/no server running/tmux-0/botmux (Connection refused)\n',
+    })).toEqual({ kind: 'unknown' });
+    // The genuine trailing ENOENT errno still classifies down with an odd path.
+    expect(classifyReaperOwnerProbeError({
+      status: 1,
+      stderr: 'error connecting to /tmp/odd dir/tmux-0/botmux (No such file or directory)\n',
+    })).toEqual({ kind: 'down' });
+  });
+
+  it('R3 P2-2/P2-3: per-socket recovery failures are contained and the fingerprint is read live', () => {
+    const PATH = namedSocket('botmux');
+
+    // (a) A throwing census for the only socket is contained by the per-socket
+    //     catch: the orchestrator returns instead of escaping into daemon startup.
+    expect(ensureServerThenReapOrphanTmuxServers({
+      socketNames: ['botmux'],
+      procs: [tmuxServer(200)],
+      socketBindings: [{ pid: 200, path: PATH }],
+      env: process.env,
+      platform: 'linux',
+      uid: process.getuid(),
+      probeOwner: () => ({ kind: 'down' as const }),
+      listeningServerPids: () => { throw new Error('census boom'); },
+      ...DEAD_ON_SIGNAL,
+    })).toBe(0);
+
+    // (b) The SIGUSR1 send fails with ESRCH inside the guard: the recovery
+    //     returns false (no throw), the original bootstrap fallback runs and the
+    //     stale displaced candidate is reaped against the bootstrap owner.
+    const booted: string[] = [];
+    const killed: number[] = [];
+    let probes = 0;
+    const n = ensureServerThenReapOrphanTmuxServers({
+      socketNames: ['botmux'],
+      procs: [
+        tmuxServer(200),
+        { pid: 300, ppid: 1, cmd: 'tmux new-session -d -s bmx-reap-bootstrap-7 -x 80 -y 24' },
+      ],
+      socketBindings: [{ pid: 200, path: PATH }],
+      env: process.env,
+      platform: 'linux',
+      uid: process.getuid(),
+      probeOwner: () => {
+        probes += 1;
+        return probes === 1 ? { kind: 'down' as const } : { kind: 'reachable' as const, pid: 300 };
+      },
+      listeningServerPids: () => [200],
+      socketFilePresent: () => false,
+      startTicks: () => 123,
+      isBotmuxListener: (p) => p === 200,
+      recreateSocket: () => { throw Object.assign(new Error('kill failed: ESRCH'), { code: 'ESRCH' }); },
+      bootstrap: () => { booted.push('boot'); return true; },
+      cleanupBootstrap: () => {},
+      kill: (pid) => { killed.push(pid); },
+      ...DEAD_ON_SIGNAL,
+    });
+    expect(booted).toEqual(['boot']);
+    expect(killed).toEqual([200]);
+    expect(n).toBe(1);
+
+    // (c) PID-reuse shape: the startup procs snapshot still carries the old
+    //     botmux argv for pid 200, but the LIVE fingerprint says the reused pid
+    //     is now a non-botmux process. The recovery must withhold SIGUSR1.
+    const recreated: number[] = [];
+    const n2 = ensureServerThenReapOrphanTmuxServers({
+      socketNames: ['botmux'],
+      procs: [tmuxServer(200)],
+      socketBindings: [{ pid: 200, path: PATH }],
+      env: process.env,
+      platform: 'linux',
+      uid: process.getuid(),
+      probeOwner: () => ({ kind: 'down' as const }),
+      listeningServerPids: () => [200],
+      socketFilePresent: () => false,
+      startTicks: () => 999,
+      isBotmuxListener: (p) => p !== 200,
+      recreateSocket: (pid) => { recreated.push(pid); },
+      bootstrap: () => true,
+      cleanupBootstrap: () => {},
+      kill: () => {},
+      ...DEAD_ON_SIGNAL,
+    });
+    expect(recreated).toEqual([]);
+    expect(n2).toBe(0);
+  });
+
+  it('R4 P2: Darwin with two raw listeners and one unreadable fingerprint skips the whole socket — no SIGUSR1/bootstrap/SIGTERM', () => {
+    // R3 review 6238185398 scenario: 101 is the old generation (live
+    // fingerprint readable), 102 the new generation whose live fingerprint
+    // read fails (the production boolean reader collapses that to false).
+    // The R3 code filtered before the requireUnique check, so [101] looked
+    // unique: it sent SIGUSR1 to 101 and the reap path (startup procs
+    // snapshot still fingerprinting both) SIGTERM'd 102. R4 must skip the
+    // socket before any recovery/bootstrap/reap action.
+    const PATH = namedSocket('botmux');
+    const events: string[] = [];
+    let probes = 0;
+    const n = ensureServerThenReapOrphanTmuxServers({
+      socketNames: ['botmux'],
+      procs: [tmuxServer(101), tmuxServer(102)],
+      socketBindings: [{ pid: 101, path: PATH }, { pid: 102, path: PATH }],
+      env: process.env,
+      platform: 'darwin',
+      uid: process.getuid(),
+      probeOwner: () => {
+        probes += 1;
+        // Only the initial down probe should happen; the skip must not trigger
+        // a post-recovery probe or the reap TOCTOU re-probe.
+        return probes === 1 ? { kind: 'down' as const } : { kind: 'reachable' as const, pid: 101 };
+      },
+      listeningServerPids: () => [101, 102],
+      socketFilePresent: () => false,
+      startTicks: (p) => (p === 101 ? 1796614283000123 : 1796614284000000),
+      isBotmuxListener: (pid) => pid === 101, // 102: fingerprint read failure -> false
+      recreateSocket: (pid) => { events.push(`USR1:${pid}`); },
+      bootstrap: () => { events.push('bootstrap'); return true; },
+      cleanupBootstrap: () => {},
+      kill: (pid, signal) => { events.push(`${signal}:${pid}`); },
+      ...DEAD_ON_SIGNAL,
+    });
+    expect(events).toEqual([]);
+    expect(probes).toBe(1);
+    expect(n).toBe(0);
+  });
+
   it('defaultSocketPath honours TMUX_TMPDIR, uid, and socket name', () => {
+    const varTmp = realpathSync('/var/tmp');
     expect(defaultSocketPath({}, 501, undefined)).toBe('/tmp/tmux-501/default');
     expect(defaultSocketPath({}, 501)).toBe('/tmp/tmux-501/default');
-    expect(defaultSocketPath({ TMUX_TMPDIR: '/var/tmp' }, 42, 'botmux')).toBe('/var/tmp/tmux-42/botmux');
-    expect(defaultSocketPath({ TMUX_TMPDIR: '/var/tmp' }, 42)).toBe('/var/tmp/tmux-42/default');
+    expect(defaultSocketPath({ TMUX_TMPDIR: '/var/tmp' }, 42, 'botmux')).toBe(`${varTmp}/tmux-42/botmux`);
+    expect(defaultSocketPath({ TMUX_TMPDIR: '/var/tmp' }, 42)).toBe(`${varTmp}/tmux-42/default`);
   });
 });
