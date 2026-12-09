@@ -400,3 +400,192 @@ it('shows target file and line number when save is blocked by sensitive_target_c
   const expected = t('botDefaults.oncallImproveSensitiveTarget', { target: 'vca-meeting-summary-ai/SKILL.md', line: 74 });
   expect(root.findAllByProps({ role: 'status' }).some(node => node.children.join('') === expected)).toBe(true);
 });
+
+it('localizes claimed run status, surfaces background isolated_cli_unsupported failure, and switches to HTTP analyzer', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const enabledConfig = {
+    enabled: true, time: '22:00', timezone: 'Asia/Shanghai', teamRole: true,
+    analyzer: { kind: 'isolated-cli' as const }, skillPaths: [], playbookSkillName: 'oncall-playbook',
+  };
+  const enabledBot = { ...bot, oncallSelfImprovement: enabledConfig } as Parameters<typeof OncallImprovementSection>[0]['bot'];
+  let runState: { id: string; state: string; error?: string; startedAt?: number } | null = null;
+  let releaseSecondPoll!: () => void;
+  let getCount = 0;
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith('/run') && init?.method === 'POST') {
+      runState = { id: 'run-1', state: 'failed', error: 'isolated_cli_unsupported', startedAt: 1796731900000 };
+      return Response.json({ status: 'claimed', id: 'run-1' });
+    }
+    getCount += 1;
+    if (getCount === 2) {
+      await new Promise<void>(resolve => { releaseSecondPoll = resolve; });
+    }
+    return Response.json({
+      config: enabledConfig,
+      available: true,
+      readiness: { state: 'ready', source: 'local', checkedAt: 1796731800000 },
+      candidates: [],
+      proposals: [],
+      run: runState,
+    });
+  }));
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: enabledBot, active: true, patchBot: vi.fn() })); });
+  const root = mounted!.root;
+  const runBtn = root.findAllByType('button').find(node => node.children.includes(t('botDefaults.oncallV2RunOnce')))!;
+  expect(runBtn.props.disabled).toBe(false);
+
+  // Clicking Run Now shows localized claimed status (never raw "claimed") while the follow-up GET is in flight.
+  await act(async () => { runBtn.props.onClick(); });
+  const footerStatuses = () => root.findAllByType('small').filter(node => node.props.role === 'status').map(node => node.children.join(''));
+  expect(footerStatuses()).toContain(t('botDefaults.oncallImproveRunStatus.claimed'));
+  expect(footerStatuses().some(text => text.includes('claimed'))).toBe(false);
+
+  // Once the follow-up GET resolves with the failed run, the stale claimed notice clears and the error card appears.
+  await act(async () => { releaseSecondPoll(); });
+  expect(footerStatuses()).not.toContain(t('botDefaults.oncallImproveRunStatus.claimed'));
+  const failureCard = root.findByProps({ 'data-oncall-run-status': 'failed' });
+  expect(failureCard.findAllByType('code').some(node => node.children.includes('isolated_cli_unsupported'))).toBe(true);
+  expect(failureCard.findAllByType('p').some(node => node.children.includes(t('botDefaults.oncallImproveRunError.isolated_cli_unsupported')))).toBe(true);
+
+  // Clicking the switch button opens Advanced settings and switches the draft analyzer to openai-compatible.
+  const switchBtn = root.findByProps({ 'data-action': 'switch-oncall-http-analyzer' });
+  await act(async () => { switchBtn.props.onClick(); });
+  expect(root.findByProps({ className: 'oncall-v2-advanced' }).props.open).toBe(true);
+  expect(root.findAllByType('select').some(sel => sel.props.value === 'openai-compatible')).toBe(true);
+  expect(root.findAllByProps({ 'data-action': 'switch-oncall-http-analyzer' })).toHaveLength(0);
+});
+
+it('shows completed run coverage summary when a run finishes with no proposals and handles unknown errors without HTTP switch', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const enabledConfig = {
+    enabled: true, time: '22:00', timezone: 'Asia/Shanghai', teamRole: true,
+    analyzer: { kind: 'isolated-cli' as const }, skillPaths: [], playbookSkillName: 'oncall-playbook',
+  };
+  const enabledBot = { ...bot, oncallSelfImprovement: enabledConfig } as Parameters<typeof OncallImprovementSection>[0]['bot'];
+  let currentRun: Record<string, unknown> = {
+    id: 'run-done', state: 'done', startedAt: 1796731900000,
+    coverage: { chatsRead: 5, chatsSkipped: [], sessionsRead: 3, sessionsSkipped: 0, truncated: false },
+  };
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    config: enabledConfig,
+    available: true,
+    readiness: { state: 'ready', source: 'local', checkedAt: 1796731800000 },
+    candidates: [],
+    proposals: [],
+    run: currentRun,
+  })));
+
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: enabledBot, active: true, patchBot: vi.fn() })); });
+  const doneCard = mounted!.root.findByProps({ 'data-oncall-run-status': 'done' });
+  expect(doneCard.findAllByType('span').some(node => node.children.join('') === t('botDefaults.oncallImproveRunDoneCoverage', { chats: 5, sessions: 3 }))).toBe(true);
+
+  currentRun = { id: 'run-unknown', state: 'failed', error: 'custom_future_error', startedAt: 1796732000000 };
+  await act(async () => { mounted!.unmount(); });
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: enabledBot, active: true, patchBot: vi.fn() })); });
+  const failedCard = mounted!.root.findByProps({ 'data-oncall-run-status': 'failed' });
+  expect(failedCard.findAllByType('p').some(node => node.children.includes(t('botDefaults.oncallImproveRunErrorFallback', { code: 'custom_future_error' })))).toBe(true);
+  expect(mounted!.root.findAllByProps({ 'data-action': 'switch-oncall-http-analyzer' })).toHaveLength(0);
+});
+
+it('settles claimed notice and 1.5s polling when another run supersedes latest state.run while inactive', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.useFakeTimers();
+  try {
+    const enabledConfig = {
+      enabled: true, time: '22:00', timezone: 'Asia/Shanghai', teamRole: true,
+      analyzer: { kind: 'isolated-cli' as const }, skillPaths: [], playbookSkillName: 'oncall-playbook',
+    };
+    const enabledBot = { ...bot, oncallSelfImprovement: enabledConfig } as Parameters<typeof OncallImprovementSection>[0]['bot'];
+    let currentRun: { id: string; state: string; startedAt: number } = {
+      id: 'run-old', state: 'done', startedAt: 1796731000000,
+    };
+    let getCount = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const path = String(input);
+      if (path.endsWith('/run') && init?.method === 'POST') {
+        return Response.json({ status: 'claimed', id: 'run-a' });
+      }
+      getCount += 1;
+      return Response.json({
+        config: enabledConfig,
+        available: true,
+        readiness: { state: 'ready', source: 'local', checkedAt: 1796731800000 },
+        candidates: [],
+        proposals: [],
+        run: { ...currentRun },
+      });
+    }));
+
+    const props = { bot: enabledBot, active: true, patchBot: vi.fn() };
+    await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, props)); });
+    const root = mounted!.root;
+    const footerStatuses = () => root.findAllByType('small').filter(node => node.props.role === 'status').map(node => node.children.join(''));
+    const runBtn = root.findAllByType('button').find(node => node.children.includes(t('botDefaults.oncallV2RunOnce')))!;
+
+    // Trigger run-a while backend GET still returns the old baseline run-old/done.
+    await act(async () => { runBtn.props.onClick(); });
+    expect(footerStatuses()).toContain(t('botDefaults.oncallImproveRunStatus.claimed'));
+    const countAfterClaim = getCount;
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+    expect(getCount).toBe(countAfterClaim + 1);
+    expect(footerStatuses()).toContain(t('botDefaults.oncallImproveRunStatus.claimed'));
+
+    // Go inactive while run-a finishes and another run-b overwrites latest state.run.
+    await act(async () => { mounted!.update(createElement(OncallImprovementSection, { ...props, active: false })); });
+    currentRun = { id: 'run-b', state: 'done', startedAt: 1796732500000 };
+    const countWhileInactive = getCount;
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(getCount).toBe(countWhileInactive);
+
+    // Returning active sees run-b/done: stale claimed notice clears and polling drops back from 1.5s to 4s.
+    await act(async () => { mounted!.update(createElement(OncallImprovementSection, { ...props, active: true })); });
+    expect(footerStatuses()).not.toContain(t('botDefaults.oncallImproveRunStatus.claimed'));
+    const countAfterResume = getCount;
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+    expect(getCount).toBe(countAfterResume);
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+    expect(getCount).toBe(countAfterResume + 1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('shows latest superseded run status even when historical proposals exist', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const enabledConfig = {
+    enabled: true, time: '22:00', timezone: 'Asia/Shanghai', teamRole: true,
+    analyzer: { kind: 'isolated-cli' as const }, skillPaths: [], playbookSkillName: 'oncall-playbook',
+  };
+  const enabledBot = { ...bot, oncallSelfImprovement: enabledConfig } as Parameters<typeof OncallImprovementSection>[0]['bot'];
+  const historicalProposal = {
+    id: 'prop-old',
+    version: 'v1',
+    createdAt: 1796700000000,
+    state: 'applied' as const,
+    coverage: { chatsRead: 2, chatsSkipped: [], sessionsRead: 1, sessionsSkipped: 0, truncated: false },
+    evidence: [],
+    hasSnapshot: true,
+    notification: 'sent' as const,
+    edits: [{
+      targetId: 'role',
+      kind: 'role' as const,
+      rationale: 'Keep triage concise',
+      evidenceIds: [],
+      diff: '@@ -1 +1 @@\n-old\n+new',
+    }],
+  };
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    config: enabledConfig,
+    available: true,
+    readiness: { state: 'ready', source: 'local', checkedAt: 1796731800000 },
+    candidates: [],
+    proposals: [historicalProposal],
+    run: { id: 'run-superseded', state: 'superseded', startedAt: 1796732600000 },
+  })));
+
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, { bot: enabledBot, active: true, patchBot: vi.fn() })); });
+  const supersededCard = mounted!.root.findByProps({ 'data-oncall-run-status': 'superseded' });
+  expect(supersededCard.findAllByType('span').some(node => node.children.join('') === t('botDefaults.oncallImproveRunSupersededHint'))).toBe(true);
+  expect(mounted!.root.findAllByProps({ className: 'oncall-v2-proposals' })).toHaveLength(1);
+});

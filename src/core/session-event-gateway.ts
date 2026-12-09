@@ -28,15 +28,12 @@ const immutableFacts = new Set(['turn_terminal', 'final_output', 'final_output_o
 // sameWorker(state.worker, channel) + ownsLifecycleMutation() + single-use UUID
 // activationToken; scoping it to a runtime drops pre-spawn RPC, post-spawn argv,
 // raw-input, and post-rebind deferred ACKs silently while claimOnce blocks retry.
-// A TRAE shared-cache wait is also pre-runtime: it reports why exec has NOT
-// happened. Accept only the current worker (and validate any queued execution);
-// the notice itself must never bind a runtime or commit an input.
 // The final boolean carries the two narrowly validated worker-scoped notices
 // (structured recovery and OpenCode launch adaptation), never arbitrary user_notify.
 // cli_frozen is a physical-process observation. It may be reported before a
 // runtime or execution is bound; turnId is display context only. The daemon
 // revalidates session/worker/generation and restart eligibility.
-const workerEvents = new Set(['worker_ipc_ready', 'ready', 'worker_error', 'error', 'transfer_detached', 'runtime_binding', 'runtime_binding_started', 'runtime_binding_aborted', 'turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'turn_input_superseded', 'turn_interrupt_result', 'restart_result', 'session_ready_ack', 'persistent_backend_target', 'session_identity_decision', 'codex_app_btw_result', 'cli_input_backlog', 'protected_mcp_call_hold', 'terminal_viewer_presence', 'failed_turn_rewind', 'type_ahead_queued', 'type_ahead_delivered', 'type_ahead_turn_dropped', 'type_ahead_queue_snapshot', 'queued_activation_submitted', 'traex_runtime_deferred', 'cli_frozen']);
+const workerEvents = new Set(['worker_ipc_ready', 'ready', 'worker_error', 'error', 'transfer_detached', 'runtime_binding', 'runtime_binding_started', 'runtime_binding_aborted', 'turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'turn_input_superseded', 'turn_interrupt_result', 'restart_result', 'session_ready_ack', 'persistent_backend_target', 'session_identity_decision', 'codex_app_btw_result', 'cli_input_backlog', 'protected_mcp_call_hold', 'terminal_viewer_presence', 'failed_turn_rewind', 'type_ahead_queued', 'type_ahead_delivered', 'type_ahead_turn_dropped', 'type_ahead_queue_snapshot', 'queued_activation_submitted', 'cli_frozen']);
 /** A trusted channel supplies producer identity. An event cannot self-upgrade
  * to the current execution instance merely because its IPC worker survived. */
 export class SessionEventGateway {
@@ -116,8 +113,18 @@ export class SessionEventGateway {
     // binding before its goal is dispatched. Only a recorded continuation of
     // this worker's runtime lets that observation mark the live runtime ready.
     const continuedRuntimeObservation = ['active_runtime', 'native_reasoning', 'claude_effort', 'model_fallback', 'codex_service_tier'].includes(type);
+    // Worker-process receipts (ready, session_ready_ack, input receive/commit
+    // ACKs) are often stamped with the launcher's binding and then await
+    // flushPrimary() while the relay/scope resolves the real leaf CLI PID in
+    // the same physical process (runtime_binding with continuesBindingId). By
+    // the time gateway.admit() re-checks them, activeRuntime has advanced to
+    // the continued runtime while the opening execution is still queued
+    // (unbound) or bound to that continued runtime. Any named execution was
+    // already proven against the store and lineage above; replaced physical
+    // processes (without continuesBindingId) still fail closed.
+    const continuedWorkerReceipt = ['ready', 'turn_input_received', 'turn_input_committed', 'session_ready_ack'].includes(type);
     const continued = !!state.activeRuntime && !sameRuntime(state.activeRuntime, runtime) && sameWorker(state.worker, channel)
-      && ((continuedRuntimeObservation || (this.admitContinuedPromptReady && type === 'prompt_ready')) && !context.scope.execution
+      && (continuedWorkerReceipt || ((continuedRuntimeObservation || (this.admitContinuedPromptReady && type === 'prompt_ready')) && !context.scope.execution)
         ? this.store.runtimeContinues(this.session, runtime, state.activeRuntime, channel)
         : this.store.continuedExecution(this.session, runtime, channel, context.scope.execution));
     if (!recovery && !observation && sameWorker(state.worker, channel) && (sameRuntime(state.activeRuntime, runtime) || continued) && state.lifecycle !== 'closed' && state.lifecycle !== 'closing') {

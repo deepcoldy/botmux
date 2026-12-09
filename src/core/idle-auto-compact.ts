@@ -57,6 +57,12 @@ import { supportsNativeAutoCompactRuntime, type AutoCompactBlocker } from './aut
 import { isLocalCliCommand } from './passthrough-commands.js';
 import { KEEPALIVE_IN_FLIGHT_STALE_MS } from '../services/prompt-cache-policy.js';
 import type { PromptCacheKeepaliveRefusal } from './unattended-input-refusal.js';
+import {
+  IDLE_AUTO_COMPACT_MAX_MINUTES,
+  IDLE_AUTO_COMPACT_MIN_MINUTES,
+  type IdleAutoCompactNotifyMode,
+  type ResolvedIdleAutoCompactPolicy,
+} from '../services/idle-auto-compact-policy.js';
 
 export { isLocalCliCommand };
 
@@ -64,6 +70,11 @@ export interface IdleAutoCompactSetting {
   enabled: boolean;
   /** Idle minutes before compacting (1–59). Absent = default. */
   minutes?: number;
+  /** `enabled` / `minutes` came from the bot or global `idleAutoCompact`
+   *  default, not from this session's own `/idlecompact` or card button; they
+   *  follow that default until the session sets its own (see
+   *  {@link syncIdleAutoCompactDefault}). */
+  fromDefault?: true;
   /** Start (epoch ms) of the current warm idle stretch: the idle edge that
    *  followed the last botmux turn. Kept across busy flickers that are not turns. */
   idleSince?: number;
@@ -115,9 +126,8 @@ export const IDLE_AUTO_COMPACT_DEFAULT_MINUTES = 55;
  *  delivered) is dropped: a much later busy period is not its request. */
 export const IDLE_AUTO_COMPACT_ARM_BUSY_GRACE_MS = 10 * 60_000;
 const BUSY_SCREEN_STATUSES: ReadonlySet<string> = new Set(['working', 'analyzing']);
-export const IDLE_AUTO_COMPACT_MIN_MINUTES = 1;
-/** Must stay below the cache window so at least one sweep tick lands in it. */
-export const IDLE_AUTO_COMPACT_MAX_MINUTES = 59;
+// 1–59; must stay below the cache window so at least one sweep tick lands in it.
+export { IDLE_AUTO_COMPACT_MIN_MINUTES, IDLE_AUTO_COMPACT_MAX_MINUTES };
 /** Anthropic's 1h prompt-cache lifetime, counted from the start of the last
  *  request that read the cache. Past it the cache is gone: a compact would
  *  re-write the whole context, which is exactly the cost the feature exists to
@@ -262,6 +272,81 @@ export function applyIdleAutoCompactSetting(
   }
   session.idleAutoCompact = next;
   return next;
+}
+
+/**
+ * Follow the bot / global default (services/idle-auto-compact-policy.ts) on a
+ * session that has no setting of its own; caller persists when it returns
+ * true. A setting made on the session (`/idlecompact`, card button — both go
+ * through {@link applyIdleAutoCompactSetting}, which drops `fromDefault`) is
+ * never touched, an explicit off included. A default turned on or changed
+ * goes through the same transition as the command, so the handled stretch
+ * and spent tries carry over and a running stretch keeps its bookkeeping.
+ */
+export function syncIdleAutoCompactDefault(
+  session: { idleAutoCompact?: IdleAutoCompactSetting },
+  policy: Pick<ResolvedIdleAutoCompactPolicy, 'enabled' | 'minutes'>,
+): boolean {
+  const prev = session.idleAutoCompact;
+  if (prev && prev.fromDefault !== true) return false;
+  if (!policy.enabled) {
+    if (!prev?.enabled) return false;
+    applyIdleAutoCompactSetting(session, { enabled: false }).fromDefault = true;
+    return true;
+  }
+  if (prev?.enabled && prev.minutes === policy.minutes) return false;
+  const next = applyIdleAutoCompactSetting(session, {
+    enabled: true,
+    ...(policy.minutes !== undefined ? { minutes: policy.minutes } : {}),
+  });
+  if (policy.minutes === undefined) delete next.minutes;
+  next.fromDefault = true;
+  return true;
+}
+
+/**
+ * One sweep step of the default for one session (caller persists when it
+ * returns true). A session with its own setting is left alone. Only a started
+ * session is turned on: a cold one restored after a daemon restart has no
+ * launch config yet, so support (e.g. Codex RPC input) cannot be judged. A
+ * session that follows the default and is not supported is switched off, so
+ * a setting it cannot use never keeps holding its idle reclaim.
+ */
+export function followIdleAutoCompactDefault(
+  session: { idleAutoCompact?: IdleAutoCompactSetting },
+  opts: {
+    supported: boolean;
+    started: boolean;
+    policy: () => Pick<ResolvedIdleAutoCompactPolicy, 'enabled' | 'minutes'>;
+  },
+): boolean {
+  const current = session.idleAutoCompact;
+  if (current && current.fromDefault !== true) return false;
+  if (!opts.supported) {
+    return current?.enabled === true && syncIdleAutoCompactDefault(session, { enabled: false });
+  }
+  if (current?.enabled !== true && !opts.started) return false;
+  return syncIdleAutoCompactDefault(session, opts.policy());
+}
+
+/** Whether a notice goes to the topic under the bot's `idleAutoCompact.notify`.
+ *  `compacted` posts what the compact did or why it could not run (compacted,
+ *  refused, interrupted) and drops the routine "context too small" skip.
+ *  Exhaustive over notice kinds: a new kind does not compile until placed. */
+export function idleAutoCompactNoticeAllowed(
+  kind: IdleAutoCompactNotice['kind'],
+  mode: IdleAutoCompactNotifyMode,
+): boolean {
+  if (mode === 'none') return false;
+  if (mode === 'all') return true;
+  switch (kind) {
+    case 'compacted':
+    case 'refused':
+    case 'interrupted':
+      return true;
+    case 'skipped_small':
+      return false;
+  }
 }
 
 export interface IdleAutoCompactSupportSnapshot {
@@ -915,6 +1000,40 @@ function logIdleAutoCompactWait(
   }
 }
 
+/** The waits the info log above says nothing about (no stretch to time, a
+ *  busy CLI before the stretch is due, an already handled stretch), as a key
+ *  and a line for the debug log. Waits the info log does report return
+ *  undefined, so the two never say the same thing. */
+function silentIdleAutoCompactWait(
+  ds: IdleAutoCompactSessionState,
+  decision: IdleAutoCompactWaitDecision,
+): { key: string; text: string } | undefined {
+  switch (decision.reason) {
+    case 'not_idle':
+      if (decision.due) return undefined;
+      if (decision.stretch === undefined) {
+        return ds.lastScreenStatus === 'idle'
+          ? { key: 'no_stretch', text: 'no warm stretch to time (no botmux turn has gone busy and idle since the CLI started)' }
+          : { key: `no_stretch:${ds.lastScreenStatus}`, text: `no warm stretch to time; the CLI is ${ds.lastScreenStatus ?? 'unknown'}` };
+      }
+      return { key: `busy:${decision.stretch}`, text: `the CLI is ${ds.lastScreenStatus ?? 'unknown'} before this stretch is due` };
+    case 'handled':
+      return { key: `handled:${decision.stretch}`, text: 'this stretch was already compacted or skipped' };
+    default:
+      return undefined;
+  }
+}
+
+/** Last debug key per session: a reason is written when it changes, not on
+ *  every sweep. In-memory. */
+const idleAutoCompactDebugKey = new WeakMap<object, string>();
+
+function debugOnChange(ds: object, key: string, line: () => string, debug: ((message: string) => void) | undefined): void {
+  if (!debug || idleAutoCompactDebugKey.get(ds) === key) return;
+  idleAutoCompactDebugKey.set(ds, key);
+  debug(line());
+}
+
 export type IdleAutoCompactNotice =
   | { kind: 'compacted'; idleMinutes: number; tokens?: number }
   | { kind: 'refused'; idleMinutes: number; reason: IdleAutoCompactRefusalReason; attempts: number }
@@ -1012,6 +1131,9 @@ export interface IdleAutoCompactSweepDeps {
   compact(ds: DaemonSession, turnId: string): boolean;
   notify(ds: DaemonSession, notice: IdleAutoCompactNotice): void;
   log(message: string): void;
+  /** Why an opted-in session is waiting when the info log says nothing
+   *  (no stretch, handled, unsupported, unsettled compact); once per change. */
+  debug?(message: string): void;
   minContextTokens?: number;
 }
 
@@ -1027,7 +1149,11 @@ export function runIdleAutoCompactSweep(
     // Always read through ds.session: the store's updateSession re-assigns the
     // row's fields onto the session object, replacing this nested object.
     const current = (): IdleAutoCompactSetting | undefined => ds.session.idleAutoCompact;
-    if (!current()?.enabled) continue;
+    if (!current()?.enabled) {
+      // Turned off: a reason seen before is new again once it is back on.
+      idleAutoCompactDebugKey.delete(ds);
+      continue;
+    }
     const id = ds.session.sessionId.slice(0, 8);
     try {
       // An unsettled claim is a hard stop regardless of handled/stretch. If a
@@ -1038,6 +1164,7 @@ export function runIdleAutoCompactSweep(
         const idle = unsettled.idleBeforeSettled
           ?? (ds.lastScreenStatus === 'idle' ? ds.idleSinceAt : undefined);
         if (!hasCompleted(ds, unsettled)) {
+          debugOnChange(ds, `unsettled:${unsettled.turnId}`, () => `[idle-compact] ${id} waiting: /compact ${unsettled.turnId} not settled yet`, deps.debug);
           if (unsettled.idleBeforeSettled !== undefined
             && ds.idleAutoCompactDispatchedTurnId !== unsettled.turnId) {
             // This claim came from another process. Its idle edge is durable,
@@ -1050,7 +1177,10 @@ export function runIdleAutoCompactSweep(
           }
           continue;
         }
-        if (idle === undefined) continue;
+        if (idle === undefined) {
+          debugOnChange(ds, `settling:${unsettled.turnId}`, () => `[idle-compact] ${id} waiting: /compact ${unsettled.turnId} completed, waiting for its idle edge`, deps.debug);
+          continue;
+        }
         settleCompletedIdleCompact(ds, current()!, unsettled, idle);
         try { deps.persist(ds); }
         catch (error) {
@@ -1071,7 +1201,10 @@ export function runIdleAutoCompactSweep(
         deps.log(`[idle-compact] ${id} gave up retrying (refused ${abandoned.attempts}x, last: ${abandoned.reason}): `
           + 'the CLI went busy before the next try; this stretch is left alone');
       }
-      if (!deps.supported(ds)) continue;
+      if (!deps.supported(ds)) {
+        debugOnChange(ds, 'unsupported', () => `[idle-compact] ${id} skipped: this session does not support idle auto-compact`, deps.debug);
+        continue;
+      }
       // Turned on mid-stretch: mirror the live warm stretch onto the row so a
       // daemon restart continues it instead of seeing an unexplained stretch.
       const live = stretchStart(ds);
@@ -1086,9 +1219,14 @@ export function runIdleAutoCompactSweep(
         minContextTokens: minTokens,
       });
       if (decision.action === 'wait') {
+        const silent = silentIdleAutoCompactWait(ds, decision);
+        if (silent) debugOnChange(ds, silent.key, () => `[idle-compact] ${id} waiting: ${silent.text}`, deps.debug);
+        // The info log speaks for this wait; a silent reason seen again later is new.
+        else idleAutoCompactDebugKey.delete(ds);
         logIdleAutoCompactWait(ds, id, current()!, decision, now, deps.log);
         continue;
       }
+      idleAutoCompactDebugKey.delete(ds);
       const idleMinutes = Math.floor(decision.idleMs / 60_000);
       if (decision.action === 'cold') {
         const cold = current()!;

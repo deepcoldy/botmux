@@ -22,7 +22,7 @@ vi.mock('../src/bot-registry.js', async (importOriginal) => {
 const mockIsInChat = vi.fn(async () => { throw new Error('is_in_chat must not be called for apiOnly'); });
 vi.mock('../src/services/groups-store.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/services/groups-store.js')>();
-  return { ...actual, isInChat: (...a: any[]) => mockIsInChat(...a) };
+  return { ...actual, botInChat: (...a: any[]) => mockIsInChat(...a) };
 });
 
 import { triggerSessionTurn } from '../src/core/trigger-session.js';

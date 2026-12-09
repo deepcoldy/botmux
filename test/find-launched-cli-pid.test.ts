@@ -272,7 +272,6 @@ function runWorkerWiring(late: boolean, options: {
     // The slice calls this closure (declared earlier in spawnCliBody, outside
     // the slice) after it resolves the real CLI leaf. PID resolution is what
     // this suite covers; the lease bookkeeping is exercised elsewhere.
-    attachTraexLeaseCli: vi.fn(),
     scopePayloadLauncherActive: options.scopeLaunched ?? options.scopePayloadPid !== undefined,
     lastSpawnOuterBwrapActive: false, lastSpawnTraexLauncherActive: false, lastSpawnCodexLauncherActive: false,
     lastSpawnCodexExecutable: undefined,
@@ -423,7 +422,6 @@ describe('worker wrapper PID wiring', () => {
         expect(scope.backend.cliPid).toBe(200);
         expect(scope.bridgeCliPid).toBe(200);
         scope.publishLocalProcessAttestation.mockClear();
-        scope.attachTraexLeaseCli.mockClear();
         options.comm = 'traex';
         options.childComms[200] = 'node';
       },
@@ -432,7 +430,6 @@ describe('worker wrapper PID wiring', () => {
     expect(result.backend.cliPid).toBe(100);
     expect(result.bridgeCliPid).toBe(100);
     expect(publicationPids(result)).toEqual([100]);
-    expect(result.attachTraexLeaseCli.mock.calls).toEqual([[100]]);
   });
 
   it.each([false, true])('discovers a delayed TRAE child without a sandbox or wrapperCli setting (late PID=%s)', late => {
@@ -2506,4 +2503,34 @@ it('keeps Node flag parsing constrained to its executable script slot', () => {
     .toEqual(['node']);
   expect(processExecutableArgvSlots('python', ['python', '--no-warnings', '/opt/launcher.py']))
     .toEqual(['python']);
+});
+
+describe('Antigravity agy-real leaf recognition', () => {
+  it('recognizes agy-real (and dot-prefixed .agy-real) as antigravity in comm and descendant BFS', () => {
+    expect(cliIdForComm('agy-real')).toBe('antigravity');
+    expect(cliIdForComm('agy-real', 'antigravity')).toBe('antigravity');
+    expect(cliIdForComm('.agy-real', 'antigravity')).toBe('antigravity');
+    const found = findLaunchedCliPid(100, 'antigravity', CODEX_LEAF_SEARCH_DEPTH, {
+      childrenOf: (pid) => ({ 100: [150], 150: [200], 200: [250] } as Record<number, number[]>)[pid] ?? [],
+      commOf: (pid) => ({ 100: 'sh', 150: 'bwrap', 200: 'agy-real', 250: 'lark-cli' } as Record<number, string>)[pid],
+      isZombie: () => false,
+    });
+    expect(found).toBe(200);
+  });
+
+  it.each([false, true])('attests sandboxed agy-real CLI leaf in worker wiring (late PID=%s)', late => {
+    const result = runWorkerWiring(late, {
+      cliId: 'antigravity',
+      wrapperCli: '',
+      sandboxRequested: true,
+      scopeLaunched: false,
+      comm: 'sh',
+      relayChildren: [150],
+      children: { 150: [200], 200: [250] },
+      childComms: { 150: 'bwrap', 200: 'agy-real', 250: 'lark-cli' },
+      realCodexSearch: true,
+    });
+    expect(lastPublishedPid(result)).toBe(200);
+    expect(publicationPids(result)).not.toContain(250);
+  });
 });

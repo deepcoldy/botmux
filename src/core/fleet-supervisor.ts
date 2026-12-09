@@ -68,6 +68,12 @@ export type FleetMemberGroup = 'wecom' | 'dingtalk';
 
 export const FLEET_MEMBER_GROUPS: readonly FleetMemberGroup[] = ['wecom', 'dingtalk'];
 
+/** Delay between cold-start spawns when the fleet boots more than
+ *  {@link START_STAGGER_MIN} bots at once. See `start()` for why. */
+const START_STAGGER_MS = 25;
+/** At or below this many bots to start, `start()` stays fully synchronous. */
+const START_STAGGER_MIN = 8;
+
 /**
  * The recorded intent behind one group member (today: a WeCom connection's
  * desired-state record), as of the resolution that carries it.
@@ -269,6 +275,8 @@ export class FleetSupervisor {
   /** Per-name generation the live child was spawned with — guards stale exits. */
   private readonly liveGeneration = new Map<string, number>();
   private readonly restartTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Pending staggered cold starts from start(); cleared on spawn or stopAll. */
+  private readonly startStaggerTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Keep orphan rows addressable until their exact process generation exits. */
   private readonly orphanStops = new Map<string, Promise<void>>();
   /** Names an operator explicitly stopped (stop-bot). Their SIGTERM would look
@@ -337,6 +345,12 @@ export class FleetSupervisor {
       this.log(`fleet is owned by live supervisor pid ${owner}; not starting a second one`);
       return false;
     }
+    // A same-process full start supersedes every outstanding cold-start slot,
+    // including names absent from the new spec set. Merely replacing a Map entry
+    // below would orphan the old timer: stopOneBot would cancel only the newest
+    // handle and the orphaned callback could still spawn after that stop.
+    for (const timer of this.startStaggerTimers.values()) clearTimeout(timer);
+    this.startStaggerTimers.clear();
     const specByName = new Map<string, FleetBotSpec>();
     const daemonApps = new Set<string>();
     for (const input of bots) {
@@ -415,11 +429,71 @@ export class FleetSupervisor {
     const current = readFleetState(this.opts.statePath)?.procs ?? [];
     const toStart = planStart([...specByName.keys()], current,
       p => p.status === 'online' && pidAlive(p.pid) && this.children.has(p.name));
+    // Stagger the cold-start spawns. Bun 1.4.4 aborts on a fraction of cold starts
+    // when every daemon is spawned in the same tick, and each abort costs a
+    // supervisor restart attempt. Spreading them over a few hundred ms keeps the
+    // fleet coming up in one pass.
+    //
+    // Only a real fleet boot is staggered. `start()` is also the synchronous
+    // primitive callers and tests use to bring up a handful of bots and then read
+    // fleet-state immediately, so anything at or below the threshold stays fully
+    // synchronous. The timers are tracked so stopAll() cancels a pending spawn
+    // instead of racing it, and startOneBot() cancels its own pending slot.
+    if (toStart.length > START_STAGGER_MIN) {
+      // Publish the deferred slots durably BEFORE any timer can fire. The CLI
+      // stop/start helpers classify a member from fleet-state alone: with no row
+      // (or a stale 'stopped' row) stopBotViaSupervisor() returns already-stopped
+      // and never enqueues the command that reaches stopOneBot()'s slot cancel.
+      // A 'launching' row with pid 0 is the same pending-work shape crash
+      // backoff uses, so every reader sees the supervisor still owns the spawn.
+      this.publishStaggerPending(toStart.slice(1), specByName);
+      toStart.forEach((name, index) => {
+        const spec = specByName.get(name);
+        if (!spec) return;
+        if (index === 0) { this.startOneBot(spec); return; }
+        const timer = setTimeout(() => {
+          this.startStaggerTimers.delete(name);
+          // A SIGHUP reconcile may have refreshed this member's definition while
+          // the slot waited; spawn the current known spec, not the boot snapshot.
+          this.startOneBot(this.knownSpecs.get(name) ?? spec);
+        }, index * START_STAGGER_MS);
+        this.startStaggerTimers.set(name, timer);
+      });
+      return true;
+    }
     for (const name of toStart) {
       const spec = specByName.get(name);
       if (spec) this.startOneBot(spec);
     }
     return true;
+  }
+
+  /**
+   * Record durable 'launching' rows for cold-start slots whose spawn is still
+   * waiting on its stagger timer. Existing rows keep their pid/generation until
+   * spawnBot records the new generation (an orphan retirement may still own the
+   * old pid); absent rows get a pid-0 pending entry.
+   */
+  private publishStaggerPending(
+    names: readonly string[],
+    specByName: ReadonlyMap<string, FleetBotSpec>,
+  ): void {
+    if (names.length === 0) return;
+    const now = new Date().toISOString();
+    mutateFleetState(this.opts.statePath, (cur) => {
+      for (const name of names) {
+        const spec = specByName.get(name);
+        if (!spec) continue;
+        const existing = cur.procs.find((p) => p.name === name);
+        if (existing) {
+          existing.appId = spec.appId;
+          existing.status = 'launching';
+        } else {
+          cur.procs.push({ ...freshProc(name, spec.appId, 0, now), status: 'launching' });
+        }
+      }
+      return cur;
+    });
   }
 
   private specForProc(proc: FleetProcState): FleetBotSpec | undefined {
@@ -567,6 +641,13 @@ export class FleetSupervisor {
     // timer makes this the single, owned (re)spawn.
     const pendingRestart = this.restartTimers.get(spec.name);
     if (pendingRestart) { clearTimeout(pendingRestart); this.restartTimers.delete(spec.name); }
+    // A boot stagger slot for this name is now owned by this spawn (an explicit
+    // start-bot, a group reconcile first-seen start, or upsertExternal). Cancel
+    // the queued slot so its timer cannot fire later and start a second
+    // generation — e.g. after this child exits with a no-restart code and is
+    // parked 'errored'.
+    const pendingStagger = this.startStaggerTimers.get(spec.name);
+    if (pendingStagger) { clearTimeout(pendingStagger); this.startStaggerTimers.delete(spec.name); }
     const proc = readFleetState(this.opts.statePath)?.procs.find((p) => p.name === spec.name);
     if (proc && proc.status === 'online' && pidAlive(proc.pid) && this.children.has(spec.name)) {
       this.log(`start-bot ${spec.name}: already online (pid ${proc.pid})`);
@@ -613,6 +694,10 @@ export class FleetSupervisor {
   async stopOneBot(name: string): Promise<void> {
     const timer = this.restartTimers.get(name);
     if (timer) { clearTimeout(timer); this.restartTimers.delete(name); }
+    // A cold start still waiting for its stagger slot is exactly the "nothing
+    // live yet" case below: without this cancel it would spawn after the stop.
+    const stagger = this.startStaggerTimers.get(name);
+    if (stagger) { clearTimeout(stagger); this.startStaggerTimers.delete(name); }
     const child = this.children.get(name);
     if (!child) {
       const proc = readFleetState(this.opts.statePath)?.procs.find(p => p.name === name);
@@ -1275,6 +1360,9 @@ export class FleetSupervisor {
     this.stopping = true;
     for (const t of this.restartTimers.values()) clearTimeout(t);
     this.restartTimers.clear();
+    // A staggered cold start that has not fired yet must not spawn after the stop.
+    for (const t of this.startStaggerTimers.values()) clearTimeout(t);
+    this.startStaggerTimers.clear();
     const pending = [...this.children.entries()];
     // A failed admission owns the child handle but never the durable name.
     // Waiting for that child must not mark a live successor's row as stopped.

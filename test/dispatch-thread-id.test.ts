@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
-import { SHARED_ROUTE, sharedKey, sharedSpec } from '../src/core/shared-dispatch.js';
+import { SHARED_ROUTE, authoritativeSharedFailures, sharedKey, sharedSpec } from '../src/core/shared-dispatch.js';
 import { computeInputHash } from '../src/utils/canonical-input-hash.js';
 import { pickTurnReplyTarget } from '../src/core/reply-target.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
@@ -137,7 +137,7 @@ function harness(mode: Mode, options: {
   });
   const state = {
     randomUUID, createHash, buildDispatchHandoffRequest, decodeDispatchBriefBase64,
-    SHARED_ROUTE, sharedKey, sharedSpec, computeInputHash,
+    SHARED_ROUTE, sharedKey, sharedSpec, authoritativeSharedFailures, computeInputHash,
     findDaemon: () => ({ sharedDispatchProtocol: 'v1' }),
     parseDispatchArgs, topicDispatchDirectory, buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
     buildRepoPrimeText, parseDispatchBotSpec, resolveSendTarget, pickTurnReplyTarget,

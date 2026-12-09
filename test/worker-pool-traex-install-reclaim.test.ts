@@ -126,7 +126,7 @@ import { observeTraexInstall, verifyReattachedTraexSnapshotFresh, __testOnly_res
 import { isTraexProcess } from '../src/core/traex-leaf-pid.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { standaloneSleep } from './helpers/standalone-sleep.js';
-import { materializeTraexSnapshot } from '../src/services/traex-runtime-snapshot.js';
+import { writeLegacyTraexSnapshot } from './helpers/traex-legacy-snapshot.js';
 import * as sessionStore from '../src/services/session-store.js';
 
 const dirs: string[] = [];
@@ -326,37 +326,7 @@ describe('canSafelyReclaimWorkerForInstallChange', () => {
     expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'close' }));
   });
 
-  it('dedupes runtime-deferred notices and suppresses them for silent scheduled turns', async () => {
-    const ds = makeDs();
-    const replies: unknown[][] = [];
-    initWorkerPool({
-      sessionReply: vi.fn(async (...args: unknown[]) => { replies.push(args); return 'om_notice'; }),
-      getSessionWorkingDir: () => '/repo', getActiveCount: () => 1, closeSession: vi.fn(),
-    } as any);
-    const worker = ds.worker as any;
-    __testOnly_setupWorkerHandlers(ds, worker);
-    const message = { type: 'traex_runtime_deferred', detail: 'blocked A', blockers: [] };
-    worker.emit('message', message);
-    worker.emit('message', message);
-    await new Promise(resolve => setTimeout(resolve, 0));
-    expect(replies).toHaveLength(1);
 
-    ds.silentScheduledTurns = new Map([['om_silent', Date.now()]]);
-    worker.emit('message', { type: 'traex_runtime_deferred', turnId: 'om_silent', detail: 'blocked B', blockers: [] });
-    await new Promise(resolve => setTimeout(resolve, 0));
-    expect(replies).toHaveLength(1);
-
-    ds.session.vcMeetingReceiver = {} as any;
-    worker.emit('message', { type: 'traex_runtime_deferred', turnId: 'om_vc', dispatchAttempt: 2,
-      detail: 'blocked durable VC', blockers: [] });
-    await new Promise(resolve => setTimeout(resolve, 0));
-    expect(replies).toHaveLength(1);
-    // A plain human turn on the same receiver remains visible without an
-    // attempt/meeting origin; only the durable attempted turn is suppressed.
-    worker.emit('message', { type: 'traex_runtime_deferred', turnId: 'om_plain', detail: 'blocked plain VC', blockers: [] });
-    await new Promise(resolve => setTimeout(resolve, 0));
-    expect(replies).toHaveLength(2);
-  });
 });
 
 describe('requestInstallChangeSuspend', () => {
@@ -810,7 +780,7 @@ describe('launch provenance', () => {
       symlinkSync(target, entry);
     };
     select(join(releaseA, 'traex'));
-    const snapshot = await materializeTraexSnapshot({
+    const snapshot = await writeLegacyTraexSnapshot({
       releaseDir: releaseA,
       executablePath: join(releaseA, 'traex'),
       snapshotsRoot: join(root, 'snapshots'),
@@ -1396,7 +1366,7 @@ describe('launch provenance', () => {
     for (const name of ['traex', 'traex-code-mode-host', 'trae-installation.json']) {
       copyFileSync(join(fixture.releaseA, name), join(releaseB, name));
     }
-    const reused = await materializeTraexSnapshot({
+    const reused = await writeLegacyTraexSnapshot({
       releaseDir: releaseB, executablePath: join(releaseB, 'traex'),
       snapshotsRoot: dirname(dirname(fixture.snapshotPath)),
     });
@@ -1582,7 +1552,7 @@ describe('launch provenance', () => {
       symlinkSync(target, join(root, 'current'));
     };
     select(releaseA);
-    const snapshot = await materializeTraexSnapshot({
+    const snapshot = await writeLegacyTraexSnapshot({
       releaseDir: releaseA,
       executablePath: join(releaseA, 'traex'),
       snapshotsRoot: join(root, 'snapshots'),
@@ -1736,6 +1706,47 @@ describe('launch provenance', () => {
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(ds.localProcessAttestation?.cliInstallAtSpawn).toEqual(identity);
     expect(observeTraexInstall(ds, 'traex').state).toBe('current');
+  });
+
+  it('keeps the RPC engine install identity across viewer publication and claims the engine pid', async () => {
+    const { entry, identity: engineIdentity } = tempEntry('engine-a');
+    const upgraded = tempEntry('viewer-b');
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker });
+    __testOnly_setupWorkerHandlers(ds, worker);
+    worker.emit('message', {
+      type: 'local_process_attestation', backendType: 'tmux', credentialIsolated: false,
+      enginePid: 4242, engineProcStart: '4242', engineExe: engineIdentity,
+      engineInstallEntry: entry, engineInstallAtSpawn: engineIdentity, cliSpawnGeneration: 1,
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    // The install advances between the engine start and the viewer start.
+    renameSync(upgraded.entry, entry);
+    worker.emit('message', {
+      type: 'local_process_attestation', backendType: 'tmux', credentialIsolated: false,
+      cliPid: 100, cliProcStart: '100', cliExe: upgraded.identity,
+      cliInstallEntry: entry, cliInstallAtSpawn: upgraded.identity, cliSpawnGeneration: 2,
+      enginePid: 4242, engineProcStart: '4242', engineExe: engineIdentity,
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(ds.localProcessAttestation).toMatchObject({
+      cliExe: upgraded.identity,
+      engineExe: engineIdentity,
+      engineInstallEntry: entry,
+      engineInstallAtSpawn: engineIdentity,
+    });
+    __testOnly_resetTraexInstallWatch();
+    const observation = observeTraexInstall(ds, 'traex');
+    expect(observation.state).toBe('stale');
+    if (observation.state !== 'stale' && observation.state !== 'current') throw new Error('expected a decisive observation');
+    expect(requestInstallChangeSuspend(ds, observation, { tryNow: false })).toBe(true);
+    expect(ds.pendingSuspendInstallClaim).toMatchObject({
+      running: engineIdentity,
+      cliPid: 4242,
+      cliProcStart: '4242',
+    });
   });
 });
 
@@ -2290,12 +2301,36 @@ describe.skipIf(process.platform !== 'linux' || !sleepBin.path)('launch provenan
     expect(ds.worker).toBeNull();
   });
 
+  it('reclaims a stale RPC engine after the viewer already runs the new release', async () => {
+    const root = tempRoot();
+    release(root, '1.0.0');
+    release(root, '1.1.0');
+    const entry = versionedEntry(root, '1.0.0');
+    const engine = await launch(entry, ['60']);
+    flip(root, '1.1.0');
+    const viewer = await launch(entry, ['60'], 2);
+    const engineAttestation = engine.attestation;
+    const ds = makeDs({
+      localProcessAttestation: {
+        ...viewer.attestation,
+        enginePid: engineAttestation.cliPid,
+        engineProcStart: engineAttestation.cliProcStart,
+        engineExe: engineAttestation.cliExe,
+        engineInstallEntry: engineAttestation.cliInstallEntry,
+        engineInstallAtSpawn: engineAttestation.cliInstallAtSpawn,
+      },
+    });
+    expect(observeTraexInstall(ds, 'traex').state).toBe('stale');
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(1);
+    expect(ds.worker).toBeNull();
+  });
+
   it('reclaims a real reattached snapshot only after proving its selected content changed', async () => {
     const root = tempRoot();
     const original = release(root, '1.0.0');
     release(root, '1.1.0', '/bin/sh');
     const entry = versionedEntry(root, '1.0.0');
-    const snapshot = await materializeTraexSnapshot({
+    const snapshot = await writeLegacyTraexSnapshot({
       releaseDir: dirname(original), executablePath: original,
       snapshotsRoot: join(root, 'snapshots'),
     });

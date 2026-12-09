@@ -15,6 +15,7 @@ import { buildWrappedLaunch, CLI_SELECT_OPTIONS, parseWrapperCli } from '../src/
 import { validateCliLaunchModeConfig } from '../src/core/cli-launch-mode.js';
 import { resolveEffectiveCliId } from '../src/adapters/cli/registry.js';
 import { antigravityTransport } from '../src/services/antigravity-transport.js';
+import { botInjectedEnv } from '../src/core/env-policy.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import type { BotConfig } from '../src/bot-registry.js';
 
@@ -225,10 +226,15 @@ describe('local launcher adversarial persistence', () => {
       DEVICE_AUTHORITY_DIRECTORY: 'device', DEVICE_CREDENTIAL_FILE: 'credential',
       protectedMcpHomePaths: () => [], credentialIsolationRequired: () => false,
       inflightInputs: { takeCarryOver: () => [] },
-      validateCliLaunchModeConfig, resolveEffectiveCliId, antigravityTransport,
+      validateCliLaunchModeConfig, resolveEffectiveCliId, antigravityTransport, botInjectedEnv,
     });
-    await expect(body({ ...live(), sessionId: 'transport-refusal', backendType: 'pty', wrapperCli: command }))
+    const cfg = { ...live(), sessionId: 'transport-refusal', backendType: 'pty', wrapperCli: command };
+    await expect(body(cfg))
       .rejects.toThrow('Antigravity ACP does not support wrapperCli');
+    await expect(body({ ...cfg, triggerEnv: { PROVIDER_API_KEY: 'request-key' } }))
+      .rejects.toThrow('Antigravity ACP does not support wrapperCli');
+    await expect(body({ ...cfg, triggerEnv: { __OWNER_OPEN_ID: 'ou_forged' } }))
+      .rejects.toThrow('Trigger environment overrides conflict with the model environment policy');
     expect({ status: response.status, storedLauncher: disk().wrapperCli })
       .toEqual({ status: 400, storedLauncher: undefined });
   });

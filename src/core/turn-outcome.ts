@@ -632,6 +632,7 @@ function commitLastTurn(ds: DaemonSession, lastTurn: SessionLastTurn): boolean {
       sessionId,
       patch: {
         lastTurn,
+        backgroundOnly: ds.backgroundOnly === true ? true : null,
         ...(ds.session.turnDeliveryBlocks ? { turnDeliveryBlocks: ds.session.turnDeliveryBlocks } : {}),
       },
     },

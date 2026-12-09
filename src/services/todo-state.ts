@@ -15,7 +15,7 @@
 // 支持」，绝不硬猜完成度。纯解析函数 parseOpenTodos 无 fs 依赖，便于单测。
 import { closeSync, fstatSync, statSync, type Stats } from 'node:fs';
 import { scanJsonlFromFd, scanJsonlFromOffset } from './jsonl-cursor.js';
-import { resolveSessionTranscriptPath } from './transcript-resolver.js';
+import { resolveSessionTranscriptPath, type TranscriptPathQuery } from './transcript-resolver.js';
 import { CursorFooterRunTracker } from './cursor-footer-run.js';
 import { openQoderJsonlNoSymlinks } from './qoder-usage.js';
 import type { CliId } from '../adapters/cli/types.js';
@@ -504,25 +504,22 @@ export function readOpenTodosFromPath(
   return readCold(path, st, kind, opts);
 }
 
-export function readSessionOpenTodos(q: {
+type TodoTranscriptQuery = Omit<TranscriptPathQuery, 'cliId'> & {
   cliId: CliId | 'unknown' | undefined;
-  sessionId: string;
-  cliSessionId?: string;
-  cwd?: string;
-  larkAppId?: string;
-  fresh?: boolean;
-}): OpenTodos | null {
-  const kind = todoKindForCli(q.cliId);
-  if (!kind) return null;
+};
 
-  const resolved = resolveSessionTranscriptPath({
-    cliId: q.cliId as CliId,
-    sessionId: q.sessionId,
-    cliSessionId: q.cliSessionId,
-    cwd: q.cwd,
-    larkAppId: q.larkAppId,
-    fresh: q.fresh,
-  });
+/** Codex CLI and Codex App write the same native rollout format. */
+export function resolveTodoSessionTranscript(q: TodoTranscriptQuery) {
+  const cliId = q.cliId === 'codex-app' ? 'codex' : q.cliId;
+  if (!cliId || cliId === 'unknown') return null;
+  const dialect = todoKindForCli(cliId);
+  if (!dialect) return null;
+  const resolved = resolveSessionTranscriptPath({ ...q, cliId });
+  return resolved ? { ...resolved, dialect } : null;
+}
+
+export function readSessionOpenTodos(q: TodoTranscriptQuery): OpenTodos | null {
+  const resolved = resolveTodoSessionTranscript(q);
   if (!resolved) return null;
   const resolvedKind: TodoDialect | null =
     resolved.kind === 'claude' || resolved.kind === 'cursor' || resolved.kind === 'coco' ? 'claude'
@@ -530,9 +527,9 @@ export function readSessionOpenTodos(q: {
         : resolved.kind === 'antigravity' ? 'antigravity'
           : resolved.kind === 'qoder-jsonl' ? 'qoder'
             : null;
-  if (resolvedKind !== kind) return null;
+  if (resolvedKind !== resolved.dialect) return null;
 
-  return readOpenTodosFromPath(resolved.path, kind, {
+  return readOpenTodosFromPath(resolved.path, resolved.dialect, {
     cursorFooter: resolved.kind === 'cursor',
     ...(resolved.writableTreeRoot ? { writableTreeRoot: resolved.writableTreeRoot } : {}),
   });

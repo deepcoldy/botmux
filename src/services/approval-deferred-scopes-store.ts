@@ -28,6 +28,8 @@ export function mergeApprovalDeferredScopeBuckets(
   });
 }
 
+const STALE_DEFERRAL_GENERATION = Symbol('stale_deferral_generation');
+
 /**
  * Merge newly discovered deferrals into the latest bots.json entry.
  *
@@ -40,6 +42,7 @@ export async function persistNewApprovalDeferredScopes(
   deferred: readonly DeferredApprovalScope[],
   options: {
     path?: string;
+    isCurrent?: () => boolean | Promise<boolean>;
     onCommitted?: (buckets: ApprovalDeferredScopeBuckets) => void | Promise<void>;
   } = {},
 ): Promise<
@@ -48,18 +51,42 @@ export async function persistNewApprovalDeferredScopes(
 > {
   const incoming = deferredScopesToBuckets(deferred);
   if (!incoming) return { ok: true, buckets: undefined };
+  const assertCurrent = async () => {
+    if ((await options.isCurrent?.()) === false) throw STALE_DEFERRAL_GENERATION;
+  };
+  let mergedForCommit: ApprovalDeferredScopeBuckets | undefined;
+  let wroteDisk = false;
   try {
-    const result = await rmwBotEntry(larkAppId, entry => {
+    const result = await rmwBotEntry(larkAppId, async entry => {
+      await assertCurrent();
       const existing = normalizeApprovalDeferredScopes(entry.approvalDeferredScopes);
       const merged = mergeApprovalDeferredScopeBuckets(existing, incoming)!;
+      mergedForCommit = merged;
       const changed = JSON.stringify(existing ?? null) !== JSON.stringify(merged);
+      wroteDisk = changed;
       if (changed) entry.approvalDeferredScopes = merged;
       return { write: changed, result: merged };
-    }, { ...(options.path ? { path: options.path } : {}) });
+    }, {
+      ...(options.path ? { path: options.path } : {}),
+      // The logical generation is checked both immediately before the visible
+      // rename and before publishing its in-memory counterpart under the lock.
+      beforeCommit: assertCurrent,
+      onCommitted: async () => {
+        await assertCurrent();
+        if (mergedForCommit) await options.onCommitted?.(mergedForCommit);
+      },
+    });
     if (!result.ok) return { ok: false, reason: result.reason };
-    await options.onCommitted?.(result.result);
+    if (!wroteDisk) {
+      // No rename is needed when the incoming set is already durable, but the
+      // caller still needs its live snapshot reconciled as before.
+      await assertCurrent();
+      if (result.result) await options.onCommitted?.(result.result);
+    }
+    if ((await options.isCurrent?.()) === false) return { ok: false, reason: 'stale_generation' };
     return { ok: true, buckets: result.result };
   } catch (err) {
+    if (err === STALE_DEFERRAL_GENERATION) return { ok: false, reason: 'stale_generation' };
     return { ok: false, reason: err instanceof Error ? err.message : String(err) };
   }
 }

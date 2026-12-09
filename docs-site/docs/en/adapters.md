@@ -84,6 +84,37 @@ The table lists the built-in adapters. "Default command" is the executable botmu
 - riff is the exception: its model only comes from the bot's `riff` config block, not from `model`.
 - Some CLIs accept a model but ship no built-in candidate list (e.g. Seed, Relay, Pi). Setup won't prompt for a model; type one in if needed, or switch with the CLI's native `/model`.
 
+### Relay (new Seed release): model candidates and `/modelpin` {#relay-custom-models}
+
+Relay (`cliId: "relay"`) is the new Seed release, a Claude Code fork whose models are published by the gateway you connect to. The adapter ships no built-in candidate list, so `botmux setup` shows no model dropdown for it, and opening `/models` in a normal managed Relay topic can render an empty card when no candidates are configured. This is not a switching bug: the Relay launch path does pass `model` to the CLI (see the ✅ in the table above); botmux simply has no way to know which model IDs the gateway publishes.
+
+To make the Feishu `/models` dropdown selectable, set both the default `model` and a `customModels` candidate list in the bot config:
+
+```json
+{
+  "cliId": "relay",
+  "model": "model_api/your-default-model",
+  "customModels": [
+    "model_api/your-default-model",
+    "model_api/your-other-model"
+  ]
+}
+```
+
+The two fields serve different purposes:
+
+- `model` is the bot's **default launch model**, passed to Relay when it starts; `/model <ID>` in a new topic's header overrides this launch model for that topic.
+- `customModels` is only the **candidate list** for the Feishu model menu, prepended to the catalog in config order. It does not change the default model. It holds at most 50 IDs; IDs are case-sensitive, up to 64 characters, start with an ASCII letter or digit, and may contain `.`, `_`, `:`, `/`, `-`. See [bots.json](/en/bots-json) for the full rules. Whether an ID is actually callable is still validated by Relay and the gateway; botmux never hardcodes gateway models.
+
+To pin a model for one topic without changing the bot config, send `/modelpin <model ID>` in that topic (an optional reasoning effort can follow). Use the full ID published by the gateway, including forms that contain `/` (e.g. `model_api/seed-serving-...`). The pin is stored on the topic: when the session is idle the CLI restarts with conversation history preserved; while a turn is running it takes effect at the next launch. See [Slash commands](/en/slash-commands) for the full semantics. With `customModelsOnly: true`, `/modelpin` can only pin IDs from the `customModels` list.
+
+The empty-card hint depends on the session shape:
+
+- **Normal managed Relay topics** (the frozen session shape matches the bot config): the empty card points to `/modelpin <model ID>` in the topic; once `customModels` is configured, the card dropdown lists those candidates (reproduced behavior: with no config the card has no options; after adding two `customModels` entries the dropdown shows two items).
+- **Adopted topics** (an existing local CLI session attached with `/adopt`) or Relay launched from an independent config / launcher: the bot's `customModels` is not inherited by such sessions, so the empty card still points to the native terminal `/model`. The switching logic is unchanged.
+
+After editing `bots.json`, the daemon's periodic reconciliation picks up manual edits within about 30 seconds; run `botmux restart` to apply immediately. New candidates apply to `/models` cards opened afterwards; cards already sent are not refreshed.
+
 ### Gemini CLI has been removed
 
 Gemini CLI is no longer maintained upstream, so botmux removed the `gemini` adapter, and the Dashboard and `botmux setup` no longer offer it. The replacement is `antigravity` (Antigravity, command `agy`).
