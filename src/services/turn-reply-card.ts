@@ -82,7 +82,7 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
   /** Persist a provider-confirmed image rejection across publishers/retries. */
   omitImages?: boolean;
   messageId?: string;
-  pendingCreate?: { content: string; atMs: number };
+  pendingCreate?: { content: string; atMs: number; /** Owner of the create whose acceptance is uncertain; reused on replay (Kimi 6252876691 P2-2). */ senderPluginId?: string };
   lastCard?: string;
   /** Exact PATCH awaiting provider acknowledgement; replay never creates a card. */
   pendingPatch?: { content: string; final: boolean };
@@ -511,18 +511,27 @@ export class TurnReplyCardStore {
         // The first explicit final is authoritative. Transcript fallback and
         // command retries may acknowledge it, but must not replace it.
         if (!record.finalDelivered && (record.finalSource !== 'explicit' || event.source === 'explicit')) {
+          // An unresolved pendingCreate means a prior create was accepted by
+          // Lark but its response was lost; the publish block below replays
+          // the STORED create body (and its idempotency key), so the retry
+          // event's card/plugin must not replace the persisted owner —
+          // otherwise A's pending-create replay gets attributed to retry
+          // party B (Kimi 6252876691 P2-2).
+          const replayingPendingCreate = !!record.pendingCreate;
           record.finalCard = event.card;
           record.finalText = event.text;
           record.finalSource = event.source;
           record.feedback = event.feedback;
-          // Bind the durable owner to the authoritative final card commit. A
-          // later retry that reaches the finalDelivered early-return (same
-          // text, different card/plugin) does NOT re-apply this event, so the
-          // original owner survives and crash recovery can attribute the
-          // visible card correctly (Kimi 6252471190 P2-2).
-          record.senderPluginId = typeof event.senderPluginId === 'string' && event.senderPluginId.trim()
-            ? event.senderPluginId.trim()
-            : undefined;
+          if (!replayingPendingCreate) {
+            // Bind the durable owner to the authoritative final card commit. A
+            // later retry that reaches the finalDelivered early-return (same
+            // text, different card/plugin) does NOT re-apply this event, so the
+            // original owner survives and crash recovery can attribute the
+            // visible card correctly (Kimi 6252471190 P2-2).
+            record.senderPluginId = typeof event.senderPluginId === 'string' && event.senderPluginId.trim()
+              ? event.senderPluginId.trim()
+              : undefined;
+          }
           if (record.displayRetired && record.phase === 'ambiguous') {
             record.phase = 'completed';
             delete record.disconnected;
@@ -741,7 +750,11 @@ export class TurnReplyCardStore {
           // Reuse the exact first POST body and provider UUID after an unknown
           // send result. Beyond Feishu's dedupe window we fail rather than mint
           // a second message whose predecessor may already be visible.
-          record.pendingCreate ??= { content: card, atMs: Date.now() };
+          record.pendingCreate ??= {
+            content: card,
+            atMs: Date.now(),
+            ...(record.senderPluginId ? { senderPluginId: record.senderPluginId } : {}),
+          };
           if (Date.now() - record.pendingCreate.atMs > 4 * 60_000) {
             throw new Error('Reply-card send result is unknown; automatic resend window expired');
           }

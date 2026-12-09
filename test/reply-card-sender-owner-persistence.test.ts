@@ -85,4 +85,42 @@ describe('TurnReplyCardStore durable senderPluginId', () => {
     expect(result.record.senderPluginId).toBeUndefined();
     expect(getPersistedCardSenderPluginId(result)).toBeUndefined();
   });
+
+  it('keeps the original owner when an accepted-create response is lost and the pendingCreate is replayed by another plugin', async () => {
+    // Kimi 6252876691 P2-2 deeper window: phase 1 (plugin-a) create is
+    // accepted by Lark (om_A) but the response is lost, leaving an unresolved
+    // pendingCreate; phase 2 is a NEW store instance retrying as plugin-b with
+    // the same text. The store must replay the STORED create body/owner and
+    // never attribute the replayed A card to B.
+    const storeA = preparedStore();
+    const lostSend = vi.fn(async () => {
+      throw new Error('response lost after Lark accepted the create');
+    });
+    await expect(storeA.update(
+      key,
+      { kind: 'final', text: 'same answer', card: 'card-A', source: 'explicit', senderPluginId: 'plugin-a' },
+      ioFor(lostSend),
+    )).rejects.toThrow(/response lost/);
+
+    // The durable record retains the pending create and its original owner.
+    const reopened = new TurnReplyCardStore(dir).read(key);
+    expect(reopened?.pendingCreate).toBeTruthy();
+    expect(reopened?.pendingCreate?.senderPluginId).toBe('plugin-a');
+    expect(reopened?.senderPluginId).toBe('plugin-a');
+
+    // Retry from plugin-b in a fresh store instance; the replay send returns
+    // the original accepted message id om_A.
+    const storeB = new TurnReplyCardStore(dir);
+    const replaySend = vi.fn(async () => 'om_A');
+    const result = await storeB.update(
+      key,
+      { kind: 'final', text: 'same answer', card: 'card-B', source: 'explicit', senderPluginId: 'plugin-b' },
+      ioFor(replaySend),
+    );
+    expect(replaySend).toHaveBeenCalledOnce();
+    expect(result.messageId).toBe('om_A');
+    expect(result.record.pendingCreate).toBeUndefined();
+    expect(result.record.senderPluginId).toBe('plugin-a');
+    expect(getPersistedCardSenderPluginId(result)).toBe('plugin-a');
+  });
 });

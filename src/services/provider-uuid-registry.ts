@@ -48,6 +48,7 @@ import {
 import { canonicalJson } from '../utils/canonical-input-hash.js';
 import { logger } from '../utils/logger.js';
 import { botmuxHome } from '../core/plugins/paths.js';
+import { withFileLockSync } from '../utils/file-lock.js';
 
 /** Keep lineage bindings as long as completed ledger records are retained. */
 export const PROVIDER_UUID_REGISTRY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -248,22 +249,31 @@ export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
       if (!isCorruptSqliteOpenError(err) || !isRegularFile) {
         throw err;
       }
-      // Genuine corruption: quarantine the sidecar files and recreate an empty
-      // registry once. The ledger record (publication/final) remains the
-      // authoritative in-record recovery path; lineage bindings are a
-      // cross-record enhancement.
-      const message = (err as Error)?.message ?? String(err);
-      logger.warn(`[provider-uuid-registry] corrupt registry (${message}); quarantining and recreating`);
-      const stamp = Date.now();
-      for (const suffix of ['', '-wal', '-shm']) {
-        const file = `${path}${suffix}`;
-        if (existsSync(file)) {
-          try { renameSync(file, `${file}.corrupt-${stamp}`); } catch (renameErr) {
-            logger.warn(`[provider-uuid-registry] quarantine rename failed for ${file}: ${(renameErr as Error)?.message ?? String(renameErr)}`);
+      // Genuine corruption of a regular DB file: serialize quarantine/recreate
+      // across processes so a storm of concurrent openers cannot rename the
+      // same files or race fresh-DB creation (Kimi 6252876691 P2-1). Inside
+      // the lock, re-verify the path: another process may already have
+      // recovered a healthy registry, in which case use it directly.
+      const lockPath = `${path}.quarantine.lock`;
+      return withFileLockSync(lockPath, () => {
+        try {
+          return SqliteProviderUuidRegistry.openHealthy(path);
+        } catch (recheckErr) {
+          if (!isCorruptSqliteOpenError(recheckErr)) throw recheckErr;
+        }
+        const message = (err as Error)?.message ?? String(err);
+        logger.warn(`[provider-uuid-registry] corrupt registry (${message}); quarantining and recreating under lock`);
+        const stamp = Date.now();
+        for (const suffix of ['', '-wal', '-shm']) {
+          const file = `${path}${suffix}`;
+          if (existsSync(file)) {
+            try { renameSync(file, `${file}.corrupt-${stamp}`); } catch (renameErr) {
+              logger.warn(`[provider-uuid-registry] quarantine rename failed for ${file}: ${(renameErr as Error)?.message ?? String(renameErr)}`);
+            }
           }
         }
-      }
-      return SqliteProviderUuidRegistry.openHealthy(path);
+        return SqliteProviderUuidRegistry.openHealthy(path);
+      }, { maxWaitMs: 30_000 });
     }
   }
 

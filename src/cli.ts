@@ -17956,22 +17956,26 @@ async function cmdSend(
         const persistedFinalDelivery = !unifiedContentPublished
           && effectiveResponseKind === 'final'
           && hasPersistedFinalDeliveryEvidence(delivered);
-        // Crash-recovery attribution must use the owner persisted with the
-        // originally delivered card, NOT this retry's plugin argument: a
-        // same-text/different-card retry hits the finalDelivered early-return
-        // while the visible card (and its owner) is unchanged (Kimi review
-        // 6252471190 P2-2). Pre-feature records lack the persisted owner and
-        // fail closed (no provenance write -> built-in fallback at click).
-        const persistedOwnerPluginId = persistedFinalDelivery
-          ? getPersistedCardSenderPluginId(delivered)
-          : undefined;
+        // The authoritative owner is the one persisted with the delivered card
+        // in the reply-store record. This covers both the finalDelivered
+        // early-return recovery AND a pendingCreate replay (the transport
+        // callback fires while re-sending the ORIGINAL create body, so the
+        // transport flag alone cannot prove this process published new content;
+        // Kimi 6252876691 P2-2). For a live transport delivery the record
+        // owner equals this invocation's plugin; fall back to the flag only
+        // for records that predate the owner field. The no-transport recovery
+        // path fails closed when no durable owner exists.
+        const durableOwnerPluginId = getPersistedCardSenderPluginId(delivered);
+        const provenancePluginId = unifiedContentPublished
+          ? (durableOwnerPluginId ?? pluginCardActionId)
+          : durableOwnerPluginId;
         if (effectiveResponseKind === 'final'
-            && (unifiedContentPublished
-              || (persistedFinalDelivery && !!persistedOwnerPluginId))) {
+            && (unifiedContentPublished || persistedFinalDelivery)
+            && provenancePluginId) {
           try {
             recordUnifiedReplyCardProvenance({
               messageId,
-              pluginId: unifiedContentPublished ? pluginCardActionId : persistedOwnerPluginId,
+              pluginId: provenancePluginId,
               larkAppId: appId ?? s.larkAppId ?? '',
               responseKind: effectiveResponseKind,
               legacyBridge: replyDelivery.matchedLegacy === true,
