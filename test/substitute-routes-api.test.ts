@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { handleSubstituteRoutesApi } from '../src/dashboard/substitute-routes-api.js';
+import { canUseSubstituteRouteBot, handleSubstituteRoutesApi } from '../src/dashboard/substitute-routes-api.js';
 import { PROTECTED_RESULT_PLACEHOLDER, ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { admitSubstituteRoute, recordSubstituteRoute, recordSubstituteRouteReply } from '../src/services/substitute-route-audit.js';
 
@@ -62,4 +62,20 @@ it('limits Dashboard source and reply lookup to an audit row belonging to the re
     expect(protectedDetail.source).toBeNull();
     expect(protectedDetail.reply).toMatchObject({ text: PROTECTED_RESULT_PLACEHOLDER });
   } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+it('admits hosted route readers only with their own persisted hosted credential', () => {
+  expect(canUseSubstituteRouteBot({ larkAppId: 'cli_direct', larkAppSecret: 'secret' })).toBe(true);
+  expect(canUseSubstituteRouteBot({
+    larkAppId: 'cli_assert', larkAppSecret: '', clientAssertion: { command: 'printf' },
+  })).toBe(true);
+  expect(canUseSubstituteRouteBot({
+    larkAppId: 'cli_hosted', larkAppSecret: '',
+    larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.com', credentialRef: '/private/hosted.json' },
+  })).toBe(true);
+  expect(canUseSubstituteRouteBot({
+    larkAppId: 'cli_missing', larkAppSecret: '',
+    larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.com' },
+  })).toBe(false);
+  expect(canUseSubstituteRouteBot({ larkAppId: 'local_only', larkAppSecret: '', apiOnly: true })).toBe(false);
 });

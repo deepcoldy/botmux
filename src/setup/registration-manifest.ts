@@ -2,8 +2,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { AppAddons } from '@larksuiteoapi/node-sdk';
 import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import { assertClientAssertionCustomBaseSupported } from '../im/lark/open-api-base-url.js';
-import { createDetachedLarkClient } from '../bot-registry.js';
-import { raceDeadline, type LarkClientAssertionConfig } from '../im/lark/client-assertion.js';
+import {
+  createLarkRequestExecutor,
+  type LarkJsonRequest,
+  type LarkRequestTransportOptions,
+} from '../im/lark/hosted/request-executor.js';
+import type { LarkClientAssertionConfig } from '../im/lark/client-assertion.js';
 import {
   BOT_BASELINE_APP_EVENTS,
   BOT_BASELINE_CALLBACKS,
@@ -22,7 +26,9 @@ import { LARK_UNSUPPORTED_IMPORT_SCOPES } from '../utils/lark-scope-catalog.js';
 
 type ScopeBuckets = { tenant: string[]; user: string[] };
 type ScopeGrant = { scope_name?: string; scope_type?: string; grant_status?: number };
-type RegistrationIdentity = Pick<RegisterAppOk, 'appId' | 'appSecret' | 'brand'> & { openApiBaseUrl?: string; clientAssertion?: LarkClientAssertionConfig };
+type RegistrationIdentity = Pick<RegisterAppOk, 'appId' | 'appSecret' | 'brand'>
+  & { openApiBaseUrl?: string; clientAssertion?: LarkClientAssertionConfig }
+  & LarkRequestTransportOptions;
 
 // 与 requestJson 的裸 fetch 期限一致：assertion token 获取（provider 子进程 +
 // SDK 交换）也必须被同一个调用方 deadline 包住，不能只靠 provider 自身超时。
@@ -76,47 +82,51 @@ export function compareScopeGrants(wanted: ScopeBuckets, rows: ScopeGrant[]) {
   return { missing, granted, grantedCount: scopeBucketCount(wanted) - missingCount };
 }
 
-async function requestJson<T>(url: string, init: RequestInit): Promise<T | undefined> {
+type RegistrationExecutor = ReturnType<typeof createLarkRequestExecutor>;
+
+function registrationExecutor(identity: RegistrationIdentity): RegistrationExecutor {
+  return createLarkRequestExecutor({
+    appId: identity.appId,
+    appSecret: identity.appSecret,
+    brand: normalizeBrand(identity.brand),
+    openApiBaseUrl: identity.openApiBaseUrl,
+    clientAssertion: identity.clientAssertion,
+    larkTransport: identity.larkTransport,
+    hostedTransport: identity.hostedTransport,
+  });
+}
+
+async function requestJson<T>(executor: RegistrationExecutor, request: LarkJsonRequest): Promise<T | undefined> {
   try {
-    const res = await fetch(url, { ...init, signal: AbortSignal.timeout(REGISTRATION_TOKEN_TIMEOUT_MS), redirect: 'error' });
-    return await res.json() as T;
+    return await executor.requestJson<T>({
+      ...request,
+      timeoutMs: REGISTRATION_TOKEN_TIMEOUT_MS,
+      redirect: 'error',
+    });
   } catch {
     return undefined;
   }
 }
 
-async function registrationToken(identity: RegistrationIdentity): Promise<string | undefined> {
-  const { appId, appSecret, brand, clientAssertion, openApiBaseUrl } = identity;
-  if (clientAssertion) {
-    try {
-      // 复用 detached client：自带脱敏错误 logger（token 交换失败时 SDK 不会把
-      // 含 client_assertion 的请求体/配置写进日志）与 SDK HTTP 超时。
-      // openApiBaseUrl 必须与下方 scope 回读同一自定义域，否则 assertion 换
-      // token 走官方域、scope 回读走私有网关，组合配置必然域不匹配。
-      const client = createDetachedLarkClient({ larkAppId: appId, larkAppSecret: appSecret, brand, clientAssertion, openApiBaseUrl });
-      return await raceDeadline(
-        (client as unknown as { tokenManager: { getTenantAccessToken(): Promise<string> } }).tokenManager.getTenantAccessToken(),
-        REGISTRATION_TOKEN_TIMEOUT_MS,
-        'client assertion token',
-      );
-    } catch { return undefined; }
+async function registrationReady(executor: RegistrationExecutor, hosted: boolean): Promise<boolean> {
+  try {
+    if (hosted) {
+      const profile = await requestJson<{ code?: number }>(executor, { path: '/open-apis/bot/v3/info/' });
+      return profile?.code === 0;
+    }
+    return (await executor.prepare({
+      timeoutMs: REGISTRATION_TOKEN_TIMEOUT_MS,
+      redirect: 'error',
+    })).ok;
+  } catch {
+    return false;
   }
-  const body = await requestJson<{ code?: number; tenant_access_token?: string }>(
-    `${larkHosts(brand, identity.openApiBaseUrl).openApi}/open-apis/auth/v3/tenant_access_token/internal`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
-    },
-  );
-  return body?.code === 0 ? body.tenant_access_token : undefined;
 }
 
-async function readGrants(brand: RegistrationIdentity['brand'], token: string, wanted: ScopeBuckets, openApiBaseUrl?: string) {
-  const result = await requestJson<{ code?: number; data?: { scopes?: ScopeGrant[] } }>(
-    `${larkHosts(brand, openApiBaseUrl).openApi}/open-apis/application/v6/scopes`,
-    { headers: { Authorization: `Bearer ${token}` } },
-  );
+async function readGrants(executor: RegistrationExecutor, wanted: ScopeBuckets) {
+  const result = await requestJson<{ code?: number; data?: { scopes?: ScopeGrant[] } }>(executor, {
+    path: '/open-apis/application/v6/scopes',
+  });
   if (result?.code === 0 && Array.isArray(result.data?.scopes)) {
     return { grants: compareScopeGrants(wanted, result.data.scopes), denied: false };
   }
@@ -129,11 +139,12 @@ export async function readRegistrationScopes(identity: RegistrationIdentity, wan
   // registrationToken 的 token 失败 catch 之外抛出，不能被吞成 undefined。
   const effectiveOpenApi = larkHosts(normalizeBrand(identity.brand), identity.openApiBaseUrl).openApi;
   assertClientAssertionCustomBaseSupported({
-    clientAssertionActive: !!identity.clientAssertion,
+    clientAssertionActive: identity.larkTransport?.mode !== 'hosted' && !!identity.clientAssertion,
     openApiBaseUrl: effectiveOpenApi,
   });
-  const token = await registrationToken(identity);
-  return token ? (await readGrants(identity.brand, token, wanted, identity.openApiBaseUrl)).grants : undefined;
+  const executor = registrationExecutor(identity);
+  const ready = await registrationReady(executor, identity.larkTransport?.mode === 'hosted');
+  return ready ? (await readGrants(executor, wanted)).grants : undefined;
 }
 
 /** 只在完整创建清单上判断灰度。增量修复无结果时也可能是单项不可授予。 */
@@ -153,11 +164,11 @@ interface AppInfo {
   callback_info?: { callback_type?: string; subscribed_callbacks?: string[] };
 }
 
-async function readAppInfo(origin: string, appId: string, headers: HeadersInit): Promise<AppInfo | undefined> {
-  const result = await requestJson<{ code?: number; data?: { app?: AppInfo } }>(
-    `${origin}/open-apis/application/v6/applications/${encodeURIComponent(appId)}?lang=zh_cn`,
-    { headers },
-  );
+async function readAppInfo(executor: RegistrationExecutor, appId: string): Promise<AppInfo | undefined> {
+  const result = await requestJson<{ code?: number; data?: { app?: AppInfo } }>(executor, {
+    path: `/open-apis/application/v6/applications/${encodeURIComponent(appId)}`,
+    params: { lang: 'zh_cn' },
+  });
   return result?.code === 0 ? result.data?.app : undefined;
 }
 
@@ -207,13 +218,14 @@ export async function completeRegisteredApp(
     return { ok: false, reason: 'aborted', message: '用户已取消操作', redirectConfigured: false };
   }
   const wanted = { tenant: addons.scopes?.tenant ?? [], user: addons.scopes?.user ?? [] };
-  const token = await registrationToken(identity);
+  const executor = registrationExecutor(identity);
+  const ready = await registrationReady(executor, identity.larkTransport?.mode === 'hosted');
   if (options.signal?.aborted) {
     return { ok: false, reason: 'aborted', message: '用户已取消操作', redirectConfigured: false };
   }
   const { appId, brand } = identity;
-  let scopeRead = token ? await readGrants(brand, token, wanted, identity.openApiBaseUrl) : undefined;
-  if (token && (scopeRead?.denied || (scopeRead?.grants && classifyCreationGrants(wanted, scopeRead.grants) === 'likely_ignored'))) {
+  let scopeRead = ready ? await readGrants(executor, wanted) : undefined;
+  if (ready && (scopeRead?.denied || (scopeRead?.grants && classifyCreationGrants(wanted, scopeRead.grants) === 'likely_ignored'))) {
     // 刚确认时授权可能仍在传播。再读一次后才决定是否进入网页补配。
     try {
       await delay(2_000, undefined, options.signal ? { signal: options.signal } : undefined);
@@ -222,7 +234,7 @@ export async function completeRegisteredApp(
         return { ok: false, reason: 'aborted', message: '用户已取消操作', redirectConfigured: false };
       }
     }
-    scopeRead = await readGrants(brand, token, wanted, identity.openApiBaseUrl);
+    scopeRead = await readGrants(executor, wanted);
   }
   if (options.signal?.aborted) {
     return { ok: false, reason: 'aborted', message: '用户已取消操作', redirectConfigured: false };
@@ -238,9 +250,7 @@ export async function completeRegisteredApp(
     ? '注册后只查到极少数清单权限，当前租户可能未开启 addons 灰度。'
     : warning ?? `已回读确认 ${readback?.grantedCount} 项权限`);
 
-  const origin = larkHosts(brand, identity.openApiBaseUrl).openApi;
-  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
-  let app = token ? await readAppInfo(origin, appId, headers) : undefined;
+  let app = ready ? await readAppInfo(executor, appId) : undefined;
   // PATCH 后会用第二次回读整体替换 app；保留首次回读，两次的事件证据要合并判断，
   // 不能让后一次的字段缺失覆盖前一次已经读到的具体负面证据。
   const firstReadApp = app;
@@ -248,17 +258,18 @@ export async function completeRegisteredApp(
   const urls = missingRedirects(app, redirectUrls);
   const needsSocketMode = app?.event?.subscription_type !== 'websocket'
     || (app?.callback_info ?? app?.callback)?.callback_type !== 'websocket';
-  if (token && (urls.length > 0 || needsSocketMode)) {
-    const patch = (data: object) => requestJson<{ code?: number }>(
-      `${origin}/open-apis/application/v7/applications/${encodeURIComponent(appId)}/config`,
-      { method: 'PATCH', headers, body: JSON.stringify(data) },
-    );
+  if (ready && (urls.length > 0 || needsSocketMode)) {
+    const patch = (data: object) => requestJson<{ code?: number }>(executor, {
+      method: 'PATCH',
+      path: `/open-apis/application/v7/applications/${encodeURIComponent(appId)}/config`,
+      data,
+    });
     // 分开提交，确保其中一项被租户拒绝时另一项仍可生效。redirect 用增量 add。
     if (urls.length > 0) await patch({ security: { add: { redirect_urls: urls } } });
     if (needsSocketMode) {
       await patch({ event: { subscription_type: 'websocket' }, callback: { callback_type: 'websocket' } });
     }
-    app = await readAppInfo(origin, appId, headers) ?? app;
+    app = await readAppInfo(executor, appId) ?? app;
   }
 
   let redirectConfigured = missingRedirects(app, redirectUrls).length === 0;

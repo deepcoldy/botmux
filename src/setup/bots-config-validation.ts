@@ -24,6 +24,7 @@ import { parseTriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import { normalizeVcMeetingListenerPolicy } from '../services/vc-meeting-listener-policy.js';
 import { isLocalBotId } from './local-bot.js';
 import { normalizeLarkClientAssertionConfig } from '../im/lark/client-assertion.js';
+import { parseLarkTransportConfig } from '../im/lark/hosted/transport-config.js';
 
 export type BotConfigValidationResult =
   | { ok: true; count: number }
@@ -91,15 +92,30 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
         }
       }
 
+      // Parse larkTransport with the same strict, side-effect-free parser the
+      // daemon uses. A malformed hosted row (missing/non-HTTPS platformUrl,
+      // relative credentialRef, unknown keys, bad hostedBotId) must be rejected
+      // at write time too — otherwise the write validator/fleet preflight say
+      // ok while parseBotConfigsFromText later throws.
+      let parsedTransport: ReturnType<typeof parseLarkTransportConfig>;
+      try {
+        parsedTransport = parseLarkTransportConfig(entry.larkTransport, `bots.json entry ${i}.larkTransport`);
+      } catch (error) {
+        return { ok: false, message: `bots.json entry ${i}: ${error instanceof Error ? error.message : String(error)}` };
+      }
+      const hostedTransport = parsedTransport?.mode === 'hosted';
+
+      // A valid hosted row ignores residual direct clientAssertion/secret
+      // fields; the daemon parser and fleet preflight reach the same verdict.
       const clientAssertion = entry.clientAssertion === undefined ? undefined : normalizeLarkClientAssertionConfig(entry.clientAssertion);
-      if (entry.clientAssertion !== undefined && !clientAssertion) {
+      if (!hostedTransport && entry.clientAssertion !== undefined && !clientAssertion) {
         return { ok: false, message: `bots.json entry ${i} has invalid clientAssertion` };
       }
       if (entry.apiOnly === true) {
         if (entry.larkAppSecret !== undefined && typeof entry.larkAppSecret !== 'string') {
           return { ok: false, message: `bots.json entry ${i} has invalid larkAppSecret` };
         }
-      } else if (!clientAssertion && (typeof entry.larkAppSecret !== 'string' || entry.larkAppSecret.trim().length === 0)) {
+      } else if (!hostedTransport && !clientAssertion && (typeof entry.larkAppSecret !== 'string' || entry.larkAppSecret.trim().length === 0)) {
         return { ok: false, message: `bots.json entry ${i} is missing larkAppSecret or clientAssertion` };
       }
 
