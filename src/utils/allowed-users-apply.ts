@@ -20,6 +20,7 @@
 
 import type { EntryResolveStatus } from '../im/lark/client.js';
 import { entryNeedsContactResolve } from '../setup/bot-config-editor.js';
+import { identityEntryNeedsUserIdLookup } from '../setup/verify-permissions.js';
 
 export interface AllowedUsersResolveResultLike {
   resolved: string[];
@@ -86,6 +87,14 @@ export interface ApplyAllowedUsersResolveOutput {
 /** Config entries that require a contact resolve (email / union / literal ou_ / mobile). */
 function needsContactResolve(rawEntries: string[]): boolean {
   return rawEntries.some(entryNeedsContactResolve);
+}
+
+/** Whether diagnostics should point at the email/mobile batch lookup scope. */
+export function shouldOfferUserIdLookupGuidance(
+  rawEntries: readonly string[],
+  hasPermanentBatchError: boolean,
+): boolean {
+  return hasPermanentBatchError && rawEntries.some(identityEntryNeedsUserIdLookup);
 }
 
 function entryStatusOf(
@@ -196,6 +205,13 @@ export function applyAllowedUsersResolve(
 
   const fullyRecovered = usedFallback && !transientMissWithoutCache && resolved.length > 0;
   const hasPermanentBatchError = input.resolveResult.hasPermanentBatchError === true;
+  if (shouldOfferUserIdLookupGuidance(rawEntries, hasPermanentBatchError)) {
+    // 应用级永久错误最常见的原因：邮箱/手机号走 batch_get_id 却缺这项 tenant 权限。
+    // 给出可操作的两条路，而不是只说「检查 contact API」。
+    notice +=
+      ` Email/mobile entries need tenant scope contact:user.id:readonly (batch_get_id); ` +
+      `alternatively use the user's union_id (on_…), which only needs contact:user.base:readonly.`;
+  }
   return { resolved, map: outMap, usedFallback, failed: true, notice, fullyRecovered, hasPermanentBatchError };
 }
 

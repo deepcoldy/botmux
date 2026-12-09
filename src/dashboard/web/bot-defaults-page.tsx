@@ -1,4 +1,5 @@
 import type { OncallSelfImprovementConfig } from '../../services/oncall-improvement/policy.js';
+import { DEFAULT_ONCALL_REVIEW_PROMPT, MAX_ONCALL_REVIEW_PROMPT_CHARS } from '../../services/oncall-improvement/review-prompt.js';
 import type { AuthorizationDiagnostics } from '../../services/oncall-improvement/authorization-diagnostics.js';
 import type { ImprovementReadiness } from '../../services/oncall-improvement/runtime.js';
 import type { EvidenceRef, ImprovementCoverage, ImprovementProposal } from '../../services/oncall-improvement/store.js';
@@ -49,6 +50,12 @@ import {
 } from '../../services/owner-group-follow-policy.js';
 import { OWNER_GROUP_FOLLOW_PRESETS, missingOwnerGroupFollowRules } from './owner-group-follow-rules.js';
 import { FeedbackExtensionPanel } from './feedback-extension-panel.js';
+import type { FeedbackPolicyLayer, FeedbackPolicyTrace } from '../../services/feedback-policy-resolver.js';
+import type { FeedbackReviewerWarnings } from '../../services/feedback-policy.js';
+import {
+  addReviewersFromInput, applyOncallFeedbackPreset, buildFeedbackPolicyPayload, feedbackDraftPolicy, filterFeedbackReviewerWarnings, makeReasonKey, parseFeedbackDraft,
+  MAX_FEEDBACK_REASONS, MAX_FEEDBACK_REVIEWERS, MAX_NEW_FEEDBACK_REASON_LENGTH, ONCALL_FEEDBACK_PRESET_REASONS, type FeedbackDraft,
+} from './feedback-policy-editor.js';
 import { CodexProfilePicker } from './codex-profile-picker.js';
 import { afterNextPaint } from './deferred-task.js';
 import { LazyTabPanel } from './lazy-tab-panel.js';
@@ -1826,7 +1833,7 @@ export const BOT_PROFILE_SHARED_PARTS = {
   SandboxPathsSection,
   SlashCommandPermissionsSection,
   CardBehaviorSection,
-  FeedbackSettingsSection,
+  FeedbackSettingsSection: FeedbackSection,
   LongTaskReminderSection,
   LocalAddressSection,
   BrandSection,
@@ -1834,6 +1841,7 @@ export const BOT_PROFILE_SHARED_PARTS = {
   HerdrConfigSection,
   CodexAppDisplaySection,
   PromptInjectionSection,
+  ReplyDeliverySection,
   SessionOwnerReminderSection,
   SenderTagSection,
   RuntimeEnvironmentSection,
@@ -1957,6 +1965,12 @@ export function BotDefaultsCard(props: {
   const supportsOncall = !bot.apiOnly && bot.brand !== 'lark';
   const tabs = botProfileTabs(caps).filter(tab => supportsOncall || tab !== 'oncall');
   const [oncallStatus, setOncallStatus] = useState<OncallSummaryState>();
+  const [feedbackSaving, setFeedbackSaving] = useState(false);
+  const [feedbackReviewerWarnings, setFeedbackReviewerWarnings] = useState<FeedbackReviewerWarnings>();
+  const feedbackProps = {
+    bot, patchBot, savePending: feedbackSaving, setSavePending: setFeedbackSaving,
+    reviewerWarnings: feedbackReviewerWarnings, onReviewerWarnings: setFeedbackReviewerWarnings,
+  };
   const activeTab = tabs.includes(props.activeTab) ? props.activeTab : tabs[0];
   const oncallPanel = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -2076,6 +2090,10 @@ export function BotDefaultsCard(props: {
             <section className="bd-tile oncall-v2-automation" id={botDefaultsSectionDomId('oncall-auto-start')}>
               <AutoStartControls bot={bot} putCardPref={putCardPref} flat />
             </section>
+            <section className="bd-tile bd-tile-wide oncall-v2-feedback" id={botDefaultsSectionDomId('oncall-feedback')}>
+              <FeedbackSection {...feedbackProps} active={activeTab === 'oncall'} variant="oncall"
+                onOpenAdvanced={() => props.onLocate('feedback')} />
+            </section>
             <section className="bd-tile bd-tile-wide oncall-v2-panel" id={botDefaultsSectionDomId('oncall-self-improve')}>
               <OncallImprovementSection key={bot.larkAppId} bot={bot} patchBot={patchBot} active={activeTab === 'oncall'}
                 onSummary={setOncallStatus} />
@@ -2149,7 +2167,7 @@ export function BotDefaultsCard(props: {
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('card-behavior')}><CardBehaviorSection {...sectionProps.cardBehavior} bot={bot} putCardPref={putCardPref} saveReactionEmojis={props.saveReactionEmojis} reactionSave={props.reactionSave} saveCardVisibility={props.saveCardVisibility} visibilitySave={props.visibilitySave} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('long-task-reminder')}><LongTaskReminderSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('session-tag')}><SessionTagSection bot={bot} patchBot={patchBot} /></section>
-            <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('feedback')}><FeedbackSettingsSection {...sectionProps.feedback} bot={bot} patchBot={patchBot} active={props.activeTab === 'cards'} /></section>
+            <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('feedback')}><FeedbackSection {...sectionProps.feedback} {...feedbackProps} active={props.activeTab === 'cards'} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('oncall')}><OncallSettingsSection bot={bot} patchBot={patchBot} active={props.activeTab === 'cards'} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('reply-style')}><ReplyStyleSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('local-address')}><LocalAddressSection bot={bot} patchBot={patchBot} putCardPref={putCardPref} /></section>
@@ -3181,120 +3199,416 @@ function OncallSettingsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
   return <OncallGroupSettings {...props} chats={chats} />;
 }
 
-function FeedbackSettingsSection(props: { supportsChatOverrides?:boolean; supportsExtensions?:boolean; bot: BotDefaultsRow; patchBot: PatchBot; active: boolean }) {
+const FEEDBACK_AUDIENCES = ['requester', 'reviewers', 'everyone'] as const;
+
+function FeedbackReviewerWarningNotice({ warnings }: { warnings?: FeedbackReviewerWarnings }) {
+  const tr = useT();
+  if (!warnings) return null;
+  return <div className="bd-feedback-warning" role="alert">
+    {warnings.unresolved.length > 0 && <p>{tr('botDefaults.feedbackReviewerUnresolved', { emails: warnings.unresolved.join(', ') })}</p>}
+    {warnings.transient.length > 0 && <p>{tr('botDefaults.feedbackReviewerTransient', { emails: warnings.transient.join(', ') })}</p>}
+  </div>;
+}
+
+function FeedbackSection(props: {
+  supportsChatOverrides?: boolean;
+  supportsExtensions?: boolean;
+  bot: BotDefaultsRow;
+  patchBot: PatchBot;
+  active: boolean;
+  variant?: 'cards' | 'oncall';
+  onOpenAdvanced?(): void;
+  savePending?: boolean;
+  setSavePending?(pending: boolean): void;
+  reviewerWarnings?: FeedbackReviewerWarnings;
+  onReviewerWarnings?(warnings: FeedbackReviewerWarnings | undefined): void;
+}) {
   const sendJson = useContext(BotProfileRequestContext);
   const tr = useT();
-  const enabled = props.bot.feedback?.enabled === true;
-  const [on, setOn] = useState(enabled);
-  const [json, setJson] = useState(JSON.stringify(props.bot.feedback ?? { enabled: true }, null, 2));
+  const oncall = props.variant === 'oncall';
+  const wecom = isWecomSource(props.bot);
+  const appId = providerBotKey(props.bot);
+  const url = `/api/bots/${encodeURIComponent(appId)}/feedback`;
+  const audienceName = useId();
+  const audienceLabel = useId();
+  const reviewerErrorId = useId();
+  const reviewerHelpId = useId();
+
+  const savedJson = JSON.stringify(props.bot.feedback ?? { enabled: false }, null, 2);
+  const savedDraft = useMemo(() => parseFeedbackDraft(JSON.parse(savedJson)), [savedJson]);
+  const [editedDraft, setEditedDraft] = useState<FeedbackDraft | null>(null);
+  const draft = editedDraft ?? savedDraft;
+  const [editedJson, setEditedJson] = useState<string | null>(null);
+  const syncedJson = editedDraft ? JSON.stringify(feedbackDraftPolicy(draft), null, 2) : savedJson;
+  const json = editedJson ?? syncedJson;
+  const jsonDirty = json !== syncedJson;
   const [status, setStatus] = useState<StatusMessage>(null);
-  const [busy, setBusy] = useState(false);
-  const [chatId, setChatId] = useState('');
-  const chats = useBotChats(providerBotKey(props.bot), props.active&&props.supportsChatOverrides!==false);
-  const [preview, setPreview] = useState<Record<string, unknown> | null>(null);
-  const [previewFailed, setPreviewFailed] = useState(false);
-  const [chatStatus, setChatStatus] = useState<StatusMessage>(null);
-  const previewVersion = useRef(0);
-  useEffect(() => () => { previewVersion.current += 1; }, []);
-  const resetChatPreview = useCallback(() => {
-    previewVersion.current += 1;
-    setPreview(null);
-    setPreviewFailed(false);
-    setChatStatus(null);
-  }, []);
+  const [statusAtJson, setStatusAtJson] = useState(false);
+  const [localBusy, setLocalBusy] = useState(false);
+  const busy = props.savePending ?? localBusy;
+  const setBusy = props.setSavePending ?? setLocalBusy;
+  const [reviewerInput, setReviewerInput] = useState('');
+  const [reviewerErrors, setReviewerErrors] = useState({ invalid: [] as string[], limitExceeded: false });
+  const [reasonInput, setReasonInput] = useState('');
+  const [localReviewerWarnings, setLocalReviewerWarnings] = useState<FeedbackReviewerWarnings>();
+  const warnings = filterFeedbackReviewerWarnings(props.reviewerWarnings ?? localReviewerWarnings,
+    draft.enabled && draft.audience === 'reviewers' ? draft.reviewers : []);
+  const presetReasons = ONCALL_FEEDBACK_PRESET_REASONS.map(({ key }) => ({ key, label: tr(`botDefaults.feedbackPreset.${key}`) }));
+  const full = draft.reasons.length >= MAX_FEEDBACK_REASONS;
+
   useEffect(() => {
-    setOn(props.bot.feedback?.enabled === true);
-    setJson(JSON.stringify(props.bot.feedback ?? { enabled: true }, null, 2));
-    resetChatPreview();
-  }, [props.bot.feedback, resetChatPreview]);
-  async function save(nextOn = on): Promise<void> {
-    setBusy(true); setStatus(null);
-    try {
-      let policy: Record<string, unknown> = { enabled: false };
-      if (nextOn) {
-        const parsed = JSON.parse(json);
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('高级 JSON 必须是对象');
-        policy = { ...parsed, enabled: true };
-      }
-      const res = await sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/feedback`, { feedback: JSON.stringify(policy) });
-      if (!res.ok) throw new Error(responseErrorText(res));
-      props.patchBot(providerBotKey(props.bot), { feedback: res.body.feedback ?? null });
-      setStatus({ text: '✓ 已保存', ok: true });
-    } catch (e: any) { setStatus({ text: `✗ ${caughtErrorText(e)}` }); }
-    finally { setBusy(false); }
+    setEditedDraft(null);
+    setEditedJson(null);
+    setReviewerInput('');
+    setReviewerErrors({ invalid: [], limitExceeded: false });
+    setReasonInput('');
+  }, [appId, savedJson]);
+
+  function edit(patch: Partial<FeedbackDraft>) {
+    setEditedDraft({ ...draft, enabled: true, ...patch });
+    setStatus(null);
   }
-  async function loadPreview(): Promise<void> {
-    const version = ++previewVersion.current;
-    setPreview(null);
-    setPreviewFailed(false);
-    try {
-      const query = new URLSearchParams({ chatId: chatId.trim() });
-      const response = await fetch(`/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/feedback/effective?${query}`);
-      if (!response.ok) throw new Error();
-      const body = await response.json();
-      if (body?.ok !== true || !body.trace || typeof body.trace !== 'object' || Array.isArray(body.trace)
-        || typeof body.trace.reason !== 'string' || !Object.hasOwn(body.trace, 'effective')) throw new Error();
-      if (version === previewVersion.current) setPreview(body.trace);
-    } catch {
-      if (version === previewVersion.current) setPreviewFailed(true);
-    }
+
+  function addReviewers() {
+    const result = addReviewersFromInput(draft.reviewers, reviewerInput, wecom ? 'wecom' : 'lark');
+    if (result.reviewers.length > draft.reviewers.length) edit({ reviewers: result.reviewers });
+    setReviewerErrors(result);
+    setReviewerInput(result.invalid.join(', '));
   }
-  async function saveChat(): Promise<void> {
-    if (!chatId.trim()) return;
-    const version = previewVersion.current;
-    setBusy(true); setChatStatus(null);
+
+  function addReason() {
+    const label = reasonInput.trim();
+    if (!label || full) return;
+    const key = makeReasonKey(label, new Set([...draft.reasons, ...presetReasons].map(reason => reason.key)));
+    edit({ reasons: [...draft.reasons, { key, label }] });
+    setReasonInput('');
+  }
+
+  function removeReason(key: string) {
+    edit({ reasons: draft.reasons.filter(reason => reason.key !== key) });
+  }
+
+  async function save(policy: FeedbackPolicyLayer) {
+    setBusy(true);
+    setStatus(null);
     try {
-      const feedback = JSON.parse(json);
-      const res = await sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/chats/${encodeURIComponent(chatId.trim())}/feedback`, { feedback });
-      if (!res.ok) throw new Error(responseErrorText(res));
-      if (res.body?.ok !== true) throw new Error(tr('botDefaults.feedbackSaveUnconfirmed'));
-      if (version === previewVersion.current) {
-        setChatStatus({ text: '✓ 聊天覆盖已保存', ok: true });
-        void loadPreview();
-      }
-    } catch (e) {
-      if (version === previewVersion.current) setChatStatus({ text: `✗ ${caughtErrorText(e)}` });
+      const res = await sendJson('PUT', url, { feedback: JSON.stringify(policy) });
+      if (!res.ok || res.body?.ok === false) throw new Error(responseErrorText(res));
+      const feedback = res.body?.feedback ?? null;
+      const receiptWarnings = filterFeedbackReviewerWarnings(res.body?.reviewerWarnings, parseFeedbackDraft(feedback).reviewers);
+      (props.onReviewerWarnings ?? setLocalReviewerWarnings)(receiptWarnings);
+      props.patchBot(appId, { feedback });
+      setEditedDraft(null);
+      setEditedJson(null);
+      setReviewerInput('');
+      setReviewerErrors({ invalid: [], limitExceeded: false });
+      setReasonInput('');
+      setStatus({ text: tr('botDefaults.feedbackSaved'), ok: true });
+    } catch (error) {
+      setStatus({ text: tr('botDefaults.feedbackSaveFailed', { detail: caughtErrorText(error) }) });
     } finally {
       setBusy(false);
     }
   }
+
+  function saveDraft() {
+    setStatusAtJson(false);
+    const result = buildFeedbackPolicyPayload(draft);
+    if (result.ok) void save(result.payload);
+    else setStatus({ text: tr(result.error) });
+  }
+
+  function applyJson() {
+    setStatusAtJson(true);
+    let parsed: FeedbackPolicyLayer;
+    try {
+      const value = JSON.parse(json);
+      if (!value || typeof value !== 'object' || Array.isArray(value) ||
+        (value.enabled !== undefined && typeof value.enabled !== 'boolean')) throw new Error();
+      parsed = { enabled: true, ...value };
+    } catch {
+      setStatus({ text: tr('botDefaults.feedbackJsonInvalid') });
+      return;
+    }
+    const result = buildFeedbackPolicyPayload(parseFeedbackDraft(parsed));
+    if (!result.ok) {
+      setStatus({ text: tr(result.error) });
+      return;
+    }
+    if (!parsed.enabled) void save({ enabled: false });
+    else void save(parsed.audience === 'reviewers' ? parsed : { ...parsed, reviewers: [] });
+  }
+
   return (
-    <>
-    <section className="bd-section" aria-busy={busy}>
-      <h3 className="bd-section-title">
-        <FieldTitle help={tr('botDefaults.sectionFeedbackHelp')}>{tr('botDefaults.sectionFeedback')}</FieldTitle>
-      </h3>
-      <div>
-        <ToggleRow checked={on} disabled={busy} title={tr('botDefaults.sectionFeedback')} help={null} description={tr('botDefaults.sectionFeedbackDesc')} onChange={checked => { resetChatPreview(); setOn(checked); void save(checked); }} />
-        {props.active&&props.supportsExtensions!==false && <FeedbackExtensionPanel appId={providerBotKey(props.bot)} />}
+    <section className="bd-feedback-editor" aria-busy={busy}>
+      <div className="bd-feedback-head">
+        <div>
+          {oncall ? (
+            <h3 className="bd-section-title"><FieldTitle help={tr('botDefaults.sectionFeedbackHelp')}>{tr('botDefaults.oncallFeedbackTitle')}</FieldTitle></h3>
+          ) : (
+            <h3 className="bd-section-title"><FieldTitle help={tr('botDefaults.sectionFeedbackHelp')}>{tr('botDefaults.sectionFeedback')}</FieldTitle></h3>
+          )}
+          <p>{tr('botDefaults.sectionFeedbackDesc')}</p>
+        </div>
+        {oncall && <button type="button" className="bd-feedback-preset-action" data-action="apply-oncall-feedback-preset"
+          disabled={busy} onClick={() => edit(applyOncallFeedbackPreset(draft, presetReasons))}>{tr('botDefaults.feedbackApplyPreset')}</button>}
+        <ToggleRow className="bd-feedback-toggle" checked={draft.enabled} disabled={busy} title={tr('botDefaults.feedbackEnable')}
+          dataAction="toggle-feedback" onChange={enabled => edit({ enabled })} />
       </div>
-      <StatusSpan status={status} />
-      {on ? (
+      {!draft.enabled && <p className="bd-feedback-note">{tr(oncall ? 'botDefaults.feedbackOncallDisabledPreview' : 'botDefaults.feedbackDisabledPreview')}</p>}
+      <div className={draft.enabled ? 'bd-feedback-fields' : 'bd-feedback-fields is-disabled-preview'}>
+        <div className="bd-feedback-field">
+          <h4 id={audienceLabel}><FieldTitle>{tr('botDefaults.feedbackAudience')}</FieldTitle></h4>
+          <div className="bd-feedback-segmented" role="radiogroup" aria-labelledby={audienceLabel} data-field="feedback-audience">
+            {FEEDBACK_AUDIENCES.map(audience => <label key={audience}>
+              <input type="radio" name={audienceName} value={audience} checked={draft.audience === audience} disabled={busy}
+                onClick={() => { if (!draft.enabled && draft.audience === audience) edit({ audience }); }}
+                onChange={() => { edit({ audience }); setReviewerErrors({ invalid: [], limitExceeded: false }); }} />
+              <span>{tr(`botDefaults.feedbackAudience.${audience}`)}</span>
+            </label>)}
+          </div>
+          {(oncall || props.bot.defaultOncall?.enabled) && draft.audience === 'requester' &&
+            <p className="bd-feedback-note">{tr('botDefaults.feedbackOncallAudienceHint')}</p>}
+        </div>
+        {draft.audience === 'reviewers' && <div className="bd-feedback-field">
+          <h4><FieldTitle>{tr('botDefaults.feedbackAudience.reviewers')}</FieldTitle></h4>
+          {draft.reviewers.length > 0 && <ul className="bd-feedback-chips">
+            {draft.reviewers.map(reviewer => {
+              const unresolved = warnings?.unresolved.includes(reviewer);
+              return <li key={reviewer} className={unresolved ? 'is-warning' : undefined}>
+                {unresolved && <span className="bd-feedback-warning-icon" aria-hidden="true">⚠</span>}
+                <span>{reviewer}</span>
+                <button type="button" disabled={busy} aria-label={tr('botDefaults.feedbackRemove', { label: reviewer })}
+                  onClick={() => {
+                    edit({ reviewers: draft.reviewers.filter(entry => entry !== reviewer) });
+                    setReviewerErrors({ invalid: [], limitExceeded: false });
+                  }}>×</button>
+              </li>;
+            })}
+          </ul>}
+          <form className="bd-feedback-entry" onSubmit={event => { event.preventDefault(); addReviewers(); }}>
+            <input type="text" data-input="feedback-reviewer" aria-label={tr('botDefaults.feedbackAudience.reviewers')}
+              aria-describedby={`${reviewerHelpId} ${reviewerErrorId}`} aria-invalid={reviewerErrors.invalid.length > 0 || reviewerErrors.limitExceeded}
+              disabled={busy} value={reviewerInput} placeholder={tr(wecom ? 'botDefaults.feedbackWecomReviewerPlaceholder' : 'botDefaults.feedbackReviewerPlaceholder')}
+              onChange={event => {
+                setReviewerInput(event.currentTarget.value);
+                setReviewerErrors({ invalid: [], limitExceeded: false });
+              }}
+              onPaste={event => {
+                const pasted = event.clipboardData.getData('text');
+                if (!/[\r\n]/.test(pasted)) return;
+                event.preventDefault();
+                const input = event.currentTarget;
+                const start = input.selectionStart ?? reviewerInput.length;
+                const end = input.selectionEnd ?? start;
+                setReviewerInput(reviewerInput.slice(0, start) + pasted.trim().replace(/[\r\n]+/g, ' ') + reviewerInput.slice(end));
+                setReviewerErrors({ invalid: [], limitExceeded: false });
+              }} />
+            <button type="submit" data-action="add-feedback-reviewers" disabled={busy || !reviewerInput.trim()}>{tr('botDefaults.feedbackAdd')}</button>
+          </form>
+          <p id={reviewerHelpId} className="bd-feedback-note">{tr(wecom ? 'botDefaults.feedbackWecomReviewerBatchHint' : 'botDefaults.feedbackReviewerBatchHint')}</p>
+          <div id={reviewerErrorId} className="bd-feedback-error" aria-live="polite">
+            {reviewerErrors.invalid.length > 0 && <p>{tr(wecom ? 'botDefaults.feedbackWecomReviewersInvalid' : 'botDefaults.feedbackReviewersInvalid', { entries: reviewerErrors.invalid.join(', ') })}</p>}
+            {reviewerErrors.limitExceeded && <p>{tr('botDefaults.feedbackReviewerLimit', { max: MAX_FEEDBACK_REVIEWERS })}</p>}
+          </div>
+          <FeedbackReviewerWarningNotice warnings={warnings} />
+        </div>}
+        <div className="bd-feedback-field">
+          <div className="bd-feedback-field-head">
+            <h4><FieldTitle>{tr('botDefaults.feedbackReasons')}</FieldTitle></h4>
+            <span className="bd-feedback-count">{tr('botDefaults.feedbackReasonCount', { count: draft.reasons.length, max: MAX_FEEDBACK_REASONS })}</span>
+          </div>
+          <div className="bd-feedback-presets">
+            {presetReasons.map(reason => {
+              const selected = draft.reasons.some(entry => entry.key === reason.key);
+              return <button key={reason.key} type="button" aria-pressed={selected} disabled={busy || (full && !selected)}
+                onClick={() => selected ? removeReason(reason.key) : edit({ reasons: [...draft.reasons, reason] })}>{reason.label}</button>;
+            })}
+          </div>
+          {draft.reasons.length > 0 && <ul className="bd-feedback-chips">
+            {draft.reasons.map(({ key, label }) => <li key={key}><span>{label}</span>
+              <button type="button" disabled={busy} aria-label={tr('botDefaults.feedbackRemove', { label })}
+                onClick={() => removeReason(key)}>×</button>
+            </li>)}
+          </ul>}
+          <form className="bd-feedback-entry" onSubmit={event => { event.preventDefault(); addReason(); }}>
+            <input type="text" data-input="feedback-custom-reason" aria-label={tr('botDefaults.feedbackCustomReason')}
+              value={reasonInput} placeholder={tr('botDefaults.feedbackCustomReasonPlaceholder', { max: MAX_NEW_FEEDBACK_REASON_LENGTH })}
+              disabled={busy || full} maxLength={MAX_NEW_FEEDBACK_REASON_LENGTH}
+              onChange={event => setReasonInput(event.currentTarget.value)} />
+            <button type="submit" data-action="add-feedback-reason" disabled={busy || full || !reasonInput.trim()}>{tr('botDefaults.feedbackAddReason')}</button>
+          </form>
+          <div className="bd-feedback-checks">
+            <label><input type="checkbox" checked={draft.commentEnabled} disabled={busy}
+              onChange={event => edit({ commentEnabled: event.currentTarget.checked })} />{tr('botDefaults.feedbackComment')}</label>
+            {draft.commentEnabled && <label><input type="checkbox" checked={draft.commentRequired} disabled={busy}
+              onChange={event => edit({ commentRequired: event.currentTarget.checked })} />{tr('botDefaults.feedbackCommentRequired')}</label>}
+            <label><input type="checkbox" checked={draft.allowReselect} disabled={busy}
+              onChange={event => edit({ allowReselect: event.currentTarget.checked })} />{tr('botDefaults.feedbackReselect')}</label>
+          </div>
+        </div>
+      </div>
+      <div className="bd-feedback-actions">
+        <button type="button" className="primary" data-action="save-feedback-policy" disabled={busy || jsonDirty || !editedDraft} onClick={saveDraft}>
+          {tr(busy ? 'botDefaults.feedbackSaving' : 'botDefaults.feedbackSave')}
+        </button>
+        <StatusSpan status={(statusAtJson ? null : status) ??
+          (editedDraft && !jsonDirty && !busy ? { text: tr('botDefaults.feedbackUnsaved') } : null)} />
+        {oncall && <button type="button" className="bd-feedback-link" data-action="open-feedback-advanced"
+          onClick={props.onOpenAdvanced}>{tr('botDefaults.feedbackOpenAdvanced')}</button>}
+      </div>
+      {!oncall && <>
         <details className="bd-feedback-advanced">
-          <summary>{props.supportsChatOverrides===false?tr('botDefaults.wecom.advancedConfig'):'高级配置（JSON 与聊天覆盖）'}</summary>
+          <summary><span>{tr('botDefaults.feedbackAdvanced')}</span></summary>
           <div className="bd-feedback-advanced-body">
-            {props.supportsChatOverrides===false?<p className="hint">{tr('botDefaults.wecom.reviewersHint')}</p>:null}
-            <label className="bd-row"><FieldTitle help="用于自定义反馈按钮、文案、负向原因和是否允许改选。不了解 JSON 配置时保持默认即可。">高级 JSON</FieldTitle><textarea className="bd-feedback-json" value={json} disabled={busy} rows={6} onChange={e => setJson(e.target.value)} /></label>
-            <div className="actions"><button type="button" className="primary" disabled={busy} onClick={() => void save()}>保存反馈配置</button></div>
-            {props.supportsChatOverrides!==false?<div className="bd-feedback-chat-override">
-              <h4><FieldTitle help="让同一个 bot 在不同飞书聊天中使用不同反馈规则；聊天配置优先于 bot 默认配置。只有各群规则不同时才需要设置。">每聊天覆盖</FieldTitle></h4>
-              <p className="hint">仅当这个 bot 在不同聊天中需要不同反馈规则时设置。</p>
-              <label className="bd-row"><span>聊天</span><select value={chatId} onChange={e => { resetChatPreview(); setChatId(e.target.value); }}><option value="">选择聊天</option>{chats.map(chat => <option key={chat.chatId} value={chat.chatId}>{chat.name || chat.chatId}</option>)}</select></label>
-              {chatId.trim() ? (
-                <>
-                  <div className="actions"><button type="button" disabled={busy} onClick={() => void saveChat()}>保存聊天覆盖</button><button type="button" disabled={busy} onClick={() => void loadPreview()}>生效预览</button></div>
-                  <StatusSpan status={chatStatus} />
-                  {previewFailed ? <p className="hint-warn" role="alert">{tr('botDefaults.feedbackPreviewFailed')}</p> : null}
-                  {preview ? <pre className="code-block">{JSON.stringify(preview, null, 2)}</pre> : null}
-                </>
-              ) : null}
-            </div>:null}
+            {wecom && <p className="bd-feedback-note">{tr('botDefaults.wecom.reviewersHint')}</p>}
+            {jsonDirty && <p className="bd-feedback-note">{tr('botDefaults.feedbackJsonUnsaved')}</p>}
+            <textarea className="bd-feedback-json" data-input="feedback-default-json" aria-label={tr('botDefaults.feedbackAdvanced')}
+              value={json} disabled={busy} rows={6} onChange={event => {
+                const value = event.currentTarget.value;
+                setEditedJson(value === syncedJson ? null : value);
+                setStatus(null);
+              }} />
+            <div className="bd-feedback-actions">
+              <button type="button" className="primary" data-action="save-feedback-json" disabled={busy} onClick={applyJson}>{tr('botDefaults.feedbackApplyJson')}</button>
+              {jsonDirty && <button type="button" disabled={busy} onClick={() => { setEditedJson(null); setStatus(null); }}>{tr('botDefaults.feedbackDiscardJson')}</button>}
+              <StatusSpan status={statusAtJson ? status : null} />
+            </div>
           </div>
         </details>
-      ) : null}
+        {props.supportsChatOverrides !== false && <ChatFeedbackOverrides key={appId} appId={appId} active={props.active} savedJson={savedJson} />}
+        {props.active && props.supportsExtensions !== false && <FeedbackExtensionPanel appId={appId} />}
+      </>}
     </section>
-    </>
   );
+}
+
+function ChatFeedbackOverrides({ appId, active, savedJson }: { appId: string; active: boolean; savedJson: string }) {
+  const tr = useT();
+  const chats = useBotChats(appId, active);
+  const [chatId, setChatId] = useState('');
+  const headingId = useId();
+  return <section className="bd-feedback-advanced bd-feedback-chat-overrides" aria-labelledby={headingId}>
+    <h4 id={headingId}><FieldTitle>{tr('botDefaults.feedbackChatOverrides')}</FieldTitle></h4>
+    <div className="bd-feedback-advanced-body">
+      <p className="bd-feedback-note">{tr('botDefaults.feedbackChatHelp')}</p>
+      <label className="bd-feedback-field">
+        <span>{tr('botDefaults.feedbackChat')}</span>
+        <select data-input="feedback-chat" value={chatId} onChange={event => setChatId(event.currentTarget.value)}>
+          <option value="">{tr('botDefaults.feedbackSelectChat')}</option>
+          {chats.map(chat => <option key={chat.chatId} value={chat.chatId}>{chat.name || chat.chatId}</option>)}
+        </select>
+      </label>
+      {chatId && <ChatFeedbackEditor key={chatId} appId={appId} chatId={chatId} savedJson={savedJson} />}
+    </div>
+  </section>;
+}
+
+function ChatFeedbackEditor({ appId, chatId, savedJson }: { appId: string; chatId: string; savedJson: string }) {
+  const sendJson = useContext(BotProfileRequestContext);
+  const tr = useT();
+  const url = `/api/bots/${encodeURIComponent(appId)}`;
+  const [chatJson, setChatJson] = useState<string | null>(null);
+  const [preview, setPreview] = useState<FeedbackPolicyTrace | null>(null);
+  const [previewFailed, setPreviewFailed] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [refresh, setRefresh] = useState(0);
+  const [showPreview, setShowPreview] = useState(false);
+  const [status, setStatus] = useState<StatusMessage>(null);
+  const [busy, setBusy] = useState(false);
+  const json = chatJson ?? JSON.stringify(preview?.layers?.chat ?? null, null, 2);
+  const [reviewerWarnings, setReviewerWarnings] = useState<FeedbackReviewerWarnings>();
+  const warnings = useMemo(() => {
+    if (!reviewerWarnings) return;
+    try {
+      const layer = JSON.parse(json) as FeedbackPolicyLayer | null;
+      // The saved layer may inherit enabled and audience. Only explicit
+      // overrides that turn reviewing off should suppress its receipt.
+      if (layer && layer.enabled !== false && (layer.audience === undefined || layer.audience === 'reviewers')) {
+        return filterFeedbackReviewerWarnings(reviewerWarnings, parseFeedbackDraft(layer).reviewers);
+      }
+    } catch {
+      // The save control reports invalid JSON when the user submits it.
+    }
+  }, [json, reviewerWarnings]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setPreviewFailed(false);
+    const query = new URLSearchParams({ chatId });
+    void (async () => {
+      try {
+        const response = await fetch(`${url}/feedback/effective?${query}`, { signal: controller.signal });
+        if (!response.ok) throw new Error();
+        const body = await response.json();
+        if (body?.ok !== true || !body.trace || typeof body.trace !== 'object' ||
+          typeof body.trace.reason !== 'string' || !Object.hasOwn(body.trace, 'effective')) throw new Error();
+        if (!controller.signal.aborted) setPreview(body.trace);
+      } catch {
+        if (!controller.signal.aborted) setPreviewFailed(true);
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    })();
+    return () => controller.abort();
+  }, [url, chatId, refresh, savedJson]);
+
+  async function saveChat() {
+    let feedback: unknown;
+    try {
+      feedback = JSON.parse(json);
+      if (feedback !== null && (typeof feedback !== 'object' || Array.isArray(feedback))) throw new Error();
+    } catch {
+      setStatus({ text: tr('botDefaults.feedbackChatJsonInvalid') });
+      return;
+    }
+    setBusy(true);
+    setStatus(null);
+    try {
+      const res = await sendJson('PUT', `${url}/chats/${encodeURIComponent(chatId)}/feedback`, { feedback });
+      if (!res.ok) throw new Error(responseErrorText(res));
+      if (res.body?.ok !== true) throw new Error(tr('botDefaults.feedbackSaveUnconfirmed'));
+      setReviewerWarnings(filterFeedbackReviewerWarnings(res.body.reviewerWarnings, parseFeedbackDraft(feedback).reviewers));
+      setStatus({ text: tr('botDefaults.feedbackChatSaved'), ok: true });
+      setChatJson(JSON.stringify(feedback, null, 2));
+      setRefresh(value => value + 1);
+    } catch (error) {
+      setStatus({ text: tr('botDefaults.feedbackSaveFailed', { detail: caughtErrorText(error) }) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const sources = [...new Set(Object.values(preview?.sources ?? {}))].map(source => tr(`botDefaults.feedbackSource.${source}`));
+  return <>
+    <div className="bd-feedback-effective" aria-live="polite">
+      <strong>{tr('botDefaults.feedbackEffective')}</strong>
+      {loading ? <span>{tr('common.loading')}</span> :
+        previewFailed ? <span className="bd-feedback-error" role="alert">{tr('botDefaults.feedbackPreviewFailed')}</span> :
+        preview && <span>{tr(`botDefaults.feedbackEffective.${preview.reason}`)} · {sources.join(' / ') || tr('botDefaults.feedbackSource.default')}</span>}
+    </div>
+    <label className="bd-feedback-field">
+      <span>{tr('botDefaults.feedbackChatJson')}</span>
+      <textarea className="bd-feedback-json" data-input="feedback-chat-json" value={json} rows={6}
+        disabled={busy || loading} onChange={event => { setChatJson(event.currentTarget.value); setStatus(null); }} />
+    </label>
+    <div className="bd-feedback-actions">
+      <button type="button" data-action="load-effective-feedback" disabled={busy || loading || previewFailed || !preview}
+        onClick={() => { setChatJson(JSON.stringify(preview?.effective ?? { enabled: false }, null, 2)); setStatus(null); }}>
+        {tr('botDefaults.feedbackLoadEffective')}
+      </button>
+      <button type="button" className="primary" data-action="save-chat-feedback" disabled={busy || loading || (!preview && chatJson === null)}
+        onClick={() => void saveChat()}>{tr('botDefaults.feedbackSaveChat')}</button>
+      <button type="button" data-action="preview-chat-feedback" disabled={busy || loading} onClick={() => {
+        setShowPreview(true);
+        setRefresh(value => value + 1);
+      }}>{tr('botDefaults.feedbackPreview')}</button>
+      <StatusSpan status={status} />
+    </div>
+    <FeedbackReviewerWarningNotice warnings={warnings} />
+    {showPreview && preview && !previewFailed && !loading && <pre className="code-block">{JSON.stringify(preview, null, 2)}</pre>}
+  </>;
 }
 
 type QuotaFallbackKind = 'usage' | 'rate';
@@ -6231,12 +6545,15 @@ interface ImprovementView {
   pendingCount?: number;
   chatNames?: Record<string, string>;
   candidates: Array<{ name: string; path: string; scope?: 'project' | 'user'; sourceLabel?: string }>;
-  run: { state: string; error?: string; coverage?: ImprovementCoverage } | null;
+  run: { id?: string; date?: string; startedAt?: number; state: string; error?: string; coverage?: ImprovementCoverage;
+    progress?: { stage: 'reading' | 'analyzing'; done?: number; total?: number } } | null;
+  runHasProposal?: boolean;
   nextCursor?: string;
   cursorExpired?: boolean;
   proposals: Array<{
     id: string; version: string; createdAt: number; state: ImprovementProposal['state'];
     coverage: ImprovementCoverage; evidence: EvidenceRef[]; hasSnapshot: boolean; error?: string;
+    dropped?: Array<{ targetId: string; reason: string }>;
     notification: ImprovementProposal['notification']['state'];
     snapshot?: Array<{ kind: string; path?: string; existed: boolean; expectedNewSha256: string | null }>;
     edits: Array<{ targetId: string; kind: 'skill' | 'role'; path?: string; rationale: string; evidenceIds: string[]; diff: string }>;
@@ -6286,13 +6603,120 @@ const improvementProposalLabels = {
   conflict: 'botDefaults.oncallImproveConflict', rolling_back: 'botDefaults.oncallImproveRollingBack', rolled_back: 'botDefaults.oncallImproveRolledBack',
 } as const;
 
+const improvementRunStatusLabels = {
+  claimed: 'botDefaults.oncallImproveRunStatus.claimed',
+  busy: 'botDefaults.oncallImproveAlreadyRunning',
+  duplicate: 'botDefaults.oncallImproveRunStatus.duplicate',
+  not_due: 'botDefaults.oncallImproveRunStatus.not_due',
+  stale: 'botDefaults.oncallImproveRunStatus.stale',
+  ...improvementReadinessLabels,
+} as const;
+
+/** What a running run is doing now, for the status next to the run button. */
+function runningLabel(tr: (key: string, vars?: Record<string, string | number>) => string,
+  run: { startedAt?: number; progress?: { stage: 'reading' | 'analyzing'; done?: number; total?: number } }): string {
+  const minutes = run.startedAt ? Math.max(0, Math.floor((Date.now() - run.startedAt) / 60_000)) : undefined;
+  const step = run.progress?.stage === 'reading' ? tr('botDefaults.oncallImproveProgressReading')
+    : run.progress?.stage === 'analyzing' && run.progress.total
+      ? tr('botDefaults.oncallImproveProgressAnalyzing', { done: run.progress.done ?? 0, total: run.progress.total })
+      : tr('botDefaults.oncallImproveAlreadyRunning');
+  return minutes === undefined ? step : `${step} ${tr('botDefaults.oncallImproveProgressElapsed', { minutes })}`;
+}
+
+const improvementRunErrorLabels = {
+  isolated_cli_unsupported: 'botDefaults.oncallImproveRunError.isolated_cli_unsupported',
+  isolated_cli_native_required: 'botDefaults.oncallImproveRunError.isolated_cli_native_required',
+  isolated_cli_no_tool_mode_unverified: 'botDefaults.oncallImproveRunError.isolated_cli_no_tool_mode_unverified',
+  isolated_cli_unavailable: 'botDefaults.oncallImproveRunError.isolated_cli_unavailable',
+  isolated_cli_login_required: 'botDefaults.oncallImproveRunError.isolated_cli_login_required',
+  isolated_cli_failed: 'botDefaults.oncallImproveRunError.isolated_cli_failed',
+  isolated_cli_file_unsupported: 'botDefaults.oncallImproveRunError.isolated_cli_file_unsupported',
+  analyzer_unsupported: 'botDefaults.oncallImproveRunError.analyzer_unsupported',
+  analyzer_network_policy_unsupported: 'botDefaults.oncallImproveRunError.analyzer_network_policy_unsupported',
+  model_key_unavailable: 'botDefaults.oncallImproveRunError.model_key_unavailable',
+  model_request_failed: 'botDefaults.oncallImproveRunError.model_request_failed',
+  invalid_model_response: 'botDefaults.oncallImproveRunError.invalid_model_response',
+  invalid_analyzer_output: 'botDefaults.oncallImproveRunError.invalid_analyzer_output',
+  invalid_analyzer_edit: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit',
+  invalid_inject_mode: 'botDefaults.oncallImproveRunError.invalid_inject_mode',
+  invalid_analyzer_edit_target: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_target',
+  skill_frontmatter_changed: 'botDefaults.oncallImproveRunError.skill_frontmatter_changed',
+  proposal_too_large: 'botDefaults.oncallImproveRunError.proposal_too_large',
+  invalid_analyzer_edit_shape: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_shape',
+  invalid_analyzer_edit_sensitive: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_sensitive',
+  invalid_analyzer_edit_hidden_characters: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_hidden_characters',
+  invalid_analyzer_edit_evidence: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_evidence',
+  invalid_analyzer_edit_context_only: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_context_only',
+  sensitive_target_content: 'botDefaults.oncallImproveRunError.sensitive_target_content',
+  unsafe_analyzer_edit: 'botDefaults.oncallImproveRunError.unsafe_analyzer_edit',
+  analyzer_input_too_large: 'botDefaults.oncallImproveRunError.analyzer_input_too_large',
+  skill_not_allowed: 'botDefaults.oncallImproveRunError.skill_not_allowed',
+  lark_temporarily_unavailable: 'botDefaults.oncallImproveRunError.lark_temporarily_unavailable',
+  authority_changed: 'botDefaults.oncallImproveRunError.authority_changed',
+} as const;
+
+const isolatedCliRunErrors = new Set([
+  'isolated_cli_unsupported',
+  'isolated_cli_native_required',
+  'isolated_cli_no_tool_mode_unverified',
+  'isolated_cli_unavailable',
+  'isolated_cli_login_required',
+  'isolated_cli_failed',
+  'isolated_cli_file_unsupported',
+]);
+
+function formatImprovementRunStatus(tr: ReturnType<typeof useT>, status: string): string {
+  const key = improvementRunStatusLabels[status as keyof typeof improvementRunStatusLabels];
+  return key ? tr(key) : tr('botDefaults.oncallImproveRunResult', { state: status });
+}
+
+function formatImprovementRunError(tr: ReturnType<typeof useT>, error?: string): string {
+  const code = error?.trim() || 'run_failed';
+  const key = improvementRunErrorLabels[code as keyof typeof improvementRunErrorLabels];
+  return key ? tr(key) : tr('botDefaults.oncallImproveRunErrorFallback', { code });
+}
+
+function sameRunIdentity(a: ImprovementView['run'], b: ImprovementView['run']): boolean {
+  if (!a || !b) return false;
+  if (a.id && b.id) return a.id === b.id;
+  return !a.id && !b.id && a.state === b.state && a.error === b.error
+    && a.date === b.date && a.startedAt === b.startedAt;
+}
+
 interface ImprovementAuthorizationResponse {
   readiness: ImprovementReadiness;
   diagnostics?: AuthorizationDiagnostics;
 }
 
+/** Blank and the default text both mean "use the default", as the server stores them. */
+function sameReviewPrompt(a: string | undefined, b: string | undefined): boolean {
+  const effective = (text: string | undefined) => text?.trim() || DEFAULT_ONCALL_REVIEW_PROMPT;
+  return effective(a) === effective(b);
+}
+
+const WORKDAYS = [1, 2, 3, 4, 5];
+/** Monday first, the way the week reads in a calendar. */
+const WEEKDAY_ORDER = [1, 2, 3, 4, 5, 6, 0];
+
+type ScheduleMode = 'daily' | 'workdays' | 'custom';
+function scheduleMode(weekdays: number[] | undefined, customPicked: boolean): ScheduleMode {
+  if (customPicked) return 'custom';
+  if (!weekdays) return 'daily';
+  return JSON.stringify(weekdays) === JSON.stringify(WORKDAYS) ? 'workdays' : 'custom';
+}
+
+/** Toggle one day; keep at least one, and store all seven as "every day". */
+function toggleWeekday(weekdays: number[] | undefined, day: number): number[] | undefined {
+  const current = new Set(weekdays ?? [0, 1, 2, 3, 4, 5, 6]);
+  if (current.has(day)) { if (current.size > 1) current.delete(day); } else current.add(day);
+  const days = [...current].sort((a, b) => a - b);
+  return days.length === 7 ? undefined : days;
+}
+
 function sameOncallImprovementConfig(a: OncallSelfImprovementConfig, b: OncallSelfImprovementConfig): boolean {
   return a.playbookSkillName === b.playbookSkillName && a.enabled === b.enabled && a.time === b.time && a.timezone === b.timezone && a.teamRole === b.teamRole
+    && JSON.stringify(a.weekdays ?? null) === JSON.stringify(b.weekdays ?? null)
+    && sameReviewPrompt(a.reviewPrompt, b.reviewPrompt)
     && JSON.stringify(a.analyzer) === JSON.stringify(b.analyzer)
     && JSON.stringify(a.expansion ?? null) === JSON.stringify(b.expansion ?? null)
     && a.skillPaths.length === b.skillPaths.length && a.skillPaths.every(path => b.skillPaths.includes(path));
@@ -6350,6 +6774,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const [rolePreview, setRolePreview] = useState<string | null>();
   const [repairUrl, setRepairUrl] = useState<string>();
   const [customTime, setCustomTime] = useState(false);
+  const [customDays, setCustomDays] = useState(false);
   const [keywordText, setKeywordText] = useState<Partial<Record<'includeRules' | 'excludeRules', { text: string; normalized: string }>>>({});
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
@@ -6363,9 +6788,14 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const scopeKey = JSON.stringify(draft.expansion ?? null);
   const [selected, setSelected] = useState<Record<string, string[]>>({});
   const [manualKey, setManualKey] = useState<string>();
+  const [pendingRun, setPendingRun] = useState<{ id?: string; baseline: ImprovementView['run'] | undefined } | null>(null);
+  const viewRunRef = useRef<ImprovementView['run'] | undefined>(undefined);
+  viewRunRef.current = view?.run;
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [pages, setPages] = useState<string[]>([]);
   const before = pages.at(-1);
   const working = bot.defaultOncall?.enabled === true;
+  const runPollingMs = pendingRun !== null || view?.run?.state === 'running' ? 1500 : 4000;
 
   useEffect(() => {
     if ((!active && (!onSummary || !working)) || busy) return;
@@ -6382,9 +6812,24 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
       } catch { /* A stopped daemon can still display the saved configuration. */ }
     };
     void refresh();
-    const timer = active ? setInterval(() => void refresh(), 4000) : undefined;
+    const timer = active ? setInterval(() => void refresh(), runPollingMs) : undefined;
     return () => { current = false; clearInterval(timer); };
-  }, [active, busy, before, browser, sendJson, url, onSummary, working]);
+  }, [active, busy, before, browser, sendJson, url, onSummary, working, runPollingMs]);
+
+  useEffect(() => {
+    setPendingRun(null);
+  }, [url]);
+
+  useEffect(() => {
+    if (pendingRun === null || !view?.run || view.run.state === 'running') return;
+    const settled = pendingRun.id && view.run.id === pendingRun.id
+      ? true
+      : !sameRunIdentity(view.run, pendingRun.baseline ?? null);
+    if (settled) {
+      setPendingRun(null);
+      setNotice(current => (current === tr('botDefaults.oncallImproveRunStatus.claimed') ? '' : current));
+    }
+  }, [pendingRun, tr, view?.run]);
 
   const action = useCallback(async (command: string, body: unknown = {}) => {
     setBusy(true);
@@ -6470,7 +6915,10 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
       }
       if (command === 'run') {
         setManualKey(undefined);
-        setNotice(tr('botDefaults.oncallImproveRunResult', { state: result.body.status }));
+        const status = String(result.body?.status ?? '');
+        const runId = typeof result.body?.id === 'string' && result.body.id ? result.body.id : undefined;
+        setPendingRun(status === 'claimed' ? { id: runId, baseline: viewRunRef.current } : null);
+        setNotice(formatImprovementRunStatus(tr, status));
       }
       if (command === 'authorize' && typeof result.body?.authUrl === 'string' && result.body.authUrl.startsWith('https://')) {
         const loopback = isLoopbackAuthUrl(result.body.authUrl, result.body?.diagnostics?.redirect?.url, responseReadiness?.source);
@@ -6557,7 +7005,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     : needsTarget ? tr('botDefaults.oncallImproveTargetRequired')
     : needsRules ? tr('botDefaults.ownerGroupFollowIncludeRequired') : '');
   const runReason = authDisabledReason || (!view ? tr('botDefaults.oncallImproveUnavailable')
-    : view.run?.state === 'running' ? tr('botDefaults.oncallImproveAlreadyRunning')
+    : view.run?.state === 'running' ? runningLabel(tr, view.run)
     : !ready ? tr('botDefaults.oncallImproveReadBeforeRun') : !view.config?.enabled || isDirty ? tr('botDefaults.oncallImproveSaveBeforeRun') : '');
   const normalizedSkillQuery = skillQuery.trim().toLowerCase();
   const visibleSkills = skillChoices
@@ -6574,8 +7022,11 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const activeProposal = view?.proposals[0];
   const presets = ['18:00', '20:00', '22:00'];
   const showCustomTime = customTime || !presets.includes(draft.time);
+  const frequency = scheduleMode(draft.weekdays, customDays);
   const showAuthorization = working && !ready;
-  const footerStatus = (showAuthorization ? '' : notice) || saveReason || (isDirty ? tr('botDefaults.oncallImproveDirty') : runReason);
+  // Once the run reports progress, show that instead of the generic "started" notice.
+  const liveNotice = view?.run?.state === 'running' && notice === tr('botDefaults.oncallImproveRunStatus.claimed') ? '' : notice;
+  const footerStatus = (showAuthorization ? '' : liveNotice) || saveReason || (isDirty ? tr('botDefaults.oncallImproveDirty') : runReason);
   const manualLink = repairUrl ?? missing.find(item => item.url)?.url
     ?? (redirect?.status === 'missing' ? redirect.settingsUrl : undefined)
     ?? diagnostics?.appPermissions.scopes.find(item => item.status === 'pending_publication' && item.url)?.url
@@ -6590,7 +7041,33 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     { id: 'all', label: tV2('All'), help: tV2('AllHelp'), badge: tV2('Recommended') },
     { id: 'rules', label: tV2('Rules'), help: tV2('RulesHelp') },
   ] as const;
-  const analyzerLabel = tr(draft.analyzer.kind === 'isolated-cli' ? 'botDefaults.oncallV2LocalAnalyzer' : 'botDefaults.oncallImproveHttp');
+  const analyzerLabel = tr(draft.analyzer.kind === 'isolated-cli' ? 'botDefaults.oncallV2LocalAnalyzer'
+    : draft.analyzer.kind === 'unsupported' ? 'botDefaults.oncallImproveUnsupportedAnalyzer' : 'botDefaults.oncallImproveHttp');
+  const switchToHttpAnalyzer = () => {
+    setDraft(current => (current.analyzer.kind === 'openai-compatible'
+      ? current
+      : { ...current, analyzer: { kind: 'openai-compatible', endpoint: '', model: '' } }));
+    setAdvancedOpen(true);
+  };
+  const latestRun = working ? view?.run ?? null : null;
+  const runHasProposal = view?.runHasProposal ?? (!before && view
+    ? view.proposals.some(proposal => !latestRun?.id || proposal.id === latestRun.id) : undefined);
+  const showRunStatusCard = Boolean(
+    latestRun && (
+      latestRun.state === 'failed'
+      || latestRun.state === 'running'
+      || latestRun.state === 'superseded'
+      || (latestRun.state === 'done' && runHasProposal === false)
+    ),
+  );
+  const runTimeLabel = latestRun?.startedAt
+    ? new Date(latestRun.startedAt).toLocaleString()
+    : latestRun?.date ?? '';
+  const canSwitchToHttp = Boolean(
+    latestRun?.state === 'failed'
+    && isolatedCliRunErrors.has(latestRun.error ?? '')
+    && draft.analyzer.kind === 'isolated-cli',
+  );
   const run = () => { const key = manualKey ?? oncallRequestId(); setManualKey(key); void action('run', { key }); };
   const authorize = () => void action('authorize', { config: draft });
   const editName = (name: string) => setDraft(current => ({ ...current, playbookSkillName: name,
@@ -6685,6 +7162,24 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
           onChange={enabled => setDraft(value => ({ ...value, enabled }))} />
       </header>
       <section className="oncall-v2-step">{stepHeading(1, tV2('Time'), tV2('TimeHint', { zone: draft.timezone }))}
+        <div className="oncall-v2-inline" role="group" aria-label={tV2('Frequency')}>
+          {(['daily', 'workdays', 'custom'] as const).map(mode => <button type="button" key={mode}
+            className={`btn-sm ${frequency === mode ? 'btn-primary' : ''}`} aria-pressed={frequency === mode} disabled={disabled}
+            data-oncall-frequency={mode} onClick={() => {
+              setCustomDays(mode === 'custom');
+              if (mode === 'daily') setDraft({ ...draft, weekdays: undefined });
+              else if (mode === 'workdays') setDraft({ ...draft, weekdays: WORKDAYS });
+              else if (!draft.weekdays || scheduleMode(draft.weekdays, false) === 'workdays') setDraft({ ...draft, weekdays: [1] });
+            }}>{tV2(`Frequency_${mode}`)}</button>)}
+        </div>
+        {frequency === 'custom' && <div className="oncall-v2-inline" role="group" aria-label={tV2('Weekdays')}>
+          {WEEKDAY_ORDER.map(day => {
+            const on = !draft.weekdays || draft.weekdays.includes(day);
+            return <button type="button" key={day} className={`btn-sm ${on ? 'btn-primary' : ''}`} aria-pressed={on}
+              disabled={disabled} data-oncall-weekday={day}
+              onClick={() => setDraft({ ...draft, weekdays: toggleWeekday(draft.weekdays, day) })}>{tV2(`Weekday_${day}`)}</button>;
+          })}
+        </div>}
         <div className="oncall-v2-inline">
           {presets.map(time => <button type="button" key={time} className={`btn-sm ${!showCustomTime && draft.time === time ? 'btn-primary' : ''}`}
             aria-pressed={!showCustomTime && draft.time === time} disabled={disabled} onClick={() => {
@@ -6779,16 +7274,34 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
           </div>
         </div>
       </section>
-      <details className="oncall-v2-advanced">
+      <details className="oncall-v2-advanced" open={advancedOpen} onToggle={event => setAdvancedOpen(event.currentTarget.open)}>
         <summary><strong>{tV2('Advanced')}</strong><small>{tV2('AdvancedSummary', { zone: draft.timezone, analyzer: analyzerLabel })}</small></summary>
+        <div className="oncall-v2-review-prompt">
+          <label><FieldTitle>{tV2('ReviewPrompt')}</FieldTitle>
+            <textarea rows={7} maxLength={MAX_ONCALL_REVIEW_PROMPT_CHARS} value={draft.reviewPrompt ?? DEFAULT_ONCALL_REVIEW_PROMPT}
+              disabled={disabled} data-oncall-review-prompt
+              onChange={event => setDraft({ ...draft, reviewPrompt: event.currentTarget.value })} /></label>
+          <div className="oncall-v2-inline">
+            <small>{tV2('ReviewPromptHelp')}</small>
+            <button type="button" className="btn-sm" disabled={disabled || sameReviewPrompt(draft.reviewPrompt, undefined)}
+              data-oncall-review-prompt-reset onClick={() => setDraft({ ...draft, reviewPrompt: undefined })}>{tV2('ReviewPromptReset')}</button>
+          </div>
+        </div>
         <div className="oncall-improve-fields">
           <label><FieldTitle>{tr('botDefaults.oncallImproveTimezone')}</FieldTitle>
             <input value={draft.timezone} list="oncall-improvement-timezones" disabled={disabled} onChange={event => setDraft({ ...draft, timezone: event.currentTarget.value })} /></label>
           <datalist id="oncall-improvement-timezones">{Array.from(new Set(['UTC', ...Intl.supportedValuesOf('timeZone')])).map(zone => <option key={zone} value={zone} />)}</datalist>
           <label><FieldTitle>{tr('botDefaults.oncallImproveAnalyzer')}</FieldTitle>
-            <select value={draft.analyzer.kind} disabled={disabled} onChange={event => setDraft({ ...draft, analyzer: event.currentTarget.value === 'isolated-cli'
-              ? { kind: 'isolated-cli' } : { kind: 'openai-compatible', endpoint: '', model: '' } })}>
-              <option value="isolated-cli">{tr('botDefaults.oncallImproveIsolated')}</option><option value="openai-compatible">{tr('botDefaults.oncallImproveHttp')}</option>
+            <select value={draft.analyzer.kind} disabled={disabled} onChange={event => {
+              const kind = event.currentTarget.value;
+              setDraft({ ...draft, analyzer: kind === 'isolated-cli' ? { kind: 'isolated-cli' }
+                : { kind: 'openai-compatible', endpoint: '', model: '' } });
+            }}>
+              <option value="isolated-cli">{tr('botDefaults.oncallImproveIsolated')}</option>
+              {draft.analyzer.kind === 'unsupported' && <option value="unsupported" disabled>
+                {tr('botDefaults.oncallImproveUnsupportedAnalyzer')}
+              </option>}
+              <option value="openai-compatible">{tr('botDefaults.oncallImproveHttp')}</option>
             </select></label>
         </div>
         {draft.analyzer.kind === 'openai-compatible' && <div className="oncall-improve-fields">
@@ -6822,9 +7335,58 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         </div>
       </footer>
     </section>}
+    {showRunStatusCard && latestRun && (latestRun.state === 'failed' ? (
+      <section className="oncall-v2-auth is-warn" data-oncall-run-status="failed" role="status">
+        <div className="oncall-v2-bar">
+          <div>
+            <div className="oncall-v2-inline">
+              <h4>{tr('botDefaults.oncallImproveRunState.failed')}</h4>
+              {runTimeLabel && <small className="oncall-v2-divider">{runTimeLabel}</small>}
+              {latestRun.error && <code className="oncall-v2-divider">{latestRun.error}</code>}
+            </div>
+            <p>{formatImprovementRunError(tr, latestRun.error)}</p>
+          </div>
+          {canSwitchToHttp && <div className="oncall-v2-actions">
+            <button type="button" className="btn-sm oncall-v2-amber" data-action="switch-oncall-http-analyzer"
+              disabled={disabled} onClick={switchToHttpAnalyzer}>{tr('botDefaults.oncallImproveRunSwitchHttp')}</button>
+          </div>}
+        </div>
+      </section>
+    ) : latestRun.state === 'running' ? (
+      <section className="oncall-v2-auth is-accent" data-oncall-run-status="running" role="status">
+        <div className="oncall-v2-bar">
+          <div>
+            <div className="oncall-v2-inline">
+              <h4>{tr('botDefaults.oncallImproveRunState.running')}</h4>
+              {runTimeLabel && <small className="oncall-v2-divider">{runTimeLabel}</small>}
+            </div>
+            <p>{tr('botDefaults.oncallImproveRunRunningHint')}</p>
+          </div>
+        </div>
+      </section>
+    ) : (
+      <section className="oncall-v2-mode" data-oncall-run-status={latestRun.state}>
+        <div className="oncall-v2-inline">
+          <span className={`oncall-improve-pill ${latestRun.state === 'done' ? 'is-ready' : 'is-muted'}`}>
+            {tr(latestRun.state === 'done' ? 'botDefaults.oncallImproveRunState.done' : 'botDefaults.oncallImproveRunState.superseded')}
+          </span>
+          {runTimeLabel && <span className="oncall-v2-divider">{runTimeLabel}</span>}
+          <span className="oncall-v2-divider">
+            {latestRun.state === 'done'
+              ? (latestRun.coverage
+                ? tr('botDefaults.oncallImproveRunDoneCoverage', {
+                  chats: latestRun.coverage.chatsRead,
+                  sessions: latestRun.coverage.sessionsRead,
+                })
+                : tr('botDefaults.oncallImproveRunDoneEmpty'))
+              : tr('botDefaults.oncallImproveRunSupersededHint')}
+          </span>
+        </div>
+      </section>
+    ))}
     {activeProposal ? <OncallV2Proposals view={view!} disabled={disabled} working={working} selected={selected} setSelected={setSelected}
       action={action} next={() => { if (view?.nextCursor) setPages([...pages, view.nextCursor]); }} prev={pages.length ? () => setPages(pages.slice(0, -1)) : undefined} />
-      : working && <section className="oncall-v2-mode"><span>{tV2('EmptyRuns', { time: draft.time })}</span></section>}
+      : working && !showRunStatusCard && <section className="oncall-v2-mode"><span>{tV2('EmptyRuns', { time: draft.time })}</span></section>}
   </div>;
 }
 
@@ -6861,6 +7423,9 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
         <p>{new Date(proposal.createdAt).toLocaleString()} · {coverage}</p>
       </header>
       {proposal.error && <p role="status">{proposal.error}</p>}
+      {proposal.dropped?.length ? <p className="bd-section-note" data-oncall-dropped>
+        {tr('botDefaults.oncallImproveDropped', { count: proposal.dropped.length,
+          detail: proposal.dropped.map(item => `${item.targetId}（${formatImprovementRunError(tr, item.reason)}）`).join('；') })}</p> : null}
       {proposal.coverage.chatsSkipped.map((chat, index) => <p className="bd-section-note" key={index}>{chat.chatId} {chat.reason}</p>)}
       {proposal.coverage.truncated && <p className="bd-section-note">{tr('botDefaults.oncallImproveCapped')}</p>}
       {proposal.edits.map(edit => {
@@ -7597,6 +8162,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   const delegateOnMention = policy?.delegateOnMention !== false;
   const allowSpeakerSwitch = policy?.allowSpeakerSwitch === true;
   const gitCommitIdentity = policy?.gitCommitIdentity === true;
+  const allowBotActorOwner = policy?.allowBotActorOwner === true;
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [info, setInfo] = useState<{
@@ -7731,7 +8297,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
     if (!applied) setPolicyRefresh(value => value + 1);
   }
 
-  function policyWith(next: { capabilities?: typeof capabilities; credentialSource?: typeof credentialSource; delegateOnMention?: boolean; allowSpeakerSwitch?: boolean; gitCommitIdentity?: boolean; bytecloudExecution?: typeof execution }) {
+  function policyWith(next: { capabilities?: typeof capabilities; credentialSource?: typeof credentialSource; delegateOnMention?: boolean; allowSpeakerSwitch?: boolean; gitCommitIdentity?: boolean; allowBotActorOwner?: boolean; bytecloudExecution?: typeof execution }) {
     const { legacyCapabilities: _legacy, ...preserved } = policy ?? {};
     return {
       ...preserved,
@@ -7742,6 +8308,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
       delegateOnMention: next.delegateOnMention ?? delegateOnMention,
       allowSpeakerSwitch: next.allowSpeakerSwitch ?? allowSpeakerSwitch,
       gitCommitIdentity: next.gitCommitIdentity ?? gitCommitIdentity,
+      allowBotActorOwner: next.allowBotActorOwner ?? allowBotActorOwner,
       ...(legacyScope && !next.capabilities ? { legacyCapabilities: true } : {}),
     };
   }
@@ -8073,6 +8640,14 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
             title={tr('botDefaults.triggerUserAuthGitCommitIdentity')}
             help={tr('botDefaults.triggerUserAuthGitCommitIdentityHelp')}
             onChange={checked => saveWith({ gitCommitIdentity: checked })}
+          />
+          <ToggleRow
+            checked={allowBotActorOwner}
+            disabled={busy}
+            dataAction="toggle-trigger-user-auth-allow-bot-actor-owner"
+            title={tr('botDefaults.triggerUserAuthAllowBotActorOwner')}
+            help={tr('botDefaults.triggerUserAuthAllowBotActorOwnerHelp')}
+            onChange={checked => saveWith({ allowBotActorOwner: checked })}
           />
           <p className="bd-section-note">{tr(strict ? 'botDefaults.bytecloudBrokerAuthNote' : 'botDefaults.triggerUserAuthCapabilityNote')}</p>
           {capabilities.includes('bytecloud') && !strict ? (
@@ -10527,6 +11102,16 @@ export function PromptInjectionSection(props: { bot: BotDefaultsRow; patchBot: P
  *  为 send；两个方向都显式落盘。当前 CLI 没有转写采集通道时开关禁用并说明。 */
 export function ReplyDeliverySection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   const tr = useT();
+  // Through the provider's request context, like the sections beside it: a WeCom
+  // card stores the setting in its own configuration (wecom-bot-config.tsx).
+  const sendJson = useContext(BotProfileRequestContext);
+  const wecom = providerOf(props.bot) === 'wecom';
+  // The promptInjection==='none' lock and its "zero-injection auto-forwards"
+  // copy are Feishu transcript-delivery semantics. A WeCom connection runs the
+  // same self-send path under zero injection (the per-turn self-send line is
+  // retained and the CLI route is independent of prompt injection), so its
+  // toggle stays configurable with the WeCom copy.
+  const zeroInjectionLocked = !wecom && props.bot.promptInjection === 'none';
   const [transcript, setTranscript] = useState(props.bot.replyDelivery === 'transcript');
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
@@ -10539,14 +11124,14 @@ export function ReplyDeliverySection(props: { bot: BotDefaultsRow; patchBot: Pat
     const previous = transcript;
     setTranscript(next);
     await saveBotField({
-      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/reply-delivery`, { replyDelivery: next ? 'transcript' : 'send' }),
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/reply-delivery`, { replyDelivery: next ? 'transcript' : 'send' }),
       setStatus,
       setBusy,
       saved: tr('botDefaults.cardPrefSaved'),
       onSaved: body => {
         const saved = body.replyDelivery === 'transcript';
         setTranscript(saved);
-        props.patchBot(props.bot.larkAppId, { replyDelivery: saved ? 'transcript' : 'send' });
+        props.patchBot(providerBotKey(props.bot), { replyDelivery: saved ? 'transcript' : 'send' });
       },
       rollback: () => setTranscript(previous),
     });
@@ -10555,18 +11140,19 @@ export function ReplyDeliverySection(props: { bot: BotDefaultsRow; patchBot: Pat
   return (
     <section className="bd-section" data-reply-delivery>
       <h3 className="bd-section-title">{tr('botDefaults.replyDelivery')}</h3>
-      <TopicUnavailablePolicySection {...props} />
+      {wecom ? null : <TopicUnavailablePolicySection {...props} />}
       <ToggleRow
         checked={transcript}
-        disabled={busy || !supported || props.bot.promptInjection === 'none'}
+        disabled={busy || !supported || zeroInjectionLocked}
         dataAction="toggle-reply-delivery"
         title={tr('botDefaults.replyDeliveryTranscript')}
-        help={tr('botDefaults.replyDeliveryHelp')}
+        help={tr(wecom ? 'botDefaults.wecom.replyDeliveryHelp' : 'botDefaults.replyDeliveryHelp')}
         onChange={checked => void save(checked)}
       />
       <small className="bd-section-note">
-        {props.bot.promptInjection === 'none' ? tr('botDefaults.replyDeliveryZeroPrompt')
-          : supported ? tr('botDefaults.replyDeliveryNote', { defaultMode }) : tr('botDefaults.replyDeliveryUnsupported')}
+        {zeroInjectionLocked ? tr('botDefaults.replyDeliveryZeroPrompt')
+          : !supported ? tr('botDefaults.replyDeliveryUnsupported')
+          : tr(wecom ? 'botDefaults.wecom.replyDeliveryNote' : 'botDefaults.replyDeliveryNote', { defaultMode })}
       </small>
       <div className="actions">
         <StatusSpan status={status} attr={{ 'data-reply-delivery-status': '' }} />

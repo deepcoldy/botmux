@@ -137,11 +137,14 @@ describe('v3 node launch profile', () => {
   });
 
   it('freezes each field only for the CLIs whose launch honors it', () => {
+    // #4811: Codex now honors cliConfigDir (CODEX_HOME); modelBackendVariant stays TraeX-only.
     const codex = botToSnapshot({ ...base, cliId: 'codex', cliConfigDir: '/profiles/x', modelBackendVariant: 'max' }, dir);
-    expect(codex.cliConfigDir).toBeUndefined();
+    expect(codex.cliConfigDir).toBe('/profiles/x');
     expect(codex.modelBackendVariant).toBeUndefined();
     const claude = botToSnapshot({ ...base, cliId: 'claude-code', modelBackendVariant: 'max' }, dir);
     expect(claude.modelBackendVariant).toBeUndefined();
+    const traex = botToSnapshot({ ...base, cliId: 'traex', cliConfigDir: '/profiles/x' }, dir);
+    expect(traex.cliConfigDir).toBeUndefined();
   });
 
   it('keeps historical snapshots without either field launching on the CLI defaults', async () => {

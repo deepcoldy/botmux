@@ -4,7 +4,16 @@ import { resolve } from 'node:path';
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
 import { MinimaxTurnBudget, parseMinimaxTurnTimeout } from './services/minimax-turn-budget.js';
 import { writeMinimaxFinal } from './services/minimax-final-control.js';
-import { AtomcodeAcpSession, parseAtomcodeIdleTimeout } from './services/atomcode-acp.js';
+import {
+  AtomcodeAcpSession,
+  parseAtomcodeIdleTimeout,
+  type AtomcodeAcpSessionInfo,
+  type AtomcodeAcpUsageUpdate,
+} from './services/atomcode-acp.js';
+import {
+  compactAtomcodeSessionInfo,
+  compactAtomcodeUsageUpdate,
+} from './services/atomcode-live-notifications.js';
 import { AtomcodeCotCollector, batchAtomcodeCotEntries } from './services/atomcode-cot.js';
 import { bridgeAtomcodeForm, bridgeAtomcodePermission } from './services/atomcode-user-input.js';
 import { isIgnorableStreamError } from './utils/stdio-epipe-guard.js';
@@ -71,6 +80,37 @@ const nativeEnv: NodeJS.ProcessEnv = {
 // Reuse one session-scoped ACP process across consecutive turns and release its
 // native .lease lock automatically after idleTimeoutMs of inactivity.
 let nativeSessionId = values.get('--native-session-id');
+let lastPublishedUsageKey: string | undefined;
+let lastPublishedSessionInfoKey: string | undefined;
+
+function publishUsageUpdate(usage: AtomcodeAcpUsageUpdate): void {
+  if (closing || !nativeSessionId) return;
+  const compact = compactAtomcodeUsageUpdate(usage);
+  if (!compact) return;
+  const payload = {
+    threadId: nativeSessionId,
+    ...compact,
+  };
+  const key = JSON.stringify(payload);
+  if (key === lastPublishedUsageKey) return;
+  lastPublishedUsageKey = key;
+  output.marker('usage_update', payload);
+}
+
+function publishSessionInfo(info: AtomcodeAcpSessionInfo): void {
+  if (closing || !nativeSessionId) return;
+  const compact = compactAtomcodeSessionInfo(info);
+  if (!compact) return;
+  const payload = {
+    threadId: nativeSessionId,
+    ...compact,
+  };
+  const key = JSON.stringify(payload);
+  if (key === lastPublishedSessionInfoKey) return;
+  lastPublishedSessionInfoKey = key;
+  output.marker('session_info', payload);
+}
+
 const session = new AtomcodeAcpSession({
   executable,
   cwd,
@@ -84,6 +124,8 @@ const session = new AtomcodeAcpSession({
     // Publish immediately so a mid-turn runner crash still preserves this session for resume.
     if (nativeSessionId === sessionId) return;
     nativeSessionId = sessionId;
+    lastPublishedUsageKey = undefined;
+    lastPublishedSessionInfoKey = undefined;
     if (!closing) output.marker('thread', { threadId: sessionId });
   },
   onRuntime(runtime) {
@@ -93,6 +135,12 @@ const session = new AtomcodeAcpSession({
   onReasoningEffort(reasoningEffort) {
     if (closing || !nativeSessionId) return;
     output.marker('reasoning_observed', { nativeSessionId, reasoningEffort });
+  },
+  onSessionInfo(info) {
+    publishSessionInfo(info);
+  },
+  onUsageUpdate(usage) {
+    publishUsageUpdate(usage);
   },
   onWarning(warning) {
     if (closing) return;
@@ -178,6 +226,7 @@ async function drain(): Promise<void> {
               chatId: nativeEnv.BOTMUX_CHAT_ID ?? '',
               rootMessageId: nativeEnv.BOTMUX_ROOT_MESSAGE_ID,
               originTurnId: turn.turnId,
+              originDispatchAttempt: turn.dispatchAttempt,
               env: nativeEnv,
             };
             return method === 'elicitation/create'
@@ -198,6 +247,8 @@ async function drain(): Promise<void> {
           },
         }, controller.signal);
         if (!closing) {
+          if (result.latestUsage) publishUsageUpdate(result.latestUsage);
+          if (result.sessionInfo) publishSessionInfo(result.sessionInfo);
           if (result.stopReason === 'cancelled') {
             // Ask-card timeout/cancel (or an interaction cancel result) settled the
             // turn cooperatively without a local Ctrl-C abort. Settle the reply card

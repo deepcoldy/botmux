@@ -135,7 +135,9 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({
 }));
 
 import { config } from '../src/config.js';
+import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { persistStreamCardState } from '../src/core/session-manager.js';
+import { deriveSessionTaskStatus } from '../src/core/session-task-status.js';
 import {
   buildStreamingCardJson,
   cachedStreamingCardStatus,
@@ -161,6 +163,7 @@ import {
 } from '../src/core/starting-card-health.js';
 import { armTriggerStreamingCard } from '../src/core/trigger-streaming-card.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
+import { __testOnly_resetSessionTurnQueues, runSessionTurn } from '../src/core/session-turn-queue.js';
 import type { WorkerToDaemon } from '../src/types.js';
 
 const APP = 'app_test';
@@ -236,6 +239,31 @@ function idlePatchCount(): number {
   }).length;
 }
 
+function sessionUpdatePatches(calls: unknown[][]): Array<Record<string, unknown>> {
+  return calls
+    .map(call => call[0])
+    .filter((event): event is { type: 'session.update'; body: { sessionId: string; patch: Record<string, unknown> } } =>
+      !!event && typeof event === 'object'
+      && (event as { type?: unknown }).type === 'session.update'
+      && (event as { body?: { sessionId?: unknown } }).body?.sessionId === SESSION)
+    .map(event => event.body.patch);
+}
+
+function applySessionPatches(initial: Record<string, unknown>, calls: unknown[][]): Record<string, unknown> {
+  return sessionUpdatePatches(calls).reduce((row, patch) => ({ ...row, ...patch }), { ...initial });
+}
+
+function taskProjectionRow(ds: DaemonSession): Record<string, unknown> {
+  return {
+    status: ds.lastScreenStatus,
+    lastMessageAt: ds.lastMessageAt,
+    ...(ds.busySinceAt !== undefined ? { busySinceAt: ds.busySinceAt } : {}),
+    ...(ds.session.lastTurn ? { lastTurn: ds.session.lastTurn } : {}),
+    ...(ds.backgroundTaskCount !== undefined ? { backgroundTaskCount: ds.backgroundTaskCount } : {}),
+    ...(ds.backgroundOnly === true ? { backgroundOnly: true } : {}),
+  };
+}
+
 function settleWarnings(): string[] {
   return loggerWarnMock.mock.calls
     .map(call => String(call[0]))
@@ -264,6 +292,7 @@ beforeEach(() => {
 
 afterEach(() => {
   setActiveSessionsRegistry(undefined as any);
+  __testOnly_resetSessionTurnQueues();
   config.session.dataDir = previousDataDir;
   vi.useRealTimers();
   vi.clearAllMocks();
@@ -596,15 +625,39 @@ describe('stale post-terminal busy frame gate (screen_update)', () => {
   }
   // Web Terminal / sandbox direct-submit: worker publishes with clearTurnId
   // AND the explicit directSubmit provenance marker — real new work.
-  function directSubmitFrame(ds: DaemonSession) {
+  function directSubmitFrame(ds: DaemonSession, extra: Record<string, unknown> = {}) {
     return (ds.worker as any).emit('message', {
-      type: 'screen_update', content: 'direct work', status: 'working', directSubmit: true,
+      type: 'screen_update', content: 'direct work', status: 'working', directSubmit: true, ...extra,
     });
   }
   // Prompt-cache keep-alive also clears the turn id but carries NO directSubmit
   // marker: it belongs to no turn and must never flip a settled card.
   function keepaliveFrame(ds: DaemonSession) {
     return (ds.worker as any).emit('message', { type: 'screen_update', content: 'keepalive', status: 'working' });
+  }
+
+  function deliveredBackgroundDs(overrides?: Partial<DaemonSession>) {
+    const deliveredAt = 1_800_000_000_000;
+    vi.setSystemTime(deliveredAt + 2_000);
+    const ds = setupTerminalDs({
+      lastMessageAt: deliveredAt - 1_000,
+      ...overrides,
+    });
+    ds.session.lastTurn = { turnId: TURN, outcome: 'delivered', at: deliveredAt, summary: 'main done' };
+    ds.session.createdAt = new Date(deliveredAt - 2_000).toISOString();
+    ds.session.lastMessageAt = new Date(deliveredAt - 1_000).toISOString();
+    ds.lastTurnTerminalStatus = 'completed';
+    ds.lastTurnTerminalTurnId = TURN;
+    ds.lastTurnTerminalAt = deliveredAt;
+    ds.backgroundOnly = undefined;
+    return ds;
+  }
+
+  async function emitIdleBackgroundFrame(ds: DaemonSession, extra: Record<string, unknown> = {}) {
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'background only', status: 'idle', turnId: TURN, backgroundTasks: 1, ...extra,
+    });
+    await vi.advanceTimersByTimeAsync(0);
   }
 
   it('does not bump revision or patch the card for a stale tagged busy frame, but keeps non-card state', async () => {
@@ -700,6 +753,154 @@ describe('stale post-terminal busy frame gate (screen_update)', () => {
     expect(ds.lastScreenStatus).toBe('working');
     // The visible card must come back to working, not stay on the idle correction.
     expect(lastPatchedStatus()).toBe('working');
+  });
+
+  it('keeps task projection equal between full rows and SSE patches for direct submit and synthetic background wakes', async () => {
+    const publish = vi.mocked(dashboardEventBus.publish);
+    const ds = setupTerminalDs();
+    const deliveredAt = 1_800_000_000_000;
+    vi.setSystemTime(deliveredAt + 2_000);
+    ds.session.lastTurn = { turnId: TURN, outcome: 'delivered', at: deliveredAt, summary: 'main done' };
+    ds.lastMessageAt = deliveredAt - 1_000;
+    ds.session.createdAt = new Date(deliveredAt - 2_000).toISOString();
+    ds.session.lastMessageAt = new Date(deliveredAt - 1_000).toISOString();
+    ds.lastTurnTerminalStatus = 'completed';
+    ds.lastTurnTerminalTurnId = TURN;
+    ds.lastTurnTerminalAt = deliveredAt;
+    ds.backgroundTaskCount = 1;
+    ds.backgroundOnly = true;
+    const initial = taskProjectionRow(ds);
+    expect(deriveSessionTaskStatus(initial)).toMatchObject({ kind: 'delivered', background: 1 });
+    publish.mockClear();
+
+    (ds.worker as any).emit('message', { type: 'direct_submit_started' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    const afterDirectSubmitStarted = applySessionPatches(initial, publish.mock.calls);
+    expect(deriveSessionTaskStatus(afterDirectSubmitStarted)).toEqual(deriveSessionTaskStatus(taskProjectionRow(ds)));
+    expect(deriveSessionTaskStatus(afterDirectSubmitStarted)).toMatchObject({ kind: 'working' });
+    expect(sessionUpdatePatches(publish.mock.calls).some(patch => patch.backgroundOnly === null)).toBe(true);
+
+    directSubmitFrame(ds, { backgroundTasks: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+
+    const afterDirectSubmit = applySessionPatches(initial, publish.mock.calls);
+    expect(deriveSessionTaskStatus(afterDirectSubmit)).toEqual(deriveSessionTaskStatus(taskProjectionRow(ds)));
+    expect(deriveSessionTaskStatus(afterDirectSubmit)).toMatchObject({ kind: 'working' });
+
+    (ds.worker as any).emit('message', terminalMsg('local-headless-wake-1'));
+    await vi.advanceTimersByTimeAsync(0);
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'wake drained to background only', status: 'idle', turnId: 'local-headless-wake-1', backgroundTasks: 1,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    const afterSyntheticWake = applySessionPatches(initial, publish.mock.calls);
+    expect(deriveSessionTaskStatus(afterSyntheticWake)).toEqual(deriveSessionTaskStatus(taskProjectionRow(ds)));
+    expect(deriveSessionTaskStatus(afterSyntheticWake)).toMatchObject({ kind: 'delivered', background: 1 });
+    expect(sessionUpdatePatches(publish.mock.calls).some(patch => patch.backgroundOnly === true)).toBe(true);
+  });
+
+  it('requires every live-work guard before projecting delivered background-only state', async () => {
+    const cases: Array<[string, (ds: DaemonSession) => void]> = [
+      ['positive background count', ds => { ds.backgroundTaskCount = undefined; }],
+      ['completed terminal boundary', ds => {
+        ds.currentTurnId = undefined;
+        ds.lastTurnTerminalStatus = undefined;
+        ds.lastTurnTerminalTurnId = undefined;
+        ds.lastTurnTerminalAt = undefined;
+      }],
+      ['ordinary superseded turn is not a terminal/background boundary', ds => {
+        ds.currentTurnId = 'turn-2';
+        (ds.worker as any).emit('message', {
+          type: 'turn_input_superseded', turnId: 'turn-2', reason: 'bridge_head_of_line_dropped',
+        });
+      }],
+      ['no unsettled accepted input', ds => {
+        ds.workerGeneration = 1;
+        ds.acceptedInputTurns = new Map([['pending', {
+          workerGeneration: 1, turnId: 'turn-pending', phase: 'queue-commit', at: Date.now(),
+        }]]);
+      }],
+      ['no queued activation pending flag', ds => { ds.session.queuedActivationPending = true; }],
+      ['no queued activation tail', ds => { ds.session.queuedActivationTail = [{ turnId: 'queued-tail' } as any]; }],
+    ];
+    for (const [name, block] of cases) {
+      const ds = deliveredBackgroundDs();
+      block(ds);
+      vi.mocked(dashboardEventBus.publish).mockClear();
+
+      await emitIdleBackgroundFrame(ds, name === 'positive background count' ? { status: 'working', backgroundTasks: undefined } : {});
+
+      expect(ds.backgroundOnly, name).toBeUndefined();
+      expect(sessionUpdatePatches(vi.mocked(dashboardEventBus.publish).mock.calls), name)
+        .not.toContainEqual(expect.objectContaining({ backgroundOnly: true }));
+    }
+  });
+
+  it('does not project background-only while a session turn queue command is pending', async () => {
+    const ds = deliveredBackgroundDs();
+    let release!: () => void;
+    const pending = runSessionTurn(SESSION, async () => {
+      await new Promise<void>(resolve => { release = resolve; });
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    vi.mocked(dashboardEventBus.publish).mockClear();
+    try {
+      await emitIdleBackgroundFrame(ds);
+
+      expect(ds.backgroundOnly).toBeUndefined();
+      expect(sessionUpdatePatches(vi.mocked(dashboardEventBus.publish).mock.calls))
+        .not.toContainEqual(expect.objectContaining({ backgroundOnly: true }));
+    } finally {
+      release();
+      await pending;
+    }
+  });
+
+  it('publishes a backgroundOnly SSE delta when status and background count stay unchanged', async () => {
+    const ds = deliveredBackgroundDs({ lastScreenStatus: 'idle', backgroundTaskCount: 1 });
+    vi.mocked(dashboardEventBus.publish).mockClear();
+
+    await emitIdleBackgroundFrame(ds);
+
+    expect(ds.backgroundOnly).toBe(true);
+    expect(sessionUpdatePatches(vi.mocked(dashboardEventBus.publish).mock.calls))
+      .toContainEqual(expect.objectContaining({ backgroundOnly: true }));
+  });
+
+  it('fans out backgroundOnly at a no-output scheduled terminal that keeps the earlier delivered turn', async () => {
+    // The main managed turn already delivered; one background task keeps the
+    // screen busy. A scheduled wake then ends completed with no output:
+    // recordTurnOutcome retains the previous delivered lastTurn (no
+    // commitLastTurn patch), so the terminal handler itself must fan out the
+    // projection flip instead of dropping syncBackgroundOnlyProjection's result.
+    const ds = deliveredBackgroundDs({ backgroundTaskCount: 1 });
+    const scheduledTurn = 'scheduled-wake-42';
+    ds.currentTurnId = scheduledTurn;
+    const initialRow = taskProjectionRow(ds);
+    expect(deriveSessionTaskStatus(initialRow)).toMatchObject({ kind: 'working' });
+    vi.mocked(dashboardEventBus.publish).mockClear();
+
+    (ds.worker as any).emit('message', terminalMsg(scheduledTurn));
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(ds.backgroundOnly).toBe(true);
+    const terminalPatches = sessionUpdatePatches(vi.mocked(dashboardEventBus.publish).mock.calls);
+    expect(terminalPatches).toContainEqual(expect.objectContaining({ backgroundOnly: true }));
+
+    // A later same-status/same-count working frame changes nothing in the
+    // projection; the terminal patch is what keeps an open SSE row aligned.
+    (ds.worker as any).emit('message', {
+      type: 'screen_update', content: 'scheduled background still running', status: 'working',
+      turnId: scheduledTurn, backgroundTasks: 1,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    const sseRow = applySessionPatches(initialRow, vi.mocked(dashboardEventBus.publish).mock.calls);
+    expect(deriveSessionTaskStatus(sseRow)).toEqual(deriveSessionTaskStatus(taskProjectionRow(ds)));
+    expect(deriveSessionTaskStatus(sseRow)).toMatchObject({ kind: 'delivered', background: 1 });
   });
 
   it('P1 keepalive: an untagged busy frame WITHOUT directSubmit does not reopen the card', async () => {

@@ -10,7 +10,7 @@ import { afterEach, beforeAll } from 'vitest';
 import { cleanupPrivateTmuxRoot } from './private-tmux-cleanup.js';
 import { nodeTsRunnerPrefix } from './ts-runner.js';
 import { privateTmuxEnv } from './private-tmux-env.js';
-import { workerTestModules, useWorkerTestModulesCleanup } from './worker-test-modules.js';
+import { workerTestModules, useWorkerTestModulesCleanup, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './worker-test-modules.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../../src/types.js';
 import { resolveCodexRpcInput } from '../../src/services/codex-rpc-input-policy.js';
 import { killWorkerTmuxSession } from './worker-tmux-session.js';
@@ -172,7 +172,7 @@ const sharedScope: FixtureCleanupScope = {
 export function useTraexAutoModelIntegrationCleanup(): void {
   beforeAll(() => {
     workerTestModules({ forceSource: !!process.env.BOTMUX_TEST_WORKER_BINARY });
-  }, 120_000);
+  }, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
   useWorkerTestModulesCleanup();
   afterEach(async () => {
     await cleanupFixtureScope(sharedScope);

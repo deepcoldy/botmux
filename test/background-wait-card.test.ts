@@ -1421,7 +1421,7 @@ describe('activeTurnSilentSchedule projection and SSE updates', () => {
       expect(ds.pendingRequiredReplyMissingReceipts).toBeUndefined();
       expect(publishMissing).toHaveBeenCalledOnce();
       expect(patches.at(-1)).toEqual({
-        status: 'dormant', activeTurnSilentSchedule: false, backgroundTaskCount: null,
+        status: 'dormant', activeTurnSilentSchedule: false, backgroundTaskCount: null, backgroundOnly: null,
       });
     } finally {
       unsubscribe();

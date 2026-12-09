@@ -191,6 +191,11 @@ describe('unrecorded-subtree latch (round-7 finding-2)', () => {
     ].join('\n'));
     // Construct BEFORE poisoning: the constructor reads the store to adopt a nonce.
     const backend = new MojoBackend({ bin } as never, 'sess-latch');
+    // This case exercises the fail-closed latch when the subtree cannot be proven
+    // terminated. On a delegated cgroup host the strong-boundary cleanup can prove
+    // the same record-failed subtree empty and intentionally clear the latch;
+    // layer 3 covers that strong kill path.
+    (backend as unknown as { strongBoundaryUnusable: boolean }).strongBoundaryUnusable = true;
     // Poison the containment store so recordContainmentHandle throws at spawn:
     // a real child is running that nothing durable describes, which is exactly
     // the fail-open the latch exists to prevent.
@@ -262,7 +267,7 @@ describe.runIf(delegated)('real cgroup v2: pre-registration fork escape (layer 3
 
     // ...and cgroup.kill (the record-failure containment path) reaps the whole
     // boundary, escapee included, proving emptiness via rmdir.
-    expect(killPreparedBoundary(prepared)).toBe(true);
+    expect(await killPreparedBoundary(prepared)).toBe(true);
     expect(await waitFor(() => {
       try { process.kill(escapee, 0); return false; } catch { return true; }
     })).toBe(true);

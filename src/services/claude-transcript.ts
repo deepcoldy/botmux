@@ -1992,6 +1992,15 @@ export interface TrailingAnswerOptions {
 export class AbsorbedReplyCollector {
   private readonly run: Array<{ kind: 'text' | 'thinking'; text: string; uuid: string }> = [];
   private complete = false;
+  /** firstResponseOnly: set once a response that wrote output has ended. */
+  private endedResponse: { messageId: unknown } | undefined;
+
+  /** `firstResponseOnly`: only the model's first response to the input counts.
+   *  A tool call before any output ends the run empty (the model went back to
+   *  its own work); a server-run tool counts, and so does any block other than
+   *  text or thinking. The run ends with that response: whatever follows it
+   *  (a Stop-hook continuation, another nudge) is not part of the answer. */
+  constructor(private readonly opts: { firstResponseOnly?: boolean } = {}) {}
 
   /** Feed the next record. Returns true once the reply is complete — output
    *  was written and the model then called a tool, or the turn ended
@@ -2008,20 +2017,34 @@ export class AbsorbedReplyCollector {
     if (isClaudeTurnDurationEvent(ev) || isMeaningfulUserEvent(ev) || isClaudeUserInterruptEvent(ev) || isFoldedQueuedCommandBoundary(ev)) {
       return (this.complete = true);
     }
+    // Claude Code writes each block of one response as its own record, all
+    // carrying that response's id and stop_reason: only those may follow.
+    if (this.endedResponse && !(hasTranscriptRole(ev, 'assistant')
+      && ev.message?.id !== undefined && ev.message.id === this.endedResponse.messageId)) {
+      return (this.complete = true);
+    }
     if (!hasTranscriptRole(ev, 'assistant') || !ev.uuid) return false;
     if (ev.isApiErrorMessage === true || isSyntheticNoModelReplyEvent(ev)) return false;
     const content = ev.message?.content;
     if (!Array.isArray(content)) return false;
     for (const block of content as any[]) {
       if (!block || typeof block !== 'object') continue;
-      if (block.type === 'tool_use') {
-        if (this.run.length > 0) this.complete = true;
+      // firstResponseOnly guards a private turn: any block but the model's
+      // own words is a tool boundary — a server-run tool (`server_tool_use`,
+      // `mcp_tool_use`), its result, or a type not known here.
+      if (block.type === 'tool_use' || (this.opts.firstResponseOnly === true
+        && block.type !== 'text' && block.type !== 'thinking' && block.type !== 'redacted_thinking')) {
+        if (this.run.length > 0 || this.opts.firstResponseOnly === true) this.complete = true;
         return this.complete;
       }
       const text = block.type === 'text' ? block.text : block.type === 'thinking' ? block.thinking : undefined;
       if (typeof text === 'string' && text.trim().length > 0) {
         this.run.push({ kind: block.type, text: text.trim(), uuid: ev.uuid });
       }
+    }
+    const stop = ev.message?.stop_reason;
+    if (this.opts.firstResponseOnly === true && this.run.length > 0 && typeof stop === 'string' && stop !== 'tool_use') {
+      this.endedResponse = { messageId: ev.message?.id };
     }
     return false;
   }
@@ -2065,10 +2088,11 @@ export const ABSORBED_REPLY_MAX_CHARS = 6_000;
 export function absorbedInputReplyText(
   events: readonly TranscriptEvent[],
   absorbedAtUuid: string,
+  opts: { firstResponseOnly?: boolean } = {},
 ): AbsorbedInputReply | undefined {
   const start = events.findIndex(ev => ev?.uuid === absorbedAtUuid);
   if (start < 0) return undefined;
-  const collector = new AbsorbedReplyCollector();
+  const collector = new AbsorbedReplyCollector(opts);
   for (let i = start + 1; i < events.length && !collector.feed(events[i]); i++) { /* feed until complete */ }
   return collector.reply();
 }

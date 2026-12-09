@@ -378,6 +378,7 @@ Requirements and limits:
 | `regularGroupMentionMode` | When an @ is required: `always` (default), `topic`, `never`, `ambient`. Override per group with `/mention-mode`. See [Mention mode](/en/mention-mode) |
 | `maxLiveWorkers` | Max sessions kept live at once, default 30. Beyond that, the least recently used sessions are suspended (background processes exit to free memory; the next message resumes them) |
 | `idleSuspendMinutes` | Suspend a session after it has been idle this many minutes. Unset by default, meaning idle sessions never time out |
+| `idleAutoCompact` | Default and notices for idle auto-compact ([`/idlecompact`](/en/slash-commands)), e.g. `{"enabled":true,"minutes":50,"notify":"compacted"}`. `enabled` / `minutes` (1–59, default 55) apply only to sessions that have no setting of their own; a session set with `/idlecompact on\|off\|minutes` or the card button (an explicit off included) keeps its own. `notify` applies to all of this bot's sessions: `all` (default, every notice), `compacted` (no "skipped, context too small" notice; completed compacts and failures still posted), `none` (nothing posted, log only). Unset fields inherit the [global setting](/en/global-settings#idle-auto-compact); with neither layer set it behaves as before: off by default, every notice posted |
 | `env` | Environment variables for this bot's sessions, `{ "KEY": "value" }`. See [GLM / third-party providers](#glm-provider) above and [Session environment](#session-env) below |
 | `envUnset` | Inherited variable names to remove from this bot's sessions, e.g. `["HTTPS_PROXY"]`. `PATH` / `HOME` and botmux-reserved variables can't be removed |
 | `envPolicy` | Process environment inheritance. Inherits the host environment by default; `strict` keeps only a baseline plus the names you list. See [Strict process environment](#strict-env) below |
@@ -882,6 +883,7 @@ A listener config contains:
 | `contentPolicy.includeMentionedOpenIds` | Match on who the message really @-mentions (`ou_xxx`, open_ids as seen by this app) |
 | `contentPolicy.matchMode` | `any` (default): any condition matches; `all`: every condition must match |
 | `contentPolicy.resolveDocumentTitles` | Default `false`. When keywords don't match, look up the **title** of Feishu doc links in the message with the bot's identity and match against that (the body isn't read) |
+| `precheck` | Optional local inbound precheck hook, writable only directly in `bots.json`; Dashboard/IPC cannot add, change, or clear it. See below |
 
 ```json
 {
@@ -903,6 +905,71 @@ Good to know:
 - **Each matched message starts its own session.**
 - **Up to about 30 seconds of delay**: Feishu pushes some messages in real time; messages from other bots and messages that don't @ the bot are picked up by a history poll every 30 seconds. So for third-party alert bots, the default `all_except_excluded` plus `"bot"` is the safest choice: the history API may not return an `open_id` for third-party bots, so exact `open_id` matching can miss them.
 - **Matching doc titles**: only HTTPS `docx` / `wiki` links. The app needs the published scopes `drive:drive.metadata:readonly` (read doc titles) and `wiki:node:read` (or `wiki:wiki:readonly`). Without permission, or if the bot can't see the doc, it falls back to the message text.
+
+### Local inbound precheck hook (optional)
+
+`precheck` lets a host-side external program run a quick decision before a matched listener message starts a new topic session. It is off by default and runs only when `enabled: true` and `command` is a non-empty array of strings. Replies in an existing session, direct @-mentions of the bot, cross-topic follow-ups, and durable-primary dispatch do not run the hook.
+
+**Security boundary**: the command runs with the daemon's privileges via direct `spawn` (`shell: false`), so only a trusted operator who can edit the local `bots.json` should configure it. Dashboard/IPC listener saves and preview requests reject any body containing a `precheck` field (`403 precheck_local_config_only`). Saving the listener form without that field preserves an existing `precheck`; a group switching from "inherit global settings" to custom also inherits the global rule's `precheck` once. Switching to "turn off listening" or deleting the custom rule still removes the whole rule under the existing semantics.
+
+`cwd` accepts only local `precheck.cwd`; when omitted, the child inherits the daemon process working directory. The Dashboard-editable listener `workingDir`, bot `defaultWorkingDir`, and `defaultOncall.workingDir` are all ignored for hooks, so a Dashboard writer cannot change where a relative script is executed. A leading `~` is expanded for the cwd and executable path. For relative executables or cwd-dependent files, set a trusted `precheck.cwd` explicitly or use an absolute (or `~/`-prefixed) executable path in `command`.
+
+| Field | Description |
+|-------|-------------|
+| `enabled` | Default `false`; run only when explicitly set to `true` |
+| `command` | Non-empty argv array; the first item is the executable. No shell is involved |
+| `cwd` | Optional local working directory |
+| `timeoutMs` | Per-run timeout; default `3000`, hard cap `5000`. Non-numeric, `0`, negative, or other invalid values use the default; positive values are floored and at least `1`ms |
+| `shadowOnly` | When `true`, log the decision and always continue to session start; never reply, skip, or invoke `releaseCommand` |
+| `releaseCommand` | Optional idempotent rollback argv. Best-effort when reply delivery fails, an `allow` is not admitted, or the precheck result is ambiguous. Default timeout `1500ms` |
+
+The program receives one line of UTF-8 JSON on stdin:
+
+```json
+{
+  "lark_app_id": "cli_example",
+  "chat_id": "oc_example_chat",
+  "root_message_id": "om_session_anchor",
+  "thread_root_id": "om_thread_root",
+  "message_id": "om_inbound_message",
+  "listener_name": "example-listener",
+  "title": "Card title",
+  "card_text": "Resolved card text",
+  "shadow_only": false
+}
+```
+
+`root_message_id` matches the topic anchor used by the ensuing session; `thread_root_id` is Lark's original thread root (equal to `message_id` outside a thread). The program writes one JSON line to stdout:
+
+- `{"action":"allow"}`: continue with the normal session flow.
+- `{"action":"reply_and_skip","reply_text":"…"}`: send a reply and skip starting a session. Optional `kind` and `reason` are recorded in logs. `"skip_reply": true` skips silently without sending a reply.
+- Unknown extra fields are ignored. Empty stdout, invalid JSON, an unknown action, missing `reply_text`, a non-zero exit, timeout, output overflow, or spawn failure all **fail open**: the reason is logged and the normal session flow continues. stdout is capped at 128 KiB and stderr at 16 KiB; the whole child process group is cleaned up after exit or timeout. Ambiguous outcomes that may have mutated state (timeout, non-zero exit, protocol error, etc.) also invoke `releaseCommand`, except for spawn failures. Shadow mode never invokes it.
+
+`releaseCommand` receives one JSON line with `lark_app_id`, `chat_id`, `root_message_id`, `thread_root_id`, `message_id`, `listener_name`, and `release_reason`. Reasons are `precheck_uncertain`, `reply_error`, `reply_uncertain`, `not_admitted`, and `handle_new_topic_failed`. Rollback failures are logged only and never block inbound dispatch. If the listener rule is disabled/replaced while the command is running, or the history-poll pass is aborted, the returned decision no longer sends a reply or starts a session; an `allow` that was not admitted still gets a best-effort `not_admitted` rollback.
+
+`reply_and_skip` follows the listener's `replyPolicy.mode`: `thread` replies in the original topic, `chat` replies to the message, and `none` sends nothing. Reply text is rendered as a Card 2.0 card and automatically falls back to plain text when the serialized Lark request exceeds 30KB. A deterministic reply UUID is derived from the bot and message so Lark can deduplicate retries.
+
+```json
+{
+  "groupMessageListenerOverrides": {
+    "oc_example_chat": {
+      "mode": "custom",
+      "listener": {
+        "enabled": true,
+        "prompt": "Analyze matched events and reply in the original thread.",
+        "replyPolicy": { "mode": "thread" },
+        "precheck": {
+          "enabled": true,
+          "command": ["/usr/local/bin/listener-precheck"],
+          "releaseCommand": ["/usr/local/bin/listener-precheck", "--release"],
+          "timeoutMs": 3000,
+          "shadowOnly": false
+        }
+      }
+    }
+  }
+}
+```
 
 ## Summary command
 

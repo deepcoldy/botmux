@@ -21,6 +21,8 @@ import * as larkCliAuth from '../src/services/lark-cli-auth.js';
 import { __resetUnattendedNoticesForTest } from '../src/core/capability-authorization.js';
 import { sessionAuthRequests } from '../src/core/session-auth-requests.js';
 import { __resetProviderAuthForTest } from '../src/core/provider-auth-request.js';
+import * as providerAuth from '../src/core/provider-auth-request.js';
+import { meegoAuthorizationContinuation } from '../src/core/meego-authorization-continuation.js';
 import { __resetPersonDirectoryForTest } from '../src/services/person-directory.js';
 import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
 import { __resetPlatformAuthorizationRequestForTest } from '../src/core/platform-authorization-request.js';
@@ -84,6 +86,23 @@ function post(action = 'auth-request', overrides: Record<string, unknown> = {}, 
     method: 'POST', headers,
     body: JSON.stringify({ scopes: ['im:chat:read'], originCapability: CAP, originTurnId: 'om_turn', ...overrides }),
   });
+}
+
+function promoteBotOwnerAuth(policy: TriggerUserAuthConfig): void {
+  session.managedTurnOrigin = {
+    capability: CAP, turnId: 'om_turn', callerOpenId: 'ou_sourcebot',
+    trustedCaller: {
+      requestUserOpenId: 'ou_sourcebot', requestUserUnionId: 'on_sourcebot',
+      requestLarkAppId: 'cli_test', senderType: 'bot',
+      botOwner: {
+        openId: 'ou_boundowner', unionId: 'on_boundowner',
+        email: 'bound@example.com', source: 'bot_config',
+      },
+    },
+  };
+  vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+    larkAppId: 'cli_test', larkAppSecret: 'test-secret', triggerUserAuth: policy,
+  }, resolvedBlockedUsers: [] } as any);
 }
 
 describe('agent authorization in a group chat', () => {
@@ -328,6 +347,25 @@ describe('agent authorization', () => {
     session.managedTurnOrigin.callerOpenId = 'ou_dispatch_bot';
     expect((await post()).status).toBe(403);
     expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+  });
+
+  it('delivers a promoted bot owner OAuth link privately on first request and pending reuse', async () => {
+    promoteBotOwnerAuth({
+      enabled: true, tools: ['lark-cli'], credentialSource: 'local', allowBotActorOwner: true,
+    });
+    vi.mocked(identities.getIdentity).mockReturnValue({
+      openId: 'ou_boundowner', type: 'user', source: 'contact_api', updatedAt: 0,
+    });
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const firstResponse = await post();
+    const first = await firstResponse.json();
+    expect(first).not.toHaveProperty('authUrl');
+    expect(first).toMatchObject({ ok: true, requestId: expect.any(String), delivery: 'dm' });
+    expect(dm).toHaveBeenCalledExactlyOnceWith('cli_test', 'ou_boundowner', expect.stringContaining(AUTH_URL));
+    const reused = await (await post()).json();
+    expect(reused).toMatchObject({ ok: true, requestId: first.requestId, delivery: 'dm' });
+    expect(reused).not.toHaveProperty('authUrl');
+    expect(dm).toHaveBeenCalledTimes(1);
   });
 
   it('refuses a delegated grant when target policy is withdrawn', async () => {
@@ -874,6 +912,78 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
 
   const ask = (overrides: Record<string, unknown> = {}) => post('auth-request', { scopes: undefined, provider: 'meego', ...overrides });
 
+  it('revokes a promoted owner Meego request while its login lookup is in flight', async () => {
+    const policy: TriggerUserAuthConfig = {
+      enabled: true, tools: ['bytedcli'], credentialSource: 'local', allowBotActorOwner: true,
+    };
+    promoteBotOwnerAuth(policy);
+    let entered!: () => void;
+    let release!: (value: { state: 'link'; authUrl: string }) => void;
+    const reading = new Promise<void>(resolve => { entered = resolve; });
+    vi.mocked(meegoAuth.requestMeegoLogin).mockImplementationOnce(() => {
+      entered();
+      return new Promise(resolve => { release = resolve; });
+    });
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const pending = ask();
+    await reading;
+    policy.allowBotActorOwner = false;
+    release({ state: 'link', authUrl: MEEGO_URL });
+    const response = await pending;
+    expect(dm).not.toHaveBeenCalled();
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, error: 'auth_policy_changed' });
+  });
+
+  it('a successful promoted botActorOwner Meego request keeps manual retry and arms no auto-continuation (R5 P2)', async () => {
+    meegoAuthorizationContinuation.dispose();
+    const policy: TriggerUserAuthConfig = {
+      enabled: true, tools: ['bytedcli'], credentialSource: 'local', allowBotActorOwner: true,
+    };
+    promoteBotOwnerAuth(policy); // promotion stays current: no mid-flight revocation
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const body = await (await ask()).json() as Record<string, unknown>;
+    expect(body).toMatchObject({ ok: true, provider: 'meego', status: 'delivered', delivery: 'dm' });
+    // The promoted turn's recorded caller is the source bot (senderType 'bot');
+    // the continuation core cannot recover a human caller for it (no_human_caller),
+    // so auto-resume must stay off and #4822's authorize-then-manual-retry path
+    // must be preserved: no agent promise, old footer, no armed wait.
+    const autoKey = t('provider_auth.meego_auto_continue');
+    expect(body.message).not.toContain(autoKey);
+    expect(String(dm.mock.calls[0][2])).toContain(t('auth_link.meego_footer'));
+    expect(String(dm.mock.calls[0][2])).not.toContain(t('auth_link.meego_footer_auto_continue'));
+    expect(meegoAuthorizationContinuation.loginCompleted('ou_boundowner', undefined)).toBe(0);
+    expect(meegoAuthorizationContinuation.consentGranted('cli_test', 'ou_boundowner')).toBe(0);
+    meegoAuthorizationContinuation.dispose();
+  });
+
+  it('revokes a promoted owner local ByteCloud request while its status lookup is in flight', async () => {
+    const policy: TriggerUserAuthConfig = {
+      enabled: true, tools: ['bytedcli'], credentialSource: 'local', allowBotActorOwner: true,
+    };
+    promoteBotOwnerAuth(policy);
+    vi.spyOn(bytedcliAuth, 'pendingBytedcliChallenge').mockReturnValue(null);
+    let entered!: () => void;
+    let release!: (value: { state: 'needs-login' }) => void;
+    const reading = new Promise<void>(resolve => { entered = resolve; });
+    vi.spyOn(bytedcliAuth, 'describeBytedcliAuth').mockImplementationOnce(() => {
+      entered();
+      return new Promise(resolve => { release = resolve; });
+    });
+    vi.mocked(bytedcliAuth.startBytedcliLogin).mockResolvedValue({
+      state: 'challenge', challenge: { authUrl: 'https://cloud.example/device?code=B1', completeToken: 'tok-b' },
+    });
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const pending = ask({ provider: 'bytedcli' });
+    await reading;
+    policy.allowBotActorOwner = false;
+    release({ state: 'needs-login' });
+    const response = await pending;
+    expect(dm).not.toHaveBeenCalled();
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, error: 'auth_policy_changed' });
+  });
+
   it('group: DMs the link to this turn\'s sender; the agent and the group never see it', async () => {
     const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
     const response = await ask();
@@ -887,6 +997,152 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
     expect(dm.mock.calls[0][2]).toContain(MEEGO_URL);
     expect(replies).toHaveLength(1);
     expect(replies.join('')).not.toContain(MEEGO_URL);
+  });
+
+  it('a delivered link tells both sides the turn continues by itself and arms that continuation', async () => {
+    meegoAuthorizationContinuation.dispose();
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const body = await (await ask()).json() as Record<string, unknown>;
+    expect(body).toMatchObject({ status: 'delivered', delivery: 'dm' });
+    expect(body.message).toContain(t('provider_auth.meego_auto_continue'));
+    expect(dm.mock.calls[0][2]).toContain(t('auth_link.meego_footer_auto_continue'));
+    expect(meegoAuthorizationContinuation.loginCompleted('ou_sender', 'dcar')).toBe(0);
+    expect(meegoAuthorizationContinuation.loginCompleted('ou_sender', undefined)).toBe(1);
+  });
+
+  it('a human steer during the auth window freezes the baseline: no wait armed and no auto-continue promise (R2 P2-3)', async () => {
+    meegoAuthorizationContinuation.dispose();
+    const registerSpy = vi.spyOn(meegoAuthorizationContinuation, 'register');
+    session.lastHumanMessageAt = 1_000_000; // human clock at request entry
+    vi.spyOn(larkClient, 'sendUserMessage').mockImplementation(async () => {
+      session.lastHumanMessageAt = 2_000_000; // same-turn steer consumed while delivery is in flight
+      return 'om_dm';
+    });
+    const body = await (await ask()).json() as Record<string, unknown>;
+    expect(body).toMatchObject({ status: 'delivered', delivery: 'dm' });
+    expect(body.message).not.toContain(t('provider_auth.meego_auto_continue'));
+    expect(registerSpy).toHaveBeenCalledOnce();
+    const armInput = registerSpy.mock.calls[0][1] as Record<string, unknown>;
+    expect(armInput).toMatchObject({ turnId: 'om_turn', humanAt: 1_000_000, channel: 'meego-login-event' });
+    expect(armInput.since).toEqual(expect.any(Number));
+    expect(meegoAuthorizationContinuation.loginCompleted('ou_sender', undefined)).toBe(0);
+    registerSpy.mockRestore();
+  });
+
+  // Two concurrent IPC sessions sharing one in-flight provider delivery must not
+  // alias the mutable result object or duplicate the per-call auto-continue text
+  // (R3 P2-2). Synchronization: the deferred DM marks the first delivery in
+  // flight; the provider spy confirms both handlers entered requestProviderAuth;
+  // a couple of event-loop flushes let the second caller attach to the inflight.
+  async function runSharedDeliveryPair(opts: {
+    secondSession: any;
+    secondPath: string;
+    secondOverrides?: Record<string, unknown>;
+  }): Promise<{ body1: Record<string, unknown>; body2: Record<string, unknown>; dm: ReturnType<typeof vi.spyOn>; providerSpy: ReturnType<typeof vi.spyOn> }> {
+    meegoAuthorizationContinuation.dispose();
+    vi.mocked(workerPool.findActiveBySessionId).mockImplementation((id: string) => {
+      if (id === 'auth-session') return session;
+      if (id === opts.secondPath) return opts.secondSession;
+      return undefined;
+    });
+    let releaseDm!: (id: string) => void;
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockImplementation(() =>
+      new Promise<string>(resolve => { releaseDm = resolve; }));
+    const providerSpy = vi.spyOn(providerAuth, 'requestProviderAuth');
+    const postSession = (sid: string, overrides: Record<string, unknown> = {}) =>
+      fetch(`http://127.0.0.1:${ipc.port}/api/sessions/${sid}/auth-request`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          scopes: undefined, originCapability: CAP, originTurnId: 'om_turn',
+          provider: 'meego', ...overrides,
+        }),
+      });
+    const p1 = postSession('auth-session');
+    const p2 = postSession(opts.secondPath, opts.secondOverrides ?? {});
+    await vi.waitFor(() => expect(dm).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(providerSpy).toHaveBeenCalledTimes(2));
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+    releaseDm('om_dm');
+    const [res1, res2] = await Promise.all([p1, p2]);
+    const body1 = await res1.json() as Record<string, unknown>;
+    const body2 = await res2.json() as Record<string, unknown>;
+    meegoAuthorizationContinuation.dispose();
+    return { body1, body2, dm, providerSpy };
+  }
+
+  it('two self-principal sessions sharing one delivery each get the auto-continue text exactly once (R3 P2-2)', async () => {
+    const session2: any = {
+      ...session,
+      session: { ...session.session, sessionId: 'auth-session-2' },
+      chatId: 'oc_test',
+      managedTurnOrigin: { capability: CAP, turnId: 'om_turn', callerOpenId: 'ou_sender' },
+    };
+    const { body1, body2, dm } = await runSharedDeliveryPair({ secondSession: session2, secondPath: 'auth-session-2' });
+    expect(body1).toMatchObject({ ok: true, status: 'delivered', delivery: 'dm' });
+    expect(body2).toMatchObject({ ok: true, status: 'delivered', delivery: 'dm' });
+    const autoKey = t('provider_auth.meego_auto_continue');
+    expect(String(body1.message).split(autoKey).length - 1).toBe(1);
+    expect(String(body2.message).split(autoKey).length - 1).toBe(1);
+    expect(dm).toHaveBeenCalledTimes(1); // the second caller shared the in-flight delivery
+  });
+
+  it('a non-arming BOTMUX_AS caller sharing the delivery gets no auto-continue text (R3 P2-2)', async () => {
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      triggerUserAuth: { enabled: true, tools: ['bytedcli'], allowSpeakerSwitch: true },
+    } } as any);
+    const sessionAs: any = {
+      ...session,
+      session: { ...session.session, sessionId: 'auth-session-as' },
+      chatId: 'oc_test',
+      managedTurnOrigin: {
+        capability: CAP, turnId: 'om_turn_as', callerOpenId: 'ou_other',
+        speakers: [
+          { openId: 'ou_other', turnId: 'om_turn_as' },
+          { openId: 'ou_sender', turnId: 'om_turn' },
+        ],
+      },
+    };
+    const { body1, body2, dm } = await runSharedDeliveryPair({
+      secondSession: sessionAs,
+      secondPath: 'auth-session-as',
+      secondOverrides: { originTurnId: 'om_turn_as', as: 'ou_sender' },
+    });
+    expect(body1).toMatchObject({ ok: true, status: 'delivered' });
+    expect(body2).toMatchObject({ ok: true, status: 'delivered' });
+    expect(body1.message).toContain(t('provider_auth.meego_auto_continue'));
+    expect(body2.message).not.toContain(t('provider_auth.meego_auto_continue'));
+    expect(dm).toHaveBeenCalledTimes(1);
+  });
+
+  it('a link for another speaker of the turn promises and arms no continuation', async () => {
+    meegoAuthorizationContinuation.dispose();
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      triggerUserAuth: { enabled: true, tools: ['bytedcli'], allowSpeakerSwitch: true },
+    } } as any);
+    session.managedTurnOrigin.speakers = [{ openId: 'ou_sender', turnId: 'om_turn' }, { openId: 'ou_other', turnId: 'om_other' }];
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const body = await (await ask({ as: 'ou_other' })).json() as Record<string, unknown>;
+    expect(body).toMatchObject({ status: 'delivered', delivery: 'dm' });
+    expect(dm.mock.calls[0][1]).toBe('ou_other');
+    expect(body.message).not.toContain(t('provider_auth.meego_auto_continue'));
+    expect(dm.mock.calls[0][2]).toContain(t('auth_link.meego_footer'));
+    expect(meegoAuthorizationContinuation.loginCompleted('ou_other', undefined)).toBe(0);
+  });
+
+  it('an undeliverable link or a ready login arms no continuation', async () => {
+    meegoAuthorizationContinuation.dispose();
+    vi.spyOn(larkClient, 'sendUserMessage').mockRejectedValue(new Error('230013 user not in scope'));
+    vi.spyOn(larkClient, 'sendEphemeralCard').mockRejectedValue(new Error('18053 topic group'));
+    const undeliverable = await (await ask()).json() as Record<string, unknown>;
+    expect(undeliverable).toMatchObject({ status: 'undeliverable' });
+    expect(undeliverable.message).not.toContain(t('provider_auth.meego_auto_continue'));
+    vi.mocked(meegoAuth.requestMeegoLogin).mockResolvedValue({ state: 'ready' });
+    expect(await (await ask()).json()).toMatchObject({ status: 'ready' });
+    expect(meegoAuthorizationContinuation.loginCompleted('ou_sender', undefined)).toBe(0);
   });
 
   it('DM fails: a card only the sender can see, in this chat; the link is never a group message', async () => {
@@ -1517,6 +1773,37 @@ esac
       .toContain("BYTEDCLI_USER_CLOUD_JWT='recovered-cloud-jwt'");
     expect(dm).not.toHaveBeenCalled();
     expect(replies).toEqual([]);
+  });
+
+  it('does not adopt a promoted owner ByteCloud login revoked during the asynchronous mint', async () => {
+    const policy: TriggerUserAuthConfig = {
+      enabled: true, tools: ['bytedcli'], credentialSource: 'local', allowBotActorOwner: true,
+    };
+    promoteBotOwnerAuth(policy);
+    session.reportedIdentityModel.model = 'proven';
+    cliIdentity.writeSessionIdentity(config.session.dataDir, 'auth-session', {
+      tool: 'bytedcli', mode: 'denied', turnId: 'om_turn', openId: 'ou_boundowner',
+      message: 'botmux: bytedcli 授权服务暂时不可用。\n[reason=provider_unavailable]',
+    }, 'proven');
+    onTestFinished(() => cliIdentity.forgetProvenIdentityContent(config.session.dataDir, 'auth-session'));
+    vi.spyOn(bytedcliAuth, 'describeBytedcliAuth').mockResolvedValue({ state: 'authorized' });
+    let entered!: () => void;
+    let release!: (value: { cloudJwt: string }) => void;
+    const minting = new Promise<void>(resolve => { entered = resolve; });
+    vi.spyOn(bytedcliAuth, 'mintBytedcliJwts').mockImplementationOnce(() => {
+      entered();
+      return new Promise(resolve => { release = resolve; });
+    });
+    const pending = ask({ provider: 'bytedcli' });
+    await minting;
+    policy.allowBotActorOwner = false;
+    release({ cloudJwt: 'revoked-owner-jwt' });
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, error: 'auth_policy_changed' });
+    const material = cliIdentity.recallProvenIdentityContent(config.session.dataDir, 'auth-session', 'om_turn', 'bytedcli');
+    expect(material).toContain('[reason=provider_unavailable]');
+    expect(material).not.toContain('revoked-owner-jwt');
   });
 
   it('returns status unavailable (HTTP 200) instead of 500 or ready when adopting local ByteCloud hits a second transient failure', async () => {

@@ -653,6 +653,8 @@ export type SessionEntryAgentHit = (
 };
 
 export interface Session {
+  /** Pins the environment overrides across continuation and daemon restarts. */
+  triggerEnvDigest?: string;
   /** Canonical directory assigned to this Oncall session. */
   oncallTraceDir?: string;
   /** Canonical Oncall root at allocation, independent of subsequent bot edits. */
@@ -1511,7 +1513,7 @@ export interface Session {
   cliRuntime?: import('./adapters/cli/runtime.js').CliRuntimeSnapshot;
   /** Optional CLI binary override frozen with `cliId`; used when no wrapper launcher is set. */
   cliPathOverride?: string;
-  /** CLI config profile dir frozen with `cliId` (claude-code: CLAUDE_CONFIG_DIR).
+  /** CLI config profile dir frozen with `cliId` (Claude: CLAUDE_CONFIG_DIR; Codex: CODEX_HOME).
    *  Frozen so a resume reads the transcript from the dir the CLI actually wrote,
    *  even after the bot's `cliConfigDir` changes. Absent = the CLI's default. */
   codexProfile?: string | null;
@@ -2791,9 +2793,11 @@ type DaemonToWorkerBase =
   * worker to reattach; PTY keeps its historical cold-resume behavior. */
   | { type: 'detach_for_transfer'; requestId: string }
   | { type: 'suspend' }
-  /** The CLI's UserPromptSubmit hook ran; the fingerprint and prefix of the
-   *  prompt it submitted, as the hook reported them. */
-  | { type: 'prompt_submitted'; fingerprint?: string; prefix?: string; nativeWake?: { requestId: string; taskIds: string[]; turnId?: string; dispatchAttempt?: number } }
+  /** The CLI's UserPromptSubmit hook ran. `fingerprint`/`prefix` are the raw
+   *  identity of the prompt as the hook received it; `keyCandidates` optionally
+   *  adds the one-layer `<pasted_content>`-unwrapped identity for candidate
+   *  disambiguation in the worker's written-input ledger (raw first). */
+  | { type: 'prompt_submitted'; fingerprint?: string; prefix?: string; keyCandidates?: Array<{ fingerprint: string; prefix?: string }>; nativeWake?: { requestId: string; taskIds: string[]; turnId?: string; dispatchAttempt?: number } }
   /** Kill the CLI and respawn it with --resume. `updateWorkingDir`（可选）
    *  用于角色切换的 cwd-move respawn：respawn 前把 worker 侧 lastInitConfig
    *  收敛到新目录，让 CLI 在新 cwd 冷启动（新 CLAUDE.md/记忆索引开场注入）
@@ -2925,6 +2929,7 @@ export type DaemonToWorker = DaemonToWorkerTransport & {
 type DaemonToWorkerTransport = DaemonToWorkerBase extends infer Message
   ? Message extends { type: 'init' }
     ? Omit<Message, 'loadedBotsConfigPath' | 'adoptSource'> & {
+        triggerEnv?: Record<string, string>;
         sessionTag?: SessionTagState;
         adoptSource?: 'tmux' | 'herdr' | 'zellij' | 'orca';
         adoptOrcaIdentity?: import('./services/orca-cli.js').OrcaExpectedTerminalIdentity;
@@ -3128,10 +3133,13 @@ export type WorkerToDaemonBase =
   | ({ type: 'codex_app_effort_result'; requestId: string } & CodexAppEffortResult)
   | ({ type: 'atomcode_effort_result'; requestId: string } & CodexAppEffortResult)
   | ({ type: 'atomcode_config_result'; requestId: string } & CodexAppEffortResult)
+  | { type: 'atomcode_usage_update'; nativeSessionId: string; usage: import('./services/atomcode-acp.js').AtomcodeAcpUsageUpdate }
+  | { type: 'atomcode_session_info'; nativeSessionId: string; info: import('./services/atomcode-acp.js').AtomcodeAcpSessionInfo }
   | ({ type: 'qoder_effort_result'; requestId: string } & CodexAppEffortResult)
   | ({ type: 'qoder_config_result'; requestId: string } & QoderConfigResult)
   | { type: 'qoder_usage_update'; nativeSessionId: string; usage: import('./services/qoder-acp.js').QoderAcpUsageUpdate }
   | { type: 'qoder_session_info'; nativeSessionId: string; info: import('./services/qoder-acp.js').QoderAcpSessionInfo }
+  | { type: 'qoder_available_commands'; nativeSessionId: string; commands: import('./services/qoder-live-notifications.js').QoderAvailableCommandSummary[] }
   | { type: 'codex_app_interrupt_target'; target?: { guide?: { count: number; tailId: string }; generation: string; turnEpoch: number; replyTurnId: string; dispatchAttempt?: number } }
   | { type: 'codex_app_interrupt_result'; requestId: string; status: 'delivered' | 'stale_turn' | 'delivery_failed' }
   | ({ type: 'codex_cli_effort_result'; requestId: string } & CodexAppEffortResult)
@@ -3341,6 +3349,13 @@ export type WorkerToDaemonBase =
        * sibling rather than of the viewer CLI. */
       enginePid?: number;
       engineProcStart?: string;
+      /** Actual app-server image. RPC viewers attest separately and must not
+       *  hide an older engine that still executes model/tool work. */
+      engineExe?: import('./services/cli-install-identity.js').ExecutableIdentity;
+      /** Mutable install entry selected for this app-server spawn. */
+      engineInstallEntry?: string;
+      /** `engineInstallEntry` resolved immediately before app-server start. */
+      engineInstallAtSpawn?: import('./services/cli-install-identity.js').ExecutableIdentity;
     }
   | {
       type: 'queued_activation_submitted';
@@ -3354,6 +3369,8 @@ export type WorkerToDaemonBase =
       type: 'active_runtime';
       model: string | null;
       reasoningEffort: string | null;
+      /** Live permission/execution mode reported by the executor (e.g. Qoder ACP `currentModeId`). */
+      mode?: string | null;
       modelBackendVariant?: 'standard' | 'max' | null;
       traexAutoModelRuntime?: import('./services/traex-auto-model.js').TraexAutoModelRuntimeState;
       /** True when re-seeded from historical pre-spawn conversation metadata rather than a live post-spawn turn. */
@@ -3484,23 +3501,6 @@ export type WorkerToDaemonBase =
    *  The daemon retires the worker once the current turn settles, so the next
    *  turn cold-starts on the new install. */
   | { type: 'cli_install_changed'; runningVersion: string; installedVersion: string }
-  /** A managed TRAE spawn is holding its input because another runtime with
-   *  incompatible content still occupies the shared physical skills cache.
-   *  The worker keeps waiting inside the gate; this is a status edge (the
-   *  daemon may surface it), never an input receipt. */
-  | {
-      type: 'traex_runtime_deferred';
-      /** RPC engages before spawnCli creates a pending runtime binding. Its
-       *  wait must not borrow the previous runtime's binding as episode proof. */
-      preBinding?: true;
-      blockers: Array<{ occupantId: string; comboKey: string; phase: 'starting' | 'running' | 'draining'; fixedPath?: boolean; pid?: number }>;
-      detail: string;
-      /** Turn this spawn is holding. Lets the daemon correct a scheduled run
-       *  that was already accounted as dispatched but whose worker is waiting
-       *  in the start gate (no input was accepted yet). */
-      turnId?: string;
-      dispatchAttempt?: number;
-    }
   | { type: 'antigravity_account'; accountId: string | null; attemptId?: string }
   | { type: 'runner_build_ready'; runnerBuildId: string }
   | {

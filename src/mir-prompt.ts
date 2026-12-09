@@ -4,7 +4,8 @@
  * Mir drives mircli in non-interactive Print Mode and can't consume botmux's
  * XML envelope directly, so `normalizeMircliPrompt` unwraps `<user_message>`
  * and flattens the surrounding context blocks (routing / role / sender /
- * mentions / available_bots / attachments / formatting) into plain prose.
+ * mentions / available_bots / attachments / formatting / response-style) into
+ * plain prose.
  *
  * This module is intentionally side-effect-free (no argv parsing, no process
  * wiring) — split out of `mir-runner.ts`, whose entrypoint runs `main()` on
@@ -155,6 +156,17 @@ function summarizeFormatting(content: string): string | undefined {
   return `Response formatting: ${guidance}`;
 }
 
+/** Operator-configured `<botmux_response_style>` contract (response-style
+ *  customization): the same flattening rule as formatting so the rule reaches
+ *  mircli as plain prose instead of being dropped by the envelope whitelist. */
+function summarizeResponseStyle(content: string): string | undefined {
+  const block = extractTaggedBlock(content, 'botmux_response_style');
+  if (!block) return undefined;
+  const contract = decodeXmlEntities(block).trim();
+  if (!contract) return undefined;
+  return `Response style: ${contract}`;
+}
+
 export function normalizeMircliPrompt(content: string): string {
   const userMessage = extractTaggedBlock(content, 'user_message');
   if (!userMessage) {
@@ -177,6 +189,8 @@ export function normalizeMircliPrompt(content: string): string {
   }
   const formatting = summarizeFormatting(content);
   if (formatting) sections.push(formatting);
+  const responseStyle = summarizeResponseStyle(content);
+  if (responseStyle) sections.push(responseStyle);
   sections.push(['User request:', decodeXmlEntities(userMessage)].join('\n'));
 
   const attachments = summarizeAttachments(content);

@@ -4,6 +4,12 @@ import {
 } from '../src/im/lark/local-address-policy.js';
 import { isHostCapabilityLink } from '../src/core/host-capability-link.js';
 
+// Construct UNC paths with ordinary escapes rather than String.raw templates:
+// the Bun test engine re-escapes a non-ASCII character that directly follows a
+// backslash inside String.raw, replacing it with an ASCII unicode escape text,
+// which feeds a mangled path to the policy and fails only on the bun leg.
+const uncPath = (server: string, ...parts: string[]): string => '\\\\' + [server, ...parts].join('\\');
+
 describe('local address presentation policy', () => {
   it.each([
     'drive:file:download drive:file:upload drive:file.like:readonly drive:file.meta.sec_label.read_only',
@@ -18,6 +24,55 @@ describe('local address presentation policy', () => {
     'https://example.com/api/file:download',
   ])('keeps non-URI scheme-like text unchanged: %s', text => {
     expect(sanitizeLocalAddressText(text)).toBe(text);
+  });
+
+  it.each([
+    String.raw`'(?:\\.|[^'\\])*'`,
+    String.raw`const stripped = code.replace(/'''[\s\S]*?'''|"""[\s\S]*?"""|'(?:\\[\s\S]|[^'\\])*'|"(?:\\[\s\S]|[^"\\])*"/g, ' ');`,
+    String.raw`/[.*+?^$(){}|[\]\\]/g`,
+    String.raw`'\\n' '\\r\\n' '\\s\\S' '\\foo\\bar' '\\\\'`,
+    String.raw`/\\?\w+/ /\\.\d+/ /\\.\s*/`,
+    String.raw`a + b \\ c + d`,
+    '好的~',
+  ])('keeps regex escapes, backslash literals and trailing tilde unchanged: %s', text => {
+    expect(sanitizeLocalAddressText(text)).toBe(text);
+  });
+
+  it.each([
+    String.raw`\\devbox\share\private.txt`,
+    String.raw`\\10.20.30.40\c$\secret.txt`,
+    String.raw`\\wsl$\Ubuntu\home\alice\a.txt`,
+    String.raw`\\wsl.localhost\Ubuntu\home\alice\a.txt`,
+    String.raw`\\?\C:\Users\alice\private.txt`,
+    String.raw`\\?\UNC\devbox\share\private.txt`,
+    String.raw`\\.\pipe\docker_engine`,
+    uncPath('devbox', '共享', 'secret.txt'),
+  ])('still masks Windows UNC and device paths: %s', path => {
+    expect(sanitizeLocalAddressText('路径：' + path, { internalFileLabel: '[F]' })).toBe('路径：[F]');
+  });
+
+  it.each([
+    uncPath('服务器', '共享', 'secret.txt'),
+    uncPath('服务器', 'c'),
+    uncPath('服务器', '我'),
+    String.raw`\\a\b\c.txt`,
+    String.raw`\\a\share\f.txt`,
+    String.raw`\\S\c$`,
+  ])('masks Unicode and one-character-server UNC paths: %s', path => {
+    expect(sanitizeLocalAddressText('路径：' + path, { internalFileLabel: '[F]' })).toBe('路径：[F]');
+  });
+
+  it.each([
+    String.raw`(?:\\a\b)`,
+    String.raw`\\a\b`,
+  ])('keeps ambiguous one-character-server escape shapes readable: %s', text => {
+    expect(sanitizeLocalAddressText(text)).toBe(text);
+  });
+
+  it('still masks a two-character server with a one-character share', () => {
+    // Structurally identical to a regex escape, but the ASCII branch keeps the
+    // security-leaning masking choice for established >=2-char server names.
+    expect(sanitizeLocalAddressText(String.raw`\\ab\c`, { internalFileLabel: '[F]' })).toBe('[F]');
   });
 
   it.each([

@@ -488,6 +488,33 @@ describe('native Codex model preference persistence', () => {
   });
 });
 
+describe('frozen Codex config home persistence', () => {
+  it.each([undefined, '/home-a'])('keeps home %s and launch identity through delayed metadata and reload', async home => {
+    vi.useFakeTimers();
+    try {
+      init('test-app');
+      const row = createSession('chat-home', 'root-home', 'before launch');
+      const stale = structuredClone(row);
+      setTimeout(() => updateSession({ ...stale, title: 'delayed metadata' }), 100);
+      updateSession({ ...row, cliId: 'codex', cliConfigDir: home, agentFrozen: true });
+      await vi.advanceTimersByTimeAsync(100);
+      init('test-app');
+      expect(getSession(row.sessionId)).toMatchObject({ cliId: 'codex', agentFrozen: true, title: 'delayed metadata' });
+      expect(getSession(row.sessionId)?.cliConfigDir).toBe(home);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('rejects a conflicting home without replacing the durable routing', () => {
+    init('test-app');
+    const row = createSession('chat-home-conflict', 'root-home-conflict', 'home');
+    updateSession({ ...row, cliId: 'codex', cliConfigDir: '/home-a', agentFrozen: true });
+    expect(() => updateSession({ ...row, cliId: 'codex', cliConfigDir: '/home-b', agentFrozen: true }))
+      .toThrow('Codex config home is immutable');
+    init('test-app');
+    expect(getSession(row.sessionId)?.cliConfigDir).toBe('/home-a');
+  });
+});
+
 describe('principal lane durable store', () => {
   const appId = 'app-principal-lanes';
   const now = '2026-09-19T08:00:00.000Z';

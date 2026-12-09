@@ -104,6 +104,12 @@ export interface CustomizationState {
    *  (e.g. `ai.routing.no_visible_output_ok`). Absent = follow the shipped
    *  gating logic; present = force that boolean regardless. */
   conditionalLines?: Record<string, boolean>;
+  /** Extra response-style contract appended to every turn as
+   *  `<botmux_response_style>` for the locale it is set in. Absent or blank =
+   *  nothing is injected, so the prompt stays byte-identical to the baseline.
+   *  Unlike `promptOverrides` this has no shipped factory text: it is an
+   *  additional block the operator opts into, not a replacement for one. */
+  responseStyle?: Partial<Record<Locale, string>>;
   /** Built-in skill overrides keyed by skill name (e.g. `botmux-send`). */
   builtinSkills?: Record<string, BuiltinSkillOverride>;
   /** Last-modified ISO timestamp of the state as a whole. */
@@ -225,6 +231,15 @@ function coerceState(raw: unknown): CustomizationState {
       if (typeof v === 'boolean' && k) cl[k] = v;
     }
     if (Object.keys(cl).length) out.conditionalLines = cl;
+  }
+
+  if (r.responseStyle && typeof r.responseStyle === 'object') {
+    const rs: Partial<Record<Locale, string>> = {};
+    for (const [loc, v] of Object.entries(r.responseStyle as Record<string, unknown>)) {
+      // Blank is the same as absent: it must not inject an empty envelope.
+      if (isLocaleKey(loc) && typeof v === 'string' && v.trim()) rs[loc] = v;
+    }
+    if (Object.keys(rs).length) out.responseStyle = rs;
   }
 
   if (r.builtinSkills && typeof r.builtinSkills === 'object') {
@@ -474,6 +489,30 @@ export function setConditionalLine(
     else cl[key] = value;
     if (Object.keys(cl).length) state.conditionalLines = cl;
     else delete state.conditionalLines;
+    writeStateUnlocked(root, state);
+    return state;
+  });
+}
+
+/** Set (value set) or clear (value === null) the extra response-style contract
+ *  for a locale. A blank value clears it — an empty envelope must never render. */
+export function setResponseStyle(
+  locale: Locale,
+  value: string | null,
+  scope: CustomizationScope = DEFAULT_CUSTOMIZATION_SCOPE,
+): CustomizationState {
+  if (value !== null && Buffer.byteLength(value, 'utf-8') > MAX_PROMPT_OVERRIDE_BYTES) {
+    throw new Error('prompt_override_too_large');
+  }
+  const root = customizationsRoot(scope);
+  return withStateLock(root, () => {
+    try { snapshotCurrentUnlocked(root, `${value === null ? 'reset' : 'set'} response style (${locale})`); } catch { /* best-effort */ }
+    const state = readStateFromDisk(root);
+    const rs = { ...(state.responseStyle ?? {}) };
+    if (value === null || !value.trim()) delete rs[locale];
+    else rs[locale] = value;
+    if (Object.keys(rs).length) state.responseStyle = rs;
+    else delete state.responseStyle;
     writeStateUnlocked(root, state);
     return state;
   });

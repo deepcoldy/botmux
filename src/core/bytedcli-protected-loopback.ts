@@ -43,16 +43,22 @@ export function managedSessionLoopbackServices(port: number): ProtectedLoopbackS
 export async function resolveProtectedExecutionPeer(
   req: IncomingMessage, rawBody: Buffer, sessionId: string, serviceId: string,
   findSession: (id: string) => DaemonSession | undefined,
+  options?: { onRefusal?: (detail: string) => void },
 ): Promise<LoopbackPeerResolution & { current?: () => boolean }> {
   const token = req.headers[PROTECTED_LOOPBACK_ATTESTATION_HEADER];
   if (token === undefined) return resolveLoopbackPeerProcesses({
     remoteAddress: req.socket.remoteAddress, remotePort: req.socket.remotePort, localPort: req.socket.localPort,
+    onRefusal: options?.onRefusal,
   });
-  if (!isLoopbackPeer(req.socket.remoteAddress)) return { ok: false, reason: 'not_loopback' };
+  if (!isLoopbackPeer(req.socket.remoteAddress)) {
+    options?.onRefusal?.('not_loopback');
+    return { ok: false, reason: 'not_loopback' };
+  }
   const ds = findSession(sessionId), key = ds?.protectedLoopbackProxyAttestation;
   const contentType = req.headers['content-type'];
   if (typeof token !== 'string' || typeof contentType !== 'string' || !key
     || !ds?.worker || ds.worker.killed || ds.workerGeneration !== key.workerGeneration) {
+    options?.onRefusal?.('relay_attestation_unavailable');
     return { ok: false, reason: 'peer_unresolved' };
   }
   const worker = ds.worker;
@@ -69,5 +75,9 @@ export async function resolveProtectedExecutionPeer(
     && ds.protectedLoopbackProxyAttestation === key && ds.workerGeneration === key.workerGeneration
     && ds.managedTurnOrigin?.turnId === turnId && ds.managedTurnOrigin?.dispatchAttempt === dispatchAttempt
     && verifyProtectedLoopbackProxyAttestation(key.secret, token, expected) !== null;
-  return peer ? { ok: true, peer, current } : { ok: false, reason: 'peer_unresolved' };
+  if (!peer) {
+    options?.onRefusal?.('relay_signature_invalid');
+    return { ok: false, reason: 'peer_unresolved' };
+  }
+  return { ok: true, peer, current };
 }

@@ -60,6 +60,7 @@ import {
   resolvePlatformRequestBinding,
   type DashboardRequestIdentity,
 } from './dashboard/request-identity.js';
+import { localPeerRequestAllowed } from './dashboard/local-peer.js';
 import { AuthSessionConnectionRegistry } from './dashboard/auth-session-connections.js';
 import { createDashboardEventsStream, type DashboardEventAudience } from './dashboard/events-sse.js';
 import {
@@ -159,6 +160,7 @@ import {
   redactSettingsForPublic,
   sessionBoardAudienceFor,
 } from './dashboard/public-redact.js';
+import { attachSessionTaskStatus, includesSessionTaskStatus } from './dashboard/session-task-status-include.js';
 import { handleWebhookRoute } from './dashboard/webhook-routes.js';
 import { handleUsageAnalyticsApi } from './dashboard/usage-analytics-api.js';
 import { handleSubstituteRoutesApi } from './dashboard/substitute-routes-api.js';
@@ -400,7 +402,7 @@ import {
   normalizeQuotaFallbackBotConfig,
   type QuotaFallbackBotConfig,
 } from './services/quota-fallback.js';
-import { addChatToFeedGroup, createFeedGroup, FEED_GROUP_SCOPES, FeedGroupApiError, listFeedGroups } from './dashboard/feed-groups.js';
+import { addChatToFeedGroup, createFeedGroup, FEED_GROUP_SCOPES, FeedGroupApiError, isFeedGroupUserAuthError, listFeedGroups } from './dashboard/feed-groups.js';
 import { generateAuthUrl, handleCallbackUrl, handleCallbackUrlDetailed, isCallbackUrl, callbackOrigin } from './utils/user-token.js';
 import { answerOAuthLoopbackCallback, dashboardOAuthCallbackBody } from './utils/oauth-loopback-page.js';
 import { findEntryIndex, readRawConfig, requireConfigPath, rmwBotEntry, writeRawConfigAtomic } from './services/config-store.js';
@@ -718,8 +720,35 @@ function previewContentCapabilityAuthSession(capability: string, sessionId: stri
   return verified.ok ? verified.claims.authSessionId : null;
 }
 
+/**
+ * 「本机直连免 token」开关（`dashboard.trustLocalPeer`，默认关）。
+ * `~/.botmux/config.json` 里由 Dashboard 设置页写入的值优先；缺省回落到
+ * config.ts 的环境变量默认（`BOTMUX_DASHBOARD_TRUST_LOCAL_PEER`，默认 false）。
+ * 每次请求现读全局配置，设置页翻转后无需重启 dashboard。
+ */
+function dashboardTrustLocalPeerEnabled(): boolean {
+  return readGlobalConfig().dashboard?.trustLocalPeer ?? config.dashboard.trustLocalPeer;
+}
+
+/**
+ * The single passwordless-local admission decision for HTTP and WS. Only the
+ * raw socket peer and raw Host participate; forwarded/public hostnames are not
+ * part of this trust signal. Main HTTP requests compute this once and pass the
+ * same boolean to identity resolution and the request gate.
+ */
+function dashboardLocalPeerRequestAllowed(req: IncomingMessage): boolean {
+  return localPeerRequestAllowed(
+    dashboardTrustLocalPeerEnabled(),
+    req.socket.remoteAddress,
+    req.headers.host,
+  );
+}
+
 /** P1-7：身份判定只此一处（legacy > 平台角色 > H5），门禁选择也只读它的结论。 */
-function dashboardRequestIdentity(req: IncomingMessage): DashboardRequestIdentity | null {
+function dashboardRequestIdentity(
+  req: IncomingMessage,
+  localPeer = dashboardLocalPeerRequestAllowed(req),
+): DashboardRequestIdentity | null {
   const peer = platformTunnelIdentityForPeer(req.socket);
   const bindings = readPlatformBindings();
   // A data stream may outlive its control socket, and a remote-unbound delete
@@ -747,6 +776,10 @@ function dashboardRequestIdentity(req: IncomingMessage): DashboardRequestIdentit
     platformActorScope: platformDashboardActorScope,
     legacyAuthSessionId: legacyDashboardAuthSessionId,
     h5: dashboardH5Auth.resolve(req),
+    // 本机直连免 token 是默认关的信任面扩张：只有开关显式开启、TCP 对端与
+    // 原始 Host 都明确指向本机时，才合成 legacy owner。主 HTTP 入口把同一份
+    // 判定结果同时交给身份与 gate；其它 HTTP/WS 调用方由默认参数现算。
+    localPeer,
   });
 }
 
@@ -1577,6 +1610,8 @@ interface ResolvedDashboardSettings {
   worktreeRoot: string;
   larkOpenApiBaseUrls: { feishu: string; lark: string };
   publicReadOnly: boolean;
+  /** Default-OFF switch: local TCP peers (loopback / host NIC addresses) auto-owner. */
+  trustLocalPeer: boolean;
   openTerminalInFeishu: boolean;
   taskProgressInCard: boolean;
   taskProgressMinSteps: number;
@@ -2376,6 +2411,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       lark: global.larkOpenApiBaseUrls?.lark ?? '',
     },
     publicReadOnly: dashboard.publicReadOnly ?? config.dashboard.publicReadOnly,
+    trustLocalPeer: dashboard.trustLocalPeer ?? config.dashboard.trustLocalPeer,
     openTerminalInFeishu: dashboard.openTerminalInFeishu === true,
     taskProgressInCard: dashboard.taskProgressInCard === true,
     taskProgressMinSteps: dashboard.taskProgressMinSteps ?? 3,
@@ -5118,7 +5154,8 @@ const server = createServer(async (req, res) => {
 
     const isApiTokenRequest = apiTokenGate.kind === 'allow';
     const activeToken = currentDashboardToken();
-    const requestIdentity = isApiTokenRequest ? null : dashboardRequestIdentity(req);
+    const localPeer = isApiTokenRequest ? false : dashboardLocalPeerRequestAllowed(req);
+    const requestIdentity = isApiTokenRequest ? null : dashboardRequestIdentity(req, localPeer);
     const globalDashboardConfig = readGlobalConfig().dashboard;
     const publicReadOnly = globalDashboardConfig?.publicReadOnly
       ?? config.dashboard.publicReadOnly;
@@ -5144,6 +5181,7 @@ const server = createServer(async (req, res) => {
           tokenFromRequest: authedToken(req, url, activeToken),
           activeToken,
           publicReadOnly,
+          localPeer,
         });
     const { legacyAuthed, allowOwnerActor, canManageHost, workbenchOnlyIdentity, decision } = gateResult;
     // Private platform diagnostics have a JSON 403 gate even when the generic
@@ -5749,6 +5787,7 @@ const server = createServer(async (req, res) => {
     })) return;
 
     if (req.method === 'GET' && url.pathname === '/api/sessions') {
+      const includeTaskStatus = includesSessionTaskStatus(url.searchParams);
       let refreshedAppIds: Set<string> | undefined;
       // Per-app sessionIds covered by this round's successful snapshots.
       // hydrateSessions only upserts, so a successful but empty/partial
@@ -5821,7 +5860,8 @@ const server = createServer(async (req, res) => {
       const browserLark = projectSessionPreviewsForBrowser(enriched);
       lazyTopicLinkBackfill.trigger(browserLark);
       const projected = new Map((projectSessionsForAudience(browserLark,sessionBoardAudience) as Array<Record<string,unknown>&{sessionId:string}>).map(row=>[row.sessionId,row]));
-      return jsonRes(res,200,{...page,...providerFields,sessions:page.sessions.flatMap(row=>row.provider==='wecom'?[row]:projected.has(row.sessionId)?[projected.get(row.sessionId)!]:[])});
+      const sessions = page.sessions.flatMap(row=>row.provider==='wecom'?[row]:projected.has(row.sessionId)?[projected.get(row.sessionId)!]:[]);
+      return jsonRes(res,200,{...page,...providerFields,sessions:attachSessionTaskStatus(sessions, includeTaskStatus)});
     }
 
     // Desktop / operator UI: aggregate pending ask-hooks across daemons.
@@ -8471,13 +8511,34 @@ const server = createServer(async (req, res) => {
     }
 
     // ─── Message listeners (proxy to daemon) ───────────────────────────────
+    const rejectDashboardPrecheckWrite = (rawBody: string): boolean => {
+      try {
+        const parsed = JSON.parse(rawBody);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+        const obj = parsed as Record<string, unknown>;
+        const nested = obj.listener && typeof obj.listener === 'object' && !Array.isArray(obj.listener)
+          ? obj.listener as Record<string, unknown>
+          : undefined;
+        if (Object.prototype.hasOwnProperty.call(obj, 'precheck')
+            || (nested && Object.prototype.hasOwnProperty.call(nested, 'precheck'))) {
+          res.writeHead(403, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'precheck_local_config_only' }));
+          return true;
+        }
+      } catch {
+        // Malformed JSON continues to daemon's 400 bad_json handler.
+      }
+      return false;
+    };
     const mGlobalListener = url.pathname.match(/^\/api\/global-message-listener\/([^/]+)$/);
     if (mGlobalListener && (req.method === 'GET' || req.method === 'PUT')) {
       const larkAppId = decodeURIComponent(mGlobalListener[1]);
       const chunks: Buffer[] = [];
       if (req.method === 'PUT') for await (const c of req) chunks.push(c as Buffer);
+      const putBody = req.method === 'PUT' ? (Buffer.concat(chunks).toString('utf8') || '{}') : '';
+      if (req.method === 'PUT' && rejectDashboardPrecheckWrite(putBody)) return;
       const upstream = await proxyToDaemon(larkAppId, '/api/global-message-listener', req.method === 'PUT'
-        ? { method: 'PUT', headers: { 'content-type': 'application/json' }, body: Buffer.concat(chunks).toString('utf8') || '{}' }
+        ? { method: 'PUT', headers: { 'content-type': 'application/json' }, body: putBody }
         : { method: 'GET' });
       res.writeHead(upstream.status, { 'content-type': 'application/json' }); res.end(await upstream.text()); return;
     }
@@ -8487,8 +8548,10 @@ const server = createServer(async (req, res) => {
       const chatId = mGroupListener[2] ? `/${encodeURIComponent(decodeURIComponent(mGroupListener[2]))}` : '';
       const chunks: Buffer[] = [];
       if (req.method === 'PUT') for await (const c of req) chunks.push(c as Buffer);
+      const putBody = req.method === 'PUT' ? (Buffer.concat(chunks).toString('utf8') || '{}') : '';
+      if (req.method === 'PUT' && rejectDashboardPrecheckWrite(putBody)) return;
       const upstream = await proxyToDaemon(larkAppId, `/api/group-message-listeners${chatId}`, req.method === 'PUT'
-        ? { method: 'PUT', headers: { 'content-type': 'application/json' }, body: Buffer.concat(chunks).toString('utf8') || '{}' }
+        ? { method: 'PUT', headers: { 'content-type': 'application/json' }, body: putBody }
         : { method: 'GET' });
       res.writeHead(upstream.status, { 'content-type': 'application/json' }); res.end(await upstream.text()); return;
     }
@@ -8521,6 +8584,7 @@ const server = createServer(async (req, res) => {
         const chunks: Buffer[] = [];
         for await (const c of req) chunks.push(c as Buffer);
         const raw = Buffer.concat(chunks).toString('utf8') || '{}';
+        if (rejectDashboardPrecheckWrite(raw)) return;
         const upstream = await proxyToDaemon(larkAppId, `/api/message-listeners/${encodeURIComponent(chatId)}/${op}`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -8544,6 +8608,7 @@ const server = createServer(async (req, res) => {
         const chunks: Buffer[] = [];
         for await (const c of req) chunks.push(c as Buffer);
         const raw = Buffer.concat(chunks).toString('utf8') || '{}';
+        if (rejectDashboardPrecheckWrite(raw)) return;
         const upstream = await proxyToDaemon(larkAppId, `/api/message-listeners/${encodeURIComponent(chatId)}`, {
           method: 'PUT',
           headers: { 'content-type': 'application/json' },
@@ -9332,25 +9397,60 @@ const server = createServer(async (req, res) => {
         ? [...bots.filter(bot => bot.larkAppId === requestedAppId), ...bots.filter(bot => bot.larkAppId !== requestedAppId)]
         : bots;
       let loginRequired = false;
+      // 第一个真正需要用户 OAuth 的 bot：多 bot 混合失败时（如 A 是应用 scope
+      // 错误 99991672、B 是 user token 过期 99991677），前端必须拿这个 id 去
+      // 请求 auth-url，否则 auth-url 默认选配置顺序第一的 bot（A），给修不好的
+      // 应用配置问题重复发起 OAuth。
+      let loginAppId = '';
+      let lastUpstreamError: FeedGroupApiError | undefined;
       for (const bot of ordered) {
         try {
           const groups = await listFeedGroups(withFeedGroupOwner(bot));
           return jsonRes(res, 200, { ok: true, larkAppId: bot.larkAppId, groups });
         } catch (error) {
-          if (error instanceof FeedGroupApiError && error.code === 'user_login_required') {
+          // 只有「owner 用户授权失效/不足、重新走用户 OAuth 可修复」的错误才归一
+          // 为 user_login_required（99991677/99991679/20005/条件性 99991668/
+          // 直接 401/本地无 token）。应用 scope 未开通（99991672/20027）、
+          // HTTP 403 资源权限、畸形目录等不进此分支。
+          if (isFeedGroupUserAuthError(error)) {
             loginRequired = true;
+            if (!loginAppId) loginAppId = bot.larkAppId;
             continue;
           }
+          if (error instanceof FeedGroupApiError) lastUpstreamError = error;
           if (requestedAppId && bot.larkAppId === requestedAppId) {
             const e = error as FeedGroupApiError;
-            return jsonRes(res, e.status ?? 502, { ok: false, error: e.code ?? 'feed_group_list_failed', message: e.message });
+            // 非用户授权类的上游 401/403 不能原样透传成 Dashboard 401：SPA 全局
+            // fetch 包装会把未标记 scope 的 401 判成 Dashboard 登录失效并弹遮罩。
+            // 这类上游权限/网关失败统一映射 502，原始 code/message 保留在体里。
+            const upstreamStatus = e.status === 401 || e.status === 403 ? 502 : (e.status ?? 502);
+            return jsonRes(res, upstreamStatus, {
+              ok: false,
+              error: e.code ?? 'feed_group_list_failed',
+              message: e.message,
+            });
           }
         }
       }
-      return jsonRes(res, loginRequired ? 401 : 503, {
+      // 这个 401 是「飞书标签的 owner 用户授权」缺失/失效，Dashboard 登录本身
+      // 有效；打 scope 让 SPA 全局 fetch 包装不要弹 Dashboard 登录失效遮罩
+      // （见 fetch-auth-guard）。loginAppId 供前端把 auth-url 指向正确的 bot。
+      if (loginRequired) {
+        res.setHeader('x-botmux-auth-scope', 'feishu-user');
+        return jsonRes(res, 401, {
+          ok: false,
+          error: 'user_login_required',
+          message: '尚未获得飞书标签权限，请点击「立即授权」按钮进行授权。',
+          ...(loginAppId ? { loginAppId } : {}),
+        });
+      }
+      // 非用户授权类失败（应用 scope 配置 99991672/20027、资源权限 403、
+      // 上游响应异常等）保留原始 code/message，前端如实展示原因 + 重试，
+      // 不误导成「立即授权」。
+      return jsonRes(res, 503, {
         ok: false,
-        error: loginRequired ? 'user_login_required' : 'feed_group_api_unavailable',
-        message: loginRequired ? '尚未获得飞书标签权限，请点击「立即授权」按钮进行授权。' : '没有可用于读取标签的飞书机器人。',
+        error: lastUpstreamError?.code ?? 'feed_group_api_unavailable',
+        message: lastUpstreamError?.message || '没有可用于读取标签的飞书机器人。',
       });
     }
 

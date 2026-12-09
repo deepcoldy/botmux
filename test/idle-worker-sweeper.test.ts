@@ -45,6 +45,7 @@ import { updateSession } from '../src/services/session-store.js';
 import { persistentBackendTargetForSession } from '../src/core/persistent-backend.js';
 import { __testOnly_setSuspendBackingVerifier, hasPendingPrimarySuspendForBot, suspendWorkerAsync } from '../src/core/worker-pool.js';
 import { AutoCompactCoordinator } from '../src/core/auto-compact.js';
+import { syncIdleAutoCompactDefault } from '../src/core/idle-auto-compact.js';
 
 function ds(sessionId: string, backendType: string, lastMessageAt: number, worker = {}) {
   return {
@@ -356,6 +357,10 @@ describe('maintenance idle suspension', () => {
     ['idle auto compact arm', (d: any) => { d.idleAutoCompactArm = { at: now, busy: false }; }],
     ['idle auto compact warm (enabled)', (d: any) => {
       d.session.idleAutoCompact = { enabled: true };
+      d.idleAutoCompactWarmSince = now;
+    }],
+    ['idle auto compact warm (on by the bot / global default)', (d: any) => {
+      syncIdleAutoCompactDefault(d.session, { enabled: true });
       d.idleAutoCompactWarmSince = now;
     }],
     ['accepted input', (d: any) => {

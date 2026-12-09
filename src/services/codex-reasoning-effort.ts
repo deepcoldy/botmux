@@ -79,6 +79,12 @@ const SIX_LEVEL_MODELS = new Set([
   'gpt-5.6-sol', 'gpt-5.6-terra',
 ]);
 const FIVE_LEVEL_MODELS = new Set(['gpt-6-luna', 'gpt-5.6-luna']);
+// Seed Ultra is a verified Codex orchestration mode. It does not imply that the
+// fixed Seed High inference supports a separate Max reasoning budget, so these
+// rows add `ultra` without adding `max`.
+const SEED_ULTRA_MODELS = new Set(['seed-evolving', 'seed-2.1-pro', 'seed-2.1-turbo']);
+/** The common four plus `ultra`; Seed's `max` inference tier is unverified. */
+const SEED_ULTRA_EFFORTS: readonly CodexReasoningEffort[] = [...CODEX_COMMON_REASONING_EFFORTS, 'ultra'];
 // Grok's model catalog advertises xhigh for both 4.7 variants too.
 const GROK_XHIGH_MODELS = new Set(['grok-4.6', 'grok-4.7', 'grok-4.7-build-fast']);
 const TRAEX_REASONING_EFFORTS_BY_MODEL = new Map<string, readonly CodexReasoningEffort[]>([
@@ -174,10 +180,12 @@ function codexStaticTableVerdict(model: string | undefined): CodexStaticTableVer
   const raw = model?.trim().toLowerCase() ?? '';
   if (SIX_LEVEL_MODELS.has(raw)) return { levels: CODEX_REASONING_EFFORTS, direct: true };
   if (FIVE_LEVEL_MODELS.has(raw)) return { levels: CODEX_REASONING_EFFORTS.slice(0, 5), direct: true };
+  if (SEED_ULTRA_MODELS.has(raw)) return { levels: SEED_ULTRA_EFFORTS, direct: true };
   const key = modelCatalogKey(model);
   if (key !== raw) {
     if (SIX_LEVEL_MODELS.has(key)) return { levels: CODEX_REASONING_EFFORTS, direct: false };
     if (FIVE_LEVEL_MODELS.has(key)) return { levels: CODEX_REASONING_EFFORTS.slice(0, 5), direct: false };
+    if (SEED_ULTRA_MODELS.has(key)) return { levels: SEED_ULTRA_EFFORTS, direct: false };
   }
   return undefined;
 }
@@ -425,6 +433,13 @@ export function reasoningEffortsForCliModel(
     // Match only launchable names of the verified model/variant. An omitted
     // model follows the user's MCode default, which may be M3 or a custom
     // provider; neither an alias nor a substring proves effort support.
+    // The `#variant` suffix is part of the launchable name: new ACP ad values
+    // are `provider/model[#variant]`, and `#thinking` is the verified
+    // thinking variant for M3.1-Flash (see minimax-acp model selection).
+    // `#none-thinking` is deliberately not matched: upstream
+    // @minimax-ai/code@0.8.4 declares variants["none-thinking"].thinking as
+    // disabled, so ACP offers no thinkingEffort for it and a level selected
+    // here would never take effect.
     return /^(?:minimax\/)?MiniMax-M3\.1-Flash(?:#thinking)?$/.test(model?.trim() ?? '')
       ? MINIMAX_REASONING_EFFORTS : [];
   }

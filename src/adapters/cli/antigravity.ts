@@ -8,7 +8,8 @@ import { statuslineHookCommand } from '../hook-command.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
 import { delay, scaleMs } from '../../utils/timing.js';
 import { wrapBracketedPaste } from './tui-input.js';
-import { stripAnsiScreenText } from '../../utils/idle-detector.js';
+import { stripAnsiScreenText, type ProgramStatusEvent } from '../../utils/idle-detector.js';
+import { matchAntigravityBlockingPage } from '../../utils/antigravity-blocking-page.js';
 import {
   cliUsageLimitEpisodeKey,
   isAntigravityNativeLimit,
@@ -18,6 +19,7 @@ import type { CliAdapter, PtyHandle, SubmitRecheckResult, StructuredBridgeSpec }
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { discoverAntigravitySessions } from '../../services/resumable-session-discovery.js';
 import { findAntigravityConversationId, findAntigravityConversationIdByPid } from '../../services/antigravity-discovery.js';
+import { antigravityLiveBinaryIsOnDisk } from '../../services/antigravity-live-binary.js';
 import { AntigravitySessionLog, forkAntigravitySession } from '../../services/antigravity-session-fork.js';
 import {
   drainAntigravityTranscript,
@@ -100,6 +102,60 @@ import {
  *      only shows "N artifact · /artifact to review" in its footer, and the
  *      next message reaches the model.
  */
+
+const ANTIGRAVITY_NON_MODAL_ARTIFACT_REVIEW_MSG = 'Approve plan';
+
+/**
+ * Translate Antigravity CLI's non-modal artifact-review OSC 7501 report
+ * (`state=blocked:kind=permission:msg="Approve plan"`) into a root-only
+ * `clear-root` action so IdleDetector retracts only the root record and hands
+ * turn settlement back to the authoritative screen + transcript path when no
+ * child records remain busy.
+ *
+ * In `agy` (`termstatus.Derive`), any artifact created with
+ * `RequestFeedback: true` causes the turn to end with `blocked / permission /
+ * "Approve plan"` instead of `done`/`idle`, even though the CLI never opens a
+ * modal dialog — it renders the idle `>` composer with a non-modal
+ * `N artifact · /artifact to review` hint and accepts ordinary user replies.
+ * Keeping that event as `blocked` deadlocks quiet-final delivery, idle probes,
+ * `--resume` startup, and follow-up input.
+ *
+ * Fail-closed guards:
+ * - Root reports only (`event.id === undefined`) — never normalizes child events,
+ *   and `clear-root` preserves any active child records (`working`/`blocked`)
+ *   and `evictedBusyIds` instead of wiping the whole status table.
+ * - Exact `blocked` + `kind === 'permission'` + trimmed `msg === 'Approve plan'`
+ *   (real tool approvals `"Approve ..."`, `"Approve subagent action"`,
+ *   `"Trust this folder?"`, `auth`, `question`, and bare `permission` without
+ *   `msg` stay `blocked`).
+ * - If an authoritative screen capture shows an actual blocking modal page
+ *   (`matchAntigravityBlockingPage(screen)`), keep `blocked` intact.
+ * - Retracts root authority (never synthesizes `done`/`idle`), so no premature
+ *   `idle` edge fires before the screen/transcript proves the turn settled.
+ */
+export function normalizeAntigravityProgramStatusEvent(
+  event: ProgramStatusEvent,
+  ctx?: { getCurrentScreen?: () => string },
+): ProgramStatusEvent | { readonly action: 'clear-root'; readonly app?: string } {
+  if (
+    event.id !== undefined
+    || event.state !== 'blocked'
+    || event.kind !== 'permission'
+    || event.msg?.trim() !== ANTIGRAVITY_NON_MODAL_ARTIFACT_REVIEW_MSG
+  ) {
+    return event;
+  }
+  try {
+    const screen = ctx?.getCurrentScreen?.();
+    if (screen && matchAntigravityBlockingPage(screen)) {
+      return event;
+    }
+  } catch {
+    // Capture failure falls through to `clear-root`, which still preserves
+    // active child records and requires screen/transcript settlement.
+  }
+  return { action: 'clear-root', ...(event.app ? { app: event.app } : {}) };
+}
 
 /** First agy release whose OSC 7501 reports are enabled by botmux:
  *  1.4.0 introduced OSC 7501 (`AGY_CLI_OSC7501=on` / `AGY_CLI_OSC7501_MESSAGES=brief`),
@@ -587,6 +643,28 @@ export function isAntigravityIdleComposerScreen(screen: string): boolean {
   return readyComposerRowAbove(plain) !== undefined || ERROR_COMPOSER_PATTERN.test(plain);
 }
 
+/** Whether the visible composer input row is EMPTY in either the idle
+ *  (`? for shortcuts` footer) or busy (`esc to cancel` footer) layout. The
+ *  fragment fence uses this so a fresh authoritative capture proving an empty
+ *  composer can release the fence even while a turn is running (type-ahead).
+ *  A non-empty draft row, a picker/permission surface or an unrecognised
+ *  layout returns false (fail-closed). */
+export function isAntigravityEmptyComposerScreen(screen: string): boolean {
+  const plain = stripAnsiScreenText(screen).replace(/\r\n/g, '\n');
+  // A selection/picker surface owns the keyboard rather than the plain composer.
+  if (/[┃|].*Enter\/Esc to cancel/i.test(plain)) return false;
+  // Native error layout has no shortcuts footer; ERROR_COMPOSER_PATTERN anchors
+  // an EMPTY composer via the Error ID + separators + bare '>' row (the same
+  // evidence isAntigravityIdleComposerScreen accepts). A draft in the error
+  // composer does not match the empty-row anchor.
+  if (ERROR_COMPOSER_PATTERN.test(plain)) return true;
+  // Normalise the busy footer to the ready footer so the existing composer-row
+  // walker can validate the empty prompt row above it (same trick as
+  // hasAntigravitySideQuestionComposer).
+  const normalized = plain.replace(/^([ \t]*)esc to cancel(?=\s|$)/gim, '$1? for shortcuts');
+  return readyComposerRowAbove(normalized) !== undefined;
+}
+
 /** Lifecycle readers need the freshest record, not the richest content. Agy
  * writes compact first and full 0–3ms later, so compact is authoritative for
  * turn progress; full is only a fallback for builds/files without compact. */
@@ -953,6 +1031,17 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
   let awaitNativeStreamLog = false;
   let writesSinceLaunch = 0;
   let bracketedPasteSupported = false;
+  // A true reattach whose pane predates the persisted launch-version record:
+  // the on-disk version applies only once the live executable is proven to be
+  // the on-disk binary (see antigravityLiveBinaryIsOnDisk). Undefined = no
+  // proof pending.
+  let reattachPasteProofVersion: string | undefined;
+  // A soft-newline write stopped part-way: the composer may hold the pieces
+  // that landed. The fence is owned by the write that set it (its writeInput
+  // sequence id); a late proof from an OLDER write must not clear a NEWER
+  // write's fence. Undefined = no fence.
+  let fragmentFenceWriteId: number | undefined;
+  let writeInputSeq = 0;
   let knownCliSessionId: string | undefined;
   let submitSeq = 0;
   let confirmedSubmitSeq = 0;
@@ -983,6 +1072,8 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     pty: Pick<PtyHandle, 'cliPid' | 'cliCwd'>;
     /** This submit's ledger entry, used to attribute post-baseline USER_INPUT. */
     ledgerEntry: ReturnType<AntigravitySubmitLedger['register']> | undefined;
+    /** writeInput sequence id that owns the fragment fence for this submit. */
+    fragmentWriteId: number;
     /** Cold-launch sole-stream evidence captured for this write (PR #4107). */
     lateLogBaseline?: typeof lateLogGrace;
   } | undefined;
@@ -1071,6 +1162,9 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       preWriteCancelScreen = false;
       const effectivePasteVersion = reattach ? reattachCliVersion : cliVersion;
       bracketedPasteSupported = supportsAntigravityBracketedPaste(effectivePasteVersion);
+      reattachPasteProofVersion = reattach && !reattachCliVersion ? cliVersion : undefined;
+      // A fresh process starts with an empty composer; a reattached one keeps it.
+      if (!reattach) fragmentFenceWriteId = undefined;
       awaitNativeStreamLog = !reattach && !(resume && resumeSessionId);
       writesSinceLaunch = 0;
       lateLogGrace = undefined;
@@ -1143,6 +1237,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     applySpawnOutcome({ reattach, cliVersion, reattachCliVersion }) {
       const effectivePasteVersion = reattach ? reattachCliVersion : cliVersion;
       bracketedPasteSupported = supportsAntigravityBracketedPaste(effectivePasteVersion);
+      reattachPasteProofVersion = reattach && !reattachCliVersion ? cliVersion : undefined;
     },
 
     resolveActiveSessionId: activeSessionId,
@@ -1185,6 +1280,37 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     },
 
     async writeInput(pty: PtyHandle, content: string) {
+      const writeId = ++writeInputSeq;
+      if (fragmentFenceWriteId !== undefined) {
+        // Lifting this mutation fence requires fresh, authoritative viewport
+        // evidence. The sync captureCurrentScreen on snapshot transports (ZMX)
+        // is a display-only cached history snapshot that can predate the landed
+        // fragment (see backendScreenEvidenceIsAuthoritativeForMutation); without
+        // an async fresh capture we stay fail-closed until a new process
+        // generation resets the fence in buildArgs. The empty-composer check
+        // accepts both the idle (? for shortcuts) and busy (esc to cancel)
+        // layouts so busy type-ahead is not hard-refused when the composer is
+        // provably empty.
+        let screen: string | undefined;
+        try {
+          if (typeof pty.captureViewportAsync === 'function') {
+            screen = await pty.captureViewportAsync();
+          }
+        } catch { screen = undefined; }
+        if (!screen || !isAntigravityEmptyComposerScreen(screen)) {
+          return { submitted: false, failureReason: 'antigravity_composer_holds_partial_input' };
+        }
+        // The fresh screen proves the CURRENT composer is empty; release the
+        // fence regardless of which write originally owned it.
+        fragmentFenceWriteId = undefined;
+      }
+      if (!bracketedPasteSupported && reattachPasteProofVersion !== undefined && pty.cliPid) {
+        // One answer per launch: the surviving process tree does not change.
+        const diskVersion = reattachPasteProofVersion;
+        reattachPasteProofVersion = undefined;
+        bracketedPasteSupported = supportsAntigravityBracketedPaste(diskVersion)
+          && antigravityLiveBinaryIsOnDisk(pty.cliPid, (cachedBin ??= resolveCommand(rawBin)));
+      }
       if (bracketedPasteSupported) {
         // ESC can terminate a paste frame and turn payload into live keys.
         if (content.includes('\x1b')) return { submitted: false, failureReason: 'antigravity_paste_control_character' };
@@ -1272,6 +1398,11 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         const proofCid = activeSessionId(pty) ?? knownCliSessionId;
         if (!proveOwned(proofCid)) return undefined;
         knownCliSessionId = proofCid;
+        // An owned consumption record proves THIS write's ambiguous Enter
+        // submitted the whole input; clear the fence only if it still belongs
+        // to this write (a late proof from an older write must not clear a
+        // newer write's fragment fence).
+        if (fragmentFenceWriteId === writeId) fragmentFenceWriteId = undefined;
         return { cliSessionId: proofCid };
       };
       // The probe does not depend on the id being known yet: a fresh launch can
@@ -1285,15 +1416,25 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         return cliSessionId ? { submitted: true as const, cliSessionId } : undefined;
       };
 
-      const trySendEnter = (): boolean => {
+      // Outcome of the single submit Enter. A thrown call is a hard transport
+      // failure (the long-standing bail contract pinned by
+      // antigravity-submit tests). A `false` return from the backend only means
+      // "unconfirmed": the tmux client call can fail after the server queued
+      // the key, so Enter may already have reached agy. That case must fall
+      // through to the read-only history receipt poll / deferred recheck
+      // instead of skipping them (and never sends a second Enter).
+      let enterUnconfirmed = false;
+      const trySendEnter = (): 'entered' | 'rejected' | 'failed' => {
         try {
-          if (pty.sendSpecialKeys) pty.sendSpecialKeys('Enter');
-          else pty.write('\r');
-          return true;
+          if (pty.sendSpecialKeys) {
+            return pty.sendSpecialKeys('Enter') !== false ? 'entered' : 'rejected';
+          }
+          pty.write('\r');
+          return 'entered';
         } catch {
           // tmux session gone (CLI exited mid-write) — bail cleanly rather
           // than crashing the worker on an unhandled execFileSync error.
-          return false;
+          return 'failed';
         }
       };
 
@@ -1303,6 +1444,16 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           else pty.write(wrapBracketedPaste(content) + '\r');
         } catch { /* The input may have landed; confirm it without replaying. */ }
       } else {
+        // A backend reports a rejected write as `false`. Once any piece is
+        // lost, stop: sending the rest and Enter would submit a truncated
+        // fragment to the model (it can neither match history nor the
+        // consumption proof, so the next turn resends everything again).
+        const rejected = (result: unknown): boolean => result === false;
+        // Even a rejected batch may have landed in part: always re-check.
+        const partialWriteRejected = () => {
+          fragmentFenceWriteId = writeId;
+          return { submitted: false as const, failureReason: 'antigravity_input_write_rejected' };
+        };
         try {
           if (pty.sendText && pty.sendSpecialKeys) {
             const lines = content.split('\n');
@@ -1310,17 +1461,19 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
               const BATCH_SIZE = 40;
               for (let i = 0; i < lines.length; i += BATCH_SIZE) {
                 const chunk = lines.slice(i, i + BATCH_SIZE);
-                pty.sendLines(chunk, 'M-Enter');
+                if (rejected(pty.sendLines(chunk, 'M-Enter'))) return partialWriteRejected();
                 if (i + BATCH_SIZE < lines.length) {
-                  pty.sendSpecialKeys('M-Enter');
+                  if (rejected(pty.sendSpecialKeys('M-Enter'))) return partialWriteRejected();
                 }
                 await delay(10);
               }
             } else {
               for (let i = 0; i < lines.length; i++) {
-                if (lines[i].length > 0) pty.sendText(lines[i]);
+                if (lines[i].length > 0 && rejected(pty.sendText(lines[i]))) {
+                  return partialWriteRejected();
+                }
                 if (i < lines.length - 1) {
-                  pty.sendSpecialKeys('M-Enter');
+                  if (rejected(pty.sendSpecialKeys('M-Enter'))) return partialWriteRejected();
                 }
                 await delay(10);
               }
@@ -1336,11 +1489,20 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
             }
           }
         } catch {
+          fragmentFenceWriteId = writeId;
           return { submitted: false };
         }
 
         await delay(300);
-        if (!trySendEnter()) return { submitted: false };
+        // Only a thrown Enter write is a definitive bail. A backend `false` is
+        // ambiguous and continues into the receipt/recheck path below.
+        const enterOutcome = trySendEnter();
+        if (enterOutcome === 'failed') {
+          // The whole input may sit typed in the composer, never submitted.
+          fragmentFenceWriteId = writeId;
+          return { submitted: false };
+        }
+        enterUnconfirmed = enterOutcome === 'rejected';
       }
 
       // The input may now reach agy: from here on it can own a USER_INPUT, so a
@@ -1382,6 +1544,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           transcriptCreatedAfter: transcriptCreatedAfterSubmit,
           pty,
           ledgerEntry,
+          fragmentWriteId: writeId,
           lateLogBaseline,
         };
       }
@@ -1420,6 +1583,11 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           historyMatched = false;
         }
         if (!historyMatched) return false;
+        // Unattributed same-text history is NOT enough to lift the fragment
+        // fence: the shared history can hold a foreign window's record while
+        // THIS pane's composer still holds the fragment. The fence is lifted
+        // only by owned proof below (or by the fresh authoritative empty-
+        // composer screen at the top of the next writeInput).
         if (pendingUnconfirmedSubmit?.seq === mySeq) pendingUnconfirmedSubmit = undefined;
         // Do not re-arm the 10s post-confirm grace if isSessionBusy() already
         // promoted this exact submit (the turn may have already finished) or if
@@ -1429,9 +1597,16 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           : activeSessionId(pty);
         if (cliSessionId) knownCliSessionId = cliSessionId;
         const proofCid = cliSessionId ?? knownCliSessionId;
-        if (proveOwned(proofCid)) return confirmedResult(proofCid, true)!;
+        if (proveOwned(proofCid)) {
+          // Owned consumption proof for this write: clear its fence only when
+          // the current fence still belongs to this write.
+          if (fragmentFenceWriteId === writeId) fragmentFenceWriteId = undefined;
+          return confirmedResult(proofCid, true)!;
+        }
         return confirmedResult(cliSessionId, false) ?? true;
       };
+      // An unconfirmed Enter may have left the whole input in the composer.
+      if (enterUnconfirmed) fragmentFenceWriteId = writeId;
       return { submitted: false, recheck, proveConsumed, settleConsumed };
     },
 
@@ -1509,6 +1684,11 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
             // lifecycle reader: an open step keeps the session busy, a terminal
             // record releases on this same probe (fast-turn timely release).
             pendingUnconfirmedSubmit = undefined;
+            // Owned ledger claim is strong proof this pane accepted THAT submit;
+            // clear the fence only when it still belongs to the same write (a
+            // newer interleaved failure may own the current fence). Unattributed
+            // history-marker resolution above must NOT clear it.
+            if (fragmentFenceWriteId === pending.fragmentWriteId) fragmentFenceWriteId = undefined;
             if (pending.seq === submitSeq && confirmedSubmitSeq !== pending.seq) {
               confirmedSubmitSeq = pending.seq;
               recordConfirmedSubmit(pending.pty, pending.preSize, pending.transcriptCreatedAfter, undefined, pending.prePath, pending.lateLogBaseline);
@@ -1617,6 +1797,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     programStatusFollowsInputCycle: true,
     programStatusYieldsToTranscriptTerminal: true,
     programStatusBlockedHoldsInput: true,
+    normalizeProgramStatusEvent: normalizeAntigravityProgramStatusEvent,
     spawnEnv: {
       AGY_CLI_OSC7501: 'on',
       AGY_CLI_OSC7501_MESSAGES: 'brief',

@@ -4,6 +4,7 @@ import type { CodexServiceTier } from '../../services/codex-service-tier.js';
 import type { DebugModelCapabilities } from './model-catalog-json.js';
 import type { BackgroundTaskSignals, CodexBridgeEvent } from '../../services/codex-transcript.js';
 import type { BackendType } from '../backend/types.js';
+import type { ProgramStatusEvent } from '../../utils/idle-detector.js';
 
 export interface PtyHandle {
   /** `false` means the backend rejected the write before it could confirm
@@ -1160,6 +1161,19 @@ export interface CliAdapter {
    *  follow-ups `working`) and that have an exact transcript terminal. */
   readonly programStatusYieldsToTranscriptTerminal?: boolean;
 
+  /** Optional adapter-level normalization applied to an incoming OSC 7501
+   *  status event before `IdleDetector.observeProgramStatus` consumes it.
+   *  Translates CLI-specific protocol quirks (such as a non-modal footer hint
+   *  emitted as `blocked`) into canonical botmux program-status semantics
+   *  without leaking CLI-private phrasing into `IdleDetector` or downstream
+   *  worker gates. Returning `{ action: 'clear-root' }` retracts only the root
+   *  record (preserving any active child/subtask records and `evictedBusyIds`);
+   *  returning `null` ignores the event. */
+  normalizeProgramStatusEvent?(
+    event: ProgramStatusEvent,
+    ctx?: { getCurrentScreen?: () => string },
+  ): ProgramStatusEvent | { readonly action: 'clear-root'; readonly app?: string } | null;
+
   /** A structured terminal closes the business turn but does not by itself
    *  prove the PTY composer is writable. On an authoritative local screen,
    *  require fresh composer evidence (`staticBusyClearPattern`, falling back
@@ -1556,6 +1570,9 @@ export interface StructuredBridgeDrainResult {
   /** Driver-owned incremental state. The worker hands it back verbatim as
    *  {@link StructuredBridgeDrainContext.state} and never looks inside. */
   state?: unknown;
+  /** Driver re-anchored into a new byte coordinate system (Antigravity).
+   *  Recovery must discard old-generation byte-floor comparisons. */
+  reanchored?: boolean;
   /** Background tasks started / stopped in this byte range (Grok). */
   backgroundTasks?: BackgroundTaskSignals;
 }

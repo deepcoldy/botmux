@@ -42,7 +42,7 @@ vi.mock('../src/bot-registry.js', () => ({
   effectiveDefaultWorkingDir: vi.fn(() => '/tmp'),
 }));
 
-vi.mock('../src/services/groups-store.js', () => ({ isInChat: vi.fn(async () => true) }));
+vi.mock('../src/services/groups-store.js', () => ({ botInChat: vi.fn(async () => true) }));
 vi.mock('../src/services/oncall-store.js', () => ({ getOncallStatus: vi.fn(() => undefined) }));
 
 const existingRows: any[] = [];
@@ -98,6 +98,7 @@ import { resolveSessionReplyTarget } from '../src/core/reply-target.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { config } from '../src/config.js';
 import { computeInputHash } from '../src/utils/canonical-input-hash.js';
+import { triggerEnvDigest } from '../src/services/trigger-env.js';
 
 const APP = 'local_riff';
 const SID = 'sess_existing';
@@ -151,6 +152,47 @@ beforeEach(() => {
 afterEach(() => {
   if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR; else process.env.SESSION_DATA_DIR = prevDataDir;
   rmSync(tempDir, { recursive: true, force: true });
+});
+
+describe('trigger environment overrides', () => {
+  const env = { PROVIDER_API_KEY: 'fixture-credential', PROVIDER_REGION: 'example' };
+
+  it('refuses missing or changed credentials on continuation', async () => {
+    mockGetBot.mockReturnValue({ config: { cliId: 'codex', apiOnly: true } });
+    const ds = existingDs({ worker: { killed: false, send: vi.fn() } as any });
+    ds.session.triggerEnvDigest = triggerEnvDigest(env);
+    const deps = { larkAppId: APP, activeSessions: activeWith(ds) };
+    const request = followUpReq('env-follow');
+    expect(await triggerSessionTurn(request, deps)).toMatchObject({ ok: false, errorCode: 'trigger_env_mismatch' });
+    expect(await triggerSessionTurn(request, { ...deps, triggerEnv: { ...env, PROVIDER_API_KEY: 'other-credential' } })).toMatchObject({ ok: false, errorCode: 'trigger_env_mismatch' });
+    expect(mockSendWorkerInput).not.toHaveBeenCalled();
+    expect(mockForkWorker).not.toHaveBeenCalled();
+    expect((await triggerSessionTurn(request, { ...deps, triggerEnv: env })).ok).toBe(true);
+    expect(mockSendWorkerInput).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores the in-memory environment before forking a dormant session', async () => {
+    mockGetBot.mockReturnValue({ config: { cliId: 'codex', apiOnly: true } });
+    const ds = existingDs();
+    ds.session.triggerEnvDigest = triggerEnvDigest(env);
+    const result = await triggerSessionTurn(followUpReq('env-resume'), {
+      larkAppId: APP, activeSessions: activeWith(ds), triggerEnv: env,
+    });
+    expect(result.ok).toBe(true);
+    expect(mockForkWorker.mock.calls[0]?.[0]).toMatchObject({ triggerEnv: env });
+    expect(JSON.stringify(ds.session)).not.toContain(env.PROVIDER_API_KEY);
+  });
+
+  it('uses the same launch path for a local non-Codex harness', async () => {
+    mockGetBot.mockReturnValue({ config: { cliId: 'claude-code', apiOnly: true } });
+    const ds = existingDs();
+    ds.session.triggerEnvDigest = triggerEnvDigest(env);
+    const result = await triggerSessionTurn(followUpReq('env-other-cli'), {
+      larkAppId: APP, activeSessions: activeWith(ds), triggerEnv: env,
+    });
+    expect(result.ok).toBe(true);
+    expect(mockForkWorker.mock.calls[0]?.[0]).toMatchObject({ triggerEnv: env });
+  });
 });
 
 describe('turn-level idempotency — worker LIVE (sendWorkerInput) branch', () => {

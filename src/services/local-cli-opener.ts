@@ -5,6 +5,7 @@ import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CliAdapter, CliId } from '../adapters/cli/types.js';
 import { decorateResumeForCliLaunchMode } from '../core/cli-launch-mode.js';
+import { resolveSessionCliConfigDir } from '../core/cli-config-dir.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import { withResumeCommandEnv } from '../adapters/cli/resume-command-env.js';
 import { getBot } from '../bot-registry.js';
@@ -426,7 +427,17 @@ function buildLocalCliResumeCommand(
   if (!workingDir) return fail('missing_working_dir', 'Session working directory is missing.');
 
   const runtimeExecutable = frozenRuntimeExecutable(ds, cliId);
-  const adapter = opts.adapterFactory?.(cliId) ?? createCliAdapterSync(cliId, runtimeExecutable);
+  const adapter = opts.adapterFactory?.(cliId) ?? createCliAdapterSync(cliId, runtimeExecutable, {
+    configDir: resolveSessionCliConfigDir({
+      cliId,
+      agentFrozen: ds.session.agentFrozen,
+      sessionCliConfigDir: ds.session.cliConfigDir,
+      codexProfileHome: ds.session.codexProfileHome,
+      adoptedFrom: ds.session.adoptedFrom || ds.adoptedFrom,
+      cliLaunchSnapshot: ds.session.cliLaunchSnapshot,
+      cliInstanceBinding: ds.session.cliInstanceBinding,
+    }),
+  });
   const rawResume = adapter.buildResumeCommand?.({
     sessionId: ds.session.sessionId,
     cliSessionId: nativeResumeId(ds),

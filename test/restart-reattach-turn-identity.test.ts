@@ -25,6 +25,7 @@ import { isHumanInboundTurnId, pickTurnReplyTarget } from '../src/core/reply-tar
 import { isPersonActorTurnId, isRunAsTurnId } from '../src/core/workflow-event-turn.js';
 import { prepareScheduledRecoveryRun } from '../src/core/scheduled-send.js';
 import { parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
+import { hasConfiguredBotOwnerAttestation } from '../src/core/bot-actor-owner-actor.js';
 import { SessionController } from '../src/core/session-controller.js';
 import { trackTurnIdentityPublication } from '../src/core/turn-cli-identity.js';
 import { identityDecisionTurnIsLive } from '../src/core/worker-pool.js';
@@ -102,6 +103,9 @@ function restartedWorld(turnId: string, opts: { endedBeforeRestart?: boolean } =
       triggerUserAuth: { enabled: true, tools: ['lark-cli', 'bytedcli'] } } }),
     identityStorageModelForDaemonSession: (session: any) => session.reportedIdentityModel?.model ?? 'single',
     parseScheduledTurnId, isHumanInboundTurnId, isPersonActorTurnId, isRunAsTurnId, identityDecisionTurnIsLive, trackTurnIdentityPublication, prepareScheduledRecoveryRun,
+    // R3's prepareTurnCliIdentity calls this host-attestation predicate; the
+    // extracted function runs against this injected scope (refresh is mocked).
+    hasConfiguredBotOwnerAttestation,
     scheduleAuthorityStore: { getRecord: () => ({ kind: 'direct', state: 'active',
       task: { id: 'daily_report', larkAppId: appId, chatId: 'oc_chat' } }) },
     scheduler: { admitManualRunTurn: () => false },

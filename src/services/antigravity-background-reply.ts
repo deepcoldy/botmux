@@ -8,7 +8,26 @@ type BackgroundReply = Extract<WorkerToDaemon, { type: 'absorbed_reply' }>;
 export class AntigravityBackgroundReplyPreview {
   private ownerKey: string | undefined;
   private seen = new Set<string>();
-  private pending = new Map<string, number>();
+  /** In-flight (unacknowledged) deliveries by uuid, with last send timestamp
+   *  and post-render visible text so cross-uuid replays stay throttled only
+   *  inside the 5s retry window while preserving recovery if delivery fails. */
+  private pending = new Map<string, { at: number; text: string }>();
+  /**
+   * Per-owner fingerprints of visible texts whose delivery has been
+   * ACKNOWLEDGED (`absorbed_reply_delivered`), keyed by the post-render text.
+   * Transcript event uuids are path-qualified (`<log path>:<lineStart>`): an
+   * authoritative rebind that replays the same live interval from the
+   * corrected path (or a compact→full log upgrade) re-emits the same held
+   * answer under a NEW uuid, which the uuid `seen` / `pending` maps cannot
+   * recognize and which also defeats the daemon's uuid-based Lark idempotency
+   * (the derived uuid includes replyUuid). Coalesce that cross-uuid replay
+   * for the same owner within the 1h Lark dedup window ONLY after delivery is
+   * confirmed; unacknowledged attempts remain retryable after 5s even under a
+   * new path-qualified uuid.
+   */
+  private acknowledgedTextAt = new Map<string, number>();
+  private static readonly RETRY_THROTTLE_MS = 5_000;
+  private static readonly ACKNOWLEDGED_TEXT_TTL_MS = 60 * 60_000;
 
   take(owner: { turnId: string; dispatchAttempt?: number; isLocal?: boolean; markTimeMs?: number;
     supersededTurns?: ReadonlyArray<{ turnId: string; dispatchAttempt?: number }> }, candidate: CodexBridgeEvent,
@@ -21,6 +40,7 @@ export class AntigravityBackgroundReplyPreview {
       this.ownerKey = key;
       this.seen.clear();
       this.pending.clear();
+      this.acknowledgedTextAt.clear();
     }
     if (this.seen.has(candidate.uuid)) return;
     const adoptMode = delivery.adoptMode === true;
@@ -34,9 +54,22 @@ export class AntigravityBackgroundReplyPreview {
     const text = bridgePostText(candidate.text, adoptMode);
     if (!text.trim()) return;
     const now = Date.now();
+    // If an identical visible text was already acknowledged for this owner
+    // within the idempotency window, suppress both cross-uuid rebind replays
+    // and any stale pre-rebind pending uuid carrying that same text.
+    if (this.acknowledgedTextHas(text, now)) {
+      this.pending.delete(candidate.uuid);
+      this.seen.add(candidate.uuid);
+      return;
+    }
     const previous = this.pending.get(candidate.uuid);
-    if (previous !== undefined && now - previous < 5_000) return;
-    this.pending.set(candidate.uuid, now);
+    if (previous !== undefined && now - previous.at < AntigravityBackgroundReplyPreview.RETRY_THROTTLE_MS) return;
+    // Another uuid is currently in flight for the exact same visible text:
+    // throttle during the 5s in-flight window to avoid racing a concurrent
+    // duplicate card on immediate rebind, but allow recovery under the new
+    // uuid once the 5s unacked retry window elapses without an ack.
+    if (previous === undefined && this.hasFreshPendingText(text, now)) return;
+    this.pending.set(candidate.uuid, { at: now, text });
     return {
       type: 'absorbed_reply', turnId: owner.turnId,
       ...(owner.dispatchAttempt !== undefined ? { dispatchAttempt: owner.dispatchAttempt } : {}),
@@ -46,10 +79,62 @@ export class AntigravityBackgroundReplyPreview {
     };
   }
 
+  /** Whether this exact visible text was already acknowledged for the current
+   *  owner within the cross-uuid replay window; expired entries drop lazily. */
+  private acknowledgedTextHas(text: string, now: number): boolean {
+    const at = this.acknowledgedTextAt.get(text);
+    if (at === undefined) return false;
+    if (now - at > AntigravityBackgroundReplyPreview.ACKNOWLEDGED_TEXT_TTL_MS) {
+      this.acknowledgedTextAt.delete(text);
+      return false;
+    }
+    return true;
+  }
+
+  /** Whether any unacknowledged delivery for this owner is still inside the 5s
+   *  in-flight window for the exact same post-render text. */
+  private hasFreshPendingText(text: string, now: number): boolean {
+    for (const entry of this.pending.values()) {
+      if (entry.text === text && now - entry.at < AntigravityBackgroundReplyPreview.RETRY_THROTTLE_MS) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   acknowledge(turnId: string, dispatchAttempt: number | undefined, uuid: string): void {
-    if (`${turnId}:${dispatchAttempt ?? 0}` !== this.ownerKey || !this.pending.has(uuid)) return;
+    if (`${turnId}:${dispatchAttempt ?? 0}` !== this.ownerKey) return;
+    const entry = this.pending.get(uuid);
+    if (!entry) return;
     this.pending.delete(uuid);
     this.seen.add(uuid);
+    this.acknowledgedTextAt.set(entry.text, Date.now());
+    // Retire any sibling unacked uuid carrying the exact same text (e.g. an
+    // older pre-rebind uuid whose retry was superseded by this acked uuid).
+    for (const [otherUuid, other] of this.pending) {
+      if (other.text === entry.text) {
+        this.pending.delete(otherUuid);
+        this.seen.add(otherUuid);
+      }
+    }
+  }
+
+  /**
+   * Whether the exact visible text was already delivered as an acknowledged
+   * background preview for this same turn attempt (within the ack TTL). The
+   * wakeup preservation path can post the held conclusion as a progress card;
+   * when the post-wakeup planner step restates that conclusion verbatim it
+   * becomes a fresh `assistant_final`, and the final emission must not post the
+   * identical text a second time. Text is compared post-render (same
+   * normalization as `take`); a different wording or another turn attempt misses.
+   */
+  hasAcknowledgedText(
+    owner: { turnId: string; dispatchAttempt?: number },
+    text: string,
+    now: number = Date.now(),
+  ): boolean {
+    if (`${owner.turnId}:${owner.dispatchAttempt ?? 0}` !== this.ownerKey) return false;
+    return this.acknowledgedTextHas(text, now);
   }
 }
 
@@ -95,8 +180,14 @@ export function antigravityPreviewSuppressedByFinalSend(input: {
   );
 }
 
-/** 此自动交付只接收 Antigravity 的明确进度标记，不改变其它 CLI 的 opt-in。 */
+/** Antigravity 后台任务/子代理等待正文：始终自动交付，不依赖 followUpReply 开关。 */
 export function isAntigravityBackgroundReply(cliId: string | undefined, msg: BackgroundReply): boolean {
-  return cliId === 'antigravity' && (msg.backgroundProgress === true || msg.antigravityProgress === true)
+  return cliId === 'antigravity' && msg.backgroundProgress === true
+    && msg.progress === true && msg.source === 'text' && msg.turnReply !== true;
+}
+
+/** Antigravity 普通工具调用前播报：归入 bot 的 followUpReply 开关控制。 */
+export function isAntigravityOrdinaryProgress(cliId: string | undefined, msg: BackgroundReply): boolean {
+  return cliId === 'antigravity' && msg.antigravityProgress === true
     && msg.progress === true && msg.source === 'text' && msg.turnReply !== true;
 }

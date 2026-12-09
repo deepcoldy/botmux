@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer, type IncomingMessage, type Server } from 'node:http';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -505,51 +505,117 @@ function startRunner(
   return { h, sendFrame };
 }
 
+interface MockAskServerDiagnostic {
+  kind: 'empty_body' | 'invalid_json' | 'handler_error' | 'request_error' | 'response_error' | 'server_error';
+  message: string;
+  rawBody?: string;
+}
+
+function writeMockJsonResponse(res: ServerResponse, statusCode: number, payload: Record<string, unknown>) {
+  if (res.destroyed || res.writableEnded) return;
+  try {
+    res.writeHead(statusCode, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(payload));
+  } catch {
+    // Ignore socket close races during teardown or client abort.
+  }
+}
+
 async function startMockAskServer(
   handler: (body: Record<string, any>) => { answers: string[][]; delayMs?: number },
 ) {
   const dataDir = mkdtempSync(join(tmpdir(), 'botmux-qoder-ask-'));
   roots.push(dataDir);
   const requests: Record<string, any>[] = [];
-  const server = createServer((req: IncomingMessage, res) => {
+  const diagnostics: MockAskServerDiagnostic[] = [];
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const chunks: Buffer[] = [];
-    req.on('data', c => chunks.push(c));
-    req.on('end', async () => {
-      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      requests.push(body);
-      const reply = handler(body);
-      if (reply.delayMs) {
-        if (res.destroyed || res.writableEnded) return;
-        const aborted = await new Promise<boolean>(resolveWait => {
-          let settled = false;
-          const finish = (cancelled: boolean) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            res.off('close', onClose);
-            server.off('close', onClose);
-            resolveWait(cancelled);
-          };
-          const onClose = () => finish(true);
-          const timer = setTimeout(() => finish(false), reply.delayMs);
-          timer.unref?.();
-          res.once('close', onClose);
-          server.once('close', onClose);
+    let reqErrored = false;
+    req.on('error', err => {
+      reqErrored = true;
+      diagnostics.push({ kind: 'request_error', message: err.message });
+    });
+    res.on('error', err => {
+      diagnostics.push({ kind: 'response_error', message: err.message });
+    });
+    req.on('data', c => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+    req.on('end', () => {
+      void (async () => {
+        if (reqErrored || res.destroyed || res.writableEnded) return;
+        const rawBody = Buffer.concat(chunks).toString('utf8');
+        if (rawBody.trim().length === 0) {
+          diagnostics.push({ kind: 'empty_body', message: 'empty request body', rawBody });
+          writeMockJsonResponse(res, 400, { error: 'empty_body', message: 'Request body is empty' });
+          return;
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawBody);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          diagnostics.push({ kind: 'invalid_json', message, rawBody });
+          writeMockJsonResponse(res, 400, { error: 'invalid_json', message });
+          return;
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          diagnostics.push({ kind: 'invalid_json', message: 'request body must be a JSON object', rawBody });
+          writeMockJsonResponse(res, 400, { error: 'invalid_json', message: 'Request body must be a JSON object' });
+          return;
+        }
+        const body = parsed as Record<string, any>;
+        requests.push(body);
+        const reply = handler(body);
+        if (reply.delayMs) {
+          if (res.destroyed || res.writableEnded) return;
+          const aborted = await new Promise<boolean>(resolveWait => {
+            let settled = false;
+            const finish = (cancelled: boolean) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              res.off('close', onClose);
+              server.off('close', onClose);
+              resolveWait(cancelled);
+            };
+            const onClose = () => finish(true);
+            const timer = setTimeout(() => finish(false), reply.delayMs);
+            timer.unref?.();
+            res.once('close', onClose);
+            server.once('close', onClose);
+          });
+          if (aborted || res.destroyed || res.writableEnded) return;
+        }
+        writeMockJsonResponse(res, 200, {
+          kind: 'answered',
+          answers: reply.answers,
+          by: 'ou_tester',
+          comment: null,
+          timedOut: false,
         });
-        if (aborted || res.destroyed || res.writableEnded) return;
-      }
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({
-        kind: 'answered',
-        answers: reply.answers,
-        by: 'ou_tester',
-        comment: null,
-        timedOut: false,
-      }));
+      })().catch(err => {
+        const message = err instanceof Error ? err.message : String(err);
+        diagnostics.push({ kind: 'handler_error', message });
+        writeMockJsonResponse(res, 500, { error: 'handler_error', message });
+      });
     });
   });
   servers.push(server);
-  await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+  await new Promise<void>((resolveListen, rejectListen) => {
+    const onStartupError = (err: Error) => {
+      server.off('listening', onListening);
+      rejectListen(err);
+    };
+    const onListening = () => {
+      server.off('error', onStartupError);
+      server.on('error', err => {
+        diagnostics.push({ kind: 'server_error', message: err.message });
+      });
+      resolveListen();
+    };
+    server.once('error', onStartupError);
+    server.once('listening', onListening);
+    server.listen(0, '127.0.0.1');
+  });
   const port = (server.address() as AddressInfo).port;
   const appId = 'cli_qoder_test';
   mkdirSync(join(dataDir, 'dashboard-daemons'), { recursive: true });
@@ -560,7 +626,10 @@ async function startMockAskServer(
     JSON.stringify({ larkAppId: appId, ipcPort: port, lastHeartbeat: Date.now() }),
   );
   return {
+    port,
+    url: `http://127.0.0.1:${port}`,
     requests,
+    diagnostics,
     env: {
       HOME: dataDir,
       SESSION_DATA_DIR: dataDir,
@@ -1081,4 +1150,68 @@ describe('qoder-runner', () => {
     const badControl = startRunner(['--add-dir', `${extraA}\n/evil`], { existingFixture: f });
     expect((await badControl.h.closed).code).toBe(2);
   }, HEAVY_TEST_TIMEOUT_MS);
+
+  it('startMockAskServer returns 400 on empty or malformed JSON without unhandled rejection and still serves valid Ask requests', async () => {
+    const unhandledRejections: unknown[] = [];
+    const uncaughtExceptions: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => { unhandledRejections.push(reason); };
+    const onUncaughtException = (err: unknown) => { uncaughtExceptions.push(err); };
+    process.on('unhandledRejection', onUnhandledRejection);
+    process.on('uncaughtException', onUncaughtException);
+
+    try {
+      const askServer = await startMockAskServer(body => ({
+        answers: [[String(body.questions?.[0]?.prompt ?? 'ok')]],
+      }));
+
+      // (a) Empty POST body returns 400 and does not pollute recorded valid requests.
+      const emptyRes = await fetch(`${askServer.url}/ask`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '',
+      });
+      expect(emptyRes.status).toBe(400);
+      expect(await emptyRes.json()).toMatchObject({ error: 'empty_body' });
+
+      // (b) Truncated/malformed JSON returns 400 and does not pollute recorded valid requests.
+      const badJsonRes = await fetch(`${askServer.url}/ask`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{bad',
+      });
+      expect(badJsonRes.status).toBe(400);
+      expect(await badJsonRes.json()).toMatchObject({ error: 'invalid_json' });
+
+      expect(askServer.requests).toHaveLength(0);
+      expect(askServer.diagnostics).toEqual([
+        expect.objectContaining({ kind: 'empty_body', rawBody: '' }),
+        expect.objectContaining({ kind: 'invalid_json', rawBody: '{bad' }),
+      ]);
+
+      // (c) Subsequent valid Ask request on the same mock server succeeds normally.
+      const validPayload = { questions: [{ prompt: 'staging' }] };
+      const okRes = await fetch(`${askServer.url}/ask`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(validPayload),
+      });
+      expect(okRes.status).toBe(200);
+      expect(await okRes.json()).toEqual({
+        kind: 'answered',
+        answers: [['staging']],
+        by: 'ou_tester',
+        comment: null,
+        timedOut: false,
+      });
+      expect(askServer.requests).toEqual([validPayload]);
+
+      // Yield briefly to ensure no deferred unhandled rejection fires.
+      await new Promise(r => setTimeout(r, 20));
+      expect(unhandledRejections).toEqual([]);
+      expect(uncaughtExceptions).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandledRejection);
+      process.off('uncaughtException', onUncaughtException);
+    }
+  });
 });

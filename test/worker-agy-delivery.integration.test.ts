@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
-import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
+import { useWorkerTestModulesCleanup, workerTestModules, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
 import { antigravityTerminalStateDir } from '../src/services/antigravity-acp-state.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { extractAntigravityErrorComposerKey } from '../src/adapters/cli/antigravity.js';
@@ -13,7 +13,7 @@ import { detectCliUsageLimit } from '../src/utils/cli-usage-limit.js';
 
 beforeAll(() => {
   workerTestModules();
-}, 120_000);
+}, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
 useWorkerTestModulesCleanup();
 
 const children = new Set<ChildProcess>();
@@ -358,7 +358,11 @@ describe('worker delayed activation and interrupted Antigravity delivery', () =>
       type: 'native_input_consumed', turnId: 'om_initial', proofKind: 'antigravity_transcript_user_input',
       nativeSessionId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
     })]);
-    await waitFor(() => worker.messages.some(m => m.type === 'prompt_ready'), worker.logs, 20_000);
+    // Startup prompt_ready predates the activation write and is not a write
+    // completion barrier. Wait for the activation's adapter acknowledgement so
+    // the follow-up cannot arrive while its flush still owns the write mutex.
+    await waitFor(() => worker.messages.some(m => m.type === 'queued_activation_submitted'
+      && m.activationToken === 'activation-token'), worker.logs, 20_000);
     worker.child.send({ type: 'message', content: 'FOLLOWUP_UNIQUE_MARKER', turnId: 'om_followup' } satisfies DaemonToWorker);
     await waitFor(() => consumedReceipts(worker.messages).some(m => m.type === 'native_input_consumed' && m.turnId === 'om_followup'),
       worker.logs, 20_000);
@@ -386,7 +390,11 @@ describe('worker delayed activation and interrupted Antigravity delivery', () =>
     const worker = startWorker('prompt', 'antigravity', { ownTranscript: true, followupDelayMs: 600, followupTranscriptLagMs: 4_500 });
     await waitFor(() => consumedReceipts(worker.messages).some(m => m.type === 'native_input_consumed' && m.turnId === 'om_initial'),
       worker.logs, 30_000);
-    await waitFor(() => worker.messages.some(m => m.type === 'prompt_ready'), worker.logs, 20_000);
+    // Startup prompt_ready predates the activation write and is not a write
+    // completion barrier. Wait for the activation's adapter acknowledgement so
+    // the follow-up cannot arrive while its flush still owns the write mutex.
+    await waitFor(() => worker.messages.some(m => m.type === 'queued_activation_submitted'
+      && m.activationToken === 'activation-token'), worker.logs, 20_000);
     worker.child.send({ type: 'message', content: 'FOLLOWUP_UNIQUE_MARKER', turnId: 'om_late' } satisfies DaemonToWorker);
     // The deferred recheck runs on its unscaled 20s timer.
     await waitFor(() => consumedReceipts(worker.messages).some(m => m.type === 'native_input_consumed' && m.turnId === 'om_late'),

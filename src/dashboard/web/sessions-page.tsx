@@ -95,6 +95,7 @@ import { dashboardShellAllowsWebTerminal } from './client-shell.js';
 import { FeishuHistoryView } from './session-history/FeishuHistoryView.js';
 import type { HistoryMessageItem, HistoryReaction, HistoryState } from './session-history/types.js';
 import { CreateActionButton, DropdownMenu, IconTip, LoadingState } from './dashboard-components.js';
+import { LoadFailureNotice, type LoadFailure } from './load-failure.js';
 import {
   filterMentionBots,
   findMentionTrigger,
@@ -126,6 +127,11 @@ import {
 } from './sessions-kanban.js';
 import { SessionSnapshotBadge } from './session-snapshot-badge.js';
 import { SandboxDriftChip } from './session-sandbox-drift-chip.js';
+import {
+  QoderAvailableCommandsPanel,
+  RuntimeModeBadge,
+  type DashboardQoderAvailableCommand,
+} from './session-qoder-metadata.js';
 import { toast } from './toast.js';
 import { confirm } from './confirm-modal.js';
 import { SessionEnvLiveModal } from './session-env-editor.js';
@@ -153,6 +159,8 @@ type SessionRow = Record<string, any> & {
   tokenUsage?: SessionRowTokenUsage | null;
   credits?: number | null;
   contextUsage?: SessionRowContextUsage | null;
+  runtimeMode?: string | null;
+  qoderAvailableCommands?: DashboardQoderAvailableCommand[] | null;
 };
 
 type FiltersState = SessionRowFilters;
@@ -425,6 +433,8 @@ type TerminalState = {
 type CreateSessionState = {
   bots: PickerBot[];
   loading?: boolean;
+  /** 机器人列表读取失败：画成失败 + 重试，不画成「没有在线的机器人」。 */
+  loadFailure?: LoadFailure;
   success?: any;
 };
 
@@ -777,7 +787,7 @@ function CopyButton(props: { value: string }): React.JSX.Element {
   );
 }
 
-function LocateButton(props: { row: any; locateSession: (row: any) => Promise<boolean> }): React.JSX.Element {
+function LocateButton(props: { row: any; locateSession: (row: any) => Promise<boolean>; className?: string }): React.JSX.Element {
   const [cooldown, setCooldown] = useState(0);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
@@ -789,6 +799,8 @@ function LocateButton(props: { row: any; locateSession: (row: any) => Promise<bo
     <button
       id="locate-btn"
       type="button"
+      className={props.className}
+      role="menuitem"
       disabled={busy || cooldown > 0}
       onClick={async () => {
         setBusy(true);
@@ -1210,7 +1222,7 @@ export function SessionsTableBase(props: {
       case 'cliId':
         return <td data-label={labels.cliId}><span className={`badge cli-${cssToken(row.cliId)}`} title={row.runtimeId && row.runtimeId !== row.cliId ? `${row.cliId} / ${row.runtimeId}` : undefined}>{sessionCliDisplayName(row)}</span></td>;
       case 'status':
-        return <td data-label={labels.status}><StatusBadge row={row} /><TodoBadge row={row} /><LockChip row={row} /><SandboxDriftChip row={row} />{sessionSupports(row, 'modelPin') ? <ModelPinChip row={row} /> : null}</td>;
+        return <td data-label={labels.status}><StatusBadge row={row} /><TodoBadge row={row} /><LockChip row={row} /><RuntimeModeBadge row={row} /><SandboxDriftChip row={row} />{sessionSupports(row, 'modelPin') ? <ModelPinChip row={row} /> : null}</td>;
       case 'chat':
         return <td className="session-location-cell" data-label={labels.chat} title={sessionLocationTitle(row)}>{sessionLocationText(row)}</td>;
       case 'tokenIn': {
@@ -1786,6 +1798,7 @@ export function SessionDetailsDrawer(props: {
               <StatusBadge row={row} />
               <TodoBadge row={row} />
               <LockChip row={row} />
+              <RuntimeModeBadge row={row} />
             </span>
             <p className="drawer-session-id"><code title={row.sessionId}>{row.sessionId}</code><CopyButton value={row.sessionId} /></p>
           </header>
@@ -1803,6 +1816,7 @@ export function SessionDetailsDrawer(props: {
             {!isWecomSource(row) && row.threadId ? <p><b>threadId:</b> <code>{row.threadId}</code></p> : null}
             <p><b>{t('sessions.workingDir')}:</b> {row.workingDir ?? '-'}</p>
             {usage?.summaryText ? <p className="drawer-usage"><b>{t('sessions.usage')}:</b> {usage.summaryText}</p> : null}
+            <QoderAvailableCommandsPanel row={row} />
             {sessionSupports(row, 'insight') ? <InsightPanel row={row} /> : null}
           </div>
           <footer className="drawer-foot">
@@ -1875,6 +1889,7 @@ export function SessionDetailsDrawer(props: {
                 {sessionSupports(row, 'history') ? <button
                   id="history-drawer-btn"
                   type="button"
+                  className="drawer-more-item"
                   role="menuitem"
                   onClick={() => props.openHistory(row)}
                 >
@@ -1885,6 +1900,7 @@ export function SessionDetailsDrawer(props: {
                     <button
                       id="copy-cmd-btn"
                       type="button"
+                      className="drawer-more-item"
                       role="menuitem"
                       onClick={event => void copySpawnCommand(row, event.currentTarget)}
                     >
@@ -1895,13 +1911,14 @@ export function SessionDetailsDrawer(props: {
                 {sessionSupports(row, 'lock') ? <button
                   id="lock-btn"
                   type="button"
+                  className="drawer-more-item"
                   role="menuitem"
                   onClick={event => void props.setSessionLocked(row, !row.locked, event.currentTarget)}
                 >
                   {lockActionLabel(row)}
                 </button> : null}
                 {!sessionSupports(row, 'locate') ? null : !row.feishuChatLink || row.scope !== 'chat' ? (
-                  <span className="drawer-more-item"><LocateButton row={row} locateSession={props.locateSession} /></span>
+                  <LocateButton row={row} locateSession={props.locateSession} className="drawer-more-item" />
                 ) : (
                   <a
                     className="drawer-more-item drawer-more-link"
@@ -1917,6 +1934,7 @@ export function SessionDetailsDrawer(props: {
                   <button
                     id="start-btn"
                     type="button"
+                    className="drawer-more-item"
                     role="menuitem"
                     onClick={event => void dismissOnSuccess(props.startSession(row, event.currentTarget))}
                   >
@@ -1927,6 +1945,7 @@ export function SessionDetailsDrawer(props: {
                   <button
                     id="session-env-btn"
                     type="button"
+                    className="drawer-more-item"
                     role="menuitem"
                     data-action="open-session-env"
                     onClick={() => setEnvOpen(true)}
@@ -1953,10 +1972,11 @@ export function SessionDetailsDrawer(props: {
   );
 }
 
-function CreateSessionDialog(props: {
+export function CreateSessionDialog(props: {
   dialog: HTMLDialogElement;
   state: CreateSessionState | null;
   onClose: () => void;
+  onRetry: () => void;
   onSuccess: (body: any) => void;
 }): React.JSX.Element | null {
   const state = props.state;
@@ -2015,7 +2035,7 @@ function CreateSessionDialog(props: {
   const [keepOpen, setKeepOpen] = useState(() => readStoredCreateKeepOpen(windowStorage()));
   const [keptSuccess, setKeptSuccess] = useState<any>(null);
   const feed = useFeedGroups({
-    enabled: !!state && !state.loading && !state.success,
+    enabled: !!state && !state.loading && !state.loadFailure && !state.success,
     reloadKey: state,
     onAuthError: (_kind, reason) => toast(reason, { kind: 'error' }),
   });
@@ -2090,6 +2110,20 @@ function CreateSessionDialog(props: {
           <h3>{t('sessions.create.title')}</h3>
         </header>
         <LoadingState label={t('common.loading')} className="cs-loading" compact />
+        <div className="actions cs-actions">
+          <button type="button" id="cs-cancel" onClick={props.onClose}>{t('sessions.create.cancel')}</button>
+        </div>
+      </article>
+    );
+  }
+
+  if (state.loadFailure) {
+    return (
+      <article className="cs-card">
+        <header className="cs-header">
+          <h3>{t('sessions.create.title')}</h3>
+        </header>
+        <LoadFailureNotice failure={state.loadFailure} className="cs-warn" onRetry={props.onRetry} />
         <div className="actions cs-actions">
           <button type="button" id="cs-cancel" onClick={props.onClose}>{t('sessions.create.cancel')}</button>
         </div>
@@ -3420,9 +3454,9 @@ export function SessionsPage(): React.JSX.Element {
     setCreateState({ bots: [], loading: true });
     setCreateLoading(true);
     try {
-      const bots = await fetchPickerBots();
+      const result = await fetchPickerBots();
       if (createRequestRef.current !== requestId) return;
-      setCreateState({ bots });
+      setCreateState(result.ok ? { bots: result.bots } : { bots: [], loadFailure: result.failure });
     } finally {
       if (createRequestRef.current === requestId) setCreateLoading(false);
     }
@@ -3703,6 +3737,7 @@ export function SessionsPage(): React.JSX.Element {
           dialog={createDialogEl}
           state={createState}
           onClose={closeCreateSession}
+          onRetry={() => void openCreateSession()}
           onSuccess={body => setCreateState(prev => prev ? { ...prev, success: body } : prev)}
         />,
         createDialogEl,

@@ -380,6 +380,7 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | `regularGroupMentionMode` | 什么时候必须 @ 才回：`always`（默认）、`topic`、`never`、`ambient`。单个群可用 `/mention-mode` 覆盖。见 [@ 策略](/mention-mode) |
 | `maxLiveWorkers` | 同时常驻的会话数上限，默认 30。超过后最久没用的会话自动休眠（结束后台进程回收内存，下条消息再恢复） |
 | `idleSuspendMinutes` | 会话连续空闲多少分钟后自动休眠。默认不设，即空闲不超时 |
+| `idleAutoCompact` | 闲置自动压缩（[`/idlecompact`](/slash-commands)）的默认值和通知，例如 `{"enabled":true,"minutes":50,"notify":"compacted"}`。`enabled` / `minutes`（1–59，默认 55）只管没单独设置过的会话，会话里用 `/idlecompact on\|off\|分钟` 或卡片按钮设过的（包括显式关）以会话为准；`notify` 管本 bot 所有会话的话题通知：`all`（默认，每条都发）、`compacted`（不发「上下文太小跳过」，压缩完成和失败照发）、`none`（都不发，只写日志）。没写的字段沿用[全局设置](/global-settings#idle-auto-compact)，两层都没设时和以前一样：默认关、每条通知都发 |
 | `env` | 注入到这个 bot 会话的环境变量 `{ "KEY": "值" }`。见上方[接入 GLM / 第三方服务商](#glm-provider)和下方[会话环境变量](#session-env) |
 | `envUnset` | 在这个 bot 的会话里去掉的继承变量名，如 `["HTTPS_PROXY"]`。`PATH` / `HOME` 和 botmux 保留变量不能去掉 |
 | `envPolicy` | 进程环境继承策略，默认继承宿主环境；`strict` 只保留基础变量和你列出的名字。见下方[严格进程环境继承](#strict-env) |
@@ -895,6 +896,7 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | `contentPolicy.includeMentionedOpenIds` | 按消息里真实 @ 了谁来匹配（`ou_xxx`，本应用视角的 open_id） |
 | `contentPolicy.matchMode` | `any`（默认）任一条件命中即可；`all` 要求全部命中 |
 | `contentPolicy.resolveDocumentTitles` | 默认 `false`。关键词没命中时，再用 bot 身份查一下消息里飞书文档链接的**标题**来匹配（不读正文） |
+| `precheck` | 可选的本地入站预检钩子，只能直接写在 `bots.json`，Dashboard/IPC 不能新增、修改或清除；详见下文 |
 
 ```json
 {
@@ -916,6 +918,71 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 - **每条命中的消息各拉起一个会话**。
 - **最长约 30 秒延迟**：飞书会实时推送一部分消息；其它机器人发的、以及没 @ bot 的消息，靠每 30 秒一次的历史轮询补上。所以监听第三方告警机器人时，用默认的 `all_except_excluded` + 包含 `"bot"` 最稳：历史接口里第三方机器人可能拿不到 `open_id`，按 `open_id` 精确匹配会漏。
 - **按文档标题匹配**：只支持 HTTPS 的 `docx` / `wiki` 链接。需要应用开通并发布 `drive:drive.metadata:readonly`（读文档标题）和 `wiki:node:read`（或 `wiki:wiki:readonly`）权限。没权限或 bot 看不到这篇文档时，只按消息原文判断。
+
+### 本地入站 precheck 钩子（可选）
+
+`precheck` 允许在监听消息即将创建新话题会话之前，先运行一个宿主机外部程序做快速判定。默认关闭；只有 `enabled: true` 且 `command` 为非空字符串数组时才执行。已有会话内的回复、直接 @ Bot 的消息、跨话题跟进以及 durable-primary 分发不会执行该钩子。
+
+**安全边界**：命令以 daemon 权限直接执行（`shell: false`，不经过 shell），因此只能由能编辑本机 `bots.json` 的可信操作者配置。Dashboard/IPC 的监听保存与预览接口会拒绝任何携带 `precheck` 字段的请求（`403 precheck_local_config_only`）；在 Dashboard 保存监听规则且请求未携带该字段时，已有 `precheck` 会保留；群从「使用全局设置」首次切到自定义时也会继承全局规则里的 `precheck`，但切换为「关闭监听」或删除自定义规则仍按现有语义移除整条规则。
+
+`cwd` 只接受本地 `precheck.cwd`；未配置时子进程继承 daemon 进程的工作目录。Dashboard 可编辑的监听 `workingDir`、Bot `defaultWorkingDir` 和 `defaultOncall.workingDir` 都不参与钩子执行目录，避免通过 Dashboard 改变相对路径脚本的实际执行位置。`~` 会按运行 daemon 的用户展开。若使用相对可执行文件或依赖特定文件，请显式配置可信的 `precheck.cwd`，或在 `command` 中使用绝对路径（或以 `~/` 开头的路径）。
+
+| 字段 | 说明 |
+|------|------|
+| `enabled` | 默认 `false`；只有显式设为 `true` 才运行 |
+| `command` | 非空 argv 数组，第一项是可执行文件；不经过 shell |
+| `cwd` | 可选的本地工作目录；不要依赖相对路径的解析位置 |
+| `timeoutMs` | 单次执行超时，默认 `3000`，上限 `5000`；非数字、`0`、负数或其它非法值按默认值，正数向下取整且至少为 `1` |
+| `shadowOnly` | `true` 时只记录判定并始终继续启动会话，不回复、不跳过、不调用 `releaseCommand` |
+| `releaseCommand` | 可选的幂等回滚命令 argv；在回复投递失败、`allow` 未被正式接纳、或 precheck 结果不确定时尽力调用，默认超时 `1500ms` |
+
+程序从 stdin 读取一行 UTF-8 JSON：
+
+```json
+{
+  "lark_app_id": "cli_example",
+  "chat_id": "oc_example_chat",
+  "root_message_id": "om_session_anchor",
+  "thread_root_id": "om_thread_root",
+  "message_id": "om_inbound_message",
+  "listener_name": "example-listener",
+  "title": "Card title",
+  "card_text": "Resolved card text",
+  "shadow_only": false
+}
+```
+
+`root_message_id` 与后续新会话使用的话题锚点一致；`thread_root_id` 是飞书原始话题根（不在话题内时等于 `message_id`）。程序向 stdout 输出一行 JSON：
+
+- `{"action":"allow"}`：继续现有流程启动会话。
+- `{"action":"reply_and_skip","reply_text":"…"}`：发送回复并跳过本次会话。可附带 `kind`、`reason` 用于日志；`"skip_reply": true` 表示不发回复、直接静默跳过。
+- 其它字段会被忽略。空 stdout、非法 JSON、未知 action、缺少 `reply_text`、非零退出、超时、输出超限或 spawn 失败一律 **fail-open**：记录原因并继续启动会话。stdout 上限为 128 KiB，stderr 上限为 16 KiB；超时或退出后会清理整个子进程组。超时/非零退出/协议错误等“可能已经产生副作用”的情况会额外触发 `releaseCommand`（spawn 失败除外），`shadowOnly` 下不触发。
+
+`releaseCommand` 的 stdin 同样是一行 JSON，字段为 `lark_app_id`、`chat_id`、`root_message_id`、`thread_root_id`、`message_id`、`listener_name` 和 `release_reason`。原因包括 `precheck_uncertain`、`reply_error`、`reply_uncertain`、`not_admitted`、`handle_new_topic_failed`。回滚失败只记录日志，不阻塞入站消息。如果命令执行期间监听规则已被禁用/替换，或本轮历史轮询已中止，返回的判定不会再触发回复或新会话；此时 `allow` 若尚未被接纳，仍会按 `not_admitted` 尝试回滚。
+
+`reply_and_skip` 的回复遵循监听的 `replyPolicy.mode`：`thread` 回复到原始话题，`chat` 直接回复消息，`none` 不发送。回复文本会渲染为 Card 2.0；序列化后的飞书请求超过 30KB 时自动降级为纯文本。相同 Bot 与消息使用确定性的回复 UUID，便于飞书侧幂等去重。
+
+```json
+{
+  "groupMessageListenerOverrides": {
+    "oc_example_chat": {
+      "mode": "custom",
+      "listener": {
+        "enabled": true,
+        "prompt": "Analyze matched events and reply in the original thread.",
+        "replyPolicy": { "mode": "thread" },
+        "precheck": {
+          "enabled": true,
+          "command": ["/usr/local/bin/listener-precheck"],
+          "releaseCommand": ["/usr/local/bin/listener-precheck", "--release"],
+          "timeoutMs": 3000,
+          "shadowOnly": false
+        }
+      }
+    }
+  }
+}
+```
 
 ## 总结命令
 

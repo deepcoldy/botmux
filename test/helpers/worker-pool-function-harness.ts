@@ -3,6 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import ts from 'typescript';
 import { controllerForSession } from '../../src/core/session-controller.js';
@@ -25,6 +26,7 @@ import { recordSubstituteRouteReply } from '../../src/services/substitute-route-
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
+import { hasPendingSessionTurns } from '../../src/core/session-turn-queue.js';
 import { findScheduleRunTrigger } from '../../src/services/schedule-run-log-store.js';
 import { notifySessionClose } from '../../src/features/preview-card/lifecycle-hook.js';
 import { acceptQueuedRecoveryReplyCardHandoff } from '../../src/core/reply-card-turn-start.js';
@@ -53,7 +55,7 @@ import {
   maskAntigravityEmail,
   rotateAntigravityAccountOnQuotaLimit,
 } from '../../src/services/antigravity-accounts.js';
-import { isAntigravityBackgroundReply } from '../../src/services/antigravity-background-reply.js';
+import { isAntigravityBackgroundReply, isAntigravityOrdinaryProgress } from '../../src/services/antigravity-background-reply.js';
 
 /** Untracked handler fixtures still have the daemon's empty delivery registry.
  * Resolve settlement through production functions so fixtures exercise its
@@ -69,6 +71,8 @@ const WORKER_POOL_WEAK_CONTAINERS: Record<string, () => WeakMap<object, any> | W
   inFlightStreamingCardPatchVisibleStatus: () => new WeakMap(),
   completedTerminalTurns: () => new WeakMap(),
   postTerminalDirectSubmitSessions: () => new WeakSet(),
+  supersededLiveTurnKeys: () => new WeakMap(),
+  turnDispatchAttemptHighWaterTransitions: () => new WeakMap(),
   // Streaming-card idempotent-uuid module-scope state (worker-pool.ts). Sliced
   // lifecycle closures such as clearWorkerRuntimeProvenance reach these.
   activeReadyFallbackPosts: () => new WeakMap(),
@@ -118,6 +122,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // 源切片闭包会抹掉模块导入，Proxy 回退 globalThis 会得到 undefined，
   // 这里接真实绑定（非 antigravity 夹具自然返回 false，走原历史回复路径）。
   if (key === 'isAntigravityBackgroundReply') return isAntigravityBackgroundReply;
+  if (key === 'isAntigravityOrdinaryProgress') return isAntigravityOrdinaryProgress;
   if (key === 'isCodexAppCliId') return isCodexAppCliId;
   if (key === 'executionObserverSupported') return executionObserverSupported;
   if (key === 'contractTerminalStatus') return contractTerminalStatus;
@@ -151,6 +156,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'scheduledSessionRunWithEvidence') return scheduledSessionRunWithEvidence;
   if (key === 'settleScheduledSessionRun') return settleScheduledSessionRun;
   if (key === 'findScheduleRunTrigger') return findScheduleRunTrigger;
+  if (key === 'hasPendingSessionTurns') return hasPendingSessionTurns;
   // worker-pool's sliced suspend/close closures call the opt-in preview-card
   // session-close hook; the slice runs with module imports erased, so wire the
   // real function here instead of letting the Proxy fall back to globalThis.
@@ -189,50 +195,117 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
     'clearOrdinaryImDelivery', 'recordWorkerCommittedTurn', 'speculateStatuslineLaunchGen',
     'recordLaunchModel', 'assistantLiveInputAdmission', 'assistantTransferInputDeliveryAllowed',
     'releaseHeldCotMessage', 'isReplayOfHeldCotTerminal', 'isSynthesizedBackgroundTurnId', 'finalizeOrHoldCotMessage',
+    'acceptedInputTurnKey', 'currentTurnDispatchAttempt', 'hasOpenCurrentTurnExecution', 'isSupersededLiveTurn',
+    'isTerminalTypedTurnId', 'sessionHasLiveTurn', 'sessionHasLiveWorkAfterTerminal', 'backgroundOnlyTerminalBoundary',
+    'backgroundOnlyPatch', 'syncBackgroundOnlyProjection', 'turnDispatchAttemptHighWaterTransition',
+    'hasUnsettledAcceptedInput',
     'requiredReplyCotHoldKey', 'settleRequiredReplyBackground', 'settleRequiredReplyCotMessage', 'finalOutputPolicyTurnId',
     'failRequiredReplyCotHolds', 'clearWorkerRuntimeProvenance', 'clearDedupReconcileRetryTimer',
     'hasInstallChangeMutationOwnership', 'hasInstallChangeSuspendGuard',
     'canSafelyReplaceIdleWorker',
-    'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding', 'observeCapacity', 'flushCapacityObservations', 'rejectDutyWaiter'].includes(key)) {
+    'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding', 'observeCapacity', 'flushCapacityObservations', 'rejectDutyWaiter',
+    // PR #4884: the cli_session_id / worker-reset / fresh-spawn clauses call this
+    // module-local lifecycle clearer; sliced legacy handlers erase the module
+    // scope, so resolve the real extracted function (its dashboardEventBus
+    // publish is best-effort wrapped and resolves through the same proxy).
+    'clearQoderLiveMetadata'].includes(key)) {
     return scope[key] ??= loadWorkerPoolFunction(key, scope);
   }
   return (globalThis as any)[key];
 }
 
-export function loadWorkerPoolFunction<T extends (...args: any[]) => any>(
-  name: string, scope: Record<string, any>,
-): T {
-  const source = ts.createSourceFile('worker-pool.ts',
-    readFileSync('src/core/worker-pool.ts', 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-  const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name);
-  if (!declaration) throw new Error(`Missing pool function: ${name}`);
-  const compiled = ts.transpileModule(declaration.getText(source).replace(/^export\s+/, ''), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-  }).outputText;
-  const proxy = new Proxy(scope, {
+// ---------------------------------------------------------------------------
+// Source-slice parse cache.
+//
+// Every loader call used to re-read and re-parse the same 2.2 MB / ~45k-line
+// src/core/worker-pool.ts with ts.createSourceFile (measured ~310ms per parse
+// on an idle 64-core host, several times that under the loaded self-hosted CI
+// pool). One test case triggers dozens of loads: the message-handler harness
+// extracts its own SourceFile plus ~12 dependency closures per call, and
+// resolvePoolDependency lazily loads more slices while the extracted body
+// executes. That parse storm pushed cases in test/unified-native-cot.test.ts
+// past their explicit 10s budget on bun-test shards (the isolated file process
+// took ~300s, with most cases costing 5–10s).
+//
+// The real source file is immutable for a normal test process — the one test
+// that "writes" worker-pool.ts does so through memfs and seeds the identical
+// captured content — so the parsed SourceFile and the compiled wrapper
+// factories are safe to share. Each load still builds a fresh scope Proxy and
+// invokes the cached factory, so the extracted closure is a fresh per-scope
+// function and fixture isolation is unchanged.
+// ---------------------------------------------------------------------------
+const WORKER_POOL_SOURCE_PATH = fileURLToPath(
+  new URL('../../src/core/worker-pool.ts', import.meta.url),
+);
+let workerPoolSourceFile: ts.SourceFile | undefined;
+const workerPoolFunctionFactories = new Map<string, (scope: Record<string, any>) => any>();
+const workerPoolClosureFactories = new Map<string, (scope: Record<string, any>) => any>();
+
+/** Cached TS AST of src/core/worker-pool.ts shared by every source-slice loader. */
+export function getWorkerPoolSourceFile(): ts.SourceFile {
+  if (!workerPoolSourceFile) {
+    workerPoolSourceFile = ts.createSourceFile(
+      'worker-pool.ts',
+      readFileSync(WORKER_POOL_SOURCE_PATH, 'utf8'),
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.TS,
+    );
+  }
+  return workerPoolSourceFile;
+}
+
+function createPoolScopeProxy(scope: Record<string, any>): Proxy<Record<string, any>> {
+  return new Proxy(scope, {
     has: (_target, key) => key !== Symbol.unscopables,
     get: (target, key) => resolvePoolDependency(target, key),
     set: (target, key, value) => { target[key as string] = value; return true; },
   });
-  return new Function('scope', `with (scope) { ${compiled}; return ${name}; }`)(proxy) as T;
+}
+
+function getPoolFunctionFactory(name: string): (scope: Record<string, any>) => any {
+  let factory = workerPoolFunctionFactories.get(name);
+  if (!factory) {
+    const source = getWorkerPoolSourceFile();
+    const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name);
+    if (!declaration) throw new Error(`Missing pool function: ${name}`);
+    const compiled = ts.transpileModule(declaration.getText(source).replace(/^export\s+/, ''), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+    }).outputText;
+    factory = new Function('scope', `with (scope) { ${compiled}; return ${name}; }`) as (
+      scope: Record<string, any>,
+    ) => any;
+    workerPoolFunctionFactories.set(name, factory);
+  }
+  return factory;
+}
+
+export function loadWorkerPoolFunction<T extends (...args: any[]) => any>(
+  name: string, scope: Record<string, any>,
+): T {
+  return getPoolFunctionFactory(name)(createPoolScopeProxy(scope)) as T;
 }
 
 /** Transitional seam for a production handler closure while its host lifetime
  * still belongs to setupWorkerHandlers. Execute its body, not source assertions. */
 export function loadWorkerPoolClosure<T extends (...args: any[]) => any>(name: string, scope: Record<string, any>): T {
-  const source = ts.createSourceFile('worker-pool.ts', readFileSync('src/core/worker-pool.ts', 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-  let declaration: ts.VariableDeclaration | undefined;
-  const visit = (node: ts.Node): void => {
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) declaration = node;
-    ts.forEachChild(node, visit);
-  };
-  visit(source);
-  if (!declaration) throw new Error(`Missing pool closure: ${name}`);
-  const compiled = ts.transpileModule(`const ${declaration.getText(source)};`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText;
-  const proxy = new Proxy(scope, {
-    has: (_target, key) => key !== Symbol.unscopables,
-    get: (target, key) => resolvePoolDependency(target, key),
-    set: (target, key, value) => { target[key as string] = value; return true; },
-  });
-  return new Function('scope', `with (scope) { ${compiled}; return ${name}; }`)(proxy) as T;
+  let factory = workerPoolClosureFactories.get(name);
+  if (!factory) {
+    const source = getWorkerPoolSourceFile();
+    let declaration: ts.VariableDeclaration | undefined;
+    const visit = (node: ts.Node): void => {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) declaration = node;
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+    if (!declaration) throw new Error(`Missing pool closure: ${name}`);
+    const compiled = ts.transpileModule(`const ${declaration.getText(source)};`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+    }).outputText;
+    factory = new Function('scope', `with (scope) { ${compiled}; return ${name}; }`) as (
+      scope: Record<string, any>,
+    ) => any;
+    workerPoolClosureFactories.set(name, factory);
+  }
+  return factory(createPoolScopeProxy(scope)) as T;
 }

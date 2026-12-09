@@ -41,6 +41,10 @@ vi.mock('../src/bot-registry.js', async (importOriginal) => ({
   ...(await importOriginal() as object),
   getBot: () => h.bot,
   getOwnerOpenId: () => h.bot.resolvedAllowedUsers[0],
+  getConfiguredOwnerOpenId: () => {
+    const id = h.bot.config.ownerOpenId;
+    return typeof id === 'string' && id.startsWith('ou_') ? id : undefined;
+  },
 }));
 vi.mock('../src/setup/open-platform-automation.js', async (importOriginal) => ({
   ...(await importOriginal() as object),
@@ -61,9 +65,10 @@ vi.mock('../src/im/lark/client.js', async (importOriginal) => ({
 import { checkRequiredScopes, ensureVcMeetingEventsSubscribed } from '../src/im/lark/event-dispatcher.js';
 import { readDefaultScopeManifest } from '../src/setup/open-platform-automation.js';
 import type { RegisterAppOptions } from '../src/setup/register-app.js';
-import { BOTMUX_REQUIRED_SCOPES, VC_MEETING_FEATURE_SCOPES, VC_MEETING_REALTIME_VOICE_SCOPES } from '../src/setup/verify-permissions.js';
+import { BOTMUX_REQUIRED_SCOPES, VC_MEETING_FEATURE_SCOPES, VC_MEETING_REALTIME_VOICE_SCOPES, buildScopeDeepLink } from '../src/setup/verify-permissions.js';
 import { logger } from '../src/utils/logger.js';
 import { config } from '../src/config.js';
+import { wasPendingReviewNotified } from '../src/services/under-review-notify-store.js';
 
 const APP = 'cli_scope_selfcheck';
 const makeBot = (config: Record<string, unknown> = {}) => ({
@@ -657,6 +662,54 @@ describe('checkRequiredScopes — app stuck in review', () => {
     expect(h.dm).toHaveBeenCalledTimes(3);
     expect(h.register).not.toHaveBeenCalled();
   });
+
+  it('晚完成的旧代 DM 不覆盖新代待审回执', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-scope-review-generation-'));
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    h.bot = makeBot({ allowedUsers: ['owner@example.com'] });
+    let reviewVersion = 'version_old';
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (String(url).includes('tenant_access_token')) return Response.json({ code: 0, tenant_access_token: 't' });
+      return Response.json({ code: 0, data: { app: {
+        unaudit_version_id: reviewVersion,
+        scopes: [...critical, ...optional].map(scope => ({ scope, token_types: ['tenant', 'user'] })),
+      } } });
+    }));
+    let oldStarted!: () => void;
+    const oldStart = new Promise<void>(resolve => { oldStarted = resolve; });
+    let releaseOld!: () => void;
+    const oldGate = new Promise<void>(resolve => { releaseOld = resolve; });
+    const delivered: string[] = [];
+    h.dm.mockImplementation(async (...args: any[]) => {
+      args[6]?.beforeWrite?.();
+      delivered.push(args[1]);
+    }).mockImplementationOnce(async (...args: any[]) => {
+      args[6]?.beforeWrite?.();
+      oldStarted();
+      await oldGate;
+      delivered.push(args[1]);
+    });
+
+    const stale = checkRequiredScopes(APP);
+    try {
+      await oldStart;
+      h.bot.config.allowedUsers = ['next@example.com'];
+      reviewVersion = 'version_current';
+      await checkRequiredScopes(APP);
+      expect(wasPendingReviewNotified(dataDir, APP, 'version_current')).toBe(true);
+
+      releaseOld();
+      await stale;
+      expect(delivered).toEqual(['ou_admin', 'ou_admin']);
+      expect(wasPendingReviewNotified(dataDir, APP, 'version_current')).toBe(true);
+      expect(wasPendingReviewNotified(dataDir, APP, 'version_old')).toBe(false);
+    } finally {
+      releaseOld();
+      await stale;
+      vi.unstubAllEnvs();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });
 
 function stubVcGrants(missing: readonly string[] = []): void {
@@ -999,5 +1052,270 @@ describe('checkRequiredScopes — approvalDeferredScopes 保护', () => {
       appId: APP,
       autoAvoidApproval: false,
     }));
+  });
+});
+
+describe('checkRequiredScopes — 邮箱/手机号身份条目依赖的通讯录权限', () => {
+  // 邮箱/手机号 → open_id 走 batch_get_id，需要这项 tenant 权限（外部协议值）。
+  const USER_ID_LOOKUP = 'contact:user.id:readonly';
+  const defaultGranted = () => [...critical, ...optional];
+
+  function stubGatedAppInfo(granted: string[]) {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).includes('tenant_access_token')) return Response.json({ code: 0, tenant_access_token: 't' });
+      await gate;
+      return Response.json({ code: 0, data: { app: {
+        scopes: granted.map(scope => ({ scope, token_types: ['tenant', 'user'] })),
+      } } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return { fetchMock, release };
+  }
+
+  const successfulWebFix = () => ({
+    ok: true, scopeCount: 1, skippedScopeCount: 0, privilegeRangeCount: 0,
+    subscribedEventCount: 0, versionId: 'ver_lookup', approvalAutoPassed: true,
+  });
+
+  it.each([
+    ['邮箱 owner', { allowedUsers: ['owner@example.com'] }],
+    ['手机号 owner', { allowedUsers: ['13011112222'] }],
+    ['黑名单里的邮箱', { allowedUsers: ['on_owner'], blockedUsers: ['blocked@example.com'] }],
+  ])('%s 缺该权限时启动自检按关键权限申请它', async (_label, identity) => {
+    h.bot = makeBot(identity);
+    stubLark({ granted: defaultGranted(), approveRepair: true });
+    await checkRequiredScopes(APP);
+    // 先尝试网页静默补齐（无登录态时失败），再走官方确认链接，只申请缺的这一项。
+    expect(h.automate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ appId: APP, disableQrLogin: true }));
+    expect(requested()).toEqual([USER_ID_LOOKUP]);
+    expect(h.dm.mock.calls[0]?.slice(0, 3)).toEqual([APP, 'ou_admin', expect.stringContaining(link)]);
+  });
+
+  it('邮箱 owner 有有效网页登录态时把该权限并入静默补齐的导入清单', async () => {
+    h.bot = makeBot({ allowedUsers: ['owner@example.com'] });
+    h.automate.mockResolvedValue({
+      ok: true, scopeCount: 1, skippedScopeCount: 0, privilegeRangeCount: 0,
+      subscribedEventCount: 0, versionId: 'ver_lookup', approvalAutoPassed: true,
+    });
+    stubLark({ granted: defaultGranted() });
+    await checkRequiredScopes(APP);
+    expect(h.automate).toHaveBeenCalledOnce();
+    expect(h.automate.mock.calls[0][0].scopeManifest.scopes.tenant).toContain(USER_ID_LOOKUP);
+    expect(h.register).not.toHaveBeenCalled();
+  });
+
+  it('自检 API 被拒（99991672）时，邮箱 owner 的静默补齐也带上该权限', async () => {
+    h.bot = makeBot({ allowedUsers: ['owner@example.com'] });
+    h.automate.mockResolvedValue({
+      ok: true, scopeCount: 3, skippedScopeCount: 0, privilegeRangeCount: 0,
+      subscribedEventCount: 0, versionId: 'ver_self', approvalAutoPassed: true,
+    });
+    stubLark({ code: 99991672 });
+    await checkRequiredScopes(APP);
+    expect(h.automate.mock.calls[0][0].scopeManifest.scopes.tenant).toContain(USER_ID_LOOKUP);
+  });
+
+  it('只用 ou_/on_ 的 bot 不因缺该权限补权、发版或打扰 owner', async () => {
+    h.bot = makeBot({ allowedUsers: ['ou_admin', 'on_teammate'], blockedUsers: ['on_blocked'] });
+    stubLark({ granted: defaultGranted() });
+    for (let check = 0; check < 2; check++) await checkRequiredScopes(APP);
+    expect(h.automate).not.toHaveBeenCalled();
+    expect(h.register).not.toHaveBeenCalled();
+    expect(h.dm).not.toHaveBeenCalled();
+  });
+
+  it('邮箱 owner 已开通该权限时无需补权', async () => {
+    h.bot = makeBot({ allowedUsers: ['owner@example.com'] });
+    stubLark({ granted: [...defaultGranted(), USER_ID_LOOKUP] });
+    await checkRequiredScopes(APP);
+    expect(h.automate).not.toHaveBeenCalled();
+    expect(h.register).not.toHaveBeenCalled();
+    expect(h.dm).not.toHaveBeenCalled();
+  });
+
+  it('app-info 等待中同一 owner 从 email 改为 ou_ 后中止旧代补权', async () => {
+    h.bot = makeBot({ allowedUsers: ['owner@example.com'] });
+    h.automate.mockResolvedValue(successfulWebFix());
+    const gated = stubGatedAppInfo(defaultGranted());
+    const pending = checkRequiredScopes(APP);
+    await vi.waitFor(() => expect(gated.fetchMock).toHaveBeenCalledTimes(2));
+
+    h.bot.config.allowedUsers = ['ou_admin'];
+    gated.release();
+    await pending;
+
+    expect(h.automate).not.toHaveBeenCalled();
+    expect(h.register).not.toHaveBeenCalled();
+    expect(h.dm).not.toHaveBeenCalled();
+  });
+
+  it('app-info 等待中从 ou_ 改为 email 后，新代入口不被旧代去重且完成补权', async () => {
+    h.bot = makeBot({ allowedUsers: ['ou_admin'] });
+    h.automate.mockResolvedValue(successfulWebFix());
+    const gated = stubGatedAppInfo(defaultGranted());
+    const stale = checkRequiredScopes(APP);
+    await vi.waitFor(() => expect(gated.fetchMock).toHaveBeenCalledTimes(2));
+
+    h.bot.config.allowedUsers = ['owner@example.com'];
+    const current = checkRequiredScopes(APP);
+    await vi.waitFor(() => expect(gated.fetchMock).toHaveBeenCalledTimes(4));
+    gated.release();
+    await Promise.all([stale, current]);
+
+    expect(h.automate).toHaveBeenCalledOnce();
+    expect(h.automate.mock.calls[0][0].scopeManifest.scopes.tenant).toContain(USER_ID_LOOKUP);
+  });
+
+  it('网页修复等待中身份代际翻转会取消旧信号且不发送旧代成功 DM', async () => {
+    h.bot = makeBot({ allowedUsers: ['owner@example.com'] });
+    stubLark({ granted: defaultGranted() });
+    let releaseWeb!: () => void;
+    const webGate = new Promise<void>(resolve => { releaseWeb = resolve; });
+    h.automate.mockImplementationOnce(async () => {
+      await webGate;
+      return {
+        ...successfulWebFix(),
+        approvalDeferredScopes: [{ name: USER_ID_LOOKUP, bucket: 'tenant', desc: 'lookup' }],
+      };
+    });
+    const stale = checkRequiredScopes(APP);
+    await vi.waitFor(() => expect(h.automate).toHaveBeenCalledOnce());
+
+    h.bot.config.allowedUsers = ['ou_admin'];
+    const current = checkRequiredScopes(APP);
+    await current;
+    expect(h.automate.mock.calls[0][0].signal.aborted).toBe(true);
+    releaseWeb();
+    await stale;
+
+    expect(h.automate).toHaveBeenCalledOnce();
+    expect(h.register).not.toHaveBeenCalled();
+    expect(h.persistDeferred).not.toHaveBeenCalled();
+    expect(h.dm).not.toHaveBeenCalled();
+  });
+
+  it('旧代审批暂缓在落盘等待窗失效后不污染后续 email 修复', async () => {
+    h.bot = makeBot({ allowedUsers: ['owner@example.com'] });
+    stubLark({ granted: defaultGranted() });
+    h.automate.mockResolvedValue({
+      ...successfulWebFix(),
+      approvalDeferredScopes: [{ name: USER_ID_LOOKUP, bucket: 'tenant', desc: 'lookup' }],
+    });
+    let persistStarted!: () => void;
+    const persistStart = new Promise<void>(resolve => { persistStarted = resolve; });
+    let releasePersist!: () => void;
+    const persistGate = new Promise<void>(resolve => { releasePersist = resolve; });
+    h.persistDeferred.mockImplementationOnce(async (_appId, scopes, options) => {
+      persistStarted();
+      await persistGate;
+      if ((await options?.isCurrent?.()) === false) return { ok: false, reason: 'stale_generation' };
+      const buckets = { tenant: scopes.filter(s => s.bucket === 'tenant').map(s => s.name).sort() };
+      await options?.onCommitted?.(buckets);
+      return { ok: true, buckets };
+    });
+
+    const stale = checkRequiredScopes(APP);
+    try {
+      await persistStart;
+      h.bot.config.allowedUsers = ['ou_admin'];
+      await checkRequiredScopes(APP);
+      releasePersist();
+      await stale;
+      expect(h.bot.config.approvalDeferredScopes).toBeUndefined();
+
+      h.bot.config.allowedUsers = ['owner@example.com'];
+      await checkRequiredScopes(APP);
+      expect(h.automate).toHaveBeenCalledTimes(2);
+    } finally {
+      releasePersist();
+      await stale;
+    }
+  });
+
+  it('网页修复失败等待中移除 email 后不再进入官方确认流程', async () => {
+    h.bot = makeBot({ allowedUsers: ['owner@example.com'] });
+    stubLark({ granted: defaultGranted(), approveRepair: true });
+    let releaseWeb!: () => void;
+    const webGate = new Promise<void>(resolve => { releaseWeb = resolve; });
+    h.automate.mockImplementationOnce(async () => {
+      await webGate;
+      return { ok: false, reason: 'missing_session', message: 'no cached session' };
+    });
+    const pending = checkRequiredScopes(APP);
+    await vi.waitFor(() => expect(h.automate).toHaveBeenCalledOnce());
+
+    h.bot.config.allowedUsers = ['ou_admin'];
+    releaseWeb();
+    await pending;
+
+    expect(h.register).not.toHaveBeenCalled();
+    expect(h.dm).not.toHaveBeenCalled();
+  });
+
+  it('冷启动 resolved admin 为空时确认链接发送到静态 ownerOpenId', async () => {
+    h.bot = makeBot({ allowedUsers: ['owner@example.com'], ownerOpenId: 'ou_static_owner' });
+    h.bot.resolvedAllowedUsers = [];
+    stubLark({ granted: defaultGranted(), approveRepair: true });
+
+    await checkRequiredScopes(APP);
+
+    expect(h.register).toHaveBeenCalledOnce();
+    expect(requested()).toEqual([USER_ID_LOOKUP]);
+    expect(h.dm.mock.calls[0]?.slice(0, 3)).toEqual([
+      APP, 'ou_static_owner', expect.stringContaining(link),
+    ]);
+  });
+
+  it('静态通知 owner 在等待发送期间变化时旧代失效并改投新 owner', async () => {
+    h.bot = makeBot({ allowedUsers: ['owner@example.com'], ownerOpenId: 'ou_old_static' });
+    h.bot.resolvedAllowedUsers = [];
+    stubLark({ code: 99991672 });
+    h.register.mockResolvedValue({ ok: false, reason: 'network_error' });
+    const delivered: string[] = [];
+    let oldStarted!: () => void;
+    const oldStart = new Promise<void>(resolve => { oldStarted = resolve; });
+    let releaseOld!: () => void;
+    const oldGate = new Promise<void>(resolve => { releaseOld = resolve; });
+    h.dm.mockImplementation(async (...args: any[]) => {
+      args[6]?.beforeWrite?.();
+      delivered.push(args[1]);
+    }).mockImplementationOnce(async (...args: any[]) => {
+      oldStarted();
+      await oldGate;
+      await args[6]?.beforeWrite?.();
+      delivered.push(args[1]);
+    });
+
+    const stale = checkRequiredScopes(APP);
+    try {
+      await oldStart;
+      h.bot.config.ownerOpenId = 'ou_new_static';
+      await checkRequiredScopes(APP);
+      releaseOld();
+      await stale;
+      expect(delivered).toEqual(['ou_new_static']);
+    } finally {
+      releaseOld();
+      await stale;
+    }
+  });
+
+  it('冷启动无任何收件人时 daemon 日志包含可操作的权限深链', async () => {
+    h.bot = makeBot({ allowedUsers: ['owner@example.com'] });
+    h.bot.resolvedAllowedUsers = [];
+    stubLark({ granted: defaultGranted() });
+    const warn = vi.spyOn(logger, 'warn');
+    try {
+      await checkRequiredScopes(APP);
+
+      expect(h.register).not.toHaveBeenCalled();
+      expect(h.dm).not.toHaveBeenCalled();
+      const deepLink = buildScopeDeepLink(APP, USER_ID_LOOKUP, 'feishu');
+      expect(warn.mock.calls.some(args => String(args[0]).includes(deepLink))).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

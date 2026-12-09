@@ -9,6 +9,7 @@ import { resolveSessionLaunchModel } from './session-model.js';
 import { getBot } from '../bot-registry.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import { withResumeCommandEnv } from '../adapters/cli/resume-command-env.js';
+import { resolveSessionCliConfigDir } from './cli-config-dir.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { buildWrappedLaunch, decorateResumeForWrapper, parseWrapperCli } from '../setup/cli-selection.js';
 import { buildForgeTraexLaunch, decorateResumeForCliLaunchMode, type CliLaunchMode } from './cli-launch-mode.js';
@@ -35,6 +36,7 @@ type LocalCliCommandResult =
 interface EffectiveCliConfig {
   cliId: CliId;
   cliPathOverride?: string;
+  cliConfigDir?: string;
   wrapperCli?: string;
   cliLaunchMode?: CliLaunchMode;
   model?: string;
@@ -63,12 +65,26 @@ function onPath(bin: string): boolean {
 }
 
 function effectiveCliConfig(ds: DaemonSession): EffectiveCliConfig {
-  let botCfg: { cliId?: CliId; cliPathOverride?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; readIsolation?: boolean; env?: Record<string, string>; envUnset?: readonly string[] } | undefined;
+  let botCfg: { cliId?: CliId; cliPathOverride?: string; cliConfigDir?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; model?: string; readIsolation?: boolean; env?: Record<string, string>; envUnset?: readonly string[] } | undefined;
   try { botCfg = getBot(ds.larkAppId).config; } catch { /* tests / deregistered bot */ }
   const skipBotSet = !!(ds.session.cliLaunchSnapshot || ds.session.cliInstanceBinding);
+  const cliId = (ds.session.cliId ?? ds.initConfig?.cliId ?? botCfg?.cliId ?? 'claude-code') as CliId;
   return {
-    cliId: (ds.session.cliId ?? ds.initConfig?.cliId ?? botCfg?.cliId ?? 'claude-code') as CliId,
+    cliId,
     cliPathOverride: ds.session.cliPathOverride ?? ds.initConfig?.cliPathOverride ?? botCfg?.cliPathOverride,
+    // Frozen session dir wins; an unfrozen session that still inherits the Bot
+    // launch shape picks up the live Bot cliConfigDir so a fresh local launch
+    // (no native id yet) carries CODEX_HOME/CLAUDE_CONFIG_DIR too.
+    cliConfigDir: resolveSessionCliConfigDir({
+      cliId,
+      agentFrozen: ds.session.agentFrozen,
+      sessionCliConfigDir: ds.session.cliConfigDir,
+      codexProfileHome: ds.session.codexProfileHome,
+      botCliConfigDir: botCfg?.cliConfigDir,
+      adoptedFrom: ds.session.adoptedFrom,
+      cliLaunchSnapshot: ds.session.cliLaunchSnapshot,
+      cliInstanceBinding: ds.session.cliInstanceBinding,
+    }),
     wrapperCli: ds.session.wrapperCli ?? ds.initConfig?.wrapperCli ?? botCfg?.wrapperCli,
     cliLaunchMode: ds.session.cliLaunchMode ?? ds.initConfig?.cliLaunchMode ?? (ds.session.agentFrozen ? undefined : botCfg?.cliLaunchMode),
     // The model is not frozen onto the session: prefer what this session was
@@ -131,7 +147,7 @@ export function localCliCommandForSession(ds: DaemonSession): LocalCliCommandRes
   const cd = `cd ${shellQuote(cwd)}`;
   let adapter: ReturnType<typeof createCliAdapterSync>;
   try {
-    adapter = createCliAdapterSync(cfg.cliId, cfg.cliPathOverride);
+    adapter = createCliAdapterSync(cfg.cliId, cfg.cliPathOverride, { configDir: cfg.cliConfigDir });
   } catch (err) {
     return { ok: false, error: 'adapter_error', cliId: cfg.cliId, detail: err instanceof Error ? err.message : String(err) };
   }

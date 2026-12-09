@@ -78,9 +78,11 @@ import { ALL_CLI_IDS, cliAliasesSelecting, createCliAdapterSync, resolveCliName 
 import type { CliId, ResumableSession } from '../adapters/cli/types.js';
 import { resolveCliRuntime, runtimeInstallationKey } from '../adapters/cli/runtime.js';
 import { cliSelectionSnapshot, sessionCliPathOverride } from './cli-selection-snapshot.js';
+import { resolveSessionCliConfigDir } from './cli-config-dir.js';
 import { RPC_CAPABLE_CLIS } from '../codex-rpc-lifecycle.js';
-import { deleteMessage, sendMessage, sendUserMessage, sendEphemeralCard, replyMessage, listChatBotMembers, resolveUserUnionId, getChatModeStrict, getMessageThreadId, getMessageDetail, uploadImage, UserTokenMissingError, forwardMessage, getChatName } from '../im/lark/client.js';
+import { addReaction, deleteMessage, sendMessage, sendUserMessage, sendEphemeralCard, replyMessage, listChatBotMembers, resolveUserUnionId, getChatModeStrict, getMessageThreadId, getMessageDetail, uploadImage, UserTokenMissingError, forwardMessage, getChatName } from '../im/lark/client.js';
 import type { OutboundMessageOptions } from '../im/lark/client.js';
+import { RECEIVED_REACTION_EMOJI_TYPE } from './pending-response.js';
 import { assertSendTopicsAvailable, TopicSendError } from '../cli/topic-send-guard.js';
 import { prepareForkTopic } from '../im/lark/fork-topic.js';
 import { createReplyCard } from '../im/lark/md-card.js';
@@ -1595,9 +1597,14 @@ export function configWriteFailureText(
 }
 
 function configEffectNote(effect: ConfigEffect, loc: Locale): string {
-  return effect === 'immediate'
-    ? t('cmd.config.effect_immediate', undefined, loc)
-    : t('cmd.config.effect_next_session', undefined, loc);
+  if (effect === 'immediate') {
+    return t('cmd.config.effect_immediate', undefined, loc);
+  }
+  if (effect === 'next-session') {
+    return t('cmd.config.effect_next_session', undefined, loc);
+  }
+  // followUpReply：Antigravity/adopt 走实时开关推送，Codex 沿用 worker 启动配置。
+  return t('cmd.config.effect_mixed_follow_up', undefined, loc);
 }
 
 function clearedUnsupportedNote(cleared: RemoteRunnerModelOptions | undefined, loc: Locale): string {
@@ -3235,6 +3242,13 @@ export async function handleCommand(
           try { await settleCodexAppBtwQuota(ds.larkAppId, message.messageId, 'released'); }
           catch (error) { logger.error(`[${logTag}] /btw quota release failed: ${String(error)}`); }
           await reply(t('daemon.codex_app_btw_unavailable', undefined, loc));
+          break;
+        }
+        const { silentTurnReactions, receivedReactionEmoji } = getBot(ds.larkAppId).config;
+        if (!silentTurnReactions) {
+          // This receipt belongs to the side question's message, independently of the main turn.
+          void addReaction(ds.larkAppId, message.messageId, receivedReactionEmoji || RECEIVED_REACTION_EMOJI_TYPE)
+            .catch(error => logger.debug(`[${logTag}] /btw receipt reaction failed: ${String(error)}`));
         }
         break;
       }
@@ -8919,13 +8933,29 @@ export async function handleCommand(
         // 文件发现按有效会话 CLI 解析；跨 CLI（冻结 ≠ 当前配置）时不套用当前配置的
         // cliPathOverride（它属于另一个 CLI）。Codex App 直接跳过发现。
         const adapterPathOverride = effectiveCliId === botCfg?.cliId ? botCfg?.cliPathOverride : undefined;
+        // Skill/command discovery must read the same frozen/configured profile
+        // root as the launch and recovery paths; otherwise a per-Bot Codex Home
+        // (or Claude config dir) lists the default account's commands.
+        const adapterConfigDir = resolveSessionCliConfigDir({
+          cliId: effectiveCliId,
+          agentFrozen: ds?.session.agentFrozen,
+          sessionCliConfigDir: ds?.session.cliConfigDir,
+          codexProfileHome: ds?.session.codexProfileHome,
+          botCliConfigDir: botCfg?.cliConfigDir,
+          adoptedFrom: ds?.session.adoptedFrom,
+          cliLaunchSnapshot: ds?.session.cliLaunchSnapshot,
+          cliInstanceBinding: ds?.session.cliInstanceBinding,
+        });
         let cliAdapter;
         if (!noPassthrough) {
           try {
             cliAdapter = createCliAdapterSync(
               effectiveCliId,
               adapterPathOverride,
-              effectiveCliId === 'antigravity' && listTransport ? { antigravityTransport: listTransport } : undefined,
+              {
+                ...(adapterConfigDir ? { configDir: adapterConfigDir } : {}),
+                ...(effectiveCliId === 'antigravity' && listTransport ? { antigravityTransport: listTransport } : {}),
+              },
             );
           } catch (err) {
             logger.warn(`[${logTag}] /list-slash-command could not create adapter for ${effectiveCliId}: ${err instanceof Error ? err.message : String(err)}`);

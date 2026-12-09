@@ -21,6 +21,16 @@ const baseUrl = `https://${dacuHost}/preview_platform/problem`;
 const fullUrl = baseUrl
   + '?b=2&a=1&a=&redirect=%2Ffoo%3Fx%3D1#timeline';
 
+// The card rendering layer reversibly percent-encodes Markdown-special chars in
+// URLs (`_` in `preview_platform` -> `%5F`) so Feishu's parser does not mangle
+// them. These LinkRef expansion assertions check exact URL delivery through the
+// capture boundary, so normalize that transport encoding before matching.
+// Pre-existing percent-encoding in the fixtures (`%2F`, `%3F`, `%3D`) is left
+// untouched because the card protector never re-encodes `%`.
+function restoreCardUrlEncoding(capturedRequest: string): string {
+  return capturedRequest.replace(/%5F/gi, '_');
+}
+
 const managedOriginChannel = 'ab'.repeat(32);
 
 function fixtureRoot(options: {
@@ -111,7 +121,9 @@ function run(input: {
     timeout: 30_000,
   });
   const lines = String(result.stdout).split('\n');
-  const requests = lines.filter(line => line.startsWith('CAPTURE_REPLY='));
+  const requests = lines
+    .filter(line => line.startsWith('CAPTURE_REPLY='))
+    .map(restoreCardUrlEncoding);
   const resolves = lines.filter(line => line.startsWith('CAPTURE_LINK_REF_RESOLVE='));
   return { ...state, preparedPath, result, requests, resolves };
 }
@@ -151,7 +163,9 @@ describe('botmux send LinkRef expansion', () => {
       encoding: 'utf8', timeout: 30_000,
     });
     try {
-      const requests = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='));
+      const requests = String(result.stdout).split('\n')
+        .filter(line => line.startsWith('CAPTURE_REPLY='))
+        .map(restoreCardUrlEncoding);
       expect(result.status, String(result.stderr)).toBe(0);
       expect(requests).toHaveLength(1);
       expect(requests[0]).toContain(fullUrl);
@@ -284,7 +298,9 @@ describe('botmux send LinkRef expansion', () => {
       encoding: 'utf8', timeout: 30_000,
     });
     try {
-      const requests = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='));
+      const requests = String(result.stdout).split('\n')
+        .filter(line => line.startsWith('CAPTURE_REPLY='))
+        .map(restoreCardUrlEncoding);
       expect(result.status, String(result.stderr)).toBe(0);
       expect(requests).toHaveLength(1);
       expect(requests[0]).toContain('主回答');

@@ -45,6 +45,97 @@ function session(overrides: Partial<DaemonSession> = {}): DaemonSession {
 }
 
 describe('localCliCommandForSession', () => {
+  it('executes the frozen Codex Home with a custom binary after bot config changes', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'resume-codex-home-'));
+    try {
+      const bin = join(dir, 'codex fixture');
+      writeFileSync(bin, '#!/bin/sh\nprintf "%s|%s" "$CODEX_HOME" "$*"\n', { mode: 0o700 });
+      const home = join(dir, "home with ' quote");
+      const ds = session();
+      ds.workingDir = dir;
+      Object.assign(ds.session, { cliConfigDir: home, agentFrozen: true, cliPathOverride: bin });
+      const result = localCliCommandForSession(ds);
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error(result.error);
+      const child = spawnSync('/bin/sh', ['-c', result.command], { encoding: 'utf8', env: { ...process.env, CODEX_HOME: '/wrong-home' } });
+      expect(child.status, child.stderr).toBe(0);
+      expect(child.stdout).toBe(`${home}|resume codex-native-session`);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('inherits the Bot Codex Home for an unfrozen fresh local launch and prefixes CODEX_HOME', () => {
+    // Kimi R2 blocking finding: a session without a native id yet goes through the
+    // fresh-launch path; effectiveCliConfig must fall back to the live Bot
+    // cliConfigDir so the detached terminal does not read the ambient/default Home.
+    const dir = mkdtempSync(join(tmpdir(), 'resume-codex-fresh-'));
+    const appId = 'codex-fresh-bot-home';
+    try {
+      const bin = join(dir, 'codex fixture');
+      writeFileSync(bin, '#!/bin/sh\nprintf "%s|%s" "$CODEX_HOME" "$*"\n', { mode: 0o700 });
+      const home = join(dir, 'bot home A');
+      registerBot({
+        larkAppId: appId, larkAppSecret: '', apiOnly: true, cliId: 'codex', allowedUsers: [], cliConfigDir: home,
+      } as Parameters<typeof registerBot>[0]);
+      const ds = session({
+        larkAppId: appId,
+        workingDir: dir,
+        session: {
+          ...session().session,
+          cliId: 'codex',
+          cliPathOverride: bin,
+          cliSessionId: undefined,
+          cliConfigDir: undefined,
+          agentFrozen: false,
+        },
+      });
+      const result = localCliCommandForSession(ds);
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error(result.error);
+      expect(result.mode).toBe('launch');
+      expect(result.command).toContain(home);
+      const child = spawnSync('/bin/sh', ['-c', result.command], { encoding: 'utf8', env: { ...process.env, CODEX_HOME: '/wrong-home' } });
+      expect(child.status, child.stderr).toBe(0);
+      expect(child.stdout).toBe(`${home}|`);
+    } finally {
+      __testOnly_resetBotRegistry();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('executes the instance-bound Codex Home for a resume command', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'resume-bound-codex-home-'));
+    try {
+      const bin = join(dir, 'codex fixture');
+      writeFileSync(bin, '#!/bin/sh\nprintf "%s|%s" "$CODEX_HOME" "$*"\n', { mode: 0o700 });
+      const home = join(dir, "bound home' with quote");
+      const ds = session();
+      ds.workingDir = dir;
+      Object.assign(ds.session, {
+        cliPathOverride: bin,
+        cliConfigDir: '/wrong-frozen-home',
+        cliInstanceBinding: {
+          version: 1,
+          source: 'pool',
+          instanceId: 'instance-a',
+          cliId: 'codex',
+          codexHome: home,
+          authMode: 'isolated',
+        },
+      });
+      const result = localCliCommandForSession(ds);
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error(result.error);
+      const child = spawnSync('/bin/sh', ['-c', result.command], {
+        encoding: 'utf8',
+        env: { ...process.env, CODEX_HOME: '/wrong-ambient-home' },
+      });
+      expect(child.status, child.stderr).toBe(0);
+      expect(child.stdout).toBe(`${home}|resume codex-native-session`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('builds a native CLI resume command instead of attaching botmux tmux', () => {
     const result = localCliCommandForSession(session());
 

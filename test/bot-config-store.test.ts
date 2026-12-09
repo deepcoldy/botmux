@@ -253,10 +253,11 @@ describe('bot-config store', () => {
   });
 
   it('does not apply the cliConfigDir generation gate to CLIs that do not support config dir', async () => {
-    const { store } = await loaded({ cliId: 'codex', model: 'opus' });
+    // Codex now honors cliConfigDir (CODEX_HOME); relay remains an unsupported CLI.
+    const { store } = await loaded({ cliId: 'relay', model: 'opus' });
     const model = store.findConfigField('model')!;
     const r = await store.applyConfigField('app_default', model, 'gpt-5', {
-      selectionKey: 'codex',
+      selectionKey: 'relay',
       cliConfigDir: '/profiles/whatever',
       requirePickerModelChoice: true,
     });
@@ -1274,6 +1275,29 @@ describe('bot-config store', () => {
     if (!bad.ok) expect(bad.reason).toMatch(/^invalid_provider_recovery: /);
     expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
     expect(readConfig().providerRecovery).toBeUndefined();
+  });
+
+  it('stores a per-bot idleAutoCompact default, survives a reload, rejects bad values and unsets', async () => {
+    const { store, registry } = await loaded();
+    const spec = store.findConfigField('idleAutoCompact')!;
+    expect(spec).toMatchObject({ kind: 'json', effect: 'immediate', clearable: true });
+    const value = { enabled: true, minutes: 50, notify: 'compacted' };
+    const parsed = store.coerceConfigValue(spec, JSON.stringify(value));
+    expect(parsed).toEqual({ ok: true, value });
+    if (!parsed.ok) throw new Error(parsed.reason);
+    expect(await store.applyConfigField('app_default', spec, parsed.value)).toMatchObject({ ok: true });
+    expect(registry.getBot('app_default').config.idleAutoCompact).toEqual(value);
+    expect(readConfig().idleAutoCompact).toEqual(value);
+    const cold = await freshModules();
+    cold.registry.loadBotConfigs().forEach((c: any) => cold.registry.registerBot(c));
+    expect(cold.registry.getBot('app_default').config.idleAutoCompact).toEqual(value);
+    for (const badValue of [{ minutes: 60 }, { notify: 'some' }, { enabled: 'yes' }, { minContextTokens: 1 }]) {
+      const bad = store.coerceConfigValue(spec, JSON.stringify(badValue));
+      expect(bad.ok).toBe(false);
+      if (!bad.ok) expect(bad.reason).toMatch(/^invalid_idle_auto_compact: /);
+    }
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
+    expect(readConfig().idleAutoCompact).toBeUndefined();
   });
 
   it('keeps CLI progress notices and prompt-cache configuration independent across reload and unset', async () => {

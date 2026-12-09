@@ -8,13 +8,14 @@ import { CodexRpcDeliveryError, CodexRpcEngine } from '../src/codex-rpc-engine.j
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import { TurnExecutionClock } from '../src/services/turn-execution-clock.js';
 import { seedIsolatedCodexHome } from '../src/services/codex-isolated-config.js';
+import { validateCodexConfigHome } from '../src/services/codex-config-home.js';
 import { botHomePath } from '../src/adapters/cli/read-isolation.js';
 import { pendingInputMayFlush } from '../src/utils/pending-input-queue.js';
-import { applyOncallTraceDirEnv } from '../src/utils/child-env.js';
+import { applyOncallTraceDirEnv, applySessionOwnerEnv } from '../src/utils/child-env.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
-import { applyTraexRuntimeOwnershipEnv, assertTraexOpaqueLaunchEntry, traexLaunchUsesSharedRuntimeGate } from '../src/services/traex-runtime-gate.js';
+import { botInjectedEnv } from '../src/core/env-policy.js';
 
 const prompt = (role: string, text: string) =>
   `<role>${role}</role>\n\n<user_message>${text}</user_message>`;
@@ -395,25 +396,11 @@ function engageHarness(opts: {
     async start() {
       await opts.startGates?.[this.index];
       this.opts.beforeSpawn?.();
-      this.opts.onAppServerSpawn?.(this.appServerPid);
     }
     async startThread() { this.activeThreadId = 'thread-fresh'; return 'thread-fresh'; }
     async resumeThread(id: string) { this.activeThreadId = id; return id; }
   }
   const noop = () => undefined;
-  const lease = {
-    occupantId: 'occupant-a',
-    domain: { domainKey: 'domain-a', registryPath: '/registry', skillsDir: '/skills', lockPath: '/lock' },
-    snapshot: {
-      traexPath: '/snapshots/combo-a/traex', helperPath: '/snapshots/combo-a/helper',
-      dir: '/snapshots/combo-a', comboKey: 'combo-a', snapshot: true,
-    },
-    markRunning: vi.fn(async () => {}),
-    markUnknown: vi.fn(async () => {}),
-    markDeathUnproven: vi.fn(async () => {}),
-    release: vi.fn(async () => {}),
-    abandon: vi.fn(async () => {}),
-  };
   const base: Record<string, any> = {
     ...context,
     parseScheduledTurnId,
@@ -423,32 +410,17 @@ function engageHarness(opts: {
     randomBytes, currentBotmuxTurnId: undefined, followBotTraeHome: noop, larkUserNative: noop, homedir: () => '/home/fake', join: (...parts: string[]) => parts.join('/'),
     codexRpcEligible: () => true, sandboxEnabled: () => false,
     stopCodexRpcEngine: vi.fn(),
-    traexLaunchUsesSharedRuntimeGate: () => true,
-    assertTraexOpaqueLaunchEntry,
     resolveCommandEntry: (path: string) => path,
-    resolveCommandReal: (path: string) => path,
-    releaseDirForExecutable: (path: string) => `${path}/..`,
-    resolveTraexChildHome: () => '/home/trae',
-    daemonBirthIdentity: () => ({ daemonPid: 1, daemonStart: 'boot' }),
-    readProcessStartIdentity: (pid: number) => `start-${pid}`,
     resolveInstallIdentity: () => ({}),
-    applyTraexRuntimeOwnershipEnv: (env: NodeJS.ProcessEnv, lease: any) => {
-      if (!lease) return;
-      env.BOTMUX_TRAEX_OCCUPANT_ID = lease.occupantId;
-      env.BOTMUX_TRAEX_DOMAIN_KEY = lease.domain.domainKey;
-    },
-    acquireTraexRuntimeLease: vi.fn(async () => ({ kind: 'granted', lease })),
     rpcEngagementFence: { begin: () => 1, isCurrent: () => true, isLive: () => true, markDead: noop },
     closeRequested: false,
     cancelledQueuedTurnIds: new Set(),
     pendingRpcEngagement: undefined,
-    traexRpcLeaseContext: undefined,
-    traexRuntimeLeaseContext: undefined,
-    traexSpawnLeaseContext: undefined,
-    traexLeaseSettlements: new Set(),
-    pendingTraexSpawnAbandon: undefined,
     cliSpawnGeneration: 1,
     createCliAdapterSync: () => ({ resolvedBin: '/bin/traex' }),
+    // PR #4811: engageCodexRpc pins CODEX_HOME through this real helper; the
+    // strict engage scope throws on any unstubbed worker global.
+    validateCodexConfigHome,
     // RPC hook-trust gating (PR #3515): the engine reads the global toggle and
     // probes the CLI version during engageCodexRpc. Stub both so the harness does
     // not exec the fake resolvedBin and keeps a deterministic supported verdict.
@@ -459,8 +431,8 @@ function engageHarness(opts: {
     resolveBotmuxWrapperBinDir: () => '/bin',
     sessionMcpGatewayHost: null,
     MCP_GATEWAY_SOCKET_ENV: 'MCP_SOCKET', MCP_GATEWAY_REQUIRED_ENV: 'MCP_REQUIRED',
-    botInjectedEnv: () => ({}), clearBotmuxPromptEnv: noop, applyCodexInstanceEnv: noop,
-    applySessionOwnerEnv: noop, applyOncallTraceDirEnv, applySessionTagPathEnv: noop, usesLarkToolBinding: () => false, isWorkflowWorker: () => false,
+    botInjectedEnv, clearBotmuxPromptEnv: noop, applyCodexInstanceEnv: noop,
+    applySessionOwnerEnv, applyOncallTraceDirEnv, applySessionTagPathEnv: noop, usesLarkToolBinding: () => false, isWorkflowWorker: () => false,
     cleanupLarkToolBinding: noop, resolveIdentityStorageModel: () => 'none',
     prepareTurnGitConfigEnv: noop, parseDaemonIpcPort: noop, prepareLarkToolEnv: noop,
     workerCliExecutionReport: () => undefined,
@@ -468,7 +440,7 @@ function engageHarness(opts: {
     nativeSubagentRuntimeHookCommand: noop, bridgeCodexUserInput: noop, handleRpcTurnTerminal: noop,
     codexCleanupLaunchTarget: undefined, freezeCodexCleanupLaunch: noop,
     registerRpcEnginePidMarker: () => 'marker', clearRpcEnginePidMarker: noop,
-    publishLocalProcessAttestation: noop,
+    publishLocalProcessAttestation: vi.fn(),
     installAwaitingRpcActivation: vi.fn(), clearAwaitingRpcActivation: vi.fn(),
     codexRolloutProbe: vi.fn(), acknowledgeNativeInputConsumed: vi.fn(), recordStructuredInput: vi.fn(),
     durableTurnInFlight: false, shouldPreMarkFirstTurn: (outcome: string) => outcome === 'accepted',
@@ -494,14 +466,13 @@ function engageHarness(opts: {
       throw new ReferenceError(`engage harness: unstubbed worker global ${String(key)}`);
     },
   });
-  base.createTraexSpawnLeaseContext = loadWorkerFunction('createTraexSpawnLeaseContext', scope);
-  base.settleTraexSpawnLease = loadWorkerFunction('settleTraexSpawnLease', scope);
-  base.startTraexSpawnLeaseHeartbeat = loadWorkerFunction('startTraexSpawnLeaseHeartbeat', scope);
-  base.stopTraexLeaseHeartbeat = loadWorkerFunction('stopTraexLeaseHeartbeat', scope);
-  base.settleTraexRpcLease = loadWorkerFunction('settleTraexRpcLease', scope);
   base.prepareFreshTraexFirstTurn = loadWorkerFunction('prepareFreshTraexFirstTurn', scope);
   base.publishTraexNativeContextReceipt = loadWorkerFunction('publishTraexNativeContextReceipt', scope);
   base.invalidateTraexNativeContextReceipt = loadWorkerFunction('invalidateTraexNativeContextReceipt', scope);
+  // engageCodexRpc merges per-request trigger env through this worker helper;
+  // register the real implementation so the strict harness fails loudly only
+  // on genuine missing dependencies.
+  base.validatedLaunchEnv = loadWorkerFunction('validatedLaunchEnv', scope);
   base.prepareIsolatedCodexRpcHome = loadWorkerFunction('prepareIsolatedCodexRpcHome', scope);
   const engage = loadWorkerFunction<(cfg: any) => Promise<string>>('engageCodexRpc', scope);
   const cfg: any = {
@@ -511,7 +482,7 @@ function engageHarness(opts: {
     ...(opts.receipt ? { traexNativeContextReceipt: opts.receipt } : {}),
   };
   return {
-    base, cfg, engines, lease,
+    base, cfg, engines,
     engageRaw: () => engage(cfg),
     engage: async () => {
       const outcome = await engage(cfg);
@@ -586,48 +557,37 @@ describe('actual worker TraeX RPC engagement', () => {
     context.prepareTraexNativeContext(prompt('A', 'earlier'), 'thread-old'), 'om_earlier', 'accepted',
   )!;
 
-  it('passes an opaque script to the RPC engine without substituting a native snapshot', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'traex-rpc-launcher-'));
-    try {
-      const entry = join(dir, 'traex');
-      writeFileSync(entry, '#!/bin/sh\nexec ./native-cli "$@"\n');
-      const h = engageHarness({ resume: true, receipt: acceptedOld });
-      h.base.createCliAdapterSync = () => ({ resolvedBin: entry });
-      h.base.traexLaunchUsesSharedRuntimeGate = traexLaunchUsesSharedRuntimeGate;
-      h.base.applyTraexRuntimeOwnershipEnv = applyTraexRuntimeOwnershipEnv;
-      h.cfg.cliPathOverride = entry;
-      await expect(h.engage()).resolves.toBe('resumed');
-      expect(h.base.acquireTraexRuntimeLease).not.toHaveBeenCalled();
-      expect(h.engines[0].opts.cliBin).toBe(entry);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+  it('starts the RPC app-server from the configured executable without a snapshot or lease env', async () => {
+    const h = engageHarness({ firstOutcome: 'accepted' });
+    h.base.createCliAdapterSync = () => ({ resolvedBin: '/custom/traex' });
+    h.cfg.cliPathOverride = '/custom/traex';
+    await expect(h.engage()).resolves.toBe('accepted');
+    expect(h.engines[0].opts.cliBin).toBe('/custom/traex');
+    expect(h.engines[0].opts.env).not.toHaveProperty('TRAEX_CODE_MODE_HOST_PATH');
+    expect(h.engines[0].opts.env).not.toHaveProperty('BOTMUX_TRAEX_OCCUPANT_ID');
+    expect(h.engines[0].opts.env).not.toHaveProperty('BOTMUX_TRAEX_DOMAIN_KEY');
+    expect(h.base.publishLocalProcessAttestation).toHaveBeenCalledWith(undefined, 4242, {
+      engineInstallEntry: '/custom/traex', engineInstallAtSpawn: {},
+    });
   });
 
-  it('rejects a native replacement at the RPC app-server launch boundary', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'traex-rpc-launcher-change-'));
+  it('captures engine install identity only after the asynchronous launch wait', async () => {
     let release!: () => void;
     const startGate = new Promise<void>(resolve => { release = resolve; });
-    try {
-      const entry = join(dir, 'traex');
-      writeFileSync(entry, '#!/bin/sh\nexec ./native-cli "$@"\n');
-      const h = engageHarness({ resume: true, receipt: acceptedOld, startGates: [startGate] });
-      h.base.createCliAdapterSync = () => ({ resolvedBin: entry });
-      h.base.traexLaunchUsesSharedRuntimeGate = traexLaunchUsesSharedRuntimeGate;
-      h.base.applyTraexRuntimeOwnershipEnv = applyTraexRuntimeOwnershipEnv;
-      h.cfg.cliPathOverride = entry;
-      const outcome = h.engageRaw();
-      await vi.waitFor(() => expect(h.engines).toHaveLength(1));
-      writeFileSync(entry, Buffer.from('\x7fELF'));
-      release();
-      await expect(outcome).resolves.toBe('not-engaged');
-      expect(h.base.log.mock.calls.flat().join('\n')).toContain('launch-entry-changed');
-      expect(h.base.acquireTraexRuntimeLease).not.toHaveBeenCalled();
-      expect(h.base.codexRpcEngine).toBeUndefined();
-    } finally {
-      release();
-      rmSync(dir, { recursive: true, force: true });
-    }
+    const h = engageHarness({ resume: true, startGates: [startGate] });
+    h.base.createCliAdapterSync = () => ({ resolvedBin: '/custom/traex' });
+    h.cfg.cliPathOverride = '/custom/traex';
+    h.base.resolveInstallIdentity = vi.fn(() => 'identity-b');
+    const pending = h.engageRaw();
+    await vi.waitFor(() => expect(h.engines).toHaveLength(1));
+    expect(h.base.resolveInstallIdentity).not.toHaveBeenCalled();
+    release();
+    await expect(pending).resolves.toBe('resumed');
+    expect(h.base.resolveInstallIdentity).toHaveBeenCalledOnce();
+    expect(h.base.resolveInstallIdentity).toHaveBeenCalledWith('/custom/traex');
+    expect(h.base.publishLocalProcessAttestation).toHaveBeenCalledWith(undefined, 4242, {
+      engineInstallEntry: '/custom/traex', engineInstallAtSpawn: 'identity-b',
+    });
   });
 
   it('keeps the queued resume prompt self-contained; omission waits for the RPC write edge', async () => {
@@ -646,8 +606,6 @@ describe('actual worker TraeX RPC engagement', () => {
     expect(h.base.deferredPluginSkillCatalog).toBe('<botmux_skills_refresh>catalog</botmux_skills_refresh>');
     expect(h.base.deferredPluginSkillCatalogFingerprint).toBe('catalog-fingerprint');
     expect(h.base.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
-    expect(h.lease.release).toHaveBeenCalledTimes(1);
-    expect(h.engines[0].stopAndWait.mock.invocationCallOrder[0]).toBeLessThan(h.lease.release.mock.invocationCallOrder[0]);
   });
 
   it('reports a later busy follow-up as an adapter write after RPC not-sent paste fallback', async () => {
@@ -672,13 +630,6 @@ describe('actual worker TraeX RPC engagement', () => {
       }]);
   });
 
-  it.each(['false', 'throw'] as const)('keeps a not-sent RPC lease when final teardown cannot prove death (%s)', async mode => {
-    const h = engageHarness({ firstOutcome: 'not-sent', receipt: acceptedOld, stopAndWaitOutcome: mode });
-    await expect(h.engage()).resolves.toBe('not-engaged');
-    expect(h.lease.markDeathUnproven).toHaveBeenCalledWith(4242);
-    expect(h.lease.release).not.toHaveBeenCalled();
-  });
-
   it('consumes the catalog with an accepted fresh first turn and fingerprints the sent text', async () => {
     const h = engageHarness({ firstOutcome: 'accepted' });
     await expect(h.engage()).resolves.toBe('accepted');
@@ -698,156 +649,6 @@ describe('actual worker TraeX RPC engagement', () => {
     expect(h.base.lastInitConfig.traexNativeContextReceipt).toMatchObject({
       nativeThreadId: 'thread-fresh', status: 'unknown',
     });
-  });
-
-  it('admits the RPC app-server with the frozen snapshot and records its pid', async () => {
-    const h = engageHarness({ firstOutcome: 'accepted' });
-    await expect(h.engage()).resolves.toBe('accepted');
-    expect(h.base.acquireTraexRuntimeLease).toHaveBeenCalledTimes(1);
-    expect(h.engines[0].opts.cliBin).toBe('/snapshots/combo-a/traex');
-    expect(h.engines[0].opts.env).toMatchObject({
-      TRAEX_CODE_MODE_HOST_PATH: '/snapshots/combo-a/helper',
-      BOTMUX_TRAEX_OCCUPANT_ID: 'occupant-a',
-      BOTMUX_TRAEX_DOMAIN_KEY: 'domain-a',
-    });
-    expect(h.lease.markRunning).toHaveBeenCalledWith(4242, 'start-4242');
-  });
-
-  it('does not construct an engine for an opening cancelled while the gate was waiting', async () => {
-    const h = engageHarness({ resume: false });
-    h.base.cancelledQueuedTurnIds.add('om_first');
-    await expect(h.engageRaw()).rejects.toBeInstanceOf(h.base.CliSpawnSupersededError);
-    expect(h.engines).toHaveLength(0);
-    expect(h.lease.abandon).toHaveBeenCalledTimes(1);
-    expect(h.lease.markRunning).not.toHaveBeenCalled();
-  });
-
-  it.each(['false', 'throw'] as const)('retains a spawned RPC lease when stopAndWait cannot prove group death (%s)', async mode => {
-    let openA!: () => void;
-    const gateA = new Promise<void>(resolve => { openA = resolve; });
-    const h = engageHarness({ resume: true, startGates: [gateA] });
-    let generation = 0;
-    h.base.rpcEngagementFence = {
-      begin: () => ++generation, isCurrent: (token: number) => token === generation,
-      isLive: () => true, markDead: () => undefined,
-    };
-    const resultA = h.engageRaw().then(outcome => ({ outcome }), error => ({ error }));
-    for (let i = 0; i < 30 && h.engines.length === 0; i++) await Promise.resolve();
-    if (mode === 'throw') h.engines[0].stopAndWait.mockRejectedValue(new Error('unverified descendant'));
-    else h.engines[0].stopAndWait.mockResolvedValue(false);
-    const resultB = h.engageRaw();
-    openA();
-    const a = await resultA;
-    expect((a as any).error).toBeInstanceOf(h.base.CliSpawnSupersededError);
-    await expect(resultB).resolves.toBe('resumed');
-    expect(h.engines[0].stopAndWait).toHaveBeenCalled();
-    expect(h.lease.release).not.toHaveBeenCalled();
-    expect(h.lease.abandon).not.toHaveBeenCalled();
-    expect(h.lease.markDeathUnproven).toHaveBeenCalledWith(4242);
-  });
-
-  it('abandons a stale pre-spawn lease without publishing over the replacement', async () => {
-    const h = engageHarness({ resume: true });
-    let grantA!: (value: { kind: 'granted'; lease: any }) => void;
-    const gateA = new Promise<{ kind: 'granted'; lease: any }>(resolve => { grantA = resolve; });
-    const leaseB = {
-      ...h.lease, occupantId: 'occupant-b',
-      markRunning: vi.fn(async () => {}), release: vi.fn(async () => {}), abandon: vi.fn(async () => {}),
-    };
-    h.base.acquireTraexRuntimeLease = vi.fn()
-      .mockImplementationOnce(() => gateA)
-      .mockResolvedValueOnce({ kind: 'granted', lease: leaseB });
-    let generation = 0;
-    h.base.rpcEngagementFence = {
-      begin: () => ++generation,
-      isCurrent: (token: number) => token === generation,
-      isLive: () => true,
-      markDead: () => undefined,
-    };
-    const resultA = h.engageRaw().then(
-      outcome => ({ outcome }), error => ({ error }),
-    );
-    for (let i = 0; i < 30 && h.base.acquireTraexRuntimeLease.mock.calls.length === 0; i++) await Promise.resolve();
-    const resultB = h.engageRaw();
-    grantA({ kind: 'granted', lease: h.lease });
-    const a = await resultA;
-    expect((a as any).error).toBeInstanceOf(h.base.CliSpawnSupersededError);
-    await expect(resultB).resolves.toBe('resumed');
-    expect(h.lease.abandon).toHaveBeenCalledTimes(1);
-    expect(h.lease.release).not.toHaveBeenCalled();
-    expect(h.lease.markRunning).not.toHaveBeenCalled();
-    expect(h.engines).toHaveLength(1);
-    expect(h.base.traexRpcLeaseContext?.lease).toBe(leaseB);
-  });
-
-  it('keeps overlapping engagements on their own lease contexts', async () => {
-    let openA!: () => void;
-    let openB!: () => void;
-    const startGates = [
-      new Promise<void>(resolve => { openA = resolve; }),
-      new Promise<void>(resolve => { openB = resolve; }),
-    ];
-    const h = engageHarness({ resume: true, startGates });
-    const leaseB = {
-      ...h.lease,
-      occupantId: 'occupant-b',
-      domain: { ...h.lease.domain, domainKey: 'domain-b' },
-      snapshot: { ...h.lease.snapshot, traexPath: '/snapshots/combo-b/traex', dir: '/snapshots/combo-b' },
-      markRunning: vi.fn(async () => {}), release: vi.fn(async () => {}), abandon: vi.fn(async () => {}),
-    };
-    h.base.acquireTraexRuntimeLease = vi.fn()
-      .mockResolvedValueOnce({ kind: 'granted', lease: h.lease })
-      .mockResolvedValueOnce({ kind: 'granted', lease: leaseB });
-    let generation = 0;
-    h.base.rpcEngagementFence = {
-      begin: () => ++generation,
-      isCurrent: (token: number) => token === generation,
-      isLive: () => true,
-      markDead: () => undefined,
-    };
-    h.base.settleTraexRpcLease = loadWorkerFunction('settleTraexRpcLease', h.base);
-    const waitForEngines = async (count: number) => {
-      for (let i = 0; i < 30 && h.engines.length !== count; i++) await Promise.resolve();
-      expect(h.engines).toHaveLength(count);
-    };
-
-    const resultA = h.engageRaw().then(
-      outcome => ({ outcome }),
-      error => ({ error }),
-    );
-    await waitForEngines(1);
-    const resultB = h.engageRaw();
-    await waitForEngines(2);
-
-    openA();
-    const a = await resultA;
-    expect((a as any).error).toBeInstanceOf(h.base.CliSpawnSupersededError);
-    expect(h.lease.markRunning).toHaveBeenCalledWith(4242, 'start-4242');
-    expect(h.engines[0].stopAndWait).toHaveBeenCalled();
-    expect(h.engines[0].stopAndWait.mock.invocationCallOrder[0]).toBeLessThan(h.lease.release.mock.invocationCallOrder[0]);
-    expect(h.lease.release).toHaveBeenCalledTimes(1);
-    expect(leaseB.markRunning).not.toHaveBeenCalled();
-    expect(leaseB.release).not.toHaveBeenCalled();
-    expect(leaseB.abandon).not.toHaveBeenCalled();
-    // B is still inside start(): its granted lease stays local and cannot be
-    // overwritten by A's late cleanup or published as the active generation.
-    expect(h.base.traexRpcLeaseContext).toBeUndefined();
-    expect(h.base.pendingRpcEngagement?.lease?.lease).toBe(leaseB);
-
-    openB();
-    await expect(resultB).resolves.toBe('resumed');
-    expect(leaseB.markRunning).toHaveBeenCalledWith(4243, 'start-4243');
-    expect(leaseB.release).not.toHaveBeenCalled();
-    expect(leaseB.abandon).not.toHaveBeenCalled();
-    expect(h.base.codexRpcEngine).toBe(h.engines[1]);
-    expect(h.base.traexRpcLeaseContext?.lease).toBe(leaseB);
-  });
-
-  it('refuses an unadmitted RPC start before constructing the app-server', async () => {
-    const h = engageHarness({ firstOutcome: 'accepted' });
-    h.base.acquireTraexRuntimeLease = vi.fn(async () => ({ kind: 'error', reason: 'snapshot-failed', detail: 'bad' }));
-    await expect(h.engage()).rejects.toThrow('TRAE runtime gate refused the RPC start');
-    expect(h.engines).toHaveLength(0);
   });
 
   it('promotes Codex RPC pendingInitialSkillCatalogFingerprint only on non-not-sent current engagement', async () => {
@@ -911,5 +712,43 @@ describe('actual worker TraeX RPC engagement', () => {
     await expect(pendingAttempt).rejects.toBeInstanceOf(superseded.base.CliSpawnSupersededError);
     expect(superseded.base.pendingInitialSkillCatalogFingerprint).toBe('fp-gen-2');
     expect(superseded.base.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
+  });
+});
+
+describe('trigger environment overrides in RPC engagement', () => {
+  it('layers request env over the composed session env and keeps the authenticated owner pinned', async () => {
+    const h = engageHarness({ firstOutcome: 'accepted' });
+    h.cfg.ownerOpenId = 'ou_owner_fixture';
+    h.cfg.env = {
+      PROVIDER_API_KEY: 'bot-config-key',
+      ANTHROPIC_BASE_URL: 'https://bot.example.invalid',
+    };
+    h.cfg.triggerEnv = { PROVIDER_API_KEY: 'request-key', PROVIDER_REGION: 'example' };
+    await h.engage();
+    const engineEnv = h.engines[0]!.opts.env as Record<string, string>;
+    // Per-request overrides win over the daemon-composed session env.
+    expect(engineEnv.PROVIDER_API_KEY).toBe('request-key');
+    expect(engineEnv.PROVIDER_REGION).toBe('example');
+    // Unrelated session env survives the overlay.
+    expect(engineEnv.ANTHROPIC_BASE_URL).toBe('https://bot.example.invalid');
+    // Owner identity is pinned after the config-controlled merge and cannot be
+    // touched by the request env layer (reserved keys are sanitized earlier).
+    expect(engineEnv.BOTMUX_OWNER_OPEN_ID).toBe('ou_owner_fixture');
+    expect(engineEnv.__OWNER_OPEN_ID).toBe('ou_owner_fixture');
+  });
+
+  it('fails closed when request env smuggles reserved owner keys through worker re-sanitization', () => {
+    const h = engageHarness({});
+    const validatedLaunchEnv = loadWorkerFunction<(cfg: any) => Record<string, string> | undefined>(
+      'validatedLaunchEnv',
+      h.base,
+    );
+    expect(() => validatedLaunchEnv({
+      triggerEnv: {
+        PROVIDER_API_KEY: 'fixture-key',
+        BOTMUX_OWNER_OPEN_ID: 'ou_forged',
+        __OWNER_OPEN_ID: 'ou_forged_union',
+      },
+    })).toThrow(/conflict with the model environment policy/);
   });
 });

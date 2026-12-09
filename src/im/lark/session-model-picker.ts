@@ -1,3 +1,4 @@
+import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 import { resolveSessionLaunchModel, resolveSessionModelPinView } from '../../core/session-model.js';
 import { modelPinText } from '../../core/model-pin.js';
 import { isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../../services/codex-reasoning-effort.js';
@@ -19,7 +20,7 @@ import { deliverEphemeralOrReply, isSessionTransferring, sessionReasoningControl
 import { readTraexModelLoads } from '../../services/traex-model-load.js';
 import { isRemoteBackendId } from '../../core/remote-cli-ids.js';
 import { runtimePathOverride } from '../../adapters/cli/runtime.js';
-import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, isSessionModelPickerValue, limitModelOptions } from '../../core/model-value-pattern.js';
+import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, isSessionModelPickerValue, limitModelOptions, normalizeCustomModels } from '../../core/model-value-pattern.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from './turn-reply-card-size.js';
 
 export interface ModelPickerLoad {
@@ -343,7 +344,7 @@ function sessionModelCatalogueContext(ds: DaemonSession, bot: BotConfig) {
   // externally launched adopt target. Unknown launchers must not substitute
   // the host's native CLI catalogue either.
   const canProbe = !adopted && !session.cliInstanceBinding && !session.existingAppServerEndpoint
-    && !session.codexProfile && (!configDir || (matchesBot && cliId === 'claude-code'))
+    && !session.codexProfile && (!configDir || (matchesBot && cliSupportsConfigDir(cliId)))
     && !!lookupCliSelectionForBotShape(cliId, wrapper, launchMode)
     && (matchesBot || !executable);
   // configDir 是本次探测实际读取的配置根：探测在途时管理员切换 Bot 的
@@ -446,6 +447,33 @@ function sessionHasCustomOnlyCatalogue(ds: DaemonSession): boolean {
 }
 
 /**
+ * 空模型目录时卡片该显示哪条指引。
+ *
+ * - `customModelsOnly` 下候选被配置收敛为空：指引去更新 Bot 配置（既有文案）。
+ * - 普通受管 Relay 话题没有内置候选（Relay 是 Claude Code 分支，模型由网关
+ *   公布，适配器不提供 modelChoices）：给出话题内 `/modelpin <模型 ID>` 的
+ *   固定路径，而不是让用户去终端找原生 `/model`——飞书话题里的用户不接触 TTY。
+ * - 接管（/adopt）或独立启动的会话与 Bot 配置形态不匹配（matchesBot=false），
+ *   customModels 不继承，仍提示终端内原生 `/model`，切换逻辑不变。
+ */
+export function resolveEmptyModelHintKey(ds: DaemonSession): string {
+  if (sessionHasCustomOnlyCatalogue(ds)) {
+    return 'card.reply_actions.custom_models_empty';
+  }
+  if (sessionCliId(ds) === 'relay') {
+    try {
+      const config = getBot(ds.larkAppId).config;
+      if (sessionModelCatalogueContext(ds, config).matchesBot) {
+        return 'card.reply_actions.model_empty_relay_pin';
+      }
+    } catch {
+      // 配置读取异常时回退通用指引，卡片仍可渲染。
+    }
+  }
+  return 'card.reply_actions.model_empty';
+}
+
+/**
  * Bot 默认菜单的单次目录解析（默认菜单另有 defaultModelPickerData 的多轮
  * 代际重试与 resolveConsistentDefaultPickerData 最终收敛）。
  */
@@ -455,7 +483,7 @@ async function resolvedPickerCatalogue(
   const context = (config: BotConfig) => session ? sessionModelCatalogueContext(session, config) : {
     key: selectionKeyForBot(config.cliId, config.wrapperCli, config.cliLaunchMode),
     matchesBot: true,
-    canProbe: !config.codexProfile && (!config.cliConfigDir || config.cliId === 'claude-code')
+    canProbe: !config.codexProfile && (!config.cliConfigDir || cliSupportsConfigDir(config.cliId))
       && !!lookupCliSelectionForBotShape(config.cliId, config.wrapperCli, config.cliLaunchMode),
     // 与 sessionModelCatalogueContext 返回的有效配置根对齐，供 compatible 比对。
     configDir: config.cliConfigDir,
@@ -543,7 +571,7 @@ function pickerSource(appId: string, session: DaemonSession | undefined, include
   const ctx = session ? sessionModelCatalogueContext(session, config) : {
     key: selectionKeyForBot(config.cliId, config.wrapperCli, config.cliLaunchMode),
     matchesBot: true,
-    canProbe: !config.codexProfile && (!config.cliConfigDir || config.cliId === 'claude-code')
+    canProbe: !config.codexProfile && (!config.cliConfigDir || cliSupportsConfigDir(config.cliId))
       && !!lookupCliSelectionForBotShape(config.cliId, config.wrapperCli, config.cliLaunchMode),
     configDir: config.cliConfigDir,
   };
@@ -718,10 +746,13 @@ export function readSessionStrictModels(ds: DaemonSession): readonly string[] | 
 
 /**
  * 会话 modelPin 写入的统一授权（R24）：供 /modelpin 直接命令与卡片路径复用。
- * 严格遵循会话自身的 adopt/绑定/冻结 profile 形态——非原生 Claude、
- * ctx.canProbe=false（adopt/隔离/目录不匹配）一律放行给 pin 写入器既有的
- * 校验；customModelsOnly 仅在会话形态与 Bot 匹配时套用 Bot custom 名单，
- * 避免对 adopt 会话误约束。返回 null 表示放行，否则返回拒绝原因。
+ * 严格遵循会话自身的 adopt/绑定/冻结 profile 形态——customModelsOnly 是 Bot
+ * 级独占名单轴，卡片目录（pickerModels）对所有 CLI 选择键都只给 customModels，
+ * 命令写入必须同源约束（Relay/Cursor 等非 Claude 键此前在原生 Claude 分支前
+ * 直接放行，可绕过管理员配置的候选名单）；该轴只在会话形态与 Bot 匹配时生效，
+ * 避免对 adopt 会话误约束。原生 Claude 键在此之外还过 settings modelPicker
+ * 严格名单。任何配置读取异常 fail-open 给 pin 写入器既有的语法/能力校验。
+ * 返回 null 表示放行，否则返回拒绝原因。
  */
 export function authorizeSessionPinModel(
   ds: DaemonSession,
@@ -730,11 +761,20 @@ export function authorizeSessionPinModel(
   try {
     const config = getBot(ds.larkAppId).config;
     const ctx = sessionModelCatalogueContext(ds, config);
-    if (ctx.key !== 'claude-code' || !ctx.canProbe) return null;
-    if (config.customModelsOnly === true && pickerUsesBotModels(config, ctx.matchesBot)) {
-      const decision = authorizeClaudeModelWrite(config, ctx.key, model);
-      return decision.allowed ? null : { reason: decision.reason };
+    const customOnlyMatchesBot = config.customModelsOnly === true
+      && pickerUsesBotModels(config, ctx.matchesBot);
+    if (customOnlyMatchesBot) {
+      // 原生 Claude 键沿用 authorizeClaudeModelWrite 的完整决策（custom 名单
+      // 与 settings replace，拒绝原因映射不变）；其它选择键没有 settings
+      // 严格名单，直接按归一化后的 Bot customModels 判定。
+      if (ctx.key === 'claude-code' && ctx.canProbe) {
+        const decision = authorizeClaudeModelWrite(config, ctx.key, model);
+        return decision.allowed ? null : { reason: decision.reason };
+      }
+      const allowedCustom = normalizeCustomModels(config.customModels);
+      return allowedCustom?.includes(model) ? null : { reason: 'model_not_in_custom_picker' };
     }
+    if (ctx.key !== 'claude-code' || !ctx.canProbe) return null;
     const strict = readSessionStrictModels(ds);
     if (strict && !strict.includes(model)) return { reason: 'config_selection_changed' };
     return null;
@@ -845,8 +885,7 @@ export function buildSessionModelPickerCard(
           })),
           value: { action, ...binding },
         }],
-      }] : [{ tag: 'markdown', content: t(sessionHasCustomOnlyCatalogue(ds)
-        ? 'card.reply_actions.custom_models_empty' : 'card.reply_actions.model_empty', undefined, loc) }]),
+      }] : [{ tag: 'markdown', content: t(resolveEmptyModelHintKey(ds), undefined, loc) }]),
       ...(startupModelOverride ? [{ tag: 'div', text: { tag: 'plain_text',
         content: t('card.session_settings.startup_model_override', undefined, loc) } }] : []),
       ...(pin ? [

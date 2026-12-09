@@ -1,7 +1,7 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { cliConfigDirEnvKey, cliSupportsConfigDir, normalizeCliConfigDir } from '../src/core/cli-config-dir.js';
+import { cliConfigDirEnvKey, cliSupportsConfigDir, normalizeCliConfigDir, resolveSessionCliConfigDir } from '../src/core/cli-config-dir.js';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import { parseBotConfigsFromText } from '../src/bot-registry.js';
@@ -23,9 +23,10 @@ describe('normalizeCliConfigDir', () => {
     expect(() => normalizeCliConfigDir('/a\0b')).toThrow(/NUL/);
   });
 
-  it('is limited to Claude Code for now', () => {
+  it('supports Claude Code and Codex without enabling unrelated CLIs', () => {
     expect(cliSupportsConfigDir('claude-code')).toBe(true);
-    expect(cliSupportsConfigDir('codex')).toBe(false);
+    expect(cliSupportsConfigDir('codex')).toBe(true);
+    expect(cliConfigDirEnvKey('codex')).toBe('CODEX_HOME');
     expect(cliSupportsConfigDir('relay')).toBe(false);
     expect(cliConfigDirEnvKey('claude-code')).toBe('CLAUDE_CONFIG_DIR');
   });
@@ -80,12 +81,167 @@ describe('bots.json cliConfigDir', () => {
   });
 
   it('drops it for a CLI without profile support, like other CLI-specific fields', () => {
-    const [bot] = parseBotConfigsFromText(entry({ cliId: 'codex', cliConfigDir: '~/.claude-api' }));
+    const [bot] = parseBotConfigsFromText(entry({ cliId: 'relay', cliConfigDir: '~/.claude-api' }));
     expect(bot!.cliConfigDir).toBeUndefined();
   });
 
   it('fails closed on a malformed value instead of silently using ~/.claude', () => {
     expect(() => parseBotConfigsFromText(entry({ cliId: 'claude-code', cliConfigDir: 'relative' })))
       .toThrow(/Bot config \[0\]: cliConfigDir must be an absolute path/);
+  });
+});
+
+describe('resolveSessionCliConfigDir (daemon auxiliary entries)', () => {
+  it('prefers the frozen session dir over the live Bot config', () => {
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex', agentFrozen: true, sessionCliConfigDir: '/frozen-a', botCliConfigDir: '/bot-b',
+    })).toBe('/frozen-a');
+  });
+
+  it('falls back to a frozen Codex profile home before the Bot config dir', () => {
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex', codexProfileHome: '/profile-home', botCliConfigDir: '/bot-home',
+    })).toBe('/profile-home');
+    expect(resolveSessionCliConfigDir({
+      cliId: 'claude-code', codexProfileHome: '/profile-home', botCliConfigDir: '/bot-home',
+    })).toBe('/bot-home');
+  });
+
+  it('inherits the live Bot dir only for a never-frozen ordinary session', () => {
+    expect(resolveSessionCliConfigDir({ cliId: 'codex', botCliConfigDir: '/bot-a' })).toBe('/bot-a');
+    expect(resolveSessionCliConfigDir({ cliId: 'codex', agentFrozen: false, botCliConfigDir: '/bot-a' })).toBe('/bot-a');
+  });
+
+  it('keeps the CLI default for a frozen default-home session after the Bot gains a dir', () => {
+    // R3 blocker: a session that froze with no explicit dir froze the DEFAULT
+    // home; a later Bot cliConfigDir must not redirect slash discovery/local open.
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex', agentFrozen: true, botCliConfigDir: '/new-bot-home',
+    })).toBeUndefined();
+    // A frozen explicit dir still wins.
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex', agentFrozen: true, sessionCliConfigDir: '/old-home', botCliConfigDir: '/new-bot-home',
+    })).toBe('/old-home');
+  });
+
+  it('uses an Entry-Agent snapshot own cliConfigDir as the frozen authority', () => {
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex',
+      botCliConfigDir: '/bot-home',
+      cliLaunchSnapshot: { cliConfigDir: '/entry-agent-home' },
+    })).toBe('/entry-agent-home');
+    // Snapshot dir outranks a session field in the auxiliary resolution.
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex',
+      sessionCliConfigDir: '/session-home',
+      cliLaunchSnapshot: { cliConfigDir: '/entry-agent-home' },
+    })).toBe('/entry-agent-home');
+  });
+
+  it('treats an explicit snapshot null as no config dir and never inherits the Bot dir', () => {
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex',
+      botCliConfigDir: '/bot-home',
+      cliLaunchSnapshot: { cliConfigDir: null },
+    })).toBeUndefined();
+  });
+
+  it('does not back-fill the Bot dir for a historical /cli snapshot without cliConfigDir', () => {
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex',
+      agentFrozen: true,
+      botCliConfigDir: '/bot-home',
+      cliLaunchSnapshot: {},
+    })).toBeUndefined();
+    // The session's own frozen dir still applies for a historical snapshot.
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex',
+      sessionCliConfigDir: '/session-home',
+      cliLaunchSnapshot: {},
+    })).toBe('/session-home');
+  });
+
+  it('prefers the bound Codex home over frozen/profile/Bot directories', () => {
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex',
+      agentFrozen: true,
+      sessionCliConfigDir: '/frozen-a',
+      codexProfileHome: '/profile-a',
+      botCliConfigDir: '/bot-a',
+      cliInstanceBinding: { codexHome: "/pool home' with quote" },
+    })).toBe("/pool home' with quote");
+  });
+
+  it('keeps the bound Codex home authoritative over a /cli launch snapshot', () => {
+    // Worker spawn applies the adapter's snapshot-derived CODEX_HOME first and
+    // then applyCodexInstanceEnv overrides it with the binding home, so the
+    // auxiliary resume entries must resolve the same way.
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex',
+      agentFrozen: true,
+      cliLaunchSnapshot: { cliConfigDir: '/snapshot-dir' },
+      cliInstanceBinding: { codexHome: '/pool-home' },
+    })).toBe('/pool-home');
+    // An explicit snapshot null means "CLI default" for a plain /cli choice,
+    // but a pooled account binding still pins the account home.
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex',
+      agentFrozen: true,
+      cliLaunchSnapshot: { cliConfigDir: null },
+      cliInstanceBinding: { codexHome: '/pool-home' },
+    })).toBe('/pool-home');
+  });
+
+  it('does not let a synthesized legacy binding override the frozen custom home', () => {
+    // legacyCodexInstanceBinding backfills source:'legacy' from the bot's
+    // default home without reading the session's real frozen cliConfigDir.
+    // A migrated custom-home session must keep its frozen dir so the resume
+    // command still finds the home that owns its history.
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex',
+      agentFrozen: true,
+      sessionCliConfigDir: '/frozen-custom-home',
+      cliInstanceBinding: { version: 1, source: 'legacy', instanceId: null, cliId: 'codex', codexHome: '/default-codex', authMode: 'global' },
+    })).toBe('/frozen-custom-home');
+    // The frozen Codex profile home keeps its historical precedence too.
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex',
+      agentFrozen: true,
+      codexProfileHome: '/profile-home',
+      cliInstanceBinding: { version: 1, source: 'legacy', instanceId: null, cliId: 'codex', codexHome: '/default-codex', authMode: 'global' },
+    })).toBe('/profile-home');
+  });
+
+  it('keeps the historical fallback for a legacy binding without a frozen dir', () => {
+    // No frozen/profile dir: the pre-change resolver returned undefined (the
+    // binding blocks the Bot-dir fallback); legacy stays on that path rather
+    // than introducing a new top-priority home here.
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex',
+      agentFrozen: true,
+      cliInstanceBinding: { version: 1, source: 'legacy', instanceId: null, cliId: 'codex', codexHome: '/bot-home/codex', authMode: 'isolated' },
+    })).toBeUndefined();
+  });
+
+  it('does not use a non-Codex binding as a config directory', () => {
+    expect(resolveSessionCliConfigDir({
+      cliId: 'claude-code',
+      sessionCliConfigDir: '/frozen-a',
+      cliInstanceBinding: { codexHome: '/pool' },
+    })).toBe('/frozen-a');
+  });
+
+  it('does not inherit the Bot dir for instance bindings without a usable home', () => {
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex', botCliConfigDir: '/bot-a', cliInstanceBinding: {},
+    })).toBeUndefined();
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex', sessionCliConfigDir: '/frozen', botCliConfigDir: '/bot-a', adoptedFrom: { pid: 1 },
+    })).toBeUndefined();
+  });
+
+  it('returns undefined for CLIs that do not honor cliConfigDir', () => {
+    expect(resolveSessionCliConfigDir({ cliId: 'relay', sessionCliConfigDir: '/x', botCliConfigDir: '/y' })).toBeUndefined();
+    expect(resolveSessionCliConfigDir({ cliId: undefined, botCliConfigDir: '/y' })).toBeUndefined();
   });
 });

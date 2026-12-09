@@ -9,6 +9,10 @@ import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from './
 import { validateSessionGroupCollaborationConfig, type SessionGroupCollaborationConfig } from './services/collab-group-config.js';
 import { normalizeCodexProfile, assertCodexProfileConfig } from './services/codex-profiles.js';
 import { normalizeMessageListenerReplyMode } from './services/message-listener-reply-policy.js';
+import {
+  normalizeMessageListenerPrecheck,
+  type MessageListenerPrecheckConfig,
+} from './services/precheck-runner.js';
 import { normalizeLongTaskReminderConfig, type LongTaskReminderConfig } from './services/long-task-reminder-policy.js';
 import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
 import { normalizeReplyFooter, parseReplyFooterEnv, type ReplyFooterPreferences } from './services/reply-footer.js';
@@ -79,6 +83,14 @@ import { parseExternalActorAuthorizationConfig } from './services/external-actor
 import { parseBudgetConfig } from './services/budget-tracker.js';
 import { type Brand, normalizeBrand, assertEffectiveClientAssertionCombo } from './im/lark/lark-runtime-hosts.js';
 import { assertLarkClientAssertionConfig, normalizeLarkClientAssertionConfig, larkCredentialParams, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
+import {
+  createHostedLarkClient,
+  hostedLoopbackHttpAllowed,
+  normalizeHostedPlatformUrl,
+  type HostedClientPurpose,
+  type HostedLarkTransport,
+} from './im/lark/hosted/hosted-client-factory.js';
+import { assertHostedCredentialRef } from './im/lark/hosted/hosted-credential.js';
 import type { BotSkillPolicy, SkillSelector } from './core/skills/types.js';
 import { normalizeStartupCommandList } from './core/startup-commands.js';
 import { DAEMON_COMMANDS, SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
@@ -114,6 +126,7 @@ import { normalizeOncallGroupPolicy, type OncallGroupPolicy } from './services/o
 import { normalizeNoProgressNotifyPolicy, type NoProgressNotifyPolicy } from './services/no-progress-notify-policy.js';
 import { normalizePromptCacheConfig, type PromptCacheConfig } from './services/prompt-cache-policy.js';
 import { normalizeProviderRecoveryConfig, type ProviderRecoveryConfig } from './services/provider-recovery-policy.js';
+import { normalizeIdleAutoCompactConfig, type IdleAutoCompactConfig } from './services/idle-auto-compact-policy.js';
 import { normalizeLinkRefConfig } from './services/link-ref-config.js';
 import type { LinkRefConfig } from './services/link-ref-types.js';
 import { normalizeFeedbackPolicyLayer } from './services/feedback-policy-resolver.js';
@@ -158,6 +171,7 @@ import {
 } from './services/traex-auto-model.js';
 import { normalizeCardActionAckTimeoutMs } from './core/card-action-ack.js';
 import { normalizeSettledReplyCardProcess, normalizeSettledReplyCardProcessDelayMs } from './services/settled-reply-card-process.js';
+import { validateCodexConfigHome } from './services/codex-config-home.js';
 import { cliConfigDirEnvKey, cliSupportsConfigDir, normalizeCliConfigDir } from './core/cli-config-dir.js';
 import { normalizeStewardConfig, type StewardConfig } from './core/decision-board/model.js';
 import { normalizeBotTaskRoutingConfig, type BotTaskRoutingConfig } from './core/task-routing/model.js';
@@ -293,6 +307,8 @@ export type ContentTriggerMatchType = 'keyword' | 'regex';
 export type ContentTriggerActionType = 'start-or-wake-session';
 export type MessageListenerSenderType = 'user' | 'bot';
 
+export type { MessageListenerPrecheckConfig };
+
 export interface MessageListenerConfig {
   enabled: boolean;
   /** Opt in to closing listener-created sessions after successful completion. */
@@ -355,6 +371,11 @@ export interface MessageListenerConfig {
     /** V1 starts one session per matched message. */
     sessionMode?: 'per_message';
   };
+  /**
+   * Optional pre-session command hook evaluated before spawning a new listener
+   * topic session. Disabled by default (`enabled !== true` skips completely).
+   */
+  precheck?: MessageListenerPrecheckConfig;
 }
 
 /** A group may opt out of its bot's default listener or replace it entirely. */
@@ -1253,6 +1274,12 @@ function normalizeMessageListenerConfig(raw: unknown, botIndex: number, chatId: 
   const contentPolicy = normalizeListenerContentPolicy(contentRaw);
   const preflight = chatId === 'global' ? undefined : normalizeListenerPreflight(entry.preflight);
 
+  const precheckRaw = entry.precheck;
+  const precheck = normalizeMessageListenerPrecheck(precheckRaw);
+  if (precheckRaw !== undefined && !precheck && typeof precheckRaw === 'object' && precheckRaw !== null && (precheckRaw as Record<string, unknown>).enabled === true) {
+    logger.warn(`Bot config [${botIndex}] messageListeners[${chatId}] precheck ignored: enabled precheck requires a non-empty command array`);
+  }
+
   return {
     enabled,
     ...(normalizeNonEmptyString(entry.name) ? { name: normalizeNonEmptyString(entry.name) } : {}),
@@ -1269,6 +1296,7 @@ function normalizeMessageListenerConfig(raw: unknown, botIndex: number, chatId: 
         ? (entry.replyPolicy as Record<string, unknown>).mode : undefined),
       sessionMode: 'per_message',
     },
+    ...(precheck ? { precheck } : {}),
   };
 }
 
@@ -1517,9 +1545,60 @@ export interface SessionGroupConfig {
   avatar?: 'auto' | 'off';
 }
 
+export type LarkTransportConfig =
+  | { mode: 'direct' }
+  | {
+      mode: 'hosted';
+      /** Selected hosted platform origin. Never inferred from a primary binding. */
+      platformUrl: string;
+      /** Optional 0600 JSON file containing hbt and runtime identity/fences. */
+      credentialRef?: string;
+      /** May instead be supplied by the credential/runtime provider. */
+      hostedBotId?: string;
+    };
+
+function parseLarkTransportConfig(raw: unknown, context: string): LarkTransportConfig | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`${context} must be an object`);
+  }
+  const input = raw as Record<string, unknown>;
+  if (input.mode !== 'direct' && input.mode !== 'hosted') {
+    throw new Error(`${context}.mode must be "direct" or "hosted"`);
+  }
+  const allowedKeys = input.mode === 'hosted'
+    ? new Set(['mode', 'platformUrl', 'credentialRef', 'hostedBotId'])
+    : new Set(['mode']);
+  for (const key of Object.keys(input)) {
+    if (!allowedKeys.has(key)) throw new Error(`${context} contains unsupported field: ${key}`);
+  }
+  if (input.mode === 'direct') return { mode: 'direct' };
+  const platformUrl = normalizeHostedPlatformUrl(input.platformUrl, {
+    allowLoopbackHttp: hostedLoopbackHttpAllowed(),
+  });
+  const credentialRef = input.credentialRef === undefined
+    ? undefined
+    : assertHostedCredentialRef(input.credentialRef);
+  if (input.hostedBotId !== undefined && (
+    typeof input.hostedBotId !== 'string'
+    || !input.hostedBotId
+    || /[\s\p{Cc}]/u.test(input.hostedBotId)
+  )) {
+    throw new Error(`${context}.hostedBotId must be a non-empty id without whitespace`);
+  }
+  return {
+    mode: 'hosted',
+    platformUrl,
+    credentialRef,
+    hostedBotId: input.hostedBotId as string | undefined,
+  };
+}
+
 export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApprovalPolicy {
   larkAppId: string;
   larkAppSecret: string;
+  /** Additive transport selection. Absent and explicit direct are identical. */
+  larkTransport?: LarkTransportConfig;
   /** Per-Bot executing-session limits, overriding config.json field by field. */
   executionConcurrency?: import('./core/execution-capacity-policy.js').ExecutionConcurrencyConfig;
   /** Keyless Lark credential provider. When configured, it takes precedence over larkAppSecret. */
@@ -1622,12 +1701,14 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** @deprecated Prefer cliRuntime.executable for newly configured runtimes. */
   cliPathOverride?: string;
   /**
-   * CLI 配置目录（config profile）。目前仅 claude-code：以
+   * CLI 配置目录（config profile）。claude-code 以
    * `CLAUDE_CONFIG_DIR=<dir>` 启动，settings.json / 登录态 / transcript 全部来自该
    * 目录，全局 `~/.claude/settings.json`（其 env 与 model 优先级高于进程环境）不再
    * 参与。botmux 推导的 hook 安装位置、transcript、`.claude.json`、MCP 网关也跟随该
    * 目录（见 core/cli-config-dir.ts）。绝对路径或 `~/` 开头；其它 CLI 读到时丢弃。
-   * 与文件沙盒兼容：沙盒仍重定向到 BOT_HOME，但改为从此目录预置 env / 凭证 / 状态。
+   * Claude 与文件沙盒兼容：沙盒仍重定向到 BOT_HOME，从此目录预置 env / 凭证 / 状态。
+   * 本地 Codex pty/tmux 以 CODEX_HOME 启动，profile、history 和 rollout 使用同一目录；
+   * 不与实例池、隔离认证、沙盒或外部 launcher 组合。
    * 按会话冻结（`Session.cliConfigDir`），改动只影响新会话。
    */
   cliConfigDir?: string;
@@ -1768,6 +1849,15 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * settles a pending automatic continuation.
    */
   providerRecovery?: ProviderRecoveryConfig;
+  /**
+   * Default `/idlecompact` for this bot's sessions that set none themselves,
+   * and which idle-compact notices reach the topic (`notify`). Each field
+   * overrides the machine-wide `idleAutoCompact` in config.json; unset fields
+   * inherit it (services/idle-auto-compact-policy.ts). Missing on both layers =
+   * off unless a session turns it on, every notice sent. Read live by the
+   * daemon's idle sweep.
+   */
+  idleAutoCompact?: IdleAutoCompactConfig;
   /**
    * Codex App only, explicit opt-in: expose a restricted browser dynamic tool
    * backed by the locally installed Codex Chrome/Edge extension plugin.
@@ -3121,10 +3211,45 @@ export function vcMeetingAgentConfigActive(
   return cfg.vcMeetingAgent ?? {};
 }
 
+function createHostedLarkClientForConfig(
+  cfg: Pick<BotConfig, 'larkAppId' | 'larkTransport'>,
+  domain: string,
+  purpose: HostedClientPurpose,
+  logger: any,
+  transport: HostedLarkTransport = {},
+): LarkClient {
+  if (cfg.larkTransport?.mode !== 'hosted') throw new Error('Hosted client requested for direct bot');
+  return createHostedLarkClient({
+    appId: cfg.larkAppId,
+    platformUrl: cfg.larkTransport.platformUrl,
+    credentialRef: transport.credentialRef ?? cfg.larkTransport.credentialRef,
+    hostedBotId: transport.hostedBotId ?? cfg.larkTransport.hostedBotId,
+    credentialProvider: transport.credentialProvider,
+    generationProvider: transport.generationProvider,
+    purpose,
+    domain,
+    logger,
+    allowLoopbackHttp: transport.allowLoopbackHttp ?? hostedLoopbackHttpAllowed(),
+  });
+}
+
 function createRegisteredLarkClients(cfg: BotConfig, domain: string): { client: LarkClient | null; uploadClient: LarkClient | null } {
   // apiOnly bots have no Feishu credential or transport; constructing an SDK
   // client would reject on an empty secret and violate the zero-network contract.
   if (cfg.apiOnly === true) return { client: null, uploadClient: null };
+  if (cfg.larkTransport?.mode === 'hosted') {
+    // Registered bots have no runtime-provider injection seam in M1. Accepting
+    // a persisted row without its credential source would defer a certain
+    // startup error until the first API request. Detached clients remain able
+    // to inject an in-memory provider through createDetachedLarkClient.
+    if (!cfg.larkTransport.credentialRef) {
+      throw new Error(`Hosted bot ${cfg.larkAppId} requires larkTransport.credentialRef for registered clients`);
+    }
+    return {
+      client: createHostedLarkClientForConfig(cfg, domain, 'normal', larkLogger),
+      uploadClient: createHostedLarkClientForConfig(cfg, domain, 'upload', larkLogger),
+    };
+  }
   const { Client } = larkSdk();
   const clientParams = {
     appId: cfg.larkAppId,
@@ -3152,7 +3277,7 @@ export function registerBot(cfg: BotConfig): BotState {
   const openApiBaseUrl = assertEffectiveClientAssertionCombo(
     normalizeBrand(cfg.brand),
     cfg.openApiBaseUrl,
-    !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
+    cfg.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
   );
   const { client, uploadClient } = createRegisteredLarkClients(cfg, openApiBaseUrl);
   const state: BotState = {
@@ -3271,6 +3396,10 @@ function clientAssertionIdentity(config: Pick<BotConfig, 'clientAssertion'>): st
   return JSON.stringify(config.clientAssertion ?? null);
 }
 
+function larkTransportIdentity(config: Pick<BotConfig, 'larkTransport'>): string {
+  return JSON.stringify(config.larkTransport ?? { mode: 'direct' });
+}
+
 /** Bind the event dispatcher's live WS handle to its registered Bot. */
 export function registerLarkDomainConnection(
   larkAppId: string,
@@ -3298,7 +3427,7 @@ export function refreshBotOpenApiTransport(larkAppId: string): boolean {
   const nextDomain = assertEffectiveClientAssertionCombo(
     normalizeBrand(state.config.brand),
     state.config.openApiBaseUrl,
-    !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
+    state.config.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
   );
   const previousDomain = activeOpenApiBaseUrls.get(larkAppId) ?? nextDomain;
   if (previousDomain === nextDomain) {
@@ -3334,7 +3463,7 @@ export function reloadBotOpenApiBaseUrl(larkAppId: string, openApiBaseUrl: strin
   assertEffectiveClientAssertionCombo(
     normalizeBrand(state.config.brand),
     openApiBaseUrl,
-    !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
+    state.config.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
   );
   state.config.openApiBaseUrl = openApiBaseUrl;
   return refreshBotOpenApiTransport(larkAppId);
@@ -3344,6 +3473,7 @@ function sameHotReloadIdentity(current: BotConfig, next: BotConfig): boolean {
   return current.larkAppId === next.larkAppId
     && current.larkAppSecret === next.larkAppSecret
     && clientAssertionIdentity(current) === clientAssertionIdentity(next)
+    && larkTransportIdentity(current) === larkTransportIdentity(next)
     && normalizeBrand(current.brand) === normalizeBrand(next.brand)
     && (current.apiOnly === true) === (next.apiOnly === true);
 }
@@ -3439,12 +3569,18 @@ const detachedLarkLogger = {
   trace: (..._msg: any[]) => { /* dropped */ },
 };
 
-export function createDetachedLarkClient(cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'clientAssertion' | 'openApiBaseUrl'>): LarkClient {
+export function createDetachedLarkClient(
+  cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'clientAssertion' | 'openApiBaseUrl' | 'larkTransport'>,
+  transport?: HostedLarkTransport,
+): LarkClient {
   const domain = assertEffectiveClientAssertionCombo(
     normalizeBrand(cfg.brand),
     cfg.openApiBaseUrl,
-    !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
+    cfg.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
   );
+  if (cfg.larkTransport?.mode === 'hosted') {
+    return createHostedLarkClientForConfig(cfg, domain, 'probe', detachedLarkLogger, transport);
+  }
   const { Client } = larkSdk();
   const client = new Client({
     appId: cfg.larkAppId,
@@ -4540,12 +4676,19 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         throw new Error(`Bot config [${i}]: localIdentity larkAppId must be a local_<slug> identity, not a Feishu app id`);
       }
     }
-    const clientAssertion = assertLarkClientAssertionConfig(entry.clientAssertion, `Bot config [${i}].clientAssertion`);
+    const larkTransport = parseLarkTransportConfig(entry.larkTransport, `Bot config [${i}].larkTransport`);
+    const hostedTransport = larkTransport?.mode === 'hosted';
+    // Hosted configurations deliberately discard residual direct credentials at
+    // the trust boundary. Merely choosing a different SDK constructor is not
+    // enough: existing worker/setup/probe paths also read this config object.
+    const clientAssertion = hostedTransport
+      ? undefined
+      : assertLarkClientAssertionConfig(entry.clientAssertion, `Bot config [${i}].clientAssertion`);
     if (entry.apiOnly === true) {
       if (entry.larkAppSecret !== undefined && typeof entry.larkAppSecret !== 'string') {
         throw new Error(`Bot config [${i}]: larkAppSecret must be a string when provided (apiOnly bots may omit it)`);
       }
-    } else if (!clientAssertion && (!entry.larkAppSecret || typeof entry.larkAppSecret !== 'string')) {
+    } else if (!hostedTransport && !clientAssertion && (!entry.larkAppSecret || typeof entry.larkAppSecret !== 'string')) {
       throw new Error(`Bot config [${i}]: larkAppSecret or clientAssertion is required`);
     }
     // MOSA-managed onboarding persists the exact App/secret/owner binding so
@@ -4595,6 +4738,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     let cliConfigDir: string | undefined;
     try {
       cliConfigDir = cliSupportsConfigDir(entryCliId) ? normalizeCliConfigDir(entry.cliConfigDir) : undefined;
+      validateCodexConfigHome({ ...entry, cliId: entryCliId, cliConfigDir });
     } catch (e) {
       throw new Error(`Bot config [${i}]: ${(e as Error).message}`);
     }
@@ -4921,8 +5065,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     if (droppedReservedEnv.length > 0 && shouldWarnDroppedReservedEnv(entry.larkAppId, droppedReservedEnv)) {
       // The hint names the field that ACTUALLY carries this CLI's profile dir.
       // cliConfigDir only applies to clis for which cliConfigDirEnvKey() is set
-      // (claude-code → CLAUDE_CONFIG_DIR); a codex bot's CODEX_HOME has no
-      // cliConfigDir mapping, so pointing there would be a second silent failure.
+      // (Claude → CLAUDE_CONFIG_DIR, Codex → CODEX_HOME). Other CLIs must
+      // not be directed to a field their adapters ignore.
       const configDirKey = cliConfigDirEnvKey(entryCliId);
       const cliHomeKeys = configDirKey && droppedReservedEnv.includes(configDirKey) ? [configDirKey] : [];
       const cliHomeHint = cliHomeKeys.length > 0
@@ -5114,7 +5258,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // apiOnly bots may omit the secret (never used — no Feishu connection);
       // fall back to '' so downstream env plumbing stays a string. Feishu image
       // upload etc. already degrade gracefully on an empty secret.
-      larkAppSecret: entry.larkAppSecret ?? '',
+      // Hosted rows never carry a residual direct secret beyond this parser.
+      // apiOnly retains its existing empty-string compatibility shadow.
+      larkAppSecret: hostedTransport ? '' : entry.larkAppSecret ?? '',
+      larkTransport,
       clientAssertion,
       botActorOwnerBindings,
       executionConcurrency: normalizeExecutionConcurrencyConfig(entry.executionConcurrency),
@@ -5161,6 +5308,18 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         } catch (error) {
           logger.warn(
             `[bot-registry:${entry.larkAppId}] ignoring invalid providerRecovery: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          return undefined;
+        }
+      })(),
+      idleAutoCompact: (() => {
+        if (entry.idleAutoCompact === undefined) return undefined;
+        try {
+          return normalizeIdleAutoCompactConfig(entry.idleAutoCompact);
+        } catch (error) {
+          logger.warn(
+            `[bot-registry:${entry.larkAppId}] ignoring invalid idleAutoCompact: `
             + `${error instanceof Error ? error.message : String(error)}`,
           );
           return undefined;

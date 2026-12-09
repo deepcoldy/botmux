@@ -1,3 +1,7 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const botConfig = {
@@ -65,6 +69,86 @@ function markdown(cardJson: string): string {
 }
 
 describe('buildClosedSessionCard — frozen runtime resume identity', () => {
+  it('keeps the frozen Codex Home when decorating a custom resume executable', () => {
+    const ds = makeSession();
+    ds.session.cliConfigDir = '/profiles/old home';
+    ds.session.cliPathOverride = '/opt/frozen-codex';
+    const content = markdown(buildClosedSessionCard(ds, 'zh'));
+    expect(content).toContain("CODEX_HOME='/profiles/old home' '/opt/frozen-codex' resume codex-thread");
+    expect(content).not.toContain('/opt/current-codex');
+  });
+
+  it('builds and executes the instance-bound Codex Home in the closed-card resume command', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-closed-card-bound-home-'));
+    try {
+      const bin = join(root, 'codex fixture');
+      writeFileSync(bin, '#!/bin/sh\nprintf "%s|%s" "$CODEX_HOME" "$*"\n', { mode: 0o700 });
+      const home = join(root, "pool home' with quote");
+      const ds = makeSession();
+      ds.session.cliPathOverride = bin;
+      ds.session.cliConfigDir = '/frozen-wrong-home';
+      ds.session.codexProfileHome = '/profile-wrong-home';
+      ds.session.cliInstanceBinding = {
+        version: 1,
+        source: 'pool',
+        instanceId: 'instance-a',
+        cliId: 'codex',
+        codexHome: home,
+        authMode: 'isolated',
+      };
+      const cardJson = buildClosedSessionCard(ds, 'en');
+      const content = markdown(cardJson);
+      expect(content).toContain(String.raw`CODEX_HOME='${home.replace(/'/g, `'\\''`)}' '${bin.replace(/'/g, `'\\''`)}' resume codex-thread`);
+      expect(content).not.toContain('/frozen-wrong-home');
+      expect(content).not.toContain('/profile-wrong-home');
+      const command = content.split('\n').find(line => line.includes('CODEX_HOME=') && line.includes('resume codex-thread'))?.trim();
+      expect(command).toBeTruthy();
+      const output = execFileSync('/bin/sh', ['-c', command!], {
+        encoding: 'utf8',
+        env: { ...process.env, CODEX_HOME: '/wrong-ambient-home' },
+      });
+      expect(output).toBe(`${home}|resume codex-thread`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the frozen custom Home for a migrated legacy binding', () => {
+    // P2: legacyCodexInstanceBinding backfills a default home without reading
+    // the session's frozen cliConfigDir. The card must keep the frozen home
+    // (where the session history lives) instead of the synthesized one.
+    const root = mkdtempSync(join(tmpdir(), 'botmux-closed-card-legacy-home-'));
+    try {
+      const bin = join(root, 'codex fixture');
+      writeFileSync(bin, '#!/bin/sh\nprintf "%s|%s" "$CODEX_HOME" "$*"\n', { mode: 0o700 });
+      const frozenHome = join(root, "frozen custom' home");
+      const legacyHome = join(root, 'synthesized-default-codex');
+      const ds = makeSession();
+      ds.session.cliPathOverride = bin;
+      ds.session.cliConfigDir = frozenHome;
+      ds.session.cliInstanceBinding = {
+        version: 1,
+        source: 'legacy',
+        instanceId: null,
+        cliId: 'codex',
+        codexHome: legacyHome,
+        authMode: 'global',
+      };
+      const content = markdown(buildClosedSessionCard(ds, 'en'));
+      expect(content).toContain(String.raw`CODEX_HOME='${frozenHome.replace(/'/g, `'\\''`)}'`);
+      expect(content).not.toContain(legacyHome);
+      const command = content.split('\n').find(line => line.includes('CODEX_HOME=') && line.includes('resume codex-thread'))?.trim();
+      expect(command).toBeTruthy();
+      const output = execFileSync('/bin/sh', ['-c', command!], {
+        encoding: 'utf8',
+        env: { ...process.env, CODEX_HOME: '/wrong-ambient-home' },
+      });
+      expect(output).toBe(`${frozenHome}|resume codex-thread`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   beforeEach(() => {
     botConfig.cliRuntime = {
       id: 'current-codex',

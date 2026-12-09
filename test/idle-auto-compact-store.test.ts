@@ -24,6 +24,7 @@ vi.mock('../src/utils/logger.js', () => ({
 import { createSession, getSession, init, updateSession, __testOnly_setBeforeRowPersist } from '../src/services/session-store.js';
 import {
   applyIdleAutoCompactSetting,
+  followIdleAutoCompactDefault,
   noteIdleAutoCompactDirectInput,
   noteIdleAutoCompactRefused,
   noteIdleAutoCompactScreenStatus,
@@ -265,6 +266,32 @@ describe('idle auto-compact after a physical Claude exit', () => {
 });
 
 describe('idle auto-compact persistence', () => {
+  it('a session following the bot / global default keeps following it after a store reload', () => {
+    const session = createSession('oc_chat', 'om_root_def', 'default', 'group', 'thread');
+    const step = (policy: { enabled: boolean; minutes?: number }) =>
+      followIdleAutoCompactDefault(session, { supported: true, started: true, policy: () => policy });
+    expect(step({ enabled: true, minutes: 40 })).toBe(true);
+    updateSession(session);
+    init(APP);
+    const reloaded = getSession(session.sessionId)!;
+    expect(reloaded.idleAutoCompact).toEqual({ enabled: true, minutes: 40, fromDefault: true });
+    // Still the default's: a changed default and then off both apply.
+    expect(followIdleAutoCompactDefault(reloaded, { supported: true, started: true, policy: () => ({ enabled: true, minutes: 25 }) })).toBe(true);
+    updateSession(reloaded);
+    init(APP);
+    const again = getSession(session.sessionId)!;
+    expect(again.idleAutoCompact).toEqual({ enabled: true, minutes: 25, fromDefault: true });
+    expect(followIdleAutoCompactDefault(again, { supported: true, started: true, policy: () => ({ enabled: false }) })).toBe(true);
+    expect(again.idleAutoCompact).toEqual({ enabled: false, minutes: 25, fromDefault: true });
+    // A session's own choice survives the reload as its own.
+    applyIdleAutoCompactSetting(again, { enabled: true, minutes: 10 });
+    updateSession(again);
+    init(APP);
+    const own = getSession(session.sessionId)!;
+    expect(own.idleAutoCompact).toEqual({ enabled: true, minutes: 10 });
+    expect(followIdleAutoCompactDefault(own, { supported: true, started: true, policy: () => ({ enabled: false }) })).toBe(false);
+  });
+
   it('the opt-in and the running idle stretch survive a store reload', () => {
     const session = createSession('oc_chat', 'om_root', 'idle compact', 'group', 'thread');
     session.lastMessageAt = new Date(T0 - MIN).toISOString();

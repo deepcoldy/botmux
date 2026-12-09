@@ -169,6 +169,35 @@ export function renderCrossChatReplyHint(cross: NonNullable<InboundMessageLocati
     + `</cross_chat_reply_hint>`;
 }
 
+/** Where an inbound turn sits in Lark, for `<message_location>`.
+ *
+ *  The message's own topic (`threadReply`, from `larkThreadReply` — the same
+ *  rule routing and cross-chat follow use) always wins. A message without one
+ *  is on the main timeline even when Lark gave it a root_id (a quote reply);
+ *  it is only labelled as a topic message when it opens a native topic itself
+ *  (thread_id without root_id) or when the receiving thread-scope session
+ *  replies under its own topic root. A cross-chat follow-up is admitted only
+ *  for real topic replies, so its followed root is just a fallback. */
+export function buildInboundMessageLocation(input: {
+  messageId?: string;
+  threadReply?: { rootMessageId: string };
+  /** The message carries thread_id but no root_id: it is a native topic root. */
+  opensTopic?: boolean;
+  /** Topic root a thread-scope receiving session replies under. */
+  sessionTopicRootId?: string;
+  crossChatOrigin?: InboundMessageLocation['crossChatOrigin'];
+}): InboundMessageLocation {
+  const rootMessageId = input.threadReply?.rootMessageId
+    ?? input.crossChatOrigin?.followedRootMessageId
+    ?? (input.opensTopic ? input.messageId : undefined)
+    ?? input.sessionTopicRootId;
+  return {
+    ...(input.messageId ? { messageId: input.messageId } : {}),
+    ...(rootMessageId ? { rootMessageId } : {}),
+    ...(input.crossChatOrigin ? { crossChatOrigin: input.crossChatOrigin } : {}),
+  };
+}
+
 /** Host-authored metadata; kept outside the user's message in both input modes. */
 export function renderInboundMessageLocation(location: InboundMessageLocation | undefined): string {
   if (!location) return '';
@@ -176,11 +205,16 @@ export function renderInboundMessageLocation(location: InboundMessageLocation | 
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;',
   })[c]!);
   const cross = location.crossChatOrigin;
-  if (cross) {
-    const rootId = location.rootMessageId ?? cross.followedRootMessageId;
-    return `<message_location${location.messageId ? ` message_id="${escape(location.messageId)}"` : ''} placement="thread" chat_id="${escape(cross.followedChatId)}" root_message_id="${escape(rootId)}" default_reply_chat_id="${escape(cross.sourceChatId)}" />\n${renderCrossChatReplyHint(cross)}`;
-  }
-  return `<message_location${location.messageId ? ` message_id="${escape(location.messageId)}"` : ''} placement="${location.rootMessageId ? 'thread' : 'chat'}"${location.rootMessageId ? ` root_message_id="${escape(location.rootMessageId)}"` : ''} />`;
+  // placement follows the location's topic root alone, for same-chat and
+  // cross-chat turns alike.
+  const rootId = location.rootMessageId;
+  const attrs = (location.messageId ? ` message_id="${escape(location.messageId)}"` : '')
+    + ` placement="${rootId ? 'thread' : 'chat'}"`
+    + (cross ? ` chat_id="${escape(cross.followedChatId)}"` : '')
+    + (rootId ? ` root_message_id="${escape(rootId)}"` : '')
+    + (cross ? ` default_reply_chat_id="${escape(cross.sourceChatId)}"` : '');
+  const tag = `<message_location${attrs} />`;
+  return cross ? `${tag}\n${renderCrossChatReplyHint(cross)}` : tag;
 }
 
 export function parseReplyMessageTarget(value: unknown): SessionReplyTarget | undefined {

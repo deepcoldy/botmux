@@ -1,4 +1,4 @@
-import { bridgeCodexUserInput, type CodexUserInputContext } from './codex-user-input.js';
+import { bridgeCodexUserInput, CodexAskAnswerInvalidError, type CodexUserInputContext } from './codex-user-input.js';
 import type { MinimaxTurnBudget } from './minimax-turn-budget.js';
 import type { QoderUserInputHandler, QoderUserInputMethod } from './qoder-acp.js';
 
@@ -100,11 +100,26 @@ function parseChoices(rawEnum: unknown, rawTitled: unknown): QoderOptionChoice[]
 }
 
 function disambiguateLabels<T extends { label: string }>(options: T[]): T[] {
-  const labels = options.map(o => o.label);
-  const disambiguated = options.map((o, i) => ({
-    ...o,
-    label: labels.indexOf(o.label) !== labels.lastIndexOf(o.label) ? `${o.label} (${i + 1})` : o.label,
-  }));
+  // Reserve every raw label first: a raw option may already carry a
+  // suffix-style name such as `Allow (1)`, and generated suffixes must never
+  // collide with any raw label or with another already-assigned label.
+  const rawCounts = new Map<string, number>();
+  for (const o of options) rawCounts.set(o.label, (rawCounts.get(o.label) ?? 0) + 1);
+  const usedLabels = new Set<string>(options.map(o => o.label));
+  const groupOccurrence = new Map<string, number>();
+  const disambiguated = options.map(o => {
+    if ((rawCounts.get(o.label) ?? 1) === 1) return { ...o };
+    const occurrence = (groupOccurrence.get(o.label) ?? 0) + 1;
+    groupOccurrence.set(o.label, occurrence);
+    let candidate = `${o.label} (${occurrence})`;
+    let suffix = occurrence + 1;
+    while (usedLabels.has(candidate)) {
+      candidate = `${o.label} (${suffix})`;
+      suffix += 1;
+    }
+    usedLabels.add(candidate);
+    return { ...o, label: candidate };
+  });
   if (new Set(disambiguated.map(o => o.label)).size !== disambiguated.length) throw unsupported();
   return disambiguated;
 }
@@ -491,23 +506,29 @@ export async function bridgeQoderPermission(
   const question = formatQoderPermissionPrompt(params);
   let result;
   try {
-    result = await ask(context, {
-      questions: [{ id: 'permission', question, options: labels.map(label => ({ label })) }],
+    result = await ask({ ...context, permission: true }, {
+      questions: [{ id: 'permission', question, allowCustom: false, options: labels.map(label => ({ label })) }],
     }, signal);
   } catch (error) {
-    if (!signal.aborted && isAskCancellationError(error)) {
+    if (!signal.aborted && (isAskCancellationError(error) || error instanceof CodexAskAnswerInvalidError)) {
       return { outcome: { outcome: 'cancelled' } };
     }
     throw error;
   }
   signal.throwIfAborted();
 
-  const answer = result.answers.permission?.answers[0];
-  if (syntheticCancelLabel && answer === syntheticCancelLabel) {
+  const answers = result.answers.permission?.answers;
+  if (!Array.isArray(answers) || answers.length !== 1) {
+    return { outcome: { outcome: 'cancelled' } };
+  }
+  const answer = answers[0];
+  if (typeof answer !== 'string' || (syntheticCancelLabel && answer === syntheticCancelLabel)) {
     return { outcome: { outcome: 'cancelled' } };
   }
   const selected = options.find(o => o.label === answer);
-  if (!selected) throw new Error('qoder ACP 权限请求没有有效答案');
+  if (!selected) {
+    return { outcome: { outcome: 'cancelled' } };
+  }
   return { outcome: { outcome: 'selected', optionId: selected.id } };
 }
 
