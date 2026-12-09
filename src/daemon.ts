@@ -4814,6 +4814,25 @@ async function resolveGroupChatNameForNativeTitle(
     if (timer) clearTimeout(timer);
   }
 }
+/**
+ * The group's name for an oncall chat whose sessions are traced: the trace
+ * directory is named after it, so it should not depend on whether the native
+ * title lookup above happened to run. Bounded like that lookup.
+ */
+async function resolveGroupChatNameForOncallTrace(
+  larkAppId: string, chatId: string, chatType: 'group' | 'p2p' | undefined,
+): Promise<string | undefined> {
+  if (chatType !== 'group' || !chatId || !getBot(larkAppId).config.defaultOncall?.traceDir
+    || !findOncallChat(larkAppId, chatId)) return undefined;
+  let timer: number | undefined;
+  const timeout = new Promise<undefined>(resolve => { timer = setTimeout(resolve, NATIVE_TITLE_CHAT_NAME_TIMEOUT_MS); });
+  try {
+    return await Promise.race([getChatNameAndMode(larkAppId, chatId).then(info => info.name ?? undefined, () => undefined), timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 // Cache last /repo scan results per chat for /repo <number> fallback.
 // Bounded: this is a transient picker cache keyed by chatId (unbounded over a
 // long-lived daemon's chat set), so cap it instead of retaining one
@@ -31388,6 +31407,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     parsed.content,
     parsed.mentions,
   );
+  const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, chatId, chatType);
   const newTopicSender = await resolveSender(larkAppId, senderOpenId, parsed.senderType, { messageId });
 
   refreshCliVersion(botCfg);
@@ -31557,7 +31577,8 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   const now = Date.now();
   setDirectChatDisplayNameFromSender(session, chatType, newTopicSender);
   const groupChatName = await groupChatNamePromise;
-  if (groupChatName) session.chatDisplayName = groupChatName;
+  const displayName = groupChatName ?? await traceChatNamePromise;
+  if (displayName) session.chatDisplayName = displayName;
   session.larkAppId = larkAppId;
   // Foreign-bot senders own nothing (see isForeignBotSender above); owner stays
   // undefined so footers don't --mention-back the bot. creator/quoteTarget keep
@@ -32796,6 +32817,9 @@ async function handleBotAdded(
 
     const session = sessionStore.createSession(chatId, anchor, title, chatType, undefined, { freezeCreator: true });
     if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
+    // The join already fetched the group's name; keep it (trace directory, Dashboard rows).
+    const joinedChatName = chatType === 'group' ? chatContext.name?.trim() : undefined;
+    if (joinedChatName) session.chatDisplayName = joinedChatName;
     const now = Date.now();
     session.larkAppId = larkAppId;
     session.ownerOpenId = humanOperatorOpenId;
@@ -35247,6 +35271,7 @@ async function handleThreadReplyAdmittedInner(
       parsed.content,
       parsed.mentions,
     );
+    const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, autoCreateChatId, autoCreateChatType);
     logger.info(`No active session for ${scope}-scope ${anchor}, auto-creating new session...`);
     refreshCliVersion(botCfg);
     const senderOId = data.sender?.sender_id?.open_id;
@@ -35313,7 +35338,8 @@ async function handleThreadReplyAdmittedInner(
       getBot(larkAppId).config.dispatchLaunchPolicy,
     );
     const groupChatName = await groupChatNamePromise;
-    if (groupChatName) session.chatDisplayName = groupChatName;
+    const displayName = groupChatName ?? await traceChatNamePromise;
+    if (displayName) session.chatDisplayName = displayName;
     session.nativeSessionTitle = buildBotmuxLarkNativeSessionTitle(
       threadTurnTitleText,
       parsed.mentions,
