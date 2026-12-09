@@ -260,7 +260,7 @@ import {
   type ClaudeOpenTurnObservation,
   type ClaudeOpenTurnEvaluateAction,
 } from './services/claude-open-turn-watchdog.js';
-import { attributableBridgeReplyMarkers, attributableSupersededFinalMarkers, bridgeGateInputForTurn, bridgePostText, composeFailedBridgeFallbackContent, finalBridgeSendMarkerCoversOwnThread, hasDeliveredFinalBridgeMarker, hasTrailingBridgeSentinelLine, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, resolveAntigravityFoldedHostDeliveredFinalMarkers, shouldDeferAntigravitySupersededHostEmit, shouldSuppressBridgeEmit, shouldSuppressStructuredFallback, structuredFallbackKind, stripTrailingBridgeSentinelLine, type BridgeSendMarker } from './services/bridge-fallback-gate.js';
+import { antigravitySupersededHostDeferIndex, attributableBridgeReplyMarkers, attributableSupersededFinalMarkers, bridgeGateInputForTurn, bridgePostText, composeFailedBridgeFallbackContent, finalBridgeSendMarkerCoversOwnThread, hasDeliveredFinalBridgeMarker, hasTrailingBridgeSentinelLine, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, resolveAntigravityFoldedHostDeliveredFinalMarkers, shouldDeferAntigravitySupersededHostEmit, shouldSuppressBridgeEmit, shouldSuppressStructuredFallback, structuredFallbackKind, stripTrailingBridgeSentinelLine, type BridgeSendMarker } from './services/bridge-fallback-gate.js';
 import { resolveAbsorbedTurnCoverage, type AbsorbedTurnCoverage } from './core/turn-absorption.js';
 import { buildSubmitMessagePreview } from './services/submit-notification.js';
 import {
@@ -16829,6 +16829,8 @@ let ompQuietCandidateCompleteOffset: number | undefined;
  *  in `structuredBridgeDriverState`), same shape as OMP's. */
 let antigravityQuietCandidateKey: string | undefined;
 let antigravityQuietCandidateCompleteOffset: number | undefined;
+let antigravityQuietCandidateAgeKey: string | undefined;
+let antigravityQuietCandidateAgeOffset: number | undefined;
 let antigravityQuietCandidateFirstSeenAtMs: number | undefined;
 let antigravityObservedWorkingOwner: CodexPendingTurn | undefined;
 let antigravityWorkingScanTail = '';
@@ -23021,6 +23023,9 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
   ompQuietCandidateCompleteOffset = undefined;
   antigravityQuietCandidateKey = undefined;
   antigravityQuietCandidateCompleteOffset = undefined;
+  antigravityQuietCandidateAgeKey = undefined;
+  antigravityQuietCandidateAgeOffset = undefined;
+  antigravityQuietCandidateFirstSeenAtMs = undefined;
   antigravityFullUpgradeAttemptKey = undefined;
   if (structuredBridgeIs('antigravity') && mode === 'baseline-existing') {
     rolloutPath = antigravityRecoveryAttachPath(rolloutPath);
@@ -23867,6 +23872,9 @@ function codexBridgeDetachFile(): void {
   ompQuietCandidateCompleteOffset = undefined;
   antigravityQuietCandidateKey = undefined;
   antigravityQuietCandidateCompleteOffset = undefined;
+  antigravityQuietCandidateAgeKey = undefined;
+  antigravityQuietCandidateAgeOffset = undefined;
+  antigravityQuietCandidateFirstSeenAtMs = undefined;
   antigravityFullUpgradeAttemptKey = undefined;
   antigravityPendingRebind = false;
   structuredMissingFinalWatchdog?.observe(undefined);
@@ -25006,6 +25014,17 @@ function codexBridgeIngest(opts: {
   // without releasing input or settling a held provider failure.
   if (hasAssistantFinal) {
     if (structuredBridgeIs('traex')) emitReadyCodexTurns();
+    if (structuredBridgeIs('antigravity')
+      && typeof emitReadyCodexTurns === 'function'
+      && codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined)) {
+      // A subsequent USER_INPUT confirmed the predecessor turn's `assistant_final`
+      // while the successor turn is already live and running. Emit the completed
+      // predecessor prefix now instead of stalling it behind the successor's
+      // prompt_ready (which can take minutes if the successor launches background
+      // tasks). Keep single-turn trailing flushes on the existing prompt_ready /
+      // subagent-idle probe path so turn authority is not released prematurely.
+      emitReadyCodexTurns();
+    }
     if (structuredBridgeIs('pi')) {
       const answers = codexBridgeQueue.drainEmittable(piAnswerCanPublishWhileBusy);
       if (answers.length) emitReadyCodexTurns(answers);
@@ -25145,6 +25164,9 @@ function maybeUpgradeAntigravityBridgeToFull(): void {
   codexBridgePendingTail = '';
   antigravityQuietCandidateKey = undefined;
   antigravityQuietCandidateCompleteOffset = undefined;
+  antigravityQuietCandidateAgeKey = undefined;
+  antigravityQuietCandidateAgeOffset = undefined;
+  antigravityQuietCandidateFirstSeenAtMs = undefined;
   antigravityFullUpgradeAttemptKey = undefined;
   try {
     codexBridgeWatcher = fsWatch(action.path, { persistent: false }, () => {
@@ -25218,6 +25240,8 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     antigravityInterruptedFallbackWatchdog.observe(undefined);
     antigravityQuietCandidateKey = undefined;
     antigravityQuietCandidateCompleteOffset = undefined;
+    antigravityQuietCandidateAgeKey = undefined;
+    antigravityQuietCandidateAgeOffset = undefined;
     antigravityQuietCandidateFirstSeenAtMs = undefined;
     return;
   }
@@ -25314,6 +25338,8 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   if (!candidate && !owner) {
     antigravityQuietCandidateKey = undefined;
     antigravityQuietCandidateCompleteOffset = undefined;
+    antigravityQuietCandidateAgeKey = undefined;
+    antigravityQuietCandidateAgeOffset = undefined;
     antigravityQuietCandidateFirstSeenAtMs = undefined;
     return;
   }
@@ -25387,6 +25413,8 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   if (!candidate) {
     antigravityQuietCandidateKey = undefined;
     antigravityQuietCandidateCompleteOffset = undefined;
+    antigravityQuietCandidateAgeKey = undefined;
+    antigravityQuietCandidateAgeOffset = undefined;
     antigravityQuietCandidateFirstSeenAtMs = undefined;
     return;
   }
@@ -25397,19 +25425,36 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   if (!quietCandidateStable) {
     antigravityQuietCandidateKey = key;
     antigravityQuietCandidateCompleteOffset = codexBridgeOffset;
+  }
+  const candidateAgeMatches = antigravityQuietCandidateFirstSeenAtMs !== undefined
+    && (quietCandidateStable
+      || (antigravityQuietCandidateAgeKey === key
+        && antigravityQuietCandidateAgeOffset === codexBridgeOffset));
+  if (!candidateAgeMatches) {
     antigravityQuietCandidateFirstSeenAtMs = now;
   }
+  antigravityQuietCandidateAgeKey = key;
+  antigravityQuietCandidateAgeOffset = codexBridgeOffset;
   if (codexBridgePendingTail || !screen || busy
     || !cliAdapter?.readyPattern?.test(stripAnsiScreenText(screen))) {
     antigravityQuietCandidateKey = undefined;
     antigravityQuietCandidateCompleteOffset = undefined;
+    antigravityQuietCandidateAgeKey = undefined;
+    antigravityQuietCandidateAgeOffset = undefined;
     antigravityQuietCandidateFirstSeenAtMs = undefined;
     return;
   }
+  const programStatusBlocked = !!idleDetector?.programStatusBlock();
+  const programStatusHeldWorking = idleDetector?.programStatusHeldWorking() === true;
   if (typeof shouldDeferAntigravityQuietFinalForProgramStatus === 'function'
     && shouldDeferAntigravityQuietFinalForProgramStatus({
-      blocked: !!idleDetector?.programStatusBlock(),
-      heldWorking: idleDetector?.programStatusHeldWorking() === true,
+      blocked: programStatusBlocked,
+      // While the transcript itself proves background work is still running,
+      // Antigravity intentionally keeps OSC 7501 `working` until those tasks
+      // settle — and the branch below NEVER flushes `assistant_final` (it only
+      // publishes a non-terminal background reply preview). Do not let the
+      // expected `working` hold block background-reply preview delivery.
+      heldWorking: transcriptWorkPending ? false : programStatusHeldWorking,
       programStatusQuietMs: idleDetector?.programStatusQuietMs(now) ?? Number.POSITIVE_INFINITY,
       candidateAgeMs: antigravityQuietCandidateFirstSeenAtMs !== undefined
         ? now - antigravityQuietCandidateFirstSeenAtMs
@@ -25418,7 +25463,14 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     })) {
     antigravityQuietCandidateKey = undefined;
     antigravityQuietCandidateCompleteOffset = undefined;
-    antigravityQuietCandidateFirstSeenAtMs = undefined;
+    // Preserve candidate age while deferring solely on a non-blocked OSC
+    // `working` hold so `candidateAgeMs` can actually reach `staleQuietMs` if
+    // the terminal OSC `idle` was lost; clear it on explicit block or other veto.
+    if (programStatusBlocked || !programStatusHeldWorking) {
+      antigravityQuietCandidateAgeKey = undefined;
+      antigravityQuietCandidateAgeOffset = undefined;
+      antigravityQuietCandidateFirstSeenAtMs = undefined;
+    }
     return;
   }
   // 原有任务终态守卫保留：屏幕 footer 的任务/子代理证据仍阻止提前释放真终态。
@@ -25437,6 +25489,8 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
       // 让随后到达的工具记录/真正终稿有机会替换等待文案。
       antigravityQuietCandidateKey = undefined;
       antigravityQuietCandidateCompleteOffset = undefined;
+      antigravityQuietCandidateAgeKey = undefined;
+      antigravityQuietCandidateAgeOffset = undefined;
       antigravityQuietCandidateFirstSeenAtMs = undefined;
     }
     return;
@@ -25444,6 +25498,8 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   if (!quietCandidateStable) return;
   antigravityQuietCandidateKey = undefined;
   antigravityQuietCandidateCompleteOffset = undefined;
+  antigravityQuietCandidateAgeKey = undefined;
+  antigravityQuietCandidateAgeOffset = undefined;
   antigravityQuietCandidateFirstSeenAtMs = undefined;
   let flushedCandidateFinal = false;
   codexBridgeIngest({
@@ -26558,7 +26614,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     }
   }
   const terminalAdoptMode = lastInitConfig?.adoptMode === true;
-  const remaining = codexBridgeQueue.peek();
+  let remaining = codexBridgeQueue.peek();
   // Adopt mode: model is the user's external Codex, no botmux send to
   // gate against — every assistant turn (Lark-driven OR locally typed)
   // should reach the thread. Skip marker IO entirely.
@@ -26566,30 +26622,52 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
   // PR #4161 renamed this parameter to `selectedTurns` (pre-selected FIFO
   // prefix from the Pi busy-screen path); #4133's Antigravity deferral gate
   // below keys off "a pre-selected turn array was passed", so follow the rename.
-  if (!selectedTurns
-    && ready.length > 0
-    && typeof shouldDeferAntigravitySupersededHostEmit === 'function'
-    && shouldDeferAntigravitySupersededHostEmit({
-      cliId: lastInitConfig?.cliId,
-      adoptMode: terminalAdoptMode,
-      endedWithError: (typeof antigravityBridgeState === 'function'
-        && antigravityBridgeState().endedWithError === true)
-        || ready.slice(1).some(turn => !turn.isLocal
-          && (turn.terminalStatus === 'failed'
-            || (turn.terminalStatus === 'ambiguous' && turn.terminalErrorCode === 'structured_turn_aborted'))),
-      ready: ready.map(turn => bridgeGateInputForTurn(sessionId, turn, {
-        markTimeMs: turn.markTimeMs,
-        isLocal: turn.isLocal,
-        forwardLocalFinal: zeroPromptTerminalSync(),
-        finalText: turn.finalText,
-        terminalStatus: turn.terminalStatus,
-        terminalErrorCode: turn.terminalErrorCode,
-      }, lastInitConfig?.chatId, lastInitConfig?.rootMessageId)),
-      remaining,
-      markers,
-    })) {
-    codexBridgeQueue.restoreDrained(ready);
-    return;
+  if (!selectedTurns && ready.length > 0) {
+    const gateReady = ready.map(turn => bridgeGateInputForTurn(sessionId, turn, {
+      markTimeMs: turn.markTimeMs,
+      isLocal: turn.isLocal,
+      forwardLocalFinal: zeroPromptTerminalSync(),
+      finalText: turn.finalText,
+      terminalStatus: turn.terminalStatus,
+      terminalErrorCode: turn.terminalErrorCode,
+    }, lastInitConfig?.chatId, lastInitConfig?.rootMessageId));
+    const bridgeEndedWithError = typeof antigravityBridgeState === 'function'
+      && antigravityBridgeState().endedWithError === true;
+    let deferIndex = -1;
+    if (typeof antigravitySupersededHostDeferIndex === 'function') {
+      deferIndex = antigravitySupersededHostDeferIndex({
+        cliId: lastInitConfig?.cliId,
+        adoptMode: terminalAdoptMode,
+        endedWithError: bridgeEndedWithError,
+        ready: gateReady,
+        remaining,
+        markers,
+      });
+    } else if (typeof shouldDeferAntigravitySupersededHostEmit === 'function') {
+      const deferred = shouldDeferAntigravitySupersededHostEmit({
+        cliId: lastInitConfig?.cliId,
+        adoptMode: terminalAdoptMode,
+        endedWithError: bridgeEndedWithError
+          || ready.slice(1).some(turn => !turn.isLocal
+            && (turn.terminalStatus === 'failed'
+              || (turn.terminalStatus === 'ambiguous' && turn.terminalErrorCode === 'structured_turn_aborted'))),
+        ready: gateReady,
+        remaining,
+        markers,
+      });
+      if (deferred) deferIndex = 0;
+    }
+    if (deferIndex === 0) {
+      codexBridgeQueue.restoreDrained(ready);
+      return;
+    }
+    if (deferIndex > 0) {
+      // Emit only the safe prefix ahead of the held superseded host so strict
+      // FIFO ordering and exact-final-receipt deferral are both preserved.
+      codexBridgeQueue.restoreDrained(ready.slice(deferIndex));
+      ready = ready.slice(0, deferIndex);
+      remaining = codexBridgeQueue.peek();
+    }
   }
   if (!universalOutputHandoff) { checkpointCodexAdoptRecovery(); checkpointStructuredBridgeRecovery(); }
   if (ready.length === 0) return;
@@ -26799,6 +26877,26 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     // already refuses to interpret the sentinel under adoptMode.
     const postContent = bridgePostText(content, adoptMode);
     if (!adoptMode && postContent.trim().length === 0) continue;
+    // Antigravity wakeup preservation may already have delivered this exact
+    // answer as an acknowledged background progress card. When the post-wakeup
+    // planner step restates the same conclusion verbatim it lands as a new
+    // assistant_final with a fresh uuid; skip the duplicate final_output while
+    // the completed terminal below still settles the turn. Different wording or
+    // another turn attempt misses the fingerprint and sends normally. The
+    // typeof/optional guards keep AST-extracted harness fixtures without the
+    // preview singleton on scope working.
+    if (lastInitConfig?.cliId === 'antigravity'
+      && !adoptMode
+      && !turn.isLocal
+      && typeof antigravityBackgroundReplyPreview !== 'undefined'
+      && antigravityBackgroundReplyPreview?.hasAcknowledgedText?.(
+        { turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt },
+        postContent,
+      )) {
+      log(`Antigravity final for turn ${turn.turnId.substring(0, 8)} duplicates an acknowledged wakeup preview; skipping duplicate final send`);
+      usageLimitTracker.noteTurnCompleted(turnOutcome);
+      continue;
+    }
     if (turn.isLocal && !zeroPromptTerminalSync()) {
       // Local turn (adopt only): user typed in iTerm. Surface both sides
       // so the Lark thread sees a complete exchange instead of an orphan
@@ -26950,6 +27048,9 @@ function stopCodexBridge(): void {
   ompQuietCandidateCompleteOffset = undefined;
   antigravityQuietCandidateKey = undefined;
   antigravityQuietCandidateCompleteOffset = undefined;
+  antigravityQuietCandidateAgeKey = undefined;
+  antigravityQuietCandidateAgeOffset = undefined;
+  antigravityQuietCandidateFirstSeenAtMs = undefined;
   ompRetiredTranscriptPaths.clear();
   ebsdRetiredTranscriptPaths.clear();
   hermesBridgeOffset = 0;
