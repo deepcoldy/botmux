@@ -1,7 +1,8 @@
+import { t } from '../src/i18n/index.js';
+import { MAX_GRANT_QUOTA } from '../src/services/grant-policy.js';
 import { describe, it, expect } from 'vitest';
 import { buildGrantCard, buildGrantResultCard, buildGrantNotifyCard } from '../src/im/lark/card-builder.js';
-import { t } from '../src/i18n/index.js';
-import { MAX_GRANT_QUOTA, normalizeGrantQuotaOption } from '../src/services/grant-policy.js';
+import { normalizeGrantQuotaOption } from '../src/services/grant-policy.js';
 
 function deepFind(node: any, predicate: (value: any) => boolean): any[] {
   const out: any[] = [];
