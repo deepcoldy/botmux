@@ -160,7 +160,8 @@ describe('vi shim parity (vitest reference / bun shim)', () => {
   // freezes Date.now via a spy while keeping REAL timers must still get waitFor
   // to re-poll. Dating the real-timer deadline/cadence off the spied Date.now
   // pinned the inner sleep loop (`now` never reached `nextPollAt`), so it never
-  // returned to the callback. The shim reads a monotonic clock instead.
+  // returned to the callback. The shim uses preload-captured safe timers instead
+  // of reading live clock properties.
   it('waitFor under real timers re-polls when Date.now is frozen by a spy', async () => {
     const frozen = 1_000_000;
     const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => frozen);
@@ -183,6 +184,93 @@ describe('vi shim parity (vitest reference / bun shim)', () => {
     } finally {
       clearTimeout(flip);
       nowSpy.mockRestore();
+    }
+  });
+
+  // Regression for P2-1 on #4916: performance.now() can also be frozen by a spy
+  // under real timers. Real-timer waitFor scheduling must not depend on live
+  // global clock properties (Date.now or performance.now); matching vitest's
+  // preload-captured safe timers keeps polling unaffected by either spy.
+  it('waitFor under real timers re-polls when performance.now is frozen by a spy', async () => {
+    const perfSpy = vi.spyOn(performance, 'now').mockImplementation(() => 0);
+    let ready = false;
+    let calls = 0;
+    const flip = setTimeout(() => { ready = true; }, 60);
+    try {
+      const got = await vi.waitFor(
+        () => {
+          calls += 1;
+          if (!ready) throw new Error('frozen-perf-not-ready');
+          return 'frozen-perf-ok';
+        },
+        { interval: 20, timeout: 1000 },
+      );
+      expect(got).toBe('frozen-perf-ok');
+      expect(calls).toBeGreaterThanOrEqual(2);
+    } finally {
+      clearTimeout(flip);
+      perfSpy.mockRestore();
+    }
+  }, 5_000);
+
+  // Regression for P2-2 on #4916: while an async callback's returned Promise is
+  // pending, vitest skips intervening interval ticks and does NOT immediately
+  // re-probe when that Promise rejects — it waits for the next interval tick.
+  it('waitFor under real timers waits for the next interval tick after a slow async rejection', async () => {
+    let calls = 0;
+    let transientReady = false;
+    let expire: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await expect(
+        vi.waitFor(
+          () => {
+            calls += 1;
+            if (calls === 1) {
+              return new Promise<string>((_, reject) => {
+                setTimeout(() => {
+                  transientReady = true;
+                  expire = setTimeout(() => { transientReady = false; }, 20);
+                  reject(new Error('async-pending-not-ready'));
+                }, 130);
+              });
+            }
+            if (transientReady) return 'unexpected-catchup-probe';
+            throw new Error('async-pending-not-ready');
+          },
+          { interval: 100, timeout: 300 },
+        ),
+      ).rejects.toThrow('async-pending-not-ready');
+    } finally {
+      if (expire) clearTimeout(expire);
+    }
+  });
+
+  // Regression for P2-3 on #4916: vitest installs the polling interval AFTER
+  // the first synchronous callback returns, so a slow initial callback must not
+  // trigger an immediate catch-up probe.
+  it('waitFor under real timers anchors interval polling after the first synchronous callback returns', async () => {
+    let calls = 0;
+    let transientReady = true;
+    let expire: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await expect(
+        vi.waitFor(
+          () => {
+            calls += 1;
+            if (calls === 1) {
+              const end = Date.now() + 120;
+              while (Date.now() < end) { /* slow initial synchronous callback */ }
+              expire = setTimeout(() => { transientReady = false; }, 25);
+              throw new Error('slow-first-sync-not-ready');
+            }
+            if (transientReady) return 'unexpected-first-catchup-probe';
+            throw new Error('slow-first-sync-not-ready');
+          },
+          { interval: 100, timeout: 250 },
+        ),
+      ).rejects.toThrow('slow-first-sync-not-ready');
+    } finally {
+      if (expire) clearTimeout(expire);
     }
   });
 

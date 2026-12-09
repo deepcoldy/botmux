@@ -323,12 +323,12 @@ addSequential(bunDescribe);
 // resolves and the test dies on its own timeout (measured: vitest passes the same
 // probe while the naive shim hung to the 20s cap).
 //
-// There is no reliable way to ASK Bun whether timers are currently faked —
-// measured: `jest.now()` returns a number either way, and `setTimeout` keeps its
-// name and carries no `.mock` marker. So don't ask: TRY to advance, and treat the
-// "Fake timers are not active" throw as the signal to fall back to a real sleep.
-// The poll-count bound matters because a faked `Date.now()` need not advance, so
-// a wall-clock deadline alone could never expire.
+// We already track fake-timer installation via `fakeTimersInstalled` (wrapping
+// `vi.useFakeTimers` / `vi.useRealTimers` above). Branching on that flag keeps
+// the fake-timer loop (which pumps the faked clock by `step` up to a hard
+// `fakeElapsed >= timeout` bound) cleanly separated from the real-timer
+// `setTimeout(handleTimeout)` + `setInterval(checkCallback)` / `promiseStatus`
+// state machine.
 // ---------------------------------------------------------------------------
 
 /**
@@ -360,36 +360,26 @@ function tryAdvanceFakeTimers(ms: number): boolean {
   }
 }
 
-// Real-timer scheduling must read a monotonic clock that test code cannot freeze
-// by spying on Date.now(). Several IPC renewal suites install
-// `vi.spyOn(Date, 'now').mockImplementation(() => fixed)` while keeping real
-// timers; dating the deadline/cadence off Date.now() then pins `now` and the
-// inner cadence-break condition never fires, so waitFor sleeps forever without
-// re-probing (CI: ipc-platform-lark-renewal / ipc-current-execution-route hit the
-// 180s per-test timeout). performance.now() is unaffected by the Date spy.
-function realNowMs(): number {
-  return typeof performance !== 'undefined' && typeof performance.now === 'function'
-    ? performance.now()
-    : Date.now();
-}
+// Real-timer waitFor scheduling must not depend on live global clock/timer
+// properties: test suites spy on Date.now() (CI: ipc-platform-lark-renewal /
+// ipc-current-execution-route), performance.now(), or global timers while
+// keeping real timers. Capture native timer primitives once at preload time —
+// matching Vitest's `getSafeTimers()` — before any test file runs.
+const safeSetTimeout = globalThis.setTimeout.bind(globalThis);
+const safeClearTimeout = globalThis.clearTimeout.bind(globalThis);
+const safeSetInterval = globalThis.setInterval.bind(globalThis);
+const safeClearInterval = globalThis.clearInterval.bind(globalThis);
 
-fill('waitFor', async <T>(
+/**
+ * Fake-timer branch for `vi.waitFor`: pumps the faked clock by `step` per poll
+ * with a hard `fakeElapsed >= timeout` bound so a condition arriving only after
+ * the timeout is never observed and no wall-clock timer is depended on.
+ */
+async function waitForFakeTimers<T>(
   callback: () => T | Promise<T>,
-  options?: number | { timeout?: number; interval?: number },
-): Promise<T> => {
-  const timeout = typeof options === 'number' ? options : options?.timeout ?? 1000;
-  const interval = typeof options === 'number' ? 50 : options?.interval ?? 50;
-  const step = Math.max(1, interval);
-  // Monotonic on purpose: see realNowMs() — a frozen Date.now() spy must not pin
-  // the real-timer deadline/cadence.
-  const startedAt = realNowMs();
-  const deadline = startedAt + timeout;
-  let nextPollAt = startedAt;
-  // Track how far the FAKE clock has been pumped. A faked `Date.now()` need not
-  // advance, so this is the only honest elapsed measure on that path — and it has
-  // to be a hard bound, not a generous one: with slack, a condition that only
-  // becomes true AFTER the timeout still got accepted on a later poll, so a
-  // caller expecting a rejection saw a resolve instead (measured against vitest).
+  timeout: number,
+  step: number,
+): Promise<T> {
   let fakeElapsed = 0;
   let lastError: unknown;
 
@@ -399,49 +389,120 @@ fill('waitFor', async <T>(
     } catch (err) {
       lastError = err;
     }
-    // Advancing returns false when timers are real (nothing to pump).
-    const faked = tryAdvanceFakeTimers(step);
-    if (faked) {
-      fakeElapsed += step;
-      // Stop as soon as the pumped time reaches the timeout. The probe above
-      // already ran for this tick, so the condition still gets its observation at
-      // exactly `timeout` — but never beyond it.
-      if (fakeElapsed >= timeout) {
-        try {
-          return await callback();
-        } catch (err) {
-          throw err ?? lastError;
-        }
-      }
-      // Let the just-fired timers' continuations settle before probing again.
-      await Promise.resolve();
-    } else {
-      // Real timers: match vitest's `setTimeout(handleTimeout, timeout)` +
-      // `setInterval(checkCallback, interval)` semantics — anchor polling to a
-      // fixed cadence from `startedAt` so slow synchronous callbacks do not
-      // drift subsequent polls past the deadline, while strictly rejecting once
-      // wall-clock time reaches `deadline` without any post-deadline probe
-      // (#4866). Loop until either `deadline` expires or `nextPollAt` arrives
-      // strictly before `deadline`, so a 1ms-early timer wakeup when
-      // `nextPollAt > deadline` also cannot trigger a premature probe.
-      nextPollAt += step;
-      for (;;) {
-        const now = realNowMs();
-        if (now >= deadline) {
-          throw lastError ?? new Error(`vi.waitFor timed out after ${timeout}ms`);
-        }
-        if (now >= nextPollAt) {
-          // A slow callback overran one or more cadence slots while still
-          // strictly before `deadline`; catch up to the latest passed slot and
-          // probe immediately (matching setInterval).
-          nextPollAt += Math.floor((now - nextPollAt) / step) * step;
-          break;
-        }
-        const wakeAt = Math.min(nextPollAt, deadline);
-        await new Promise(resolve => setTimeout(resolve, wakeAt - now));
+    if (!tryAdvanceFakeTimers(step)) {
+      throw lastError ?? new Error(`vi.waitFor timed out after ${timeout}ms`);
+    }
+    fakeElapsed += step;
+    // Stop as soon as the pumped time reaches the timeout. The probe above
+    // already ran for this tick, so the condition still gets its observation at
+    // exactly `timeout` — but never beyond it.
+    if (fakeElapsed >= timeout) {
+      try {
+        return await callback();
+      } catch (err) {
+        throw err ?? lastError;
       }
     }
+    // Let the just-fired timers' continuations settle before probing again.
+    await Promise.resolve();
   }
+}
+
+/**
+ * Real-timer branch for `vi.waitFor`: mirrors Vitest's exact
+ * `setTimeout(handleTimeout, timeout)` + `setInterval(checkCallback, step)` +
+ * `promiseStatus` state machine using preload-captured safe timers:
+ *   - Runs the initial `checkCallback()` before installing timers (so a slow
+ *     first synchronous callback anchors the interval after it returns).
+ *   - Skips interval ticks while an async callback's thenable is `pending`,
+ *     and waits for the next interval tick after rejection (no catch-up probe).
+ *   - Rejects immediately in `handleTimeout` without probing past the deadline
+ *     (#4866).
+ *   - Never reads live `Date.now()` / `performance.now()` properties, so clock
+ *     spies cannot stall polling.
+ */
+function waitForRealTimers<T>(
+  callback: () => T | Promise<T>,
+  timeout: number,
+  step: number,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let lastError: unknown;
+    let promiseStatus: 'idle' | 'pending' | 'resolved' | 'rejected' = 'idle';
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    let intervalId: ReturnType<typeof setInterval> | undefined;
+
+    const cleanup = () => {
+      if (timeoutId !== undefined) {
+        safeClearTimeout(timeoutId);
+        timeoutId = undefined;
+      }
+      if (intervalId !== undefined) {
+        safeClearInterval(intervalId);
+        intervalId = undefined;
+      }
+    };
+
+    const onResolve = (result: T) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const handleTimeout = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(lastError ?? new Error(`vi.waitFor timed out after ${timeout}ms`));
+    };
+
+    const checkCallback = (): void => {
+      if (settled || promiseStatus === 'pending') return;
+      try {
+        const result = callback();
+        if (
+          result !== null
+          && (typeof result === 'object' || typeof result === 'function')
+          && typeof (result as PromiseLike<T>).then === 'function'
+        ) {
+          promiseStatus = 'pending';
+          (result as PromiseLike<T>).then(
+            resolvedValue => {
+              promiseStatus = 'resolved';
+              onResolve(resolvedValue);
+            },
+            rejectedValue => {
+              promiseStatus = 'rejected';
+              lastError = rejectedValue;
+            },
+          );
+        } else {
+          onResolve(result as T);
+        }
+      } catch (err) {
+        lastError = err;
+      }
+    };
+
+    checkCallback();
+    if (settled) return;
+    timeoutId = safeSetTimeout(handleTimeout, Math.max(0, timeout));
+    intervalId = safeSetInterval(checkCallback, step);
+  });
+}
+
+fill('waitFor', <T>(
+  callback: () => T | Promise<T>,
+  options?: number | { timeout?: number; interval?: number },
+): Promise<T> => {
+  const timeout = typeof options === 'number' ? options : options?.timeout ?? 1000;
+  const interval = typeof options === 'number' ? 50 : options?.interval ?? 50;
+  const step = Math.max(1, interval);
+  return fakeTimersInstalled
+    ? waitForFakeTimers(callback, timeout, step)
+    : waitForRealTimers(callback, timeout, step);
 });
 
 // NOTE: no automatic per-test unstub here, deliberately. vitest only clears
