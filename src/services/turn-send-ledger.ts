@@ -713,31 +713,25 @@ export class TurnSendLedger {
           associateLineage(providerUuid);
         } else if (registry) {
           try {
-            // String-only schema-drift recovery (Kimi review 6251917980 /
-            // independent adversarial P1-1): a legacy v1 serialization is
-            // lossy (the plugin dimension is stripped), so a v1-shaped
-            // primary mint persisted its lineage under the legacy core key.
-            // When this retry has no structured identity — the production cli
-            // always supplies identityInput plus a v2 primary, so this only
-            // affects legacy-shaped callers/probes — and carries
-            // legacyRenderedContent, read that alias BEFORE creating the
-            // primary binding. v2/structured mints never write alias rows
-            // (the legacy key is only read here), so the R19 A/B collision
-            // cannot reopen on the production path.
-            if (!options.identityInput && options.legacyRenderedContent !== undefined) {
-              const legacyLineageKey = lineageKeyForRenderedContent(ledgerId, options.legacyRenderedContent);
-              if (legacyLineageKey !== lineageKey) {
-                const alias = registry.get(legacyLineageKey);
-                if (alias?.providerUuid) {
-                  const recovered = registry.bindOrGet({ ...lineageMeta, providerUuid: alias.providerUuid });
-                  providerUuid = recovered.providerUuid;
-                }
-              }
-            }
-            if (!providerUuid) {
-              const binding = registry.bindOrGet({ ...lineageMeta, providerUuid: deterministicUuid });
-              providerUuid = binding.providerUuid;
-            }
+            // The lineage key is derived from the STRUCTURED identity input
+            // whenever the caller supplies it (the production cli always
+            // does, via executeTurnPrimary): that key is version-tag-free but
+            // retains the pluginCardActionId dimension, so it correlates a
+            // v1<->v2 serialization drift of the SAME logical request while
+            // keeping plugin A/B lineages distinct.
+            //
+            // We deliberately do NOT auto-recover through a legacy key derived
+            // from a plugin-stripped v1 STRING when no structured input is
+            // present: that serialization is lossy (v1 of plugin-A, plugin-B
+            // and a plain request are byte-identical), so first-writer reuse
+            // on that key reopens the R19 A/B collision in a mixed
+            // v1-primary -> other-plugin-v2-retry interleaving (independent
+            // adversarial S3/S4, review of R24). String-only callers/tests
+            // keep the deterministic current-fingerprint derivation; stored
+            // v1 ledger RECORDS are still accepted by the legacy fingerprint
+            // bridge above.
+            const binding = registry.bindOrGet({ ...lineageMeta, providerUuid: deterministicUuid });
+            providerUuid = binding.providerUuid;
           } catch (err) {
             logger.warn(`[turn-send-ledger] lineage resolution failed, using deterministic UUID: ${(err as Error)?.message ?? String(err)}`);
             providerUuid = deterministicUuid;

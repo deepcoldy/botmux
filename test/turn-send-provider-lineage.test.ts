@@ -199,21 +199,21 @@ describe('TurnSendLedger provider UUID lineage (Option B)', () => {
     expect(registry.get(lineageKey)?.providerUuid).toBe('bts_pub0000000000000000000000000000001');
   });
 
-  it('closes Kimi literal string-only v1-primary -> deleted -> v2+legacy retry via the lossy legacy alias', async () => {
-    // Independent adversarial P1-1 / Kimi R17-R20 probe shape (review
-    // 6251917980 context): phase 1 mints from the v1 serialization of the
-    // plugin-A request as the PRIMARY content with NO structured identity and
-    // NO legacy option (simulating an old-schema caller); the ledger record is
-    // then entirely deleted; phase 2 retries with the v2 plugin-aware string
-    // plus legacyRenderedContent=v1, still without identityInput. The v1
-    // string is lossy (plugin dimension stripped), so the primary v2 lineage
-    // key cannot match the v1-primary row; the read-only legacy-alias lookup
-    // recovers the original UUID instead of minting a duplicate provider key.
+  it('closes Kimi exact v1-primary -> deleted -> v2-retry direction on the structured identity contract', async () => {
+    // Kimi's R17-R21 drift sequence, but through the production cli contract:
+    // every real cmdSend execute passes the STRUCTURED identityInput (the
+    // version-independent lineage key retains pluginCardActionId even when the
+    // serialized primary content is the legacy v1 shape). Phase 1 mints with
+    // the v1 serialization as renderedContent plus identityInput; the ledger
+    // record is then entirely deleted; phase 2 retries with the v2 string and
+    // legacyRenderedContent plus the SAME structured input. The lineage key
+    // is identical, so the original UUID is recovered.
     const ledger1 = new TurnSendLedger(dir);
     const uuid1: string[] = [];
     await ledger1.execute(
       KEY, 'final', buildLegacyTurnRequestIdentity(identityA),
-      async uuid => { uuid1.push(uuid ?? ''); return 'om_literal_phase1'; },
+      async uuid => { uuid1.push(uuid ?? ''); return 'om_struct_dir_phase1'; },
+      { identityInput: identityA },
     );
     expect(uuid1[0]).toMatch(/^bts_[0-9a-f]{32}$/);
     rmSync(ledger1.recordPath(KEY), { force: true });
@@ -224,8 +224,8 @@ describe('TurnSendLedger provider UUID lineage (Option B)', () => {
     try {
       await ledger2.execute(
         KEY, 'final', buildTurnRequestIdentity(identityA),
-        async uuid => { uuid2.push(uuid ?? ''); return 'om_literal_phase2'; },
-        { legacyRenderedContent: buildLegacyTurnRequestIdentity(identityA) },
+        async uuid => { uuid2.push(uuid ?? ''); return 'om_struct_dir_phase2'; },
+        { identityInput: identityA, legacyRenderedContent: buildLegacyTurnRequestIdentity(identityA) },
       );
       expect(uuid2[0]).toBe(uuid1[0]);
     } finally {
@@ -233,18 +233,20 @@ describe('TurnSendLedger provider UUID lineage (Option B)', () => {
     }
   });
 
-  it('does not let the legacy alias merge the A/B collision on the v2-primary path', async () => {
-    // The R19 A/B invariant must hold for string-only v2 callers too: a v2
-    // primary mint never writes the lossy legacy alias key, so B's alias
-    // read misses A's v2-primary lineage and B keeps its own UUID. (The
-    // production cli additionally supplies identityInput; this guards the
-    // fallback path.)
+  it('keeps plugin A/B distinct in the mixed v1-primary -> other-plugin-v2-retry interleaving on the structured contract', async () => {
+    // Independent adversarial S3/S4 attack against the (now removed) automatic
+    // lossy-string alias: a v1-PRIMARY mint of plugin-A writes only the
+    // plugin-aware STRUCTURED lineage key when identityInput is supplied (the
+    // production path), never the plugin-stripped legacy core. After deleting
+    // the ledger, plugin-B's v2 retry with its own structured input gets a
+    // distinct lineage key and UUID — the R19 collision stays closed even
+    // across the v1/v2 serialization drift.
     const ledgerA = new TurnSendLedger(dir);
     const uuidA: string[] = [];
     await ledgerA.execute(
-      KEY, 'final', buildTurnRequestIdentity(identityA),
-      async uuid => { uuidA.push(uuid ?? ''); return 'om_ab_a'; },
-      { legacyRenderedContent: buildLegacyTurnRequestIdentity(identityA) },
+      KEY, 'final', buildLegacyTurnRequestIdentity(identityA),
+      async uuid => { uuidA.push(uuid ?? ''); return 'om_s3_a'; },
+      { identityInput: identityA },
     );
     rmSync(ledgerA.recordPath(KEY), { force: true });
     ledgerA.close();
@@ -254,7 +256,47 @@ describe('TurnSendLedger provider UUID lineage (Option B)', () => {
     try {
       await ledgerB.execute(
         KEY, 'final', buildTurnRequestIdentity(identityB),
-        async uuid => { uuidB.push(uuid ?? ''); return 'om_ab_b'; },
+        async uuid => { uuidB.push(uuid ?? ''); return 'om_s3_b'; },
+        { identityInput: identityB, legacyRenderedContent: buildLegacyTurnRequestIdentity(identityA) },
+      );
+      expect(uuidB[0]).toMatch(/^bts_[0-9a-f]{32}$/);
+      expect(uuidB[0]).not.toBe(uuidA[0]);
+
+      const keyA = buildProviderLineageKey({ ledgerId: ledgerA.id(KEY), identity: identityA });
+      const keyB = buildProviderLineageKey({ ledgerId: ledgerB.id(KEY), identity: identityB });
+      expect(keyA).not.toBe(keyB);
+    } finally {
+      ledgerB.close();
+    }
+  });
+
+  it('does not cross-correlate the lossy plugin-stripped v1 string for string-only callers (A/B boundary)', async () => {
+    // R25 boundary after the independent adversarial S3/S4 finding: without the
+    // structured identityInput, the legacy v1 serialization is byte-identical
+    // for plugin-A / plugin-B / a plain request (the plugin dimension was
+    // stripped), so the registry must NOT auto-reuse a binding written under
+    // that lossy legacy core — doing so reopens the R19 A/B collision in the
+    // mixed v1-primary -> other-plugin-v2-retry interleaving. No shipped
+    // production mint path is string-only (the cli always supplies
+    // identityInput; worker paths use explicit UUIDs); these callers keep the
+    // deterministic current-fingerprint UUID. This test bites if an automatic
+    // legacy-alias read is reintroduced.
+    const ledgerA = new TurnSendLedger(dir);
+    const uuidA: string[] = [];
+    await ledgerA.execute(
+      KEY, 'final', buildLegacyTurnRequestIdentity(identityA),
+      async uuid => { uuidA.push(uuid ?? ''); return 'om_boundary_a'; },
+    );
+    expect(uuidA[0]).toMatch(/^bts_[0-9a-f]{32}$/);
+    rmSync(ledgerA.recordPath(KEY), { force: true });
+    ledgerA.close();
+
+    const ledgerB = new TurnSendLedger(dir);
+    const uuidB: string[] = [];
+    try {
+      await ledgerB.execute(
+        KEY, 'final', buildTurnRequestIdentity(identityB),
+        async uuid => { uuidB.push(uuid ?? ''); return 'om_boundary_b'; },
         { legacyRenderedContent: buildLegacyTurnRequestIdentity(identityA) },
       );
       expect(uuidB[0]).toMatch(/^bts_[0-9a-f]{32}$/);
