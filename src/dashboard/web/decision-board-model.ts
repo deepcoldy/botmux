@@ -39,6 +39,7 @@ import type {
 } from '../../core/decision-board/model.js';
 import type { ChatTaskKind, ChatTaskState, TaskHint, TaskHintKind } from '../../core/decision-board/chat-task.js';
 import type { NeedsYouReason } from '../../core/session-task-status.js';
+import type { BoardCardConfig } from '../../core/decision-board/task-board-config.js';
 
 export type { ChatTaskKind, ChatTaskState, TaskHint, TaskHintKind };
 export type { BoardWaitingOn, ChildStats, OverviewGroup };
@@ -908,6 +909,7 @@ export interface StewardForm {
   guideMode: StewardGuideMode;
   guideText: string;
   taskBoardCard?: boolean;
+  boardCard?: BoardCardConfig;
   vars?: Record<string, string>;
   /** 拉新群时带上管家；默认开。 */
   autoJoinNewGroups: boolean;
@@ -930,6 +932,7 @@ export function stewardFormFrom(cfg: StewardConfig | null | undefined): StewardF
     guideMode: cfg?.guideMode === 'replace' ? 'replace' : 'append',
     guideText: cfg?.guideText ?? '',
     taskBoardCard: cfg?.taskBoardCard === true,
+    boardCard: cfg?.boardCard && Object.keys(cfg.boardCard).length ? cfg.boardCard : undefined,
     vars: cfg?.vars ?? {},
     autoJoinNewGroups: cfg?.autoJoinNewGroups !== false,
     autoJoinSoloGroups: cfg?.autoJoinSoloGroups === true,
@@ -955,6 +958,7 @@ export function stewardPayload(form: StewardForm): StewardConfig | null {
     ...(form.guideMode === 'replace' ? { guideMode: 'replace' as const } : {}),
     ...(guideText ? { guideText } : {}),
     ...(form.taskBoardCard ? { taskBoardCard: true } : {}),
+    ...(form.boardCard && Object.keys(form.boardCard).length ? { boardCard: form.boardCard } : {}),
     ...(form.vars && Object.keys(form.vars).length ? { vars: form.vars } : {}),
     ...(form.autoJoinNewGroups ? {} : { autoJoinNewGroups: false }),
     ...(form.autoJoinSoloGroups ? { autoJoinSoloGroups: true } : {}),
@@ -964,7 +968,7 @@ export function stewardPayload(form: StewardForm): StewardConfig | null {
   };
   if (!value.enabled && !value.chatId && !value.dispatchChatId && !value.workerBot && !value.guideMode && !value.guideText
     && value.autoJoinNewGroups !== false && value.autoJoinSoloGroups !== true && value.closeHints !== true
-    && value.decisionCards !== false && value.taskHints !== true && value.taskBoardCard !== true && !value.vars) return null;
+    && value.decisionCards !== false && value.taskHints !== true && value.taskBoardCard !== true && !value.boardCard && !value.vars) return null;
   return value;
 }
 

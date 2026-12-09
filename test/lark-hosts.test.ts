@@ -92,6 +92,22 @@ describe('lark-hosts', () => {
       expect(link.searchParams.get('open_thread_id')).toBe('omt_topic');
       expect(link.searchParams.get('thread_position')).toBe('-1');
     });
+    it('opts into the latest reply while preserving encoded topic ids and both client aliases', () => {
+      const link = new URL(threadAppLink('oc a/b', 'omt a/b', 'feishu', 'latest', 73));
+      expect(link.searchParams.get('thread_position')).toBe('73');
+      expect(link.searchParams.get('open_chat_id')).toBe('oc a/b');
+      expect(link.searchParams.get('openchatid')).toBe('oc a/b');
+      expect(link.searchParams.get('open_thread_id')).toBe('omt a/b');
+      expect(link.searchParams.get('openthreadid')).toBe('omt a/b');
+      expect(threadAppLink('oc_x', 'omt_y', 'lark', 'top')).toBe(threadAppLink('oc_x', 'omt_y', 'lark'));
+    });
+    it.each([undefined, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '73' as any])('uses top for missing or invalid latest position %j', value => {
+      expect(new URL(threadAppLink('oc_x', 'omt_y', 'lark', 'latest', value)).searchParams.get('thread_position')).toBe('-1');
+    });
+    it.each([0, 73, Number.MAX_SAFE_INTEGER])('preserves exact safe position %j only in latest mode', value => {
+      expect(new URL(threadAppLink('oc_x', 'omt_y', 'lark', 'latest', value)).searchParams.get('thread_position')).toBe(String(value));
+      expect(new URL(threadAppLink('oc_x', 'omt_y', 'lark', 'top', value)).searchParams.get('thread_position')).toBe('-1');
+    });
   });
 
   describe('appCenterAppLink', () => {
