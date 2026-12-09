@@ -766,6 +766,7 @@ it.skipIf(process.platform !== 'linux')('rechecks the running Bot CLI before han
   });
   try {
     f.bot.cliId = 'codex';
+    f.bot.envPolicy = { mode: 'strict' };
     f.bot.oncallSelfImprovement = { ...f.config, analyzer: { kind: 'bot-cli', scope: 'current-bot' } };
     const collection = f.blockCollection();
     await claimRun(f.runtime, 'cli-changed-during-collection');

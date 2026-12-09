@@ -7,9 +7,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BotConfig } from '../src/bot-registry.js';
 import { analyzerFor } from '../src/services/oncall-improvement/analyzer.js';
 
-const deps = vi.hoisted(() => ({ spawn: vi.fn(), locate: vi.fn() }));
+const deps = vi.hoisted(() => ({ spawn: vi.fn(), locate: vi.fn(), managedSettings: [] as string[] }));
 vi.mock('node:child_process', async importOriginal => ({
   ...await importOriginal<typeof import('node:child_process')>(), spawn: deps.spawn,
+}));
+vi.mock('../src/services/cli-credential-source.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/services/cli-credential-source.js')>(),
+  CLAUDE_MANAGED_SETTINGS_PATHS: deps.managedSettings,
 }));
 vi.mock('../src/core/system-bwrap.js', () => ({ systemBwrapPath: () => '/test/bwrap' }));
 vi.mock('../src/utils/executable.js', async importOriginal => ({
@@ -54,6 +58,12 @@ beforeEach(() => {
   mkdirSync(profile);
   writeFileSync(binary, Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
   vi.stubEnv('BOTMUX_SANDBOX', undefined);
+  vi.stubEnv('HOME', root);
+  vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(root, 'config.json'));
+  for (const key of ['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_ACCESS_TOKEN', 'OPENAI_BASE_URL',
+    'OPENAI_API_KEY', 'CODEX_API_KEY', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy',
+    'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'CURL_CA_BUNDLE', 'REQUESTS_CA_BUNDLE']) vi.stubEnv(key, undefined);
+  deps.managedSettings.length = 0;
   deps.locate.mockReset().mockReturnValue(binary);
   deps.spawn.mockReset();
 });
@@ -81,7 +91,7 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     const bot = fixture(cliId, { env: { BOTMUX_LARK_APP_ID: 'cli_other', BOTMUX_OWNER_OPEN_ID: 'ou_other' } });
 
     await expect(analyzerFor(settings, bot, root).analyze('Review only', '{"evidence":[]}', signal)).resolves.toBe(answer);
-    expect(deps.locate).toHaveBeenCalledWith(executable);
+    expect(deps.locate).toHaveBeenCalledWith(executable, { PATH: process.env.PATH });
     expect(deps.spawn).toHaveBeenCalledTimes(2);
     const [program, argv, options] = deps.spawn.mock.calls[1]!;
     expect(program).toBe('/test/bwrap');
@@ -106,6 +116,7 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     { wrapperCli: '/test/wrapper' }, { credentialsSourceDir: '/test/separate' }, { cliLaunchMode: 'forge-traex' },
     { codexAuthSync: 'isolated' }, { codexProfile: 'alternate' }, { codexInstancePool: { enabled: false } },
     { readIsolation: true }, { env: { OPENAI_BASE_URL: 'https://example.test' } }, { env: { CODEX_API_KEY: 'fixture' } },
+    { env: { CODEX_ACCESS_TOKEN: 'fixture.identity' } }, { cliConfigDir: undefined, existingAppServer: { endpoint: 'unix:///fixture/server.sock' } },
   ])('rejects unsupported launch configuration before starting a CLI (%j)', overrides => {
     expect(() => analyzerFor(settings, fixture('codex', overrides as Partial<BotConfig>), root)).toThrow('isolated_cli_unsupported');
     expect(deps.spawn).not.toHaveBeenCalled();
@@ -125,6 +136,74 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     const probe = childReturning(help);
     deps.spawn.mockReturnValueOnce(probe.child);
     await expect(analyzerFor(settings, fixture(cliId), root).analyze('Review', 'fixture evidence', signal))
+      .rejects.toThrow('isolated_cli_unsupported');
+    expect(deps.spawn).toHaveBeenCalledTimes(1);
+    expect(probe.chunks.join('')).toBe('');
+    expect(probe.credentials).toEqual([]);
+  });
+
+  it('uses effective session environment overrides and respects Bot-level removals', () => {
+    writeFileSync(join(root, 'config.json'), JSON.stringify({ sessionEnv: { set: { OPENAI_BASE_URL: 'https://example.test' } } }));
+    expect(() => analyzerFor(settings, fixture('codex'), root)).toThrow('isolated_cli_unsupported');
+    expect(() => analyzerFor(settings, fixture('codex', { envUnset: ['OPENAI_BASE_URL'] }), root)).not.toThrow();
+    vi.stubEnv('CODEX_ACCESS_TOKEN', 'fixture.inherited.identity');
+    expect(() => analyzerFor(settings, fixture('codex', { envUnset: ['OPENAI_BASE_URL'] }), root)).toThrow('isolated_cli_unsupported');
+    expect(() => analyzerFor(settings, fixture('codex', { envUnset: ['OPENAI_BASE_URL'], envPolicy: { mode: 'strict' } }), root)).not.toThrow();
+    expect(deps.spawn).not.toHaveBeenCalled();
+  });
+
+  it.each(['HTTPS_PROXY', 'NODE_EXTRA_CA_CERTS'])('refuses the effective %s override that the sandbox cannot reproduce', key => {
+    vi.stubEnv(key, '/fixture/network');
+    expect(() => analyzerFor(settings, fixture('codex'), root)).toThrow('isolated_cli_unsupported');
+    expect(deps.spawn).not.toHaveBeenCalled();
+  });
+
+  it('uses the Bot’s effective HOME and PATH for native login and executable lookup', async () => {
+    const ownHome = join(root, 'bot-home');
+    const ownPath = join(root, 'bot-bin');
+    mkdirSync(join(ownHome, '.codex'), { recursive: true });
+    writeFileSync(join(ownHome, '.codex', 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'bot-home-key' }));
+    const run = childReturning(codexEvents);
+    deps.spawn.mockReturnValueOnce(childReturning(codexHelp).child).mockReturnValueOnce(run.child);
+    const bot = fixture('codex', { cliConfigDir: undefined, env: { HOME: ownHome, PATH: ownPath } });
+    await expect(analyzerFor(settings, bot, root).analyze('Review', 'fixture evidence', signal)).resolves.toBe(answer);
+    expect(deps.locate).toHaveBeenCalledWith('codex', { PATH: ownPath });
+    expect(JSON.parse(run.credentials.join('')).OPENAI_API_KEY).toBe('bot-home-key');
+  });
+
+  it.each([
+    ['codex', 'auth.json', JSON.stringify({ OPENAI_API_KEY: 'fixture' }), codexHelp, codexEvents],
+    ['claude-code', '.credentials.json', JSON.stringify({ claudeAiOauth: { expiresAt: Date.now() + 360_000,
+      accessToken: 'sk-ant-oat01-fixture' } }), claudeHelp, claudeAnswer],
+  ] as const)('expands the explicit home profile for %s', async (cliId, file, login, help, output) => {
+    writeFileSync(join(root, file), login);
+    deps.spawn.mockReturnValueOnce(childReturning(help).child).mockReturnValueOnce(childReturning(output).child);
+    await expect(analyzerFor(settings, fixture(cliId, { cliConfigDir: '~' }), root).analyze('Review', 'fixture evidence', signal))
+      .resolves.toBe(answer);
+  });
+
+  it.each(['settings.json', 'settings.local.json', 'managed-settings.json'])('rejects Claude login overrides in %s', async file => {
+    const checkout = join(root, 'oncall-project');
+    mkdirSync(join(checkout, '.claude'), { recursive: true });
+    const settingsPath = join(checkout, '.claude', file);
+    if (file === 'managed-settings.json') deps.managedSettings.push(settingsPath);
+    writeFileSync(settingsPath, JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://project.example.test' } }));
+    const probe = childReturning(claudeHelp);
+    deps.spawn.mockReturnValueOnce(probe.child);
+    const bot = fixture('claude-code', { defaultOncall: { enabled: true, workingDir: checkout } });
+    await expect(analyzerFor(settings, bot, root).analyze('Review', 'fixture evidence', signal)).rejects.toThrow('isolated_cli_unsupported');
+    expect(deps.spawn).toHaveBeenCalledTimes(1);
+    expect(probe.chunks.join('')).toBe('');
+    expect(probe.credentials).toEqual([]);
+  });
+
+  it('rechecks effective session environment before handing data to the subprocess', async () => {
+    const probe = childReturning(codexHelp);
+    deps.spawn.mockImplementationOnce(() => {
+      vi.stubEnv('CODEX_ACCESS_TOKEN', 'fixture.late.agent.identity');
+      return probe.child;
+    });
+    await expect(analyzerFor(settings, fixture('codex'), root).analyze('Review', 'fixture evidence', signal))
       .rejects.toThrow('isolated_cli_unsupported');
     expect(deps.spawn).toHaveBeenCalledTimes(1);
     expect(probe.chunks.join('')).toBe('');

@@ -1,18 +1,19 @@
 import { spawn } from 'node:child_process';
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { parse as parseToml } from 'smol-toml';
 import { loopbackFetch } from '../../core/loopback-fetch.js';
 import { systemBwrapPath } from '../../core/system-bwrap.js';
 import { locateExecutable } from '../../utils/executable.js';
+import { expandHomePath } from '../../utils/working-dir.js';
 import { readSkillFrontmatter, skillFrontmatterHeader } from '../../core/skills/frontmatter.js';
 import { MAX_ROLE_BYTES, normalizeRoleContent } from '../../core/role-resolver.js';
 import { scrubSecrets } from '../insight/scrub.js';
-import { oneShotTitleAllowed } from '../session-group-title.js';
-import { claudeAuthOverrideKeys } from '../cli-credential-source.js';
+import { buildOneShotEnv, oneShotProfileEnv, oneShotTitleAllowed } from '../session-group-title.js';
+import { CLAUDE_MANAGED_SETTINGS_PATHS, claudeAuthOverrideKeys } from '../cli-credential-source.js';
 import type { BotConfig } from '../../bot-registry.js';
 import type { ImprovementTarget } from './apply.js';
 import type { Evidence } from './collector.js';
@@ -480,54 +481,95 @@ function analyzerHasNetworkPolicy(bot: BotConfig): boolean {
   return bot.sandboxNetwork === false || !!bot.sandboxNetworkPolicy;
 }
 
-export function supportsCurrentBotCli(bot: BotConfig): boolean {
-  if (!supportsIsolatedCli(bot) || bot.codexProfile || analyzerHasNetworkPolicy(bot)) return false;
-  // The isolated CLI uses native login and routing, so a bot configured for
-  // a separate service must not silently send its evidence to the default provider.
-  const env = bot.env;
-  const customLogin = bot.cliId === 'codex' ? env?.OPENAI_BASE_URL || env?.OPENAI_API_KEY || env?.CODEX_API_KEY
-    : env?.ANTHROPIC_BASE_URL || claudeAuthOverrideKeys(env).some(key => key !== 'CLAUDE_CODE_OAUTH_TOKEN');
-  return !customLogin && oneShotTitleAllowed(bot);
+interface CurrentBotCliLaunch {
+  appId: string;
+  cliId: string;
+  command: string;
+  searchPath?: string;
+  home: string;
+  source: string;
+  workingDir?: string;
+  model?: string;
+  claudeAccess?: string;
 }
 
-function ensureNativeLoginProfile(source: string, codex: boolean): void {
-  let raw: string;
+const nativeNetworkOverride = /^(?:https?_proxy|all_proxy|node_extra_ca_certs|ssl_cert_file|ssl_cert_dir|curl_ca_bundle|requests_ca_bundle)$/i;
+
+function currentBotCliLaunch(bot: BotConfig): CurrentBotCliLaunch | undefined {
+  if (!supportsIsolatedCli(bot) || bot.codexProfile || bot.existingAppServer || analyzerHasNetworkPolicy(bot)
+    || !oneShotTitleAllowed(bot)) return undefined;
   try {
-    raw = readRegular(join(source, codex ? 'config.toml' : 'settings.json'), 1024 * 1024).toString('utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
-    throw new Error('isolated_cli_unsupported');
+    // Interpret the same inherited, global and per-Bot overrides as native one-shot callers.
+    // The sandbox receives only the reviewed login subset, never the effective env wholesale.
+    const env = buildOneShotEnv(bot);
+    const codex = bot.cliId === 'codex';
+    const customLogin = codex ? env.OPENAI_BASE_URL || env.OPENAI_API_KEY || env.CODEX_API_KEY || env.CODEX_ACCESS_TOKEN
+      : env.ANTHROPIC_BASE_URL || claudeAuthOverrideKeys(env).some(key => key !== 'CLAUDE_CODE_OAUTH_TOKEN');
+    if (customLogin || Object.keys(env).some(key => !!env[key] && nativeNetworkOverride.test(key))) return undefined;
+    const home = env.HOME || userInfo().homedir;
+    const selectedProfile = codex ? env.CODEX_HOME : oneShotProfileEnv(bot).CLAUDE_CONFIG_DIR ?? env.CLAUDE_CONFIG_DIR;
+    const source = selectedProfile === '~' ? home : selectedProfile?.startsWith('~/') ? join(home, selectedProfile.slice(2))
+      : selectedProfile ?? join(home, codex ? '.codex' : '.claude');
+    if (!isAbsolute(home) || !isAbsolute(source)) return undefined;
+    const workingDir = bot.defaultOncall?.workingDir ?? bot.defaultWorkingDir ?? bot.workingDir;
+    return { appId: bot.larkAppId, cliId: bot.cliId,
+      command: bot.cliPathOverride?.trim() || (codex ? 'codex' : 'claude'), searchPath: env.PATH, home, source,
+      workingDir: workingDir ? expandHomePath(workingDir) : undefined, model: bot.model?.trim(),
+      claudeAccess: codex ? undefined : env.CLAUDE_CODE_OAUTH_TOKEN };
+  } catch { return undefined; }
+}
+
+export function supportsCurrentBotCli(bot: BotConfig): boolean {
+  return currentBotCliLaunch(bot) !== undefined;
+}
+
+function optionalLoginSettings(path: string): string | undefined {
+  try { return readRegular(path, 1024 * 1024).toString('utf8'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
   }
+}
+
+function ensureNativeLoginProfile(launch: CurrentBotCliLaunch): void {
   try {
-    if (codex) {
+    if (launch.cliId === 'codex') {
+      const raw = optionalLoginSettings(join(launch.source, 'config.toml'));
+      if (raw === undefined) return;
       const settings = parseToml(raw);
       if ((!settings.model_provider || settings.model_provider === 'openai') && !settings.openai_base_url) return;
     } else {
-      const settings = JSON.parse(raw);
-      if (settings && typeof settings === 'object' && !Array.isArray(settings)
-        && !settings.apiKeyHelper && !settings.env?.ANTHROPIC_BASE_URL && !claudeAuthOverrideKeys(settings.env).length) return;
+      const project = launch.workingDir && join(launch.workingDir, '.claude');
+      const settingsPaths = [join(launch.source, 'settings.json'),
+        ...(project ? [join(project, 'settings.json'), join(project, 'settings.local.json')] : []),
+        ...CLAUDE_MANAGED_SETTINGS_PATHS];
+      const native = settingsPaths.every(path => {
+        const raw = optionalLoginSettings(path);
+        if (raw === undefined) return true;
+        const settings = JSON.parse(raw);
+        return settings && typeof settings === 'object' && !Array.isArray(settings)
+          && !settings.apiKeyHelper && !settings.env?.ANTHROPIC_BASE_URL && !claudeAuthOverrideKeys(settings.env).length;
+      });
+      if (native) return;
     }
   } catch { /* The profile's login could not be verified. */ }
   throw new Error('isolated_cli_unsupported');
 }
 
-function botCliIdentity(bot: BotConfig) {
-  return [bot.larkAppId, bot.cliId, bot.cliPathOverride, bot.cliConfigDir, bot.model,
-    bot.env?.CODEX_HOME, bot.env?.CLAUDE_CONFIG_DIR, bot.env?.CLAUDE_CODE_OAUTH_TOKEN];
-}
-
 export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string,
-  currentBotCli?: { model?: string; checkCurrent: () => void }): AnalyzerProvider {
+  currentBotCli?: { launch: CurrentBotCliLaunch; checkCurrent: () => void }): AnalyzerProvider {
   return {
     async analyze(system, input, signal) {
       currentBotCli?.checkCurrent();
-      const codex = bot.cliId === 'codex';
-      const model = currentBotCli?.model;
+      const launch = currentBotCli?.launch;
+      const codex = (launch?.cliId ?? bot.cliId) === 'codex';
+      const model = launch?.model;
       if (!supportsIsolatedCli(bot)) {
         throw new Error('isolated_cli_unsupported');
       }
       const sandbox = systemBwrapPath();
-      const candidate = locateExecutable(bot.cliPathOverride || (codex ? 'codex' : 'claude'));
+      const candidate = launch ? locateExecutable(launch.command, { PATH: launch.searchPath })
+        : locateExecutable(bot.cliPathOverride || (codex ? 'codex' : 'claude'));
       if (!sandbox || !candidate) throw new Error('isolated_cli_unavailable');
       const binary = realpathSync(candidate);
       const handle = openSync(binary, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -543,8 +585,8 @@ export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string,
         await mkdir(join(scratch, 'work'), { mode: 0o700 });
         const profileEnv = codex ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR';
         const appProfile = bot.cliConfigDir ?? bot.env?.[profileEnv] ?? process.env[profileEnv];
-        const source = appProfile?.startsWith('~/') ? join(homedir(), appProfile.slice(2))
-          : appProfile ?? join(homedir(), codex ? '.codex' : '.claude');
+        const source = launch?.source ?? (appProfile?.startsWith('~/') ? join(homedir(), appProfile.slice(2))
+          : appProfile ?? join(homedir(), codex ? '.codex' : '.claude'));
         if (!isAbsolute(source)) throw new Error('invalid_cli_profile');
         const args = ['--die-with-parent', '--new-session', '--unshare-pid', '--unshare-ipc', '--unshare-uts',
           '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/scratch', '--dir', '/etc'];
@@ -564,7 +606,7 @@ export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string,
         if (currentBotCli) {
           signal.throwIfAborted();
           currentBotCli.checkCurrent();
-          ensureNativeLoginProfile(source, codex);
+          ensureNativeLoginProfile(currentBotCli.launch);
         }
         let credentials: { claudeAccess?: string; codexFile?: string };
         if (codex) {
@@ -579,7 +621,7 @@ export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string,
           } else throw new Error('isolated_cli_login_required');
           args.push('--perms', '0600', '--file', '3', join(profile, 'auth.json'));
         } else {
-          let access = bot.env?.CLAUDE_CODE_OAUTH_TOKEN;
+          let access = launch ? launch.claudeAccess : bot.env?.CLAUDE_CODE_OAUTH_TOKEN;
           if (!access) {
             const credential = readCliLogin(join(source, '.credentials.json'));
             const oauth = credential?.claudeAiOauth;
@@ -617,15 +659,16 @@ export function analyzerFor(config: AnalyzerConfig, bot: BotConfig, dataDir: str
   if (config.kind === 'unsupported') throw new Error('analyzer_unsupported');
   if (analyzerHasNetworkPolicy(bot)) throw new Error('analyzer_network_policy_unsupported');
   if (config.kind === 'bot-cli') {
-    if (!supportsCurrentBotCli(bot)) throw new Error('isolated_cli_unsupported');
-    const identity = botCliIdentity(bot);
+    const launch = currentBotCliLaunch(bot);
+    if (!launch) throw new Error('isolated_cli_unsupported');
     return isolatedCliAnalyzer(bot, dataDir, {
-      model: bot.model?.trim(),
+      launch,
       checkCurrent() {
         const live = currentBot();
         if (analyzerHasNetworkPolicy(live)) throw new Error('analyzer_network_policy_unsupported');
-        if (!supportsCurrentBotCli(live)) throw new Error('isolated_cli_unsupported');
-        if (!isDeepStrictEqual(identity, botCliIdentity(live))) throw new Error('authority_changed');
+        const current = currentBotCliLaunch(live);
+        if (!current) throw new Error('isolated_cli_unsupported');
+        if (!isDeepStrictEqual(launch, current)) throw new Error('authority_changed');
       },
     });
   }
