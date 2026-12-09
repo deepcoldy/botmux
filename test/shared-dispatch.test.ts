@@ -1,8 +1,8 @@
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { assertReplayWindow, createSharedRun, recordSharedReport, sharedLaunchId, sharedView, readSharedReport, sharedCard, sharedSpec, sharedTransaction, type SharedRun } from '../src/core/shared-dispatch.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { assertReplayWindow, createSharedRun, invalidSharedTreeQuery, mergeSharedErrorObservation, normalizeSharedFailure, recordSharedReport, restorePriorOriginFailure, sharedFailureFromDispatchError, sharedFailureFromLaunch, sharedLaunchId, sharedView, readSharedReport, sharedCard, sharedSpec, sharedTransaction, type SharedRun } from '../src/core/shared-dispatch.js';
 import { projectSharedRun } from '../src/services/shared-dispatch-projection.js';
 import { computeInputHash } from '../src/utils/canonical-input-hash.js';
 import { parseDispatchArgs } from '../src/cli/dispatch-args.js';
@@ -134,7 +134,110 @@ it('polls mixed rows with the card disabled and resolves an unpublished full rep
     const ref = view.rows[0]!.reportRef!;
     expect(readSharedReport(current, ref.row, ref.reportId).content).toEqual(content);
     expect(JSON.stringify(sharedCard(current, undefined, new Map([['cli_a', 'Review Bot']])))).toContain('Review Bot');
-    expect(JSON.stringify(sharedCard(current)).replaceAll(String.fromCharCode(92), '')).toContain('cli_b');
+    // The renderer markdown-escapes underscores (`cli_b` -> `cli\_b`); compare
+    // the unescaped title so the assertion tracks the fallback identity.
+    const cardBody = sharedCard(current) as unknown as { body: { elements: Array<{ content?: string }> } };
+    const fallbackMarkdown = cardBody.body.elements.map(element => element.content ?? '').join('\n').replace(/\\_/g, '_');
+    expect(fallbackMarkdown).toContain('cli_b');
     expect(JSON.stringify(current)).toBe(before);
+  });
+});
+
+describe('shared failure diagnostics', () => {
+  it('exposes persisted failure through the read view and derives failed state', () => {
+    run.rows[0]!.error = 'POLICY_DENIED';
+    run.rows[0]!.failure = { stage: 'prepare', reason: 'dispatchLaunchPolicy is disabled', recovery: 'new_batch' };
+    const view = sharedView(run, false);
+    expect(view.rows[0]!.failure).toEqual(run.rows[0]!.failure);
+    expect(view.rows[0]!.state).toBe('failed');
+  });
+
+  it('normalizes malformed or over-long IPC failures to a valid record', () => {
+    expect(normalizeSharedFailure(undefined, 'POLICY_DENIED')).toEqual({
+      stage: 'dispatch', reason: 'POLICY_DENIED', recovery: 'new_batch',
+    });
+    const long = normalizeSharedFailure({ stage: 'dispatch', reason: 'x'.repeat(201), recovery: 'retry_same_turn' }, 'POLICY_DENIED');
+    // An invalid diagnostic falls back to the already-sliced row error.
+    expect(long).toEqual({ stage: 'dispatch', reason: 'POLICY_DENIED', recovery: 'new_batch' });
+    expect(() => JSON.parse(JSON.stringify(long))).not.toThrow();
+    // An empty fallback must still satisfy the schema's min(1).
+    expect(normalizeSharedFailure(null, '').reason).toBe('dispatch_failed');
+    const valid = { stage: 'prepare' as const, reason: 'dispatchLaunchPolicy is disabled', recovery: 'new_batch' as const };
+    expect(normalizeSharedFailure(valid, 'ignored')).toEqual(valid);
+    // Missing failure from an older CLI still gets the shared code mapping.
+    expect(normalizeSharedFailure(undefined, 'launch_origin_changed').recovery).toBe('new_batch');
+    expect(normalizeSharedFailure(undefined, 'delivery_unknown').recovery).toBe('verify_delivery');
+  });
+
+  it('keeps a precise stored diagnosis when a stale origin rejection arrives', () => {
+    const precise = { stage: 'prepare' as const, reason: 'dispatchLaunchPolicy is not configured', recovery: 'new_batch' as const };
+    const generic = sharedFailureFromDispatchError('launch_origin_changed');
+    // Concurrent/stale observer: generic origin code lands after the precise one.
+    const merged = mergeSharedErrorObservation({ error: 'POLICY_DENIED', failure: precise }, 'launch_origin_changed', generic);
+    expect(merged).toEqual({ error: 'POLICY_DENIED', failure: precise });
+    // A precise stored error without a structured failure is reclassified.
+    const repaired = mergeSharedErrorObservation({ error: 'WORKDIR_REQUIRED' }, 'launch_origin_changed', generic);
+    expect(repaired.error).toBe('WORKDIR_REQUIRED');
+    expect(repaired.failure.recovery).toBe('new_batch');
+    // Ordinary new errors still overwrite.
+    const other = sharedFailureFromDispatchError('target_not_found_in_chat');
+    expect(mergeSharedErrorObservation({}, 'target_not_found_in_chat', other)).toEqual({
+      error: 'target_not_found_in_chat', failure: other,
+    });
+    // A stored generic origin error must not block a real new diagnosis.
+    expect(mergeSharedErrorObservation({ error: 'launch_origin_changed' }, 'POLICY_DENIED', precise).error).toBe('POLICY_DENIED');
+  });
+
+  it('classifies launch receipts by stage, code and actionable recovery', () => {
+    expect(sharedFailureFromLaunch({ code: 'POLICY_DENIED', message: 'dispatchLaunchPolicy is disabled', stage: 'prepare' }))
+      .toEqual({ stage: 'prepare', reason: 'dispatchLaunchPolicy is disabled', recovery: 'new_batch' });
+    expect(sharedFailureFromLaunch({ code: 'WORKDIR_REQUIRED', message: '不在这个 Bot 配置的目录范围内', stage: 'start' }))
+      .toMatchObject({ stage: 'start', recovery: 'new_batch', reason: '不在这个 Bot 配置的目录范围内' });
+    // Only the two known refusal codes surface the target message.
+    expect(sharedFailureFromLaunch({ code: 'CAPACITY_UNAVAILABLE', message: 'busy', stage: 'prepare' }).reason)
+      .toBe('CAPACITY_UNAVAILABLE');
+    expect(sharedFailureFromLaunch({ code: 'DELIVERY_UNKNOWN', stage: 'resume' }).recovery).toBe('verify_delivery');
+    expect(sharedFailureFromLaunch({ code: 'INTERNAL_ERROR', stage: 'dispatch' }).recovery).toBe('retry_same_turn');
+    expect(sharedFailureFromLaunch({ code: 'SOME_NEW_CODE', stage: 'prepare' }).recovery).toBe('new_batch');
+  });
+
+  it('reuses the prior diagnostic only for a resume-stage same-code failure', () => {
+    const prior = { stage: 'prepare' as const, reason: 'dispatchLaunchPolicy is not configured', recovery: 'new_batch' as const };
+    expect(sharedFailureFromLaunch({ code: 'POLICY_DENIED', stage: 'resume', prior, priorError: 'POLICY_DENIED' })).toBe(prior);
+    // A fresh prepare-stage refusal must not be swallowed by the old record.
+    expect(sharedFailureFromLaunch({ code: 'POLICY_DENIED', stage: 'prepare', prior, priorError: 'POLICY_DENIED' }))
+      .not.toBe(prior);
+    // A different code is a new diagnostic even at resume stage.
+    expect(sharedFailureFromLaunch({ code: 'WORKDIR_REQUIRED', stage: 'resume', prior, priorError: 'POLICY_DENIED' }).reason)
+      .toBe('WORKDIR_REQUIRED');
+  });
+
+  it('classifies caught dispatch errors and restores the origin refusal', () => {
+    expect(sharedFailureFromDispatchError('delivery_unknown').recovery).toBe('verify_delivery');
+    expect(sharedFailureFromDispatchError('launch_origin_changed').recovery).toBe('new_batch');
+    expect(sharedFailureFromDispatchError('target_not_found_in_chat').recovery).toBe('retry_same_turn');
+    expect(sharedFailureFromDispatchError('x'.repeat(250)).reason).toHaveLength(200);
+    expect(sharedFailureFromDispatchError('').reason).toBe('dispatch_failed');
+
+    const prior = { error: 'POLICY_DENIED', failure: { stage: 'prepare' as const, reason: 'denied', recovery: 'new_batch' as const } };
+    expect(restorePriorOriginFailure('launch_origin_changed', prior)).toEqual({ detail: 'POLICY_DENIED', failure: prior.failure });
+    // Without a new-batch prior diagnostic the generic origin error stays.
+    expect(restorePriorOriginFailure('launch_origin_changed', { error: 'X', failure: { stage: 'dispatch', reason: 'X', recovery: 'retry_same_turn' } }))
+      .toEqual({ detail: 'launch_origin_changed' });
+    expect(restorePriorOriginFailure('POLICY_DENIED', prior)).toEqual({ detail: 'POLICY_DENIED' });
+    expect(restorePriorOriginFailure('launch_origin_changed', undefined)).toEqual({ detail: 'launch_origin_changed' });
+  });
+
+  it('validates the shared-run query flag combinations', () => {
+    const run = 'cli_a.' + 'a'.repeat(32);
+    const base = { runId: run, conflictsWithTreeFlags: false };
+    expect(invalidSharedTreeQuery(base)).toBe(false);
+    expect(invalidSharedTreeQuery({ ...base, runId: 'bad' })).toBe(true);
+    expect(invalidSharedTreeQuery({ ...base, conflictsWithTreeFlags: true })).toBe(true);
+    expect(invalidSharedTreeQuery({ ...base, row: 'cli_a', reportId: 'r1' })).toBe(false);
+    expect(invalidSharedTreeQuery({ ...base, row: 'cli_a' })).toBe(true);
+    expect(invalidSharedTreeQuery({ ...base, reportId: 'r1' })).toBe(true);
+    expect(invalidSharedTreeQuery({ row: 'cli_a', reportId: 'r1', conflictsWithTreeFlags: false })).toBe(true);
+    expect(invalidSharedTreeQuery({ ...base, row: 'cli_a', reportId: 'bad id!' })).toBe(true);
   });
 });

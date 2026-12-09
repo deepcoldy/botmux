@@ -201,7 +201,7 @@ import { scheduleTimeZone } from './utils/timezone.js';
 import { expandHomePath, invalidWorkingDirs } from './utils/working-dir.js';
 import { firstPositional, unknownFlags } from './cli/arg-utils.js';
 import { defaultStatFile, parseSendInvocation, validateClientSendInvocation, type ClientSendPlan } from './cli/send-invocation.js';
-import { SHARED_ROUTE, sharedRunId, type SharedFailure, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
+import { SHARED_ROUTE, invalidSharedTreeQuery, restorePriorOriginFailure, sharedFailureFromDispatchError, sharedFailureFromLaunch, type SharedFailure, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
 import { computeInputHash } from './utils/canonical-input-hash.js';
 import { decodeDispatchBriefBase64, dispatchRelayTimeoutMs, parseDispatchArgs, topicDispatchDirectory, type DispatchArgs } from './cli/dispatch-args.js';
 import { renderDispatchTaskTreeText, safeRequirementUrl, type TaskTree } from './core/dispatch-task-tree.js';
@@ -19164,8 +19164,8 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
   const runId = flags.get('--shared-run');
   const row = flags.get('--row');
   const reportId = flags.get('--report-id');
-  if (runId && (!sharedRunId.safeParse(runId).success || ['--root', '--task-id', '--task-url'].some(flag => flags.has(flag)))
-    || (row || reportId) && (!runId || !row || !sharedKey.safeParse(reportId).success)) {
+  if (invalidSharedTreeQuery({ runId, row, reportId,
+    conflictsWithTreeFlags: ['--root', '--task-id', '--task-url'].some(flag => flags.has(flag)) })) {
     dispatchTreeFail(wantsJson, 2, 'invalid_shared_query', '用法见 botmux dispatch tree --help');
   }
   const taskUrl = flags.get('--task-url');
@@ -20079,13 +20079,11 @@ async function cmdDispatch(rest: string[]): Promise<void> {
           if (!receipt.success) {
             const code = receipt.errorCode ?? 'launch_failed';
             const stage = 'stage' in receipt ? receipt.stage : 'resume';
-            const prior = row.failure;
-            const reason = 'message' in receipt && ['POLICY_DENIED', 'WORKDIR_REQUIRED'].includes(code)
-              ? receipt.message : code;
-            failure = stage === 'resume' && prior && row.error === code ? prior : {
-              stage, reason, recovery: code === 'DELIVERY_UNKNOWN' ? 'verify_delivery'
-                : code === 'INTERNAL_ERROR' ? 'retry_same_turn' : 'new_batch',
-            };
+            failure = sharedFailureFromLaunch({
+              code, stage,
+              message: 'message' in receipt ? receipt.message : undefined,
+              prior: row.failure, priorError: row.error,
+            });
             throw new Error(code);
           }
           turnId = findAncestorSessionContext()?.turnId;
@@ -20110,12 +20108,10 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       } catch (error) {
         let detail = error instanceof Error ? error.message : String(error);
         const previous = run.rows.find(r => r.target === target.id);
-        if (detail === 'launch_origin_changed' && previous?.failure?.recovery === 'new_batch' && previous.error) {
-          detail = previous.error;
-          failure = previous.failure;
-        }
-        failure ??= { stage: 'dispatch', reason: detail.slice(0, 200), recovery: detail === 'launch_origin_changed' ? 'new_batch'
-          : detail === 'delivery_unknown' ? 'verify_delivery' : 'retry_same_turn' };
+        const remapped = restorePriorOriginFailure(detail, previous);
+        detail = remapped.detail;
+        failure = remapped.failure ?? failure;
+        failure ??= sharedFailureFromDispatchError(detail);
         failures.push({ row: target.id, error: detail, failure });
         await request(SHARED_ROUTE, { op: 'observe', runId: run.runId, row: target.id, error: detail, failure }).catch(() => {});
       }

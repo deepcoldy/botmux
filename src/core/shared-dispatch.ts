@@ -29,6 +29,95 @@ export const sharedFailure = z.object({
   recovery: z.enum(['new_batch', 'retry_same_turn', 'verify_delivery']),
 });
 export type SharedFailure = z.infer<typeof sharedFailure>;
+
+/** Normalize a diagnostic arriving over IPC. A malformed/over-long payload
+ *  must never abort the observe transaction and lose the row's error. The
+ *  fallback classifies the raw error code with the same mapping the CLI uses,
+ *  so mixed-version callers get consistent recovery advice. */
+export function normalizeSharedFailure(input: unknown, fallbackReason: string): SharedFailure {
+  const parsed = sharedFailure.safeParse(input);
+  if (parsed.success) return parsed.data;
+  return sharedFailureFromDispatchError(fallbackReason);
+}
+
+/** Map a persisted/observed error code to its recovery advice. Uppercase codes
+ *  are launch-state-machine errors that pin the row to its origin turn (a later
+ *  turn cannot reserve the same row), so they need a new batch; the two unknown
+ *  delivery codes ask for verification; generic lowercase dispatch errors may
+ *  be retried in the same turn. */
+export function recoveryForSharedError(code: string): SharedFailure['recovery'] {
+  if (code === 'DELIVERY_UNKNOWN' || code === 'delivery_unknown') return 'verify_delivery';
+  if (code === 'INTERNAL_ERROR') return 'retry_same_turn';
+  if (code === 'launch_origin_changed') return 'new_batch';
+  if (/^[A-Z][A-Z0-9_]*$/.test(code)) return 'new_batch';
+  return 'retry_same_turn';
+}
+
+/** Recovery advice for a failed launch receipt. Policy/directory refusals and
+ *  most launch errors pin the row to its origin turn, so a later turn must open
+ *  a new batch; unknown delivery is unverifiable and asks for a check. */
+export function sharedFailureFromLaunch(input: {
+  code: string;
+  message?: string;
+  stage?: SharedFailure['stage'];
+  prior?: SharedFailure;
+  priorError?: string;
+}): SharedFailure {
+  const stage = input.stage ?? 'resume';
+  const message = input.message && ['POLICY_DENIED', 'WORKDIR_REQUIRED'].includes(input.code)
+    ? input.message : undefined;
+  const reason = (message ?? input.code).slice(0, 200) || input.code;
+  if (stage === 'resume' && input.prior && input.priorError === input.code) return input.prior;
+  return { stage, reason, recovery: recoveryForSharedError(input.code) };
+}
+
+/** Diagnostic for an error caught while launching/observing one target. */
+export function sharedFailureFromDispatchError(detail: string): SharedFailure {
+  const reason = detail.slice(0, 200) || 'dispatch_failed';
+  return { stage: 'dispatch', reason, recovery: recoveryForSharedError(detail) };
+}
+
+/** A cross-turn reserve rejection masks the original actionable refusal.
+ *  Restore the persisted prior diagnostic when it was already classified
+ *  new-batch so the receipt tells the operator what to fix. */
+export function restorePriorOriginFailure(
+  detail: string,
+  previous: { error?: string; failure?: SharedFailure } | undefined,
+): { detail: string; failure?: SharedFailure } {
+  if (detail === 'launch_origin_changed' && previous?.failure?.recovery === 'new_batch' && previous.error) {
+    return { detail: previous.error, failure: previous.failure };
+  }
+  return { detail };
+}
+
+/** Server-side merge for an observe error. A cross-turn `launch_origin_changed`
+ *  rejection can arrive after the turn that owns the row already persisted the
+ *  concrete refusal (concurrent/overlapping dispatch). The generic origin code
+ *  must not downgrade that precise diagnosis, regardless of the caller's stale
+ *  snapshot or CLI version. Returns the error/failure pair to persist. */
+export function mergeSharedErrorObservation(
+  stored: { error?: string; failure?: SharedFailure },
+  incomingError: string,
+  incomingFailure: SharedFailure,
+): { error: string; failure: SharedFailure } {
+  if (incomingError === 'launch_origin_changed' && stored.error && stored.error !== 'launch_origin_changed') {
+    return { error: stored.error, failure: stored.failure ?? sharedFailureFromDispatchError(stored.error) };
+  }
+  return { error: incomingError, failure: incomingFailure };
+}
+
+/** Validate the mutually exclusive `dispatch tree --shared-run` query flags. */
+export function invalidSharedTreeQuery(input: {
+  runId?: string;
+  row?: string;
+  reportId?: string;
+  conflictsWithTreeFlags: boolean;
+}): boolean {
+  const { runId, row, reportId, conflictsWithTreeFlags } = input;
+  if (runId && (!sharedRunId.safeParse(runId).success || conflictsWithTreeFlags)) return true;
+  if ((row || reportId) && (!runId || !row || !sharedKey.safeParse(reportId).success)) return true;
+  return false;
+}
 export interface SharedRow {
   updatedAt?: number; failure?: SharedFailure;
   target: string; role?: string; kickoff?: Delivery; launchTurn?: string; kickoffHash?: string;
@@ -39,9 +128,22 @@ export interface SharedRun {
   delivery: 'publish' | 'publish-and-relay'; digest: string; root: Delivery; card?: Delivery; cardGeneration: number; cardDigest?: string;
   checkedAt?: number; thread?: string; rows: SharedRow[];
 }
+export interface SharedViewReportRef { runId: string; row: string; reportId: string }
+export interface SharedViewPublication {
+  reportId: string; messageId?: string; unknown?: boolean; error?: string;
+  relay?: { id?: string; unknown?: boolean; error?: string };
+}
+export interface SharedViewRow {
+  target: string; role?: string; startedAt?: number; kickoff?: string;
+  accepted?: boolean; timedOut?: boolean; status?: ReportStatus;
+  state: ReportStatus | 'in_progress' | 'failed' | 'unaccepted';
+  updatedAt: number; summary?: string; error?: string; failure?: SharedFailure;
+  reportRef?: SharedViewReportRef; publications: SharedViewPublication[];
+}
 export interface SharedView {
   runId: string; root: string; card: string;
-  rows: Array<{ target: string; failure?: SharedFailure; startedAt?: number; kickoff?: string; accepted?: boolean; timedOut?: boolean; status?: ReportStatus; error?: string }>;
+  topicCreated: boolean; acceptedCount: number;
+  rows: SharedViewRow[];
 }
 export interface SharedStore { dir: string; secret: string }
 export function effectId(...parts: string[]) {
