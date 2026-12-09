@@ -3,6 +3,7 @@
  * state document (state.json; the Dashboard reads the same shape), host control
  * results and the live policy snapshot.
  */
+import type { WecomLocalAttachment } from '../media.js';
 import type { NativeAskState } from '../native-ask.js';
 import type {
   NativeGatewayAskSnapshot,
@@ -61,6 +62,9 @@ export interface Task {
   triggerId?: string;
   /** Frozen before dispatch: retries must never change fresh/continuation semantics. */
   request: TriggerRequest;
+  /** The message's images and files, downloaded at admission (gateway/media.ts).
+   *  Kept so a new-session rebuild (bridge/tick.ts) lists the same files. */
+  attachments?: WecomLocalAttachment[];
   /**
    * The quota-limit hand-over this task was moved to: the peer connection and
    * the turn it runs there. Peer trust is judged again at every step; a record

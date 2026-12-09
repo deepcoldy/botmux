@@ -18,6 +18,7 @@ import type { TriggerResponse } from '../../../services/trigger-types.js';
 import { WecomReminderController } from './reminders.js';
 import type { WecomInboundMessage, WecomTemplateCard, WecomCardEvent } from '../protocol/types.js';
 import type { WecomAdmissionEvent, WecomAdmissionOutcome } from '../contract/dashboard-dto.js';
+import type { WecomMediaOptions } from './media.js';
 import type { WecomTerminalAuthorization } from '../contract/gateway-control.js';
 import type { WecomStateWriteFailure } from '../contract/state-write-failure.js';
 import type {
@@ -90,6 +91,12 @@ export class WecomBridge {
     /** Tests only. Production signs a new client for every terminal link, at the
      *  Dashboard port `.dashboard-port` names at that moment (bridge/terminal-mint.ts). */
     terminalMintClient?: TerminalMintClient;
+    /**
+     * Where inbound images and files go (gateway/media.ts): the managed core's
+     * attachment bucket. Unset (an external core, whose data directory the
+     * gateway does not know) keeps refusing messages that carry media.
+     */
+    media?: WecomMediaOptions;
   }) {
     this.state = existsSync(options.stateFile)
       ? stateStore.readWecomStateFile(options.stateFile)

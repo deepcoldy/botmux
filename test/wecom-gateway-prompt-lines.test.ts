@@ -31,12 +31,14 @@ afterEach(() => {
   for (const d of [dataDir, ...dirs.splice(0)]) rmSync(d, { recursive: true, force: true });
 });
 
-type Scenario = { chatType: 'single' | 'group'; replyDelivery?: 'send' | 'transcript'; cli?: string };
+type Scenario = { chatType: 'single' | 'group'; replyDelivery?: 'send' | 'transcript'; cli?: string; image?: boolean };
 const SCENARIOS: Record<string, Scenario> = {
   private: { chatType: 'single' },
   group: { chatType: 'group' },
   transcript: { chatType: 'single', replyDelivery: 'transcript' },
   doubao: { chatType: 'group', cli: 'doubao' },
+  // A message with an image: the only turn that carries the attachments line.
+  image: { chatType: 'single', image: true },
 };
 /** The delivery line a scenario's turn starts with: as in Feishu, `send` unless configured or the CLI's default (doubao) says `transcript`. */
 const deliveryLine = (sc: Scenario) => (sc.replyDelivery ?? (sc.cli === 'doubao' ? 'transcript' : 'send')) === 'send'
@@ -55,10 +57,11 @@ async function admit(sc: Scenario): Promise<{ instruction: string }> {
     botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice'],
     transport: { reply: vi.fn(async () => {}), send: vi.fn(async () => {}) }, core,
     policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true, ...(sc.replyDelivery ? { replyDelivery: sc.replyDelivery } : {}), ...(sc.cli ? { cli: sc.cli } : {}) }),
+    ...(sc.image ? { media: { dir: join(dir, 'media'), download: vi.fn(async () => new Response(Buffer.from('GIF89a'))) } } : {}),
   } as any);
   const message: WecomInboundMessage = {
     messageId: 'm1', userId: 'alice', conversationId: sc.chatType === 'single' ? 'alice' : 'group-1', chatType: sc.chatType,
-    text: 'hello', attachments: [], replyContext: { requestId: 'req-m1' },
+    text: 'hello', attachments: sc.image ? [{ type: 'image', url: 'https://example.invalid/img' }] : [], replyContext: { requestId: 'req-m1' },
   };
   await bridge.receive(message);
   await bridge.tick();
@@ -90,6 +93,8 @@ describe('WeCom gateway lines through the WeCom customization store', () => {
     expect(got.group.instruction).toBe('WX:wecom.task.delivery_self_send\n\nWX:wecom.task.channel_group');
     expect(got.transcript.instruction).toBe('WX:wecom.task.delivery_auto\n\nWX:wecom.task.channel_private');
     expect(got.doubao.instruction).toBe('WX:wecom.task.delivery_auto\n\nWX:wecom.task.channel_group');
+    // The attachments line comes after the audience line, followed by the list.
+    expect(got.image.instruction).toMatch(/^WX:wecom\.task\.delivery_self_send\n\nWX:wecom\.task\.channel_private\n\nWX:wecom\.task\.attachments\n<attachments>\n {2}<image n="1" path="[^"]+image-1\.gif" mime_type="image\/gif" \/>\n<\/attachments>$/);
   });
 
   // Mutation: choosing the line without the configured value or the CLI's default turns this red.
@@ -110,7 +115,8 @@ describe('WeCom gateway lines through the WeCom customization store', () => {
     invalidateCustomizationCache();
     const off = await admitAll();
     expect(Object.values(off).map(r => r.instruction).join('\n')).not.toContain('WX:');
-    // Same lines as with an empty store.
-    for (const name of Object.keys(SCENARIOS)) expect(off[name].instruction, name).toBe(factory[name].instruction);
+    // Same lines as with an empty store (attachment paths differ per run: each admission saves its own copy).
+    const samePaths = (text: string) => text.replace(/path="[^"]*"/g, 'path=""');
+    for (const name of Object.keys(SCENARIOS)) expect(samePaths(off[name].instruction), name).toBe(samePaths(factory[name].instruction));
   });
 });

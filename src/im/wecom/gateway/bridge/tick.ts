@@ -64,6 +64,7 @@ async function renewSession(bridge: WecomBridge, task: Task): Promise<boolean> {
     envelope: task.request.envelope,
     policy,
     selected: repository.selected,
+    attachments: task.attachments,
   });
   task.request = turn.request;
   task.workingDirectory = turn.workingDirectory;

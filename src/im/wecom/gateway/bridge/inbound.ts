@@ -39,6 +39,7 @@ import {
   commandTriggerArgs,
 } from '../../../../services/command-trigger.js';
 import { turnRepository, wecomTurnEnvelope, wecomTurnRequest } from './turn-request.js';
+import { saveWecomAttachments, WecomMediaError, WECOM_MEDIA_MAX_BYTES, WECOM_MEDIA_MAX_ITEMS, type WecomLocalAttachment } from '../media.js';
 import { taskCardActionsExpired } from './card-events.js';
 import { isSlashSessionGone } from '../core-client.js';
 import type { WecomInboundMessage, WecomTemplateCard } from '../../protocol/types.js';
@@ -163,12 +164,20 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
       return;
     }
     const turn = turnText.call(this, ctx, passthrough);
+    // Images and files are taken only when this gateway knows where its core
+    // reads them (options.media). Without it, as before media support: a message
+    // that carries media is refused, and the media of a quoted message is ignored.
+    const media = this.options.media
+      ? [...message.attachments, ...(message.quote?.attachments ?? []).map(item => ({ ...item, quoted: true }))]
+      : [];
     // Identity challenges are control-plane material, including platform replays after verification.
     if (/^BOTMUX-ID-[A-Fa-f0-9]{32}$/.test(ctx.text)
       || (ctx.text.startsWith('/') && !turn.commandTrigger && !turn.summary && ctx.text !== '/start')
-      || !ctx.text
-      || message.attachments.length) {
-      await refuseTurn.call(this, ctx, 'unsupported', '目前支持文字对话及 /status、/stop、/restart。图片、文件、话题和飞书工具暂不支持。');
+      || (!ctx.text && !media.length)
+      || (message.attachments.length && !this.options.media)) {
+      await refuseTurn.call(this, ctx, 'unsupported', this.options.media
+        ? '目前支持文字、图片和文件，以及 /status、/stop、/restart。话题和飞书工具暂不支持。'
+        : '目前支持文字对话及 /status、/stop、/restart。图片、文件、话题和飞书工具暂不支持。');
       return;
     }
     if (ctx.active) {
@@ -180,8 +189,29 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
       await refuseTurn.call(this, ctx, 'busy', '会话已暂停或管理操作尚未确认，请先在Dashboard恢复或检查会话。');
       return;
     }
-    await admitTask.call(this, ctx, turn, sessionId);
+    let attachments: WecomLocalAttachment[] | undefined;
+    if (media.length && this.options.media) {
+      try {
+        attachments = await saveWecomAttachments(message.messageId, media, this.options.media);
+      } catch (error) {
+        this.options.log?.(`[wecom] 消息附件未能保存：${error instanceof Error ? error.message : String(error)}`);
+        await refuseTurn.call(this, ctx, 'unsupported', mediaRefusal(error));
+        return;
+      }
+    }
+    await admitTask.call(this, ctx, turn, sessionId, attachments);
   });
+}
+
+/** What the user is told when the media of a message could not be taken. */
+function mediaRefusal(error: unknown): string {
+  if (error instanceof WecomMediaError && error.reason === 'too_many') {
+    return `一条消息最多带 ${WECOM_MEDIA_MAX_ITEMS} 个图片或文件，请分开发送。`;
+  }
+  if (error instanceof WecomMediaError && error.reason === 'too_large') {
+    return `图片或文件太大，单个最多 ${Math.floor(WECOM_MEDIA_MAX_BYTES / 1024 / 1024)} MB。`;
+  }
+  return '图片或文件下载失败，请重新发送（企业微信的下载链接 5 分钟内有效）。';
 }
 
 /**
@@ -626,9 +656,16 @@ function turnText(this: WecomBridge, ctx: InboundContext, passthrough: string[])
  * session: the task with its frozen request is saved before anything is sent,
  * then the "正在处理…" stream card opens.
  */
-async function admitTask(this: WecomBridge, ctx: InboundContext, turn: TurnText, sessionId: string | undefined): Promise<void> {
+async function admitTask(
+  this: WecomBridge,
+  ctx: InboundContext,
+  turn: TurnText,
+  sessionId: string | undefined,
+  attachments?: WecomLocalAttachment[],
+): Promise<void> {
   const { message, route, key } = ctx;
-  const { summary, promptText } = turn;
+  const { summary } = turn;
+  const promptText = turn.promptText || (attachments?.length ? '（这条消息只有图片或文件，没有文字）' : turn.promptText);
   const policy = this.policy();
   const userText = policy.senderTag === false ? promptText : `[企业微信用户 ${message.userId}]\n${promptText}`;
   const repository = await turnRepository.call(this, { route, message, key, policy, sessionId });
@@ -647,6 +684,7 @@ async function admitTask(this: WecomBridge, ctx: InboundContext, turn: TurnText,
     policy,
     sessionId,
     selected: repository.selected,
+    attachments,
   });
   // The admission notice is recorded with the task, so the end of the turn
   // closes what was actually opened, whatever the policy is by then.
@@ -662,6 +700,7 @@ async function admitTask(this: WecomBridge, ctx: InboundContext, turn: TurnText,
     model: frozen.model,
     admissionNotice,
     workingDirectory: frozen.workingDirectory,
+    ...(attachments?.length ? { attachments } : {}),
   };
   if (summary?.cursor) {
     (this.state.summaryCursors ??= {})[route] = summary.cursor;
