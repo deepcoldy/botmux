@@ -30892,7 +30892,9 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     forwardSeedContent = resolvedSeed.content;
     forwardSeedResources = resolvedSeed.resources;
   }
-  await resolveNonsupportMessage(data, larkAppId);
+  if (ctx.precheckCardResolved !== 'resolved') {
+    await resolveNonsupportMessage(data, larkAppId);
+  }
   const { parsed, resources } = parseEventMessage(data, numberer);
   const followupMentions = parsed.mentions;
 
