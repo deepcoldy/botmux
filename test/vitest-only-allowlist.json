@@ -218,6 +218,7 @@
   "test/kill-worker-orphaned-backend.test.ts",
   "test/lark-api-gate.test.ts",
   "test/lark-card-token-update.test.ts",
+  "test/lark-document-store-bootstrap.test.ts",
   "test/lark-invisible-thread-root-reply.test.ts",
   "test/lark-message-pagination.test.ts",
   "test/lark-outbound-hook.test.ts",

@@ -17,7 +17,9 @@ describe('Bot document delivery config parsing', () => {
     expect(parse({ larkBotDocumentDelivery: false }).larkBotDocumentDelivery).toBe(false);
     expect(parse({ larkBotDocumentDelivery: true }).larkBotDocumentDelivery).toBe(true);
   });
-  it.each(['true', 1, null, {}, []])('rejects non-boolean document delivery choice %j', value => {
+  // The empty-array row must be nested: a bare `[]` row is spread into zero
+  // arguments by bun's it.each (vitest passes the array as one value).
+  it.each(['true', 1, null, {}, [[]]])('rejects non-boolean document delivery choice %j', value => {
     expect(() => parse({ larkBotDocumentDelivery: value })).toThrow(/larkBotDocumentDelivery/);
   });
 });

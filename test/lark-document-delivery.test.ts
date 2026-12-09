@@ -177,8 +177,14 @@ describe('recipient identity boundaries', () => {
       resolveHuman: async () => undefined, resolveMachine, mapEmail,
       userInfo: async () => { await new Promise(r => setTimeout(r, 200)); return { open_id: 'ou_machine', email: 'machine@example.com' }; },
     });
-    const rejected = expect(operation).rejects.toThrow('aborted');
-    await vi.advanceTimersByTimeAsync(100); controller.abort(); await rejected; await vi.advanceTimersByTimeAsync(200);
+    // Abort first so the rejection settles before subscribing: bun's
+    // expect(pending).rejects blocks the event loop and deadlocks fake timers.
+    await vi.advanceTimersByTimeAsync(100);
+    controller.abort();
+    let aborted: unknown;
+    try { await operation; } catch (caught) { aborted = caught; }
+    expect((aborted as Error).message).toContain('aborted');
+    await vi.advanceTimersByTimeAsync(200);
     expect(resolveMachine).toHaveBeenCalledTimes(1); expect(mapEmail).not.toHaveBeenCalled();
   });
   it('rejects source token/login mismatch and cross-app machine without verified email', async () => {
@@ -200,7 +206,12 @@ describe('delivery recovery after partial state writes', () => {
     expect(requestId).not.toBe('');
     const update = { requestId, command: 'docs +update', options: { doc: 'doc_created', command: 'append', content: '<p>partial</p>' } };
     const write = executeTrackedLarkDocument(update, context(), t.store, original, async () => { await new Promise(r => setTimeout(r, 1000)); throw new Error('response lost after write'); });
-    const rejection = expect(write).rejects.toThrow('write_outcome_unknown'); await vi.advanceTimersByTimeAsync(1000); await rejection;
+    // Let the fake 1s response timer fire before subscribing to the rejection;
+    // bun's expect(pending).rejects blocks and would starve the fake timer.
+    await vi.advanceTimersByTimeAsync(1000);
+    let writeError: unknown;
+    try { await write; } catch (caught) { writeError = caught; }
+    expect((writeError as Error).message).toContain('write_outcome_unknown');
     const restarted = new LarkDocumentDeliveryStore(dir), recovered = restarted.findObject('cli_target', 'later-session', 'doc_created')!;
     expect(recovered.requestId).toBe(input.requestId);
     await expect(finalizeLarkDocumentDelivery(recovered, { ...context(), sessionId: 'later-session', identityTurnId: 'om_later' }, restarted, t.deps)).resolves.toMatchObject({ document_delivery: { status: 'verified' } });
@@ -210,14 +221,14 @@ describe('delivery recovery after partial state writes', () => {
     await expect(executeTrackedLarkDocument(update, context(), restarted, recovered, async () => ({}))).rejects.toThrow('write_outcome_unknown');
   });
   it('returns known creation output after journal failure and uses only host receipt to recover', async () => {
-    vi.useFakeTimers(); const t = setup(); let creates = 0;
-    t.deps.execute = async () => { creates++; await new Promise(r => setTimeout(r, 1000)); chmodSync(t.store.root, 0o500); return { data: { document: { document_id: 'doc_persist_failed' } } }; };
-    const operation = deliverLarkDocument(input, context(), t.store, t.deps);
-    const observed = operation.then(result => result, error => ({ error: String(error) }));
-    await vi.advanceTimersByTimeAsync(1000);
+    // Real timers: the fake-timer + single-microtask drain in the bun shim leaves
+    // the post-create journal chain unsettled, while the scenario needs no clock
+    // control. The short delay only keeps execute genuinely asynchronous.
+    const t = setup(); let creates = 0;
+    t.deps.execute = async () => { creates++; await new Promise(r => setTimeout(r, 20)); chmodSync(t.store.root, 0o500); return { data: { document: { document_id: 'doc_persist_failed' } } }; };
     let result: any;
     try {
-      result = await observed;
+      result = await deliverLarkDocument(input, context(), t.store, t.deps);
       const stillUnavailable = await deliverLarkDocument(input, context(), new LarkDocumentDeliveryStore(dir), t.deps);
       expect(stillUnavailable).toMatchObject({ data: { document: { document_id: 'doc_persist_failed' } }, document_delivery: { status: 'journal_persist_failed' } });
       expect(creates).toBe(1);

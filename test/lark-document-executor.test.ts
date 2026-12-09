@@ -59,8 +59,15 @@ describe('owner transfer API protocol', () => {
       await new Promise(r => setTimeout(r, 200)); return { code: 0, data: { metas: [{ doc_token: 'doc_id', owner_id: 'ou_target' }] } };
     } } } };
     const operation = verifyLarkDocumentOwner(client, 'doc_id', { memberType: 'openid', memberId: 'ou_target', openId: 'ou_target', source: 'requester' }, deadline.signal);
-    const rejected = expect(operation).rejects.toThrow('timed_out');
-    await vi.advanceTimersByTimeAsync(101); await rejected; await vi.advanceTimersByTimeAsync(200);
+    // Advance the deadline first so the rejection is already queued before the
+    // assertion subscribes: bun's expect(pending).rejects blocks synchronously
+    // and would never let the fake timer run (vitest returns a promise instead).
+    await vi.advanceTimersByTimeAsync(101);
+    let error: unknown;
+    try { await operation; } catch (caught) { error = caught; }
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain('timed_out');
+    await vi.advanceTimersByTimeAsync(200);
     expect(auth).not.toHaveBeenCalled(); deadline.dispose();
   });
 
