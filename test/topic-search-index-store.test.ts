@@ -243,6 +243,41 @@ describe('topic index synchronization and merge', () => {
     expect(documents().find(doc => doc.message_id === 'om_late_1')).toMatchObject({ related_session_ids: null });
   });
 
+  it('updates relation metadata in place without rebuilding the FTS row when text is unchanged', async () => {
+    session('om_target');
+    jsonl('queues/om_source.jsonl',[
+      { messageId: 'om_link', content: 'stable link body', rootId: 'om_target', chatId: 'oc_target', createTime: 1000, senderType: 'user' },
+      { messageId: 'om_other', content: 'untouched other body', rootId: 'om_target', chatId: 'oc_target', createTime: 2000, senderType: 'user' },
+    ]);
+    await syncTopicIndex(dataDir);
+    const beforeLink = documents().find(doc => doc.message_id === 'om_link');
+    const beforeOther = documents().find(doc => doc.message_id === 'om_other');
+    expect(beforeLink).toMatchObject({ anchor: 'om_target', related_session_ids: null });
+    expect(beforeOther?.id).toBeGreaterThan(beforeLink!.id);
+    const ftsRowidsForStableTerm = (): number[] => {
+      const db = openTopicIndex(dataDir,{ readOnly: true });
+      try {
+        return db.prepare("SELECT rowid FROM docs_fts WHERE docs_fts MATCH 'stable' ORDER BY rowid").all()
+          .map(raw => z.object({ rowid: z.number() }).parse(raw).rowid);
+      } finally { db.close(); }
+    };
+    expect(ftsRowidsForStableTerm()).toEqual([beforeLink!.id]);
+
+    const source = session('om_source');
+    await syncTopicIndex(dataDir);
+
+    const afterLink = documents().find(doc => doc.message_id === 'om_link');
+    expect(afterLink?.id).toBe(beforeLink!.id);
+    expect(afterLink).toMatchObject({ anchor: 'om_target', related_session_ids: [source.sessionId] });
+    // The higher-id untouched row stays in place too; the previous delete+insert
+    // rebuild would have allocated om_link a fresh id above om_other.
+    expect(documents().find(doc => doc.message_id === 'om_other')?.id).toBe(beforeOther!.id);
+    expect(ftsRowidsForStableTerm()).toEqual([beforeLink!.id]);
+    const visible = searchTopics(dataDir,{ query: 'stable link' },[],{ visibleSessionIds: new Set([source.sessionId]) }).results[0];
+    expect(visible).toMatchObject({ anchor: 'om_target' });
+    expect(visible.relatedSessions?.map(item => item.sessionId)).toEqual([source.sessionId]);
+  });
+
   it('preserves every app link when a non-first source store is unreadable', async () => {
     const appA = 'cli_multi_a'; const appB = 'cli_multi_b';
     init(appA); const sourceA = createSession('oc_source','om_source','source A','group','thread');
