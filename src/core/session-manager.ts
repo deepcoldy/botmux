@@ -149,7 +149,7 @@ import { ensureDefaultWhiteboard, getWhiteboard, whiteboardEnabled } from '../se
 import { botAutoWorktreeEnabled } from '../services/default-worktree.js';
 import { unpinnedSessionWorkingDir } from './working-dir-range.js';
 import { armSilentScheduledTurn, disarmSilentScheduledTurn } from './silent-schedule-turns.js';
-import { attachmentsRoot, getAttachmentsDir, safeAttachmentFileName } from './attachment-path.js';
+import { attachmentsRoot, getAttachmentsDir, getHostAttachmentsDir, hostAttachmentsRoot, safeAttachmentFileName } from './attachment-path.js';
 import { resolveRegularGroupMode } from '../services/chat-reply-mode-store.js';
 import { beginReplyTargetTurn, pickTurnReplyTarget } from './reply-target.js';
 import { readDeferredTopicBinding, removeDeferredTopicBinding } from './deferred-topic-binding.js';
@@ -748,7 +748,14 @@ export function getProjectScanDirs(ds?: DaemonSession): string[] {
 
 // ─── Attachment download ─────────────────────────────────────────────────────
 
-export async function downloadResources(larkAppId: string, messageId: string, resources: MessageResource[], senderOpenId?: string, assistantOwnerOpenId?: string): Promise<{ attachments: LarkAttachment[]; needLogin: boolean }> {
+export async function downloadResources(
+  larkAppId: string,
+  messageId: string,
+  resources: MessageResource[],
+  senderOpenId?: string,
+  assistantOwnerOpenId?: string,
+  storage: 'host' | 'shared' = 'host',
+): Promise<{ attachments: LarkAttachment[]; needLogin: boolean }> {
   if (resources.length === 0) return { attachments: [], needLogin: false };
 
   const attachments: LarkAttachment[] = [];
@@ -757,9 +764,13 @@ export async function downloadResources(larkAppId: string, messageId: string, re
   // Feishu ids always pass). SOFT-fail rather than let it propagate: an invalid appId
   // must not sink the whole message (event-dispatcher would drop the text too). Log and
   // return no attachments, same shape as a download failure — the text still processes.
+  // Host downloads use the read-only host-attachments area. Only an explicit
+  // in-sandbox caller (quoted) keeps the legacy shared writable bucket.
   let dir: string;
   try {
-    dir = getAttachmentsDir(larkAppId, messageId, assistantOwnerOpenId);
+    dir = storage === 'host'
+      ? getHostAttachmentsDir(larkAppId, messageId, assistantOwnerOpenId)
+      : getAttachmentsDir(larkAppId, messageId, assistantOwnerOpenId);
   } catch (err: any) {
     logger.warn(`[${larkAppId}] skipping attachment download — unusable appId as path segment: ${err.message}`);
     return { attachments: [], needLogin: false };
@@ -774,7 +785,7 @@ export async function downloadResources(larkAppId: string, messageId: string, re
       // attachment. They can see what they just posted, and the download is
       // attributed to them rather than to whoever happens to be logged in.
       await downloadMessageResource(larkAppId, resMessageId, res.key, res.type, savePath, senderOpenId,
-        { withinRoot: attachmentsRoot(), ...(res.fallbackMessageIds ? { fallbackMessageIds: res.fallbackMessageIds } : {}) });
+        { withinRoot: storage === 'host' ? hostAttachmentsRoot() : attachmentsRoot(), ...(res.fallbackMessageIds ? { fallbackMessageIds: res.fallbackMessageIds } : {}) });
       const attachment: LarkAttachment = { type: res.type, path: savePath, name: res.name, resourceKey: res.key };
       // Sniffing is best-effort: a successfully downloaded attachment must remain available.
       try {

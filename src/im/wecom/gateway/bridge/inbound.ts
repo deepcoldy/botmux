@@ -136,7 +136,19 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
   const policy = this.policy();
   const message = wecomCommandMessage(inbound, name => gatewayHandlesCommand(policy, name));
   stopBesideTheLane.call(this, message);
-  return this.enqueue(async () => {
+  // Register before the lane wait: a stop must also cover a media message still
+  // queued behind another user's download. The entry is removed on every settle.
+  const admission: WecomInflightMediaAdmission | undefined = this.options.media
+    && (message.attachments.length || message.quote?.attachments?.length)
+    ? {
+      userId: message.userId,
+      chatType: message.chatType,
+      conversationId: message.conversationId,
+      controller: new AbortController(),
+    }
+    : undefined;
+  if (admission) this.mediaAdmissions.add(admission);
+  const queued = this.enqueue(async () => {
     if (this.halted) {
       this.admission('halted', message);
       return;
@@ -189,19 +201,20 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
       await refuseTurn.call(this, ctx, 'busy', '会话已暂停或管理操作尚未确认，请先在Dashboard恢复或检查会话。');
       return;
     }
-    if (media.length && this.options.media) {
-      // Published before the await so the synchronous /stop fast path can mark
-      // this admission even while the download is in flight and no task exists.
-      const admission: WecomInflightMediaAdmission = {
-        userId: message.userId,
-        chatType: message.chatType,
-        conversationId: message.conversationId,
-      };
-      this.inflightMediaAdmission = admission;
+    if (media.length && this.options.media && admission) {
       try {
         let attachments: WecomLocalAttachment[];
         try {
-          attachments = await saveWecomAttachments(message.messageId, media, this.options.media);
+          if (admission.stopKey) {
+            // Cancelled while still queued behind another lane job: do not even
+            // start the download; the queued /stop command owns the reply.
+            this.stopCancelledAdmissions.add(admission.stopKey);
+            return;
+          }
+          attachments = await saveWecomAttachments(message.messageId, media, {
+            ...this.options.media,
+            signal: admission.controller.signal,
+          });
         } catch (error) {
           if (admission.stopKey) {
             // The user stopped while the download was failing/slow: report the
@@ -222,14 +235,15 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
         }
         await admitTask.call(this, ctx, turn, sessionId, attachments, admission);
       } finally {
-        if (this.inflightMediaAdmission === admission) {
-          this.inflightMediaAdmission = undefined;
-        }
+        this.mediaAdmissions.delete(admission);
       }
     } else {
       await admitTask.call(this, ctx, turn, sessionId);
     }
   });
+  return admission
+    ? queued.finally(() => { this.mediaAdmissions.delete(admission); })
+    : queued;
 }
 
 /** What the user is told when the media of a message could not be taken. */
@@ -258,20 +272,18 @@ function stopBesideTheLane(this: WecomBridge, message: WecomInboundMessage): voi
     || message.text.trim().toLowerCase() !== '/stop') {
     return;
   }
-  const inflight = this.inflightMediaAdmission;
-  if (inflight
-    && !inflight.stopKey
-    && inflight.userId === message.userId
-    && inflight.chatType === message.chatType
-    && inflight.conversationId === message.conversationId
-    && this.capability(message, false) !== 'denied') {
-    // The media task does not exist yet (download in flight) and this /stop
-    // comes from its sender in its conversation, who may still talk here (the
-    // lane's own admission check: a first grant or open private chat has no
-    // task yet for allowed() to find). Record which /stop cancelled it, so the
-    // admission discards its bytes and never creates a task, and only this
-    // /stop is told so. Runs synchronously ahead of the queued tick and lane jobs.
-    inflight.stopKey = eventKey;
+  const candidates = [...this.mediaAdmissions].filter(item => !item.stopKey
+    && item.userId === message.userId
+    && item.chatType === message.chatType
+    && item.conversationId === message.conversationId);
+  if (candidates.length && this.capability(message, false) !== 'denied') {
+    // Cancel every admission already received for this requester in this
+    // conversation, whether still queued or currently downloading. Messages
+    // received later are not in this snapshot and are unaffected.
+    for (const admission of candidates) {
+      admission.stopKey = eventKey;
+      admission.controller.abort();
+    }
     return;
   }
   if (!this.allowed(message.userId)) {
@@ -783,9 +795,7 @@ async function admitTask(
   }
   this.save();
   // The task exists now: a /stop from here on finds and stops it like any task.
-  if (admission && this.inflightMediaAdmission === admission) {
-    this.inflightMediaAdmission = undefined;
-  }
+  if (admission) this.mediaAdmissions.delete(admission);
   this.admission('accepted', message);
   // A failed acknowledgement must never remove durable admission.
   try {

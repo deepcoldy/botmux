@@ -428,7 +428,7 @@ export async function runWecomCommand(args: string[], deps: WecomCommandDeps = {
               .update(JSON.stringify([resolve(config.managedCore.stateDir), config.managedCore.botId]))
               .digest('hex'),
             // The managed core's data dir is its state dir (index-core-only.ts):
-            // inbound media go into its per-bot attachment bucket.
+            // inbound media go into its host-only per-bot attachment bucket.
             media: { dir: wecomCoreAttachmentsDir(config.managedCore.stateDir, config.managedCore.botId) },
           }
           : {}),

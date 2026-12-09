@@ -1,7 +1,8 @@
 /**
  * 附件目录 TTL 回收。
  *
- * 入站消息的图片/文件/视频下载到 dataDir/attachments/<appId>/<messageId>/，
+ * 入站消息的图片/文件/视频分别下载到 dataDir/host-attachments/<appId>/<messageId>/
+ * （宿主直接下载）与 dataDir/attachments/<appId>/<messageId>/（沙盒内工具写桶），
  * 仅供产生它的那一个 CLI turn 引用；turn 结束后没有后续读者，旧实现永不清理，
  * 随消息量线性增长（现网单个 app 桶已达 976MB，且私聊文件长期留存有隐私面）。
  *

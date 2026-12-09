@@ -53,7 +53,7 @@ import { createPrStateLookup } from './core/decision-board/github-pr-state.js';
 import { lookupChatAcrossBots } from './core/decision-board/chat-lookup.js';
 import { createBoardChatProbes, sameOwnerAs } from './services/board-chat-probes.js';
 import { resolveDashboardOrigin } from './core/workbench-link.js';
-import { getAttachmentsDir } from './core/attachment-path.js';
+import { attachmentsRoot, getHostAttachmentsDir, hostAttachmentsRoot } from './core/attachment-path.js';
 import { scheduleTimeZone } from './utils/timezone.js';
 import { authorizeVcMeetingSummaryShare } from './services/vc-meeting-send-policy.js';
 import { globalVcMeetingAgentConfigLive } from './global-config.js';
@@ -40598,14 +40598,19 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // 的会话库里，会话被无限期保护、可能 14 天后才被继续——这些目录即使超龄也
   // 跳过。保护集合来自上面刚完成首次加载的本 bot 会话库；读不出来就跳过本轮，
   // 不在缺保护集合时删除。只扫本桶：别的 bot 的桶由它自己的 daemon 回收。
-  const attachmentPrune = pruneBotAttachments({
-    attachmentsRoot: join(config.session.dataDir, 'attachments'),
-    appId: cfg.larkAppId,
-  });
-  if (attachmentPrune.status === 'skipped') {
-    logger.warn(`[attachments] startup prune skipped: ${attachmentPrune.error}`);
-  } else if (attachmentPrune.removedDirs > 0) {
-    logger.info(`[attachments] startup prune removed ${attachmentPrune.removedDirs} old message dirs`);
+  // Both storage areas expire by the same TTL: the legacy shared writable bucket
+  // and the host-only read-only download area. A relay override can make them
+  // equal, so de-duplicate before sweeping.
+  for (const root of new Set([attachmentsRoot(), hostAttachmentsRoot()])) {
+    const attachmentPrune = pruneBotAttachments({
+      attachmentsRoot: root,
+      appId: cfg.larkAppId,
+    });
+    if (attachmentPrune.status === 'skipped') {
+      logger.warn(`[attachments] startup prune skipped: ${attachmentPrune.error}`);
+    } else if (attachmentPrune.removedDirs > 0) {
+      logger.info(`[attachments] startup prune removed ${attachmentPrune.removedDirs} old message dirs`);
+    }
   }
   let occupancyState: sessionStore.OccupancyClaimResult | 'error' | undefined;
   const claimOccupancy = (): void => {
@@ -43153,7 +43158,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       return owner ? (await resolveSender(cfg.larkAppId, owner, 'user'))?.name : undefined;
     },
     timeZone: () => scheduleTimeZone(),
-    batchAttachmentsDir: batchId => getAttachmentsDir(cfg.larkAppId, `board-${batchId}`),
+    batchAttachmentsDir: batchId => getHostAttachmentsDir(cfg.larkAppId, `board-${batchId}`),
     banner: ({ batchId, count, locale }) => tr('decisionBoard.batch_banner', { id: batchId, count }, locale),
     deliver: input => withBotTurnAdmission(cfg.larkAppId, () => deliverOwnerBatchTurn({
       larkAppId: cfg.larkAppId,

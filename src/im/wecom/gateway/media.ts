@@ -9,7 +9,7 @@
  * multiple of 32 bytes — so padding is removed by hand, not by the cipher's
  * 16-byte PKCS#7 check. (developer.work.weixin.qq.com/document/path/101463)
  *
- * Files land in `<core data dir>/attachments/<core bot id>/wecom-<msgid>-<random>/`: the
+ * Files land in `<core data dir>/host-attachments/<core bot id>/wecom-<msgid>-<random>/`: the
  * same per-bot bucket Feishu downloads use (core/attachment-path.ts), so the
  * dedicated core's startup prune (core/attachment-prune.ts) reclaims them like
  * any other inbound attachment. Nothing here is told by the user where to write.
@@ -36,12 +36,14 @@ export interface WecomLocalAttachment {
 }
 
 export interface WecomMediaOptions {
-  /** The core bot's attachment bucket: `<core data dir>/attachments/<core bot id>`. */
+  /** The core bot's host-only attachment bucket: `<core data dir>/host-attachments/<core bot id>`. */
   dir: string;
   /** Tests only (production: global fetch). */
   download?: typeof fetch;
   /** Per-item size cap; defaults to WECOM_MEDIA_MAX_BYTES. */
   maxBytes?: number;
+  /** Cancels the whole message's downloads (a matching `/stop`). */
+  signal?: AbortSignal;
   /** Tests only: runs once the message directory is created and validated,
    *  before any file is written (where a racing CLI could swap it). */
   afterDirectory?: (dir: string) => void;
@@ -139,15 +141,15 @@ export function truncateUtf8Name(name: string, maxBytes: number): string {
 }
 
 /**
- * The managed core's per-bot attachment bucket: `attachmentsRoot()` of a core
- * whose data dir is `stateDir` (core/attachment-path.ts), then the core bot id —
- * the bucket that core's startup prune scans for its bot.
+ * The managed core's per-bot host-only attachment bucket: `hostAttachmentsRoot()`
+ * of a core whose data dir is `stateDir` (core/attachment-path.ts), then the core
+ * bot id — the bucket that core's startup prune scans for its bot.
  */
 export function wecomCoreAttachmentsDir(stateDir: string, coreBotId: string): string {
   if (!/^[A-Za-z0-9._-]+$/.test(coreBotId) || /^\.+$/.test(coreBotId)) {
     throw new Error(`wecom: unsafe core bot id for an attachment bucket: ${JSON.stringify(coreBotId)}`);
   }
-  return join(resolve(stateDir), 'attachments', coreBotId);
+  return join(resolve(stateDir), 'host-attachments', coreBotId);
 }
 
 /** A message id as a directory name; anything unusual is hashed. */
@@ -223,7 +225,14 @@ export async function saveWecomAttachments(
   const maxBytes = options.maxBytes ?? WECOM_MEDIA_MAX_BYTES;
   const download = options.download ?? fetch;
   const failed = new AbortController();
-  const signal = AbortSignal.any([failed.signal, AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)]);
+  const signal = AbortSignal.any([
+    failed.signal,
+    AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+    ...(options.signal ? [options.signal] : []),
+  ]);
+  if (options.signal?.aborted) {
+    throw new WecomMediaError('download', 'media download aborted');
+  }
   let fetched: Array<{ data: Buffer; disposition: string | null }>;
   try {
     fetched = await Promise.all(items.map(item => fetchOne(item, download, maxBytes, signal).catch((error: unknown) => {
@@ -278,14 +287,13 @@ export async function saveWecomAttachments(
 }
 
 /**
- * A fresh directory for one message inside the bucket, validated the way the
- * Feishu download validates its own (core/attachment-write.ts). The bucket is
- * writable from the CLI's file sandbox, so it may hold planted symlinks: the
- * deepest existing ancestor must resolve inside the attachment root before
- * mkdir, the message directory is always a new name (never one that is already
- * there, planted or left over) created without following links, its mode is set
- * through a no-follow descriptor, and its identity is what every file write
- * re-checks before publishing.
+ * A fresh directory for one message inside the host-only bucket, with the same
+ * containment and inode checks used by Feishu downloads. The normal production
+ * bucket is read-only to the CLI, so the guard/open race is structurally absent;
+ * these checks remain defense in depth for relay/custom roots. The message
+ * directory is always a new name (never one already there), created without
+ * following links, its mode is set through a no-follow descriptor, and its
+ * identity is what every file write re-checks before publishing.
  */
 function createMessageDirectory(bucketDir: string, messageId: string): { dir: string; guard: DownloadDirGuard } {
   const bucket = resolve(bucketDir);

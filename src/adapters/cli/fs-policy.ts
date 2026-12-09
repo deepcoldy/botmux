@@ -137,6 +137,9 @@ export interface FsPolicyContext {
   /** 个人助理模式：owner 的附件桶 `attachments/<appId>/u/<open_id>`，替代整 bot 的
    *  `attachments/<appId>` readWrite。缺省（非助理模式）仍授整个 bot 桶。 */
   attachmentsBucket?: string;
+  /** Host-written downloads, always read-only to the CLI. Assistant mode scopes
+   *  this to the owner's bucket; the default is the current bot's host bucket. */
+  hostAttachmentsBucket?: string;
   /** 个人助理模式开关。开了之后：① 不授整 bot 的 `session-stores/<appId>`（sessions.db
    *  里存着每个会话最近一条用户输入，不是纯元数据；CLI 走 daemon IPC 解析会话）；② 不给
    *  lark-cli 自己的 appsecret 密文 + 主密钥（拿到就能自己换 tenant token，绕过「bot 身份
@@ -1246,6 +1249,12 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   // host's validation and its open/rename — a cross-process race no path-based
   // check can close — and a read-only bucket removes that class outright.
   push([ctx.attachmentsBucket ?? `${ctx.sessionDataDir}/attachments/${ctx.currentAppId}`], ctx.withholdSendCredential ? 'readOnly' : 'readWrite', 'internal');
+  // Host downloads live outside that writable tree and are always read-only.
+  // A separate bind/rule also works on macOS: the CLI cannot rename or replace
+  // this host-only source through the shared attachments mount.
+  const hostAttachmentsBucket = normalizeFsPath(ctx.hostAttachmentsBucket ?? `${ctx.sessionDataDir}/host-attachments/${ctx.currentAppId}`);
+  if (!hostAttachmentsBucket) throw new Error('invalid host attachments bucket');
+  push([hostAttachmentsBucket], 'readOnly', 'mandatory');
   if (ctx.protectedResults === true) {
     // bwrap needs a real directory bind; Seatbelt additionally receives the
     // finalReadOnlyPaths rule below. The directory contains metadata only and
@@ -1591,11 +1600,11 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
 
   // Deepest-prefix grants inside a withheld keystore must not survive at all:
   // otherwise a sibling/token/future-file grant would beat the mandatory parent.
-  const readonlyCeilings = (ctx.protectedReadOnlyPaths ?? []).map(path => {
+  const readonlyCeilings = [hostAttachmentsBucket, ...(ctx.protectedReadOnlyPaths ?? []).map(path => {
     const normalized = normalizeFsPath(path);
     if (!normalized) throw new Error('invalid protected read-only root');
     return normalized;
-  });
+  })];
   if ((ctx.protectedDenyPaths ?? []).some(path => !normalizeFsPath(path))) throw new Error('invalid protected credential root');
   // A RW ancestor can rename a directory containing a protected mount and
   // replace the host pathname used by a future worker/credential lookup.

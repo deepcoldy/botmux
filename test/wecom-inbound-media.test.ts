@@ -93,8 +93,8 @@ describe('企微入站媒体：识别与命名', () => {
     expect(contentDispositionName('attachment; filename=..')).toBeUndefined();
     expect(contentDispositionName(null)).toBeUndefined();
   });
-  it('附件桶就是专用 core 数据目录下 attachments/<core bot id>', () => {
-    expect(wecomCoreAttachmentsDir('/data/core', 'local_wecom_abc')).toBe('/data/core/attachments/local_wecom_abc');
+  it('附件桶就是专用 core 数据目录下 host-attachments/<core bot id>', () => {
+    expect(wecomCoreAttachmentsDir('/data/core', 'local_wecom_abc')).toBe('/data/core/host-attachments/local_wecom_abc');
     expect(() => wecomCoreAttachmentsDir('/data/core', '..')).toThrow();
     expect(() => wecomCoreAttachmentsDir('/data/core', 'a/b')).toThrow();
   });
@@ -542,6 +542,87 @@ describe('企微入站媒体：复审回归（符号链接、/stop 归属、文�
     expect(f.trigger).not.toHaveBeenCalled();
     expect(f.replyTo('b-stop')).toEqual(['当前没有运行中的任务。']);
     expect(f.replyTo('a-stop')).toEqual(['已停止该消息的处理。']);
+  });
+
+  it('/stop：另一条下载占住 lane 时，后排媒体也能在排在前面的 tick 前取消', async () => {
+    const dir = tempDir();
+    const transport = { reply: vi.fn(async () => {}), send: vi.fn(async () => {}) };
+    const trigger = vi.fn(async () => ({ ok: true, triggerId: 'turn', target: { kind: 'turn', sessionId: 'session' } }));
+    const core: WecomCore = {
+      trigger,
+      result: vi.fn(async () => ({ ok: true, state: 'completed', output: { content: 'ANSWER' } })),
+      interrupt: vi.fn(async () => {}),
+    };
+    let releaseAlice!: (response: Response) => void;
+    const download = vi.fn((input: string | URL | Request) => {
+      if (String(input).endsWith('/alice')) return new Promise<Response>(resolve => { releaseAlice = resolve; });
+      return Promise.resolve(new Response(encrypt(png, aesKey)));
+    }) as unknown as typeof fetch;
+    const bridge = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice', 'bob'], transport, core,
+      policy: () => ({ allowedUsers: ['alice', 'bob'], disableStreamingCard: true }),
+      media: { dir: join(dir, 'media'), download },
+    });
+    bridge.localPeerIds = () => [];
+    const privateImage = (id: string, userId: string): WecomInboundMessage => ({
+      messageId: id, userId, conversationId: userId, chatType: 'single', text: '',
+      attachments: [{ type: 'image', url: `https://w/${id}`, aesKey }], replyContext: { requestId: id },
+    });
+
+    const alice = bridge.receive(privateImage('alice', 'alice'));
+    await vi.waitFor(() => expect(download).toHaveBeenCalledTimes(1));
+    const bob = bridge.receive(privateImage('bob', 'bob'));
+    const tick = bridge.tick();
+    const stop = bridge.receive(stopFrom('bob-stop', 'bob', { chatType: 'single', conversationId: 'bob' }));
+    releaseAlice(new Response(encrypt(png, aesKey)));
+    await Promise.all([alice, bob, tick, stop]);
+
+    expect(trigger.mock.calls.map(call => call[0].source.requestId)).not.toContain('bob');
+    expect(messageDirs(join(dir, 'media'), 'bob')).toEqual([]);
+  });
+
+  it('/stop：同一发送人的多张排队媒体一并取消，并立即 abort 当前下载', async () => {
+    const dir = tempDir();
+    const transport = { reply: vi.fn(async () => {}), send: vi.fn(async () => {}) };
+    const trigger = vi.fn(async () => ({ ok: true, triggerId: 'turn', target: { kind: 'turn', sessionId: 'session' } }));
+    const core: WecomCore = {
+      trigger,
+      result: vi.fn(async () => ({ ok: true, state: 'completed', output: { content: 'ANSWER' } })),
+      interrupt: vi.fn(async () => {}),
+    };
+    const events: string[] = [];
+    let releaseFirst!: (response: Response) => void;
+    const download = vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).endsWith('/second')) return Promise.resolve(new Response(encrypt(png, aesKey)));
+      return new Promise<Response>((resolve, reject) => {
+        releaseFirst = resolve;
+        init?.signal?.addEventListener('abort', () => { events.push('abort'); reject(new Error('aborted')); }, { once: true });
+      });
+    }) as unknown as typeof fetch;
+    const bridge = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice'], transport, core,
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true }),
+      media: { dir: join(dir, 'media'), download },
+    });
+    bridge.localPeerIds = () => [];
+    const image = (id: string): WecomInboundMessage => ({
+      messageId: id, userId: 'alice', conversationId: 'alice', chatType: 'single', text: '',
+      attachments: [{ type: 'image', url: `https://w/${id}`, aesKey }], replyContext: { requestId: id },
+    });
+
+    const first = bridge.receive(image('first'));
+    await vi.waitFor(() => expect(download).toHaveBeenCalledTimes(1));
+    const second = bridge.receive(image('second'));
+    const tick = bridge.tick();
+    const stop = bridge.receive(stopFrom('alice-stop', 'alice', { chatType: 'single', conversationId: 'alice' }));
+    events.push('release');
+    releaseFirst(new Response(encrypt(png, aesKey)));
+    await Promise.all([first, second, tick, stop]);
+
+    expect(events).toEqual(['abort', 'release']);
+    expect(trigger).not.toHaveBeenCalled();
+    expect(download).toHaveBeenCalledTimes(1);
+    expect(transport.reply).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'alice-stop' }), '已停止该消息的处理。');
   });
 
   it('过期附件：任务还没派发出去时附件目录被清理，不把失效路径交给 core，而是告诉用户重发', async () => {

@@ -51,11 +51,13 @@ export type {
   WecomBridgePolicy,
 } from './bridge/types.js';
 
-/** A media message being downloaded before its task exists (see WecomBridge.inflightMediaAdmission). */
+/** A media message queued or downloading before its task exists (see WecomBridge.mediaAdmissions). */
 export interface WecomInflightMediaAdmission {
   userId: string;
   chatType: string;
   conversationId: string;
+  /** Aborts the current download as soon as a matching `/stop` arrives. */
+  controller: AbortController;
   /** Key of the `/stop` message that cancelled this admission, once one did. */
   stopKey?: string;
 }
@@ -75,16 +77,12 @@ export class WecomBridge {
   savedState: string | undefined = undefined;
   /** When this bridge last pruned its state (bridge/prune.ts); unset until the first prune. Memory only. */
   lastPruneAt: number | undefined = undefined;
-  /**
-   * The one media admission currently downloading inside the serial lane. The
-   * synchronous `/stop` fast path records on it the key of the `/stop` that
-   * cancels it, before its task exists. It is matched by who sent it in which
-   * conversation, not by route: the route of a group message follows the
-   * session mode, which may change during the download. The lane runs one
-   * admission at a time; memory-only is enough because a restart kills the
-   * in-flight download and the message is redelivered.
-   */
-  inflightMediaAdmission: WecomInflightMediaAdmission | undefined = undefined;
+  /** Every media admission received but not yet saved as a task, including ones
+   * still queued behind another lane job. A matching `/stop` marks and aborts
+   * all of them before a queued tick can dispatch. Entries are removed when the
+   * task is saved or the receive job settles. Memory-only: a restart kills the
+   * download and the message is redelivered. */
+  readonly mediaAdmissions = new Set<WecomInflightMediaAdmission>();
   /** Keys of the `/stop` messages that cancelled a media admission before its
    *  task existed. Each is consumed by that same `/stop` in the lane for its
    *  reply, so the receipt reaches the requester and nobody else. Memory only. */

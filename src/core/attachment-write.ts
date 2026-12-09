@@ -1,11 +1,12 @@
 /**
- * Publishing downloaded bytes into an attachment bucket that a sandboxed CLI can
- * write to. The bucket directory, an ancestor or a file name may be a planted
- * symlink, and the CLI runs concurrently, so a path checked once can be swapped
- * before it is written: containment is checked before mkdir, the validated
- * directory's identity is remembered, the bytes go to a fresh exclusive staging
- * file opened right after the check, and they are published by rename only into
- * that same directory (identity and containment re-checked right before).
+ * Publishing downloaded bytes with containment, inode and exclusive-create
+ * checks. Normal host downloads now land in `host-attachments`, which the CLI
+ * can only read, eliminating the writable-bucket guard/open race by construction.
+ * These checks remain necessary for the legacy shared bucket and relay/custom
+ * roots: a path checked once can still be swapped before it is written there.
+ * Containment is checked before mkdir, the validated directory's identity is
+ * remembered, bytes go to a fresh exclusive staging file, and publication uses
+ * rename/link only into that same directory (identity and containment re-checked).
  *
  * Shared by the Feishu resource download (im/lark/client.ts) and the WeCom
  * gateway's inbound media (im/wecom/gateway/media.ts).
