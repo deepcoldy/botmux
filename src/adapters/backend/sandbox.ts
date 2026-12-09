@@ -30,7 +30,7 @@ import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
-import { accessForPath, compileToBwrap, mergeFsRules, relocateSymlinkedBaselineRules, type FsPolicy, type FsRule } from '../cli/fs-policy.js';
+import { accessForPath, canonicalizeUserAllowRules, compileToBwrap, mergeFsRules, relocateSymlinkedBaselineRules, type FsPolicy, type FsRule } from '../cli/fs-policy.js';
 import { bwrapExecutable, bwrapNamespaceDocUrl, classifyBwrapNamespaceFailure, type BwrapNamespaceFailure } from '../../core/system-bwrap.js';
 import { CA_BUNDLE_ENV_KEYS, PROXY_ENV_KEYS } from '../../utils/child-env.js';
 import { isStandaloneBinary } from '../../core/self-spawn.js';
@@ -1415,7 +1415,11 @@ export function prepareDirectSandbox(opts: {
   // Lexical host-tool roots can be shallower than their canonical aliases.
   // Bind only canonical destinations, then merge/sort again so a later parent
   // bind cannot re-expose an earlier deny through the alternate spelling.
-  const policy: FsPolicy = { ...opts.policy, rules: mergeFsRules(relocated.rules.map(rule => ({
+  const resolvedRules = canonicalizeUserAllowRules(
+    relocated.rules,
+    (path) => { try { return realpathSync(path); } catch { return undefined; } },
+  );
+  const policy: FsPolicy = { ...opts.policy, rules: mergeFsRules(resolvedRules.map(rule => ({
     ...rule, path: executableDirectoryPath(rule.path, directoryAliases),
   }))) };
   if (opts.bytedcliBroker) {
