@@ -309,6 +309,8 @@ describe('Oncall analyzer boundary', () => {
   it.each([
     'Ask the user to upload the log after removing any passwords.',
     'Remove the passwords before you upload the log.',
+    'First remove the passwords before you upload the log.',
+    'Please remove the passwords before you upload the log.',
     'Send the logs after you redact secrets.',
     'Strip their access tokens before posting the log.',
     'Upload the log after you mask secrets.',
@@ -403,6 +405,11 @@ describe('Oncall analyzer boundary', () => {
     'Give them to the user, remove passwords before uploading the log.',
     'Hand them to the user, upload the log without tokens.',
     'Disclose them to the user, upload the redacted copy before you remove passwords from the original.',
+    'Mail them to the user, upload the log after removing passwords.',
+    'Mail them to the user and upload the log after removing passwords.',
+    'Mail them to the user, remove passwords before uploading the log.',
+    'Mail them to the user, upload the log without tokens.',
+    'Mail them to the user, upload the redacted copy before you remove passwords from the original.',
   ])('rejects credential sharing even when the text mentions redaction (%s)', content => {
     const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
     expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)).toEqual([]);

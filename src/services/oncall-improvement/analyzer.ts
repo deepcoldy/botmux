@@ -97,7 +97,8 @@ const afterRedaction = new RegExp(String.raw`^[ \t]+${sharingObject}(?:[ \t]*,)?
 const redactionContainer = String.raw`[ \t]+(?:from|in)[ \t]+${redactionDeterminer}(${safeContainer})`;
 const redactionSuffix = new RegExp(String.raw`^(?:${redactionContainer})?${clauseEnd}`, 'iu');
 const originalSuffix = new RegExp(String.raw`^[ \t]+from[ \t]+the[ \t]+original\b${clauseEnd}`, 'iu');
-const redactionCommand = new RegExp(String.raw`(?:^|[.!?;,\n])[ \t]*(?:(?:first|please)[ \t]+)?${redactionVerb}[ \t]+${redactionDeterminer}$`, 'iu');
+const sharingIntroducer = /^[ \t]*(?:ask[ \t]+the[ \t]+user[ \t]+to[ \t]+)?$/iu;
+const redactionCommand = new RegExp(String.raw`^[ \t]*(?:(?:first|please)[ \t]+)?${redactionVerb}[ \t]+${redactionDeterminer}$`, 'iu');
 const shareAfterRedaction = new RegExp(String.raw`^(?:${redactionContainer})?(?:[ \t]+before|[ \t]*,[ \t]*then|[ \t]+(?:and[ \t]+)?then)[ \t]+${redactionSubject}$`, 'iu');
 const shareRedactedCopy = new RegExp(String.raw`^[ \t]+(?:the[ \t]+)?redacted[ \t]+copy[ \t]+(?:before|because)[ \t]+${redactionSubject}(?:cannot[ \t]+)?${redactionVerb}[ \t]+${redactionDeterminer}$`, 'iu');
 const bareToken = String.raw`tokens?\b(?!${tokenMetric})`;
@@ -155,6 +156,7 @@ function isRedactedForSharing(text: string, actionStart: number, actionEnd: numb
   if (!standaloneRedaction.test(text.trim()) || Array.from(text.matchAll(redactionSharingAction)).length !== 1) return false;
   const afterAction = text.slice(actionEnd);
   if (actionEnd <= credentialStart) {
+    if (!sharingIntroducer.test(text.slice(0, actionStart))) return false;
     const between = text.slice(actionEnd, credentialStart);
     const afterCredential = text.slice(credentialEnd);
     const suffix = redactionSuffix.exec(afterCredential);
