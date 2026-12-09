@@ -80,6 +80,45 @@ describe('worker fingerprint fallback and queue hold events', () => {
       .toBeGreaterThan(BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS);
   });
 
+  it('bounds the full-directory fallback with an mtime floor so stale jsonls are never opened', () => {
+    // Regression: maybeSwitchBridgeJsonl used to pass only minEventTimestampMs.
+    // The scanner applies that floor AFTER reading+parsing each file's 1MB tail,
+    // so every jsonl in a long-lived project dir was opened on each scan. The
+    // same floor must be handed to the scanner as minMtimeMs for stat() pruning.
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const markTimeMs = Date.now() - 2_000;
+    const queue = new BridgeTurnQueue();
+    queue.mark('t1', makeFingerprint(TEXT), markTimeMs, normaliseForFingerprint(TEXT));
+    const substringOpts: unknown[] = [];
+    const exactOpts: unknown[] = [];
+    const scope: Record<string, unknown> = {
+      bridgeJsonlDir: '/proj', bridgeJsonlPath: '/proj/own.jsonl', bridgeQueue: queue,
+      bridgeFingerprintScanLastMs: new Map<string, number>(),
+      BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      isHeldPendingMark, bridgeKnownSessionIds: new Set<string>(),
+      // Drive both finders the way the real policy does so we can inspect the
+      // options the worker builds, while keeping the decision a non-switch.
+      decideFingerprintSwitch: (input: {
+        findSubstring: (accept: (p: string) => boolean) => unknown;
+        findExact: (accept: (p: string) => boolean) => unknown;
+      }) => { input.findSubstring(() => true); input.findExact(() => true); return { action: 'no-match' }; },
+      findJsonlContainingFingerprint: (_d: string, _f: string, opts: unknown) => {
+        substringOpts.push(opts); return null;
+      },
+      findJsonlsContainingExactContent: (_d: string, _n: string, opts: unknown) => {
+        exactOpts.push(opts); return [];
+      },
+      bridgeApplyFingerprintSwitch: () => {}, log: () => {},
+    };
+    loadWorkerFunction<() => boolean>('maybeSwitchBridgeJsonl', scope)();
+    const floor = markTimeMs - 5_000;
+    expect(substringOpts).toHaveLength(1);
+    expect(substringOpts[0]).toMatchObject({ minEventTimestampMs: floor, minMtimeMs: floor });
+    expect(exactOpts).toHaveLength(1);
+    expect(exactOpts[0]).toMatchObject({ minEventTimestampMs: floor, minMtimeMs: floor });
+  });
+
   it('ends queue hold when Claude returns to its prompt', () => {
     const bridgeQueue = heldQueue();
     const stop = new Error('stop after the bridge step');

@@ -18552,6 +18552,15 @@ function maybeSwitchBridgeJsonl(): boolean {
     excludePath: bridgeJsonlPath,
     includeQueueOperations: true,
     minEventTimestampMs,
+    // Prune stale jsonls at stat(), before open + tail-read + JSON.parse.
+    // The event timestamp floor alone is applied only after each file's
+    // <=1MiB tail is read and parsed, so a long-lived project dir (thousands
+    // of session files) otherwise pays the full read/parse cost on every
+    // rate-limited fallback scan, pinning a worker core. An eligible event
+    // is written no earlier than its timestamp, so its file mtime is >= the
+    // same floor; the writeInput submit-confirm path already relies on this
+    // identical mtime guard.
+    minMtimeMs: minEventTimestampMs,
   };
   const decision = decideFingerprintSwitch({
     contentFingerprint: candidate.contentFingerprint,
