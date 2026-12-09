@@ -212,9 +212,12 @@ export class WecomTransport {
   sendCard(conversationId: string, card: WecomTemplateCard): Promise<void> {
     return this.enqueue(`aibot_send_msg_${randomUUID()}`, 'aibot_send_msg', { chatid: conversationId, msgtype: 'template_card', template_card: card });
   }
-  updateCard(event: WecomCardEvent, card: WecomTemplateCard): Promise<void> {
+  /** Replace the clicked card for the clicker, or with `everyone` for every member of the chat (no `userids`). */
+  updateCard(event: WecomCardEvent, card: WecomTemplateCard, options?: { everyone?: boolean }): Promise<void> {
     if (Date.now() - event.receivedAt >= 5000 || card.task_id !== event.taskId || event.botId !== this.options.botId) return Promise.reject(new Error('WeCom card event expired or mismatched'));
-    return this.enqueue(event.requestId, 'aibot_respond_update_msg', { response_type: 'update_template_card', template_card: card, userids: [event.userId] });
+    return this.enqueue(event.requestId, 'aibot_respond_update_msg', {
+      response_type: 'update_template_card', template_card: card, ...(options?.everyone ? {} : { userids: [event.userId] }),
+    });
   }
   send(conversationId: string, text: string): Promise<void> { return this.sendMarkdown(conversationId, text); }
   sendMarkdown(conversationId: string, text: string): Promise<void> {

@@ -12,6 +12,7 @@ import { enqueueWecomFeedbackEvent } from '../native-feedback.js';
 import { wecomFeedbackPolicy } from '../native-platform.js';
 import { nativeApproveRequest } from '../native-core.js';
 import { cliSupportsCompactAction } from '../../../../core/passthrough-commands.js';
+import { wecomNoticeCard } from '../presentation.js';
 import type { FeedbackPolicy } from '../../../../services/feedback-policy.js';
 import type { WecomCardEvent, WecomTemplateCard } from '../../protocol/types.js';
 import type { NativeTerminalRequest } from '../../contract/dashboard-routes.js';
@@ -115,8 +116,9 @@ function answerAskCard(this: WecomBridge, event: WecomCardEvent): Promise<boolea
       && !t.revoked
       && !t.stopRequested
       && this.taskAllowed(t)),
+    // An ask is answered once for the whole chat: every member sees the card's new state.
     update: async (card) => {
-      await this.updateCard(event, card);
+      await this.updateCard(event, card, { everyone: true });
     },
   });
 }
@@ -129,11 +131,7 @@ async function approveGrantRequest(this: WecomBridge, event: WecomCardEvent): Pr
     return;
   }
   this.save();
-  await this.updateCard(event, {
-    card_type: 'text_notice',
-    task_id: event.taskId,
-    main_title: { title: '已批准对话权限' },
-  }).catch(() => {});
+  await this.updateCard(event, wecomNoticeCard(event.taskId, '已批准对话权限')).catch(() => {});
 }
 
 /**
@@ -163,12 +161,11 @@ async function showOutput(this: WecomBridge, event: WecomCardEvent, task: CardTa
   }
   (task.cardEvents ??= {})[event.messageId] = true;
   this.save();
-  await this.updateCard(event, {
-    card_type: 'text_notice',
-    task_id: event.taskId,
-    main_title: { title: '输出摘要（当前会话可见）' },
-    sub_title_text: this.sanitize((task.result ?? '').slice(0, 1800)),
-  }).catch(() => {});
+  await this.updateCard(event, wecomNoticeCard(
+    event.taskId,
+    '输出摘要（当前会话可见）',
+    this.sanitize((task.result ?? '').slice(0, 1800)),
+  )).catch(() => {});
 }
 
 /**
@@ -207,11 +204,10 @@ async function compactSession(this: WecomBridge, event: WecomCardEvent, task: Ca
     }
     this.save();
   });
-  await this.updateCard(event, {
-    card_type: 'text_notice',
-    task_id: event.taskId,
-    main_title: { title: String(this.state.native!.actions[key]) === 'completed' ? '已提交压缩' : '压缩结果未确认，不会自动重试' },
-  }).catch(() => {});
+  await this.updateCard(event, wecomNoticeCard(
+    event.taskId,
+    String(this.state.native!.actions[key]) === 'completed' ? '已提交压缩' : '压缩结果未确认，不会自动重试',
+  )).catch(() => {});
 }
 
 /** 停止任务 (run card) / 关闭会话 (final or controls card), by the requester, as host session control. */
@@ -245,11 +241,10 @@ async function controlSessionFromCard(this: WecomBridge, event: WecomCardEvent, 
     },
     sid => this.options.core.close!(sid),
   );
-  const ack = this.updateCard(event, {
-    card_type: 'text_notice',
-    task_id: event.taskId,
-    main_title: { title: operation === 'interrupt' ? '已请求停止' : '已请求关闭' },
-  }).catch(() => {});
+  const ack = this.updateCard(event, wecomNoticeCard(
+    event.taskId,
+    operation === 'interrupt' ? '已请求停止' : '已请求关闭',
+  )).catch(() => {});
   await Promise.all([control, ack]);
 }
 
@@ -326,17 +321,19 @@ async function recordFeedback(this: WecomBridge, event: WecomCardEvent, task: Ca
       .map(button => ({ text: button.label, key: `feedback:${button.key}` }))
     : [];
   const buttons = reasonButtons.length ? reasonButtons : reselectButtons;
-  const card: WecomTemplateCard = {
-    card_type: buttons.length ? 'button_interaction' : 'text_notice',
-    task_id: event.taskId,
-    main_title: { title: selected.pending ? '请补充反馈' : '反馈已记录' },
-    ...(buttons.length ? { button_list: buttons } : {}),
-    ...(selected.semantic === 'negative' && frozen.negativeFollowup.comment.enabled
-      ? {
-        sub_title_text: `${frozen.negativeFollowup.comment.placeholder}（最多 ${frozen.negativeFollowup.comment.maxLength} 字）\n/feedback ${event.taskId} 评论内容`,
-      }
-      : {}),
-  };
+  const title = selected.pending ? '请补充反馈' : '反馈已记录';
+  const comment = selected.semantic === 'negative' && frozen.negativeFollowup.comment.enabled
+    ? `${frozen.negativeFollowup.comment.placeholder}（最多 ${frozen.negativeFollowup.comment.maxLength} 字）\n/feedback ${event.taskId} 评论内容`
+    : undefined;
+  const card: WecomTemplateCard = buttons.length
+    ? {
+      card_type: 'button_interaction',
+      task_id: event.taskId,
+      main_title: { title },
+      button_list: buttons,
+      ...(comment ? { sub_title_text: comment } : {}),
+    }
+    : wecomNoticeCard(event.taskId, title, comment);
   await this.updateCard(event, card).catch(() => {});
 }
 

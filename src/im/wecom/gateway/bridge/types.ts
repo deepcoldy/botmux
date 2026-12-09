@@ -35,7 +35,7 @@ export interface BridgeTransport {
   reply(message: WecomInboundMessage, text: string, options?: { streamId?: string; finish?: boolean }): Promise<void>;
   send(conversationId: string, text: string): Promise<void>;
   sendCard?(conversationId: string, card: WecomTemplateCard): Promise<void>;
-  updateCard?(event: WecomCardEvent, card: WecomTemplateCard): Promise<void>;
+  updateCard?(event: WecomCardEvent, card: WecomTemplateCard, options?: { everyone?: boolean }): Promise<void>;
 }
 
 export interface WecomCore {

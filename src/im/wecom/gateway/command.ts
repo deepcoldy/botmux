@@ -306,9 +306,12 @@ export async function runWecomCommand(args: string[], deps: WecomCommandDeps = {
         ...(deps.socketFactory ? { socketFactory: deps.socketFactory } : {}),
         onCardEvent: event => bridge.receiveCardEvent(event),
         // A poisoned bridge retries nothing; its one line was logged when the state write failed.
-        onError: () => {
+        // A platform refusal names its code (`WeCom request rejected (<errcode>): <errmsg>`, no
+        // secrets): keep it, so a rejected card or frame can be told from a dropped connection.
+        onError: error => {
           if (!bridge.poisoned) {
-            console.error('[wecom] 连接或投递失败，等待重试');
+            const refusal = /^WeCom request rejected \(-?\d+\)/.test(error.message) ? `：${error.message.slice(0, 200)}` : '';
+            console.error(`[wecom] 连接或投递失败，等待重试${refusal}`);
           }
         },
         onConnectionState: connection => runtime.update({ connection }),

@@ -9,12 +9,15 @@ import { createNativeGatewayAskDispatcher } from '../src/core/native-gateway-ask
 import { nativeGatewayAskDecision, nativeGatewayAskSnapshots, type NativeGatewayAskOrigin } from '../src/core/native-gateway-ask-control.js';
 import { dispatchWecomAsks, wecomAskCardEvent, wecomAskText, buildWecomAskCard, type NativeAskState, type NativeAskCore } from '../src/im/wecom/gateway/native-ask.js';
 import type { WecomCardEvent, WecomInboundMessage, WecomTemplateCard } from '../src/im/wecom/protocol/types.js';
+import type { WecomBridgePolicy } from '../src/im/wecom/gateway/bridge/types.js';
 const origin:NativeGatewayAskOrigin={sessionId:'session',turnId:'turn',workerGeneration:3,dispatchAttempt:2};
 // A private chat: the ask card goes back to the conversation the turn came from.
 const message:WecomInboundMessage={messageId:'m',userId:'alice',conversationId:'alice',chatType:'single',text:'question',attachments:[],replyContext:{requestId:'m'}};
 const questions=[{prompt:'Choose environment',multiSelect:true,options:[{key:'linux',label:'Linux'},{key:'mac',label:'macOS'}]},{prompt:'Choose action',multiSelect:false,options:[{key:'build',label:'Build'},{key:'test',label:'Test'}]}];
 const register=(extra:Record<string,unknown>={})=>registerAsk({sessionId:'session',larkAppId:'local_bot',chatId:'http:test',rootMessageId:null,questions,timeoutMs:10000,nativeGatewayOrigin:origin,...extra});
 const event=(taskId:string,key:string,extra:Partial<WecomCardEvent>={}):WecomCardEvent=>({messageId:`event-${key}`,botId:'bot',userId:'alice',conversationId:'alice',chatType:'single',requestId:'callback',taskId,eventKey:key,receivedAt:Date.now(),...extra});
+/** Whether a card still lets anyone answer: options to tick, or a button that acts on the ask. */
+const offersChoices=(card:WecomTemplateCard)=>!!card.checkbox||(card.button_list??[]).some(button=>button.key.startsWith('ask:'));
 beforeEach(()=>{vi.useFakeTimers();_resetForTest();setCardDispatcher(createNativeGatewayAskDispatcher());});
 afterEach(()=>{_resetForTest();vi.useRealTimers();});
 function setup(){
@@ -66,17 +69,17 @@ describe('real Ask broker through native gateway dispatcher',()=>{
  });
  it('requires explicit empty confirmation',async()=>{
   const result=register({questions:[questions[0]]});const f=setup();await f.dispatch();
-  await f.click('ask:submit');expect(f.updates.at(-1)?.button_list?.some(b=>b.key==='ask:confirm')).toBe(true);await f.click('ask:confirm');
+  await f.click('ask:vote');expect(f.updates.at(-1)?.button_list?.some(b=>b.key==='ask:confirm')).toBe(true);await f.click('ask:confirm');
   expect(await result).toMatchObject({kind:'answered',answers:[[]]});
  });
  // Mutation: changing the fixed page size turns this red.
- it('shows four options per page, the rest behind the next-page button',async()=>{
-  register({questions:[{prompt:'Pick',multiSelect:false,options:['a','b','c','d','e','f'].map(key=>({key,label:key.toUpperCase()}))}]});
+ it('shows an ask of several questions four options per page, the rest behind the next-page button',async()=>{
+  register({questions:[{prompt:'Pick',multiSelect:false,options:['a','b','c'].map(key=>({key,label:key.toUpperCase()}))},{prompt:'And',multiSelect:false,options:['d','e','f'].map(key=>({key,label:key.toUpperCase()}))}]});
   const f=setup();await f.dispatch();const snapshot=(await f.core.asks('session','turn'))[0];
   const options=(card:WecomTemplateCard)=>(card.button_list??[]).filter(button=>button.key.startsWith('ask:toggle:')).map(button=>button.text);
-  expect(options(f.cards[0][1])).toEqual(['A','B','C','D']);
+  expect(options(f.cards[0][1])).toEqual(['1.A','1.B','1.C','2.D']);
   expect(f.cards[0][1].button_list?.some(button=>button.key==='ask:page:1')).toBe(true);
-  expect(options(buildWecomAskCard(snapshot,1))).toEqual(['E','F']);
+  expect(options(buildWecomAskCard(snapshot,1))).toEqual(['2.E','2.F']);
  });
 });
 
@@ -91,6 +94,92 @@ describe('real Ask broker through native gateway dispatcher',()=>{
  *  - error500 / network: no verdict at all.
  */
 type AnswerRoute = 'live' | 'stale409' | 'stale200' | 'other409' | 'error500' | 'network';
+
+// Buttons sit side by side and fold a longer label; a vote card gives each
+// option a row of its own. Mutation: building a single-question ask as buttons,
+// or submitting a vote without bringing the selection to the chosen options,
+// turns these red.
+describe('an ask of one choice question is a vote card', () => {
+ const vote=(optionIds:string[])=>({selectedItems:[{questionKey:'q0',optionIds}]});
+ const voteCard=(f:ReturnType<typeof setup>)=>f.cards[0][1];
+ it('lists every option, its whole label on a row, and a single choice answers with the chosen one',async()=>{
+  const labels=['WorkBuddy Web','WorkBuddy 桌面端（Electron 打包与签名流程）','Go 后端','Rust CLI','Python SDK','Docs'];
+  const result=register({questions:[{prompt:'接下来想看哪条构建流程的详细步骤？',multiSelect:false,options:labels.map((label,i)=>({key:`k${i}`,label}))}]});
+  const f=setup();await f.dispatch();
+  const card=voteCard(f);
+  expect(card.card_type).toBe('vote_interaction');
+  expect(card.checkbox?.mode).toBe(0);
+  expect(card.checkbox?.option_list.map(option=>option.text)).toEqual(labels);
+  expect(card.button_list).toBeUndefined();
+  await f.click(card.submit_button!.key,vote(['o1']));
+  expect(await result).toMatchObject({kind:'answered',by:'alice',answers:[['k1']]});
+  // The card now says what was answered, to what, and offers nothing more.
+  const answered=f.updates.at(-1)!;
+  expect(offersChoices(answered)).toBe(false);
+  expect(answered.sub_title_text).toContain('接下来想看哪条构建流程的详细步骤？');
+  expect(answered.sub_title_text).toContain(labels[1]);
+  expect(answered.sub_title_text).not.toContain(labels[0]);
+  // Its one button does nothing: no core request, no further update.
+  const updates=f.updates.length;
+  expect(await wecomAskCardEvent({state:f.state,core:f.core,event:event(card.task_id,answered.button_list![0].key,{messageId:'event-after'}),save(){},allowed:()=>true,update:async c=>{f.updates.push(c);}})).toBe(true);
+  expect(f.updates).toHaveLength(updates);
+ });
+ it('a multiple choice answers with every option chosen',async()=>{
+  const result=register({questions:[questions[0]]});const f=setup();await f.dispatch();
+  expect(voteCard(f).checkbox?.mode).toBe(1);
+  await f.click(voteCard(f).submit_button!.key,vote(['o0','o1']));
+  expect(await result).toMatchObject({kind:'answered',answers:[['linux','mac']]});
+ });
+ it('answers with the options the card carried, not ones ticked earlier and since unticked',async()=>{
+  const result=register({questions:[questions[0]]});const f=setup();await f.dispatch();
+  // Ticked on the empty-answer confirmation card (buttons), then the vote card again.
+  await f.click('ask:toggle:0:0');
+  expect(f.updates.at(-1)?.checkbox?.option_list.map(option=>!!option.is_checked)).toEqual([true,false]);
+  await f.click('ask:vote',{...vote(['o1']),messageId:'event-vote-2'});
+  expect(await result).toMatchObject({kind:'answered',answers:[['mac']]});
+ });
+ it('ignores option ids the card never had',async()=>{
+  const result=register({questions:[questions[1]]});const f=setup();await f.dispatch();
+  await f.click('ask:vote',vote(['o9','x','o1']));
+  expect(await result).toMatchObject({kind:'answered',answers:[['test']]});
+ });
+});
+
+// Mutation: updating the answered card for the clicker only turns this red.
+describe('an ask card sent by the gateway bridge', () => {
+  const roots: string[] = [];
+  afterEach(() => {
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  it('is a message of its own; answering it updates the card for the whole chat', async () => {
+    const result = register({ questions: [questions[1]] });
+    const root = mkdtempSync(join(tmpdir(), 'wecom-ask-bridge-'));
+    roots.push(root);
+    const core: WecomCore = {
+      trigger: vi.fn(async () => ({ ok: true, triggerId: origin.turnId, target: { kind: 'turn' as const, sessionId: origin.sessionId } })),
+      result: vi.fn(async () => ({ ok: true, state: 'running' as const })),
+      interrupt: vi.fn(async () => {}),
+      asks: async () => nativeGatewayAskSnapshots(origin, 'local_bot', 'http:test'),
+      answerAsk: async (_sid, body) => ({ outcome: nativeGatewayAskDecision(body, origin, 'local_bot', 'http:test') }),
+    };
+    const transport = {
+      reply: vi.fn(async (_message: WecomInboundMessage, _text: string, _options?: { streamId?: string; finish?: boolean }) => {}),
+      send: vi.fn(async (_recipient: string, _text: string) => {}),
+      sendCard: vi.fn(async (_recipient: string, _card: WecomTemplateCard) => {}),
+      updateCard: vi.fn(async (_event: WecomCardEvent, _card: WecomTemplateCard, _options?: { everyone?: boolean }) => {}),
+    };
+    const policy: WecomBridgePolicy = { allowedUsers: ['alice'], disableStreamingCard: false };
+    const bridge = new WecomBridge({ botId: 'bot', stateFile: join(root, 'state.json'), allowedUsers: ['alice'], core, transport, policy: () => policy });
+    await bridge.receive(message);
+    await bridge.tick();
+    expect(transport.sendCard).toHaveBeenCalledTimes(1);
+    const card = transport.sendCard.mock.calls[0][1];
+    await bridge.receiveCardEvent(event(card.task_id, 'ask:vote', { botId: 'bot', selectedItems: [{ questionKey: 'q0', optionIds: ['o0'] }] }));
+    expect(await result).toMatchObject({ kind: 'answered', answers: [['build']] });
+    expect(transport.updateCard).toHaveBeenCalledWith(expect.anything(), expect.anything(), { everyone: true });
+  });
+});
 
 describe('answering an ask that can no longer be answered, through the gateway bridge', () => {
   const roots: string[] = [];
@@ -188,8 +277,7 @@ describe('answering an ask that can no longer be answered, through the gateway b
     expect(f.answersSent()).toHaveLength(1);
     const cards = updatedCards(f);
     expect(cards).toHaveLength(1);
-    expect(cards[0].card_type).toBe('text_notice');
-    expect(cards[0].button_list).toBeUndefined();
+    expect(offersChoices(cards[0])).toBe(false);
     expect(f.transport.reply).not.toHaveBeenCalled();
   });
 
@@ -218,8 +306,7 @@ describe('answering an ask that can no longer be answered, through the gateway b
     expect(repliesTo(f)).toEqual([{ messageId: 'answer-after-close', conversationId: 'alice' }]);
     const cards = updatedCards(f);
     expect(cards).toHaveLength(1);
-    expect(cards[0].card_type).toBe('text_notice');
-    expect(cards[0].button_list).toBeUndefined();
+    expect(offersChoices(cards[0])).toBe(false);
   });
 
   // Not a verdict: the error still surfaces and nothing claims the ask is stale.
@@ -282,7 +369,7 @@ describe('a stale ask stays silent toward whoever may not answer it', () => {
     await click('click-alice');
     await text('text-alice');
     expect(f.updates).toHaveLength(1);
-    expect(f.updates[0].button_list).toBeUndefined();
+    expect(offersChoices(f.updates[0])).toBe(false);
     expect(replied).toEqual(['text-alice']);
     expect(answerAsk).not.toHaveBeenCalled();
   });
