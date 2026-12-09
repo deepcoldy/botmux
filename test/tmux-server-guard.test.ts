@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   decideBootDirective,
+  linuxListeningServerPids,
+  parseDarwinStartIdentityMicros,
   parseProcNetUnix,
   parseLsofListeners,
   parseLsofListenerResult,
@@ -12,6 +14,7 @@ import {
   tmuxSocketPath,
   tmuxSocketPathSpellings,
   newestBotmuxListener,
+  type LinuxCensusFs,
   type TmuxOwnerProbe,
 } from '../src/core/tmux-server-guard.js';
 
@@ -126,9 +129,35 @@ describe('decideBootDirective', () => {
     })).toEqual({ mode: 'recreate-socket', pid: 4303 });
   });
 
-  it('newestBotmuxListener: unknown ticks fall back to first; no bmx → null', () => {
-    expect(newestBotmuxListener([1, 2], () => true, () => null)).toBe(1);
+  it('newestBotmuxListener: single listener succeeds; multi-listener with unknown/tied ticks fails closed; no bmx → null', () => {
+    expect(newestBotmuxListener([1], () => true, () => null)).toBe(1);
+    expect(newestBotmuxListener([1, 2], () => true, () => null)).toBeNull();
+    expect(newestBotmuxListener([1, 2], () => true, p => (p === 1 ? 100 : null))).toBeNull();
+    expect(newestBotmuxListener([1, 2], () => true, () => 200)).toBeNull();
+    expect(newestBotmuxListener([1, 2, 3], () => true, p => (p === 1 ? 100 : 200))).toBeNull();
+    expect(newestBotmuxListener([1, 2, 3], () => true, p => p * 100)).toBe(3);
     expect(newestBotmuxListener([9], () => false, () => 5)).toBeNull();
+  });
+
+  it('newestBotmuxListener requireUnique: Darwin wall-clock birth ids never order multiple generations (R2 P2-4)', () => {
+    // Clock step-back shape from the R2 probe: the older pid 101 carries the
+    // LARGER wall-clock birth micros value (2_000_000) than the newer pid 102
+    // (1_000_000). Monotonic Linux ticks keep the strict ordering; the Darwin
+    // unique-only mode must refuse to choose between candidates.
+    const rewoundTicks = (p: number) => (p === 101 ? 2_000_000 : 1_000_000);
+    expect(newestBotmuxListener([101, 102], () => true, rewoundTicks)).toBe(101);
+    expect(newestBotmuxListener([101, 102], () => true, rewoundTicks, { requireUnique: true })).toBeNull();
+    expect(newestBotmuxListener([1, 2, 3], () => true, p => p * 100, { requireUnique: true })).toBeNull();
+    // A single attested candidate is always recoverable without ordering.
+    expect(newestBotmuxListener([25514], () => true, () => 123, { requireUnique: true })).toBe(25514);
+    expect(newestBotmuxListener([9], () => false, () => 5, { requireUnique: true })).toBeNull();
+    // R4 (R3 review 6238185398): uniqueness is enforced on the RAW census
+    // before fingerprint filtering. With two raw listeners where the second
+    // fingerprint read fails (boolean reader -> false), the candidate set must
+    // not shrink to a fake unique first pid; and a sole pid whose fingerprint
+    // is unreadable must not be selected.
+    expect(newestBotmuxListener([101, 102], p => p === 101, rewoundTicks, { requireUnique: true })).toBeNull();
+    expect(newestBotmuxListener([200], () => false, () => 123, { requireUnique: true })).toBeNull();
   });
 
   it('socket file PRESENT + silent listener → wait, never cold-boot', () => {
@@ -391,5 +420,176 @@ describe('recoverNewestBotmuxSocket (re-census immediately before SIGUSR1)', () 
       expect(ok).toBe(false);
       expect(sent).toEqual([]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('withholds when expected pid lost its botmux fingerprint or its start-time generation changed', () => {
+    const sent: number[] = [];
+    expect(recoverNewestBotmuxSocket('/tmp/missing-sock', 'linux', 4202, {
+      listeningServerPids: () => [4202],
+      socketFilePresent: () => false,
+      isBotmuxListener: () => false,
+      startTicks: () => 200,
+      expectedStartTicks: 200,
+      recreateSocket: p => sent.push(p),
+    })).toBe(false);
+
+    expect(recoverNewestBotmuxSocket('/tmp/missing-sock', 'linux', 4202, {
+      listeningServerPids: () => [4202],
+      socketFilePresent: () => false,
+      isBotmuxListener: () => true,
+      startTicks: () => 999,
+      expectedStartTicks: 200,
+      recreateSocket: p => sent.push(p),
+    })).toBe(false);
+
+    expect(recoverNewestBotmuxSocket('/tmp/missing-sock', 'darwin', 4202, {
+      listeningServerPids: () => [4202],
+      socketFilePresent: () => false,
+      isBotmuxListener: () => true,
+      startTicks: () => null,
+      requireStartTicks: true,
+      recreateSocket: p => sent.push(p),
+    })).toBe(false);
+    expect(sent).toEqual([]);
+  });
+
+  it('returns false instead of throwing when the SIGUSR1 send fails with ESRCH/EPERM (R2 P2-2)', () => {
+    for (const code of ['ESRCH', 'EPERM']) {
+      expect(recoverNewestBotmuxSocket('/tmp/missing-sock', 'linux', 4202, {
+        listeningServerPids: () => [4202],
+        socketFilePresent: () => false,
+        isBotmuxListener: () => true,
+        startTicks: () => 200,
+        expectedStartTicks: 200,
+        recreateSocket: () => { throw Object.assign(new Error(`kill failed: ${code}`), { code }); },
+      })).toBe(false);
+    }
+  });
+});
+
+describe('linuxListeningServerPids fail-closed on unmapped LISTEN inodes', () => {
+  function syntheticFs(opts: {
+    table: string;
+    procEntries: string[];
+    fdByPid: Record<string, string[] | 'eperm'>;
+    linkByFd: Record<string, string>;
+  }): LinuxCensusFs {
+    return {
+      readFileSync: () => opts.table,
+      readdirSync: (path) => {
+        if (path === '/proc') return opts.procEntries;
+        const m = /^\/proc\/(\d+)\/fd$/.exec(path);
+        if (!m) throw new Error(`unexpected readdir ${path}`);
+        const entry = opts.fdByPid[m[1]];
+        if (!entry || entry === 'eperm') {
+          throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+        }
+        return entry;
+      },
+      readlinkSync: (path) => {
+        const target = opts.linkByFd[path];
+        if (!target) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        return target;
+      },
+      realpathSync: p => p,
+    };
+  }
+
+  it('returns null (not []) when /proc/net/unix proves a LISTEN inode whose /proc/<pid>/fd is unreadable', () => {
+    const fs = syntheticFs({
+      table: PROC_TABLE,
+      procEntries: ['100', '200'],
+      fdByPid: { '100': 'eperm', '200': ['3'] },
+      linkByFd: { '/proc/200/fd/3': 'socket:[999999]' },
+    });
+    expect(linuxListeningServerPids('/tmp/u/tmux-1001/botmux', fs)).toBeNull();
+  });
+
+  it('returns null when only one of two LISTEN inodes on the same path can be mapped to a pid', () => {
+    const twoListeners = [
+      'Num       RefCount Protocol Flags    Type St Inode Path',
+      '0000000000000000: 00000002 00000000 00010000 0001 01 190164873 /tmp/u/tmux-1001/botmux',
+      '0000000000000000: 00000002 00000000 00010000 0001 01 190164999 /tmp/u/tmux-1001/botmux',
+    ].join('\n');
+    const fs = syntheticFs({
+      table: twoListeners,
+      procEntries: ['100', '200'],
+      fdByPid: { '100': ['6'], '200': 'eperm' },
+      linkByFd: { '/proc/100/fd/6': 'socket:[190164873]' },
+    });
+    expect(linuxListeningServerPids('/tmp/u/tmux-1001/botmux', fs)).toBeNull();
+  });
+
+  it('returns matching pids once every LISTEN inode on the socket path is mapped', () => {
+    const fs = syntheticFs({
+      table: PROC_TABLE,
+      procEntries: ['100', '200'],
+      fdByPid: { '100': ['6'], '200': ['3'] },
+      linkByFd: {
+        '/proc/100/fd/6': 'socket:[190164873]',
+        '/proc/200/fd/3': 'socket:[190178051]',
+      },
+    });
+    expect(linuxListeningServerPids('/tmp/u/tmux-1001/botmux', fs)).toEqual([100]);
+  });
+});
+
+describe('darwin SIGUSR1 recovery & birth-identity parsing', () => {
+  it('parses libproc microsecond birth identities accurately and rejects malformed values', () => {
+    expect(parseDarwinStartIdentityMicros('1796614283.000123')).toBe(1796614283000123);
+    expect(parseDarwinStartIdentityMicros('1796614283.5')).toBe(1796614283500000);
+    expect(parseDarwinStartIdentityMicros('0.000000')).toBe(0);
+    expect(parseDarwinStartIdentityMicros(undefined)).toBeNull();
+    expect(parseDarwinStartIdentityMicros('not-a-timestamp')).toBeNull();
+    expect(parseDarwinStartIdentityMicros('1796614283.1234567')).toBeNull();
+  });
+
+  it('resolveBootDirective on darwin sends SIGUSR1 when ENOENT socket has a generation-attested botmux listener', () => {
+    const sent: number[] = [];
+    const directive = resolveBootDirective('botmux', {
+      platform: 'darwin',
+      owner: { kind: 'connect-error' },
+      supportsNoFork: true,
+      listeningServerPids: () => [25514],
+      socketFilePresent: () => false,
+      isBotmuxListener: p => p === 25514,
+      startTicks: p => (p === 25514 ? 1796614283000123 : null),
+      recreateSocket: p => sent.push(p),
+    });
+    expect(directive).toEqual({ mode: 'recreate-socket', pid: 25514 });
+    expect(sent).toEqual([25514]);
+  });
+
+  it('resolveBootDirective on darwin withholds SIGUSR1 and waits if start-time proof is unavailable', () => {
+    const sent: number[] = [];
+    const directive = resolveBootDirective('botmux', {
+      platform: 'darwin',
+      owner: { kind: 'connect-error' },
+      supportsNoFork: true,
+      listeningServerPids: () => [25514],
+      socketFilePresent: () => false,
+      isBotmuxListener: p => p === 25514,
+      startTicks: () => null,
+      recreateSocket: p => sent.push(p),
+    });
+    expect(directive.mode).toBe('wait');
+    expect(sent).toEqual([]);
+  });
+
+  it('resolveBootDirective on darwin with multiple listeners waits instead of ordering by wall-clock birth ids (R2 P2-4)', () => {
+    const sent: number[] = [];
+    const directive = resolveBootDirective('botmux', {
+      platform: 'darwin',
+      owner: { kind: 'connect-error' },
+      supportsNoFork: true,
+      listeningServerPids: () => [101, 102],
+      socketFilePresent: () => false,
+      isBotmuxListener: () => true,
+      // Clock step-back: older pid 101 has the larger wall-clock birth value.
+      startTicks: p => (p === 101 ? 2_000_000 : 1_000_000),
+      recreateSocket: p => sent.push(p),
+    });
+    expect(directive.mode).toBe('wait');
+    expect(sent).toEqual([]);
   });
 });

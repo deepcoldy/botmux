@@ -21,6 +21,7 @@ import {
   isTeamGroupChatFor,
 } from '../src/services/platform-team-store.js';
 import { recordTeamGroup, listTeamGroups } from '../src/services/team-groups-store.js';
+import { recordBotUnionId } from '../src/services/bot-union-ids-store.js';
 
 let dataDir: string;
 beforeEach(() => { dataDir = mkdtempSync(join(tmpdir(), 'botmux-pfteam-')); });
@@ -174,6 +175,49 @@ describe('external roster entries', () => {
       team('t1', [], [{ appId: 'cli_x', unionId: 'on_x', external: true }], ['on_member']),
     ]));
     expect(isPlatformTeamMember(dataDir, 'cli_x', 'on_member')).toBe(false);
+  });
+});
+
+describe('appId-only roster entries resolve via the local learned union', () => {
+  it('recognizes a non-external appId-only bot as a platform team bot and drops it after roster removal', () => {
+    recordBotUnionId(dataDir, 'cli_local_peer', 'on_local_peer');
+    applyPlatformTeamSync(dataDir, payload('rev-appid', [
+      team('t1', [], [{ appId: 'cli_local_peer' }]),
+    ]));
+    expect(isPlatformTeamBot(dataDir, 'on_local_peer')).toBe(true);
+    expect(isPlatformTeamBot(dataDir, 'on_other')).toBe(false);
+    // The fallback is roster-anchored: once the appId leaves the roster, the
+    // locally learned union alone is no longer identity evidence.
+    applyPlatformTeamSync(dataDir, payload('rev-gone', [team('t1', [], [])]));
+    expect(isPlatformTeamBot(dataDir, 'on_local_peer')).toBe(false);
+  });
+
+  it('never applies the learned-union fallback to external appId-only entries', () => {
+    // The local store can hold a learned union for an appId; external roster
+    // entries are member-supplied and must not join through that mapping. The
+    // team also lists the receiving bot as a non-external member, so a
+    // missing external guard in the TrustedBy fallback would grant same-team
+    // trust here.
+    recordBotUnionId(dataDir, 'cli_ext', 'on_ext_learned');
+    applyPlatformTeamSync(dataDir, payload('rev-ext-appid', [
+      team('t1', [], [
+        { appId: 'cli_ext', external: true },
+        { appId: 'pf1', unionId: 'on_pf1' },
+      ]),
+    ]));
+    expect(isPlatformTeamBot(dataDir, 'on_ext_learned')).toBe(false);
+    expect(
+      isPlatformTeamBotTrustedBy(dataDir, 'pf1', 'on_ext_learned', () => true, 'cli_ext'),
+    ).toBe(false);
+
+    // Positive control: the identical appId-only shape for a non-external
+    // entry resolves through the same-machine leg.
+    recordBotUnionId(dataDir, 'cli_local_peer', 'on_local_peer');
+    applyPlatformTeamSync(dataDir, payload('rev-appid-peer', [
+      team('t2', [], [{ appId: 'cli_local_peer' }]),
+    ]));
+    expect(isPlatformTeamBot(dataDir, 'on_local_peer')).toBe(true);
+    expect(isPlatformTeamBotTrustedBy(dataDir, 'pf1', 'on_local_peer', () => true)).toBe(true);
   });
 });
 

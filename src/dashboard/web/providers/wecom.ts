@@ -28,7 +28,7 @@ const WECOM_PROFILE_SECTIONS = [
   'agent', 'working-dir', 'role', 'session-mode', 'command-trigger',
   'session-cap', 'codex-archive', 'prompt-cache', 'startup-commands',
   'sandbox', 'sandbox-paths', 'codex-auth', 'blocked-users', 'backend',
-  'prompt-injection', 'runtime-env', 'codex-app-display',
+  'prompt-injection', 'reply-delivery', 'runtime-env', 'codex-app-display',
   'codex-runtime', 'network-policy', 'herdr', 'card-behavior', 'feedback',
   'brand', 'slash-commands', 'local-address', 'sender-tag',
   'long-task-reminder', 'owner-reminder',

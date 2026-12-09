@@ -89,18 +89,17 @@ describe('worker fatal error report', () => {
     expect(sent).toEqual([{ type: 'error', message: 'bwrap: No permissions to create new namespace', turnId: 'turn-ns', sandboxNamespace: 'user' }]);
   });
 
-  it.each([true, false])('settles leases only after owned process teardown succeeds (%s)', async stopped => {
+  it('stops owned processes before exiting after a fatal error', async () => {
     const events: string[] = [];
     const scope: Record<string, unknown> = {
       fatalWorkerErrorPending: false, pendingLaunchConvergence: undefined, activeRestartAttemptId: undefined,
       currentBotmuxTurnId: 'turn-order', currentBotmuxDispatchAttempt: undefined,
       sendAndFlush: async () => {}, log: () => {}, chatSafeFatalErrorMessage,
       sandboxNamespaceDiagnosis: () => undefined,
-      stopOwnedProcessesForTraexSettlement: async () => { events.push('stop'); return stopped; },
-      settleTraexLeasesForShutdown: async () => { events.push('settle'); },
-      process: { exit: vi.fn() },
+      stopOwnedProcessesForShutdown: async () => { events.push('stop'); return true; },
+      process: { exit: vi.fn(() => { events.push('exit'); }) },
     };
     await loadWorkerFunction<(e: unknown) => Promise<void>>('sendFatalWorkerErrorAndExit', scope)(new Error('controlled'));
-    expect(events).toEqual(stopped ? ['stop', 'settle'] : ['stop']);
+    expect(events).toEqual(['stop', 'exit']);
   });
 });

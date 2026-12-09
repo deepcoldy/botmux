@@ -229,6 +229,12 @@ export interface DaemonSession {
     cliSpawnGeneration?: number;
     enginePid?: number;
     engineProcStart?: string;
+    /** Actual app-server image, distinct from the RPC viewer's `cliExe`. */
+    engineExe?: import('../services/cli-install-identity.js').ExecutableIdentity;
+    /** Mutable install entry selected for this app-server spawn. */
+    engineInstallEntry?: string;
+    /** `engineInstallEntry` resolved immediately before app-server start. */
+    engineInstallAtSpawn?: import('../services/cli-install-identity.js').ExecutableIdentity;
     workerGeneration?: number;
     /** Last applied private IPC observation; deferred startup frames may replay later. */
     ipcSequence?: number;
@@ -759,6 +765,8 @@ export interface DaemonSession {
    *  streamCardLabel) and a suspend guard (idle-worker-sweeper: the tasks die
    *  with the CLI). In-memory only. */
   backgroundTaskCount?: number;
+  /** 主回合已结束且无新托管回合或终端直连/自唤醒续跑，仅剩后台任务维持忙碌态（内存态，随 SSE 补丁同步）。 */
+  backgroundOnly?: boolean;
   /** A completed turn whose CoT message is left open while background tasks
    *  run; closing it renders 「任务已完成」. See finalizeOrHoldCotMessage. */
   cotHeldForBackground?: { turnId: string; dispatchAttempt?: number };
@@ -1050,8 +1058,12 @@ export interface DaemonSession {
   };
   /** Latest reasoning effort reported by the live executor. */
   activeReasoningEffort?: string;
+  /** Latest runtime permission/execution mode reported by the live executor (e.g. Qoder ACP `currentModeId`). */
+  activeRuntimeMode?: string;
   /** Latest live usage observation pushed by Qoder ACP `usage_update` notifications. */
   qoderLiveUsage?: import('../services/qoder-live-notifications.js').QoderLiveUsageState;
+  /** Latest live native ACP slash-command list pushed by Qoder ACP `available_commands_update`. */
+  qoderAvailableCommands?: import('../services/qoder-live-notifications.js').QoderAvailableCommandSummary[];
   /** Native current selection, separate from the last executed turn_context. */
   nativeReasoningObservation?: import('../services/native-reasoning-observation.js').NativeReasoningObservation & { workerGeneration: number };
   /** A confirmed native-menu preference awaiting its first new turn. */
@@ -1068,6 +1080,8 @@ export interface DaemonSession {
   modelFallback?: ModelFallbackState;
   /** Runtime change arrived while a streaming-card POST was in flight. */
   pendingActiveRuntimeCardRefresh?: boolean;
+  /** Latest live usage observation pushed by AtomCode ACP `usage_update` notifications. */
+  atomcodeLiveUsage?: import('../services/atomcode-live-notifications.js').AtomcodeLiveUsageState;
   /** Queued suspend: the request arrived while the session was producing
    *  (working/analyzing), where killing the worker would drop that turn's reply.
    *  Record the reason instead and cash it in once screen_update settles into

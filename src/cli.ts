@@ -442,6 +442,7 @@ import {
 } from './utils/bot-routing.js';
 import { botsInfoObjectEntries, isBotsInfoRouteEntry, normalizeBotsInfoRouteEntries } from './services/bots-info-shape.js';
 import { getDefaultLocale, isLocale, localeForBot, setDefaultLocale, SUPPORTED_LOCALES, t, type Locale } from './i18n/index.js';
+import { inNativeGatewaySession } from './core/native-gateway-session.js';
 import { sanitizeLocalAddressText, sanitizeLocalAddressNode } from './im/lark/local-address-policy.js';
 import { localAddressContextForBot } from './im/lark/local-address-context.js';
 import {
@@ -4881,22 +4882,29 @@ async function cmdStatus(): Promise<void> {
     process.exit(1);
   }
   warnIfLegacyBotmuxAlive();
-  const { readFleetStatusSnapshot } = await import('./core/fleet-runtime.js');
+  const {
+    formatSupervisorStatusHeader,
+    isFleetStatusStoppedEmpty,
+    readFleetStatusSnapshot,
+  } = await import('./core/fleet-runtime.js');
+  const { RETRY_PROCESS_IDENTITY_TIMEOUT_MS } = await import('./utils/process-identity.js');
   const { formatLarkConnectionStatus } = await import('./cli/lark-connection-status.js');
-  const { kind, status } = readFleetStatusSnapshot();
+  // The longer retry is opt-in for the one-shot status command only: shared
+  // list/scan callers keep a single inspection per PID (see
+  // InspectFleetProcessOptions).
+  const { kind, status } = readFleetStatusSnapshot(undefined, undefined, {
+    retryTimeoutMs: RETRY_PROCESS_IDENTITY_TIMEOUT_MS,
+  });
   if (kind === 'unreadable') {
     console.error('❌ 无法读取 fleet-state.json，当前无法确认 daemon 状态。请检查状态文件是否可读且包含有效 JSON。');
     process.exit(1);
   }
-  if (!status.supervisorAlive && status.rows.length === 0) {
+  if (isFleetStatusStoppedEmpty(status)) {
     console.log('daemon 未在运行。（用 `botmux start` 启动）');
     if (sandbox.inSandbox) console.log(SANDBOX_STATUS_NOTE);
     return;
   }
-  const sup = status.supervisorAlive
-    ? `supervisor 在线 (pid ${status.supervisorPid}${status.supervisorStartedAt ? `, 自 ${status.supervisorStartedAt}` : ''})`
-    : 'supervisor 未在运行（下方为上次记录的状态）';
-  console.log(sup);
+  console.log(formatSupervisorStatusHeader(status));
   if (status.rows.length === 0) {
     console.log('  （无已配置机器人）');
     if (sandbox.inSandbox) console.log(SANDBOX_STATUS_NOTE);
@@ -25533,6 +25541,38 @@ const LARK_FACING_COMMANDS = new Set([
   'tabs', 'top-notice',
   'vc-agent', 'report', 'actor', 'auth',
 ]);
+// `botmux send` in a native gateway (WeCom) session: that session has no Lark
+// transport, so the gate below would refuse it — but its gateway delivers what
+// the model sends (cli/native-gateway-send.ts). Only plain text, only there.
+if (command === 'send' && inNativeGatewaySession()) {
+  // The native path deliberately bypasses the Feishu transport gate below (a
+  // WeCom core session is apiOnly/virtual by design), but it must NOT bypass
+  // the tamper-resistant ancestry-vs-env session conflict check: a CLI whose
+  // ancestor pid-marker names another live session while BOTMUX_SESSION_ID
+  // names this one would otherwise hand the body to the env-named turn's core
+  // queue (trusted-host HMAC passes the core auth). Refuse through the same
+  // path as every Lark-facing command; a honest native session has no conflict.
+  const nativeOriginVerdict = resolveManagedOriginTransport();
+  if (nativeOriginVerdict.sessionConflict) {
+    console.error(managedOriginConflictMessage('send', nativeOriginVerdict.sessionConflict));
+    process.exit(2);
+  }
+  const { runNativeGatewaySend } = await import('./cli/native-gateway-send.js');
+  const { readFileSync: readContentFile } = await import('node:fs');
+  process.exit(await runNativeGatewaySend(process.argv.slice(3), {
+    env: process.env,
+    readStdin,
+    readFile: path => readContentFile(path, 'utf-8'),
+    sessionContext: sessionId => resolveSessionContext(resolveDataDir(), sessionId) ?? undefined,
+    post: async (path, body) => {
+      const daemon = findDaemon(process.env.BOTMUX_LARK_APP_ID);
+      if (!daemon) throw new Error('core not found');
+      return postAskIpc(daemon.ipcPort, path, body);
+    },
+    out: line => console.log(line),
+    err: line => console.error(line),
+  }));
+}
 const managedOriginVerdict = LARK_FACING_COMMANDS.has(command)
   ? resolveManagedOriginTransport()
   : undefined;

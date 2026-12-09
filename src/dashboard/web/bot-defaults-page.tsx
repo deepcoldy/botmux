@@ -1840,6 +1840,7 @@ export const BOT_PROFILE_SHARED_PARTS = {
   HerdrConfigSection,
   CodexAppDisplaySection,
   PromptInjectionSection,
+  ReplyDeliverySection,
   SessionOwnerReminderSection,
   SenderTagSection,
   RuntimeEnvironmentSection,
@@ -6543,7 +6544,7 @@ interface ImprovementView {
   pendingCount?: number;
   chatNames?: Record<string, string>;
   candidates: Array<{ name: string; path: string; scope?: 'project' | 'user'; sourceLabel?: string }>;
-  run: { state: string; error?: string; coverage?: ImprovementCoverage } | null;
+  run: { id?: string; date?: string; startedAt?: number; state: string; error?: string; coverage?: ImprovementCoverage } | null;
   nextCursor?: string;
   cursorExpired?: boolean;
   proposals: Array<{
@@ -6597,6 +6598,65 @@ const improvementProposalLabels = {
   applied: 'botDefaults.oncallImproveApplied', rejected: 'botDefaults.oncallImproveRejected', superseded: 'botDefaults.oncallImproveSuperseded',
   conflict: 'botDefaults.oncallImproveConflict', rolling_back: 'botDefaults.oncallImproveRollingBack', rolled_back: 'botDefaults.oncallImproveRolledBack',
 } as const;
+
+const improvementRunStatusLabels = {
+  claimed: 'botDefaults.oncallImproveRunStatus.claimed',
+  busy: 'botDefaults.oncallImproveAlreadyRunning',
+  duplicate: 'botDefaults.oncallImproveRunStatus.duplicate',
+  not_due: 'botDefaults.oncallImproveRunStatus.not_due',
+  stale: 'botDefaults.oncallImproveRunStatus.stale',
+  ...improvementReadinessLabels,
+} as const;
+
+const improvementRunErrorLabels = {
+  isolated_cli_unsupported: 'botDefaults.oncallImproveRunError.isolated_cli_unsupported',
+  isolated_cli_native_required: 'botDefaults.oncallImproveRunError.isolated_cli_native_required',
+  isolated_cli_no_tool_mode_unverified: 'botDefaults.oncallImproveRunError.isolated_cli_no_tool_mode_unverified',
+  isolated_cli_unavailable: 'botDefaults.oncallImproveRunError.isolated_cli_unavailable',
+  isolated_cli_login_required: 'botDefaults.oncallImproveRunError.isolated_cli_login_required',
+  isolated_cli_failed: 'botDefaults.oncallImproveRunError.isolated_cli_failed',
+  isolated_cli_file_unsupported: 'botDefaults.oncallImproveRunError.isolated_cli_file_unsupported',
+  analyzer_network_policy_unsupported: 'botDefaults.oncallImproveRunError.analyzer_network_policy_unsupported',
+  model_key_unavailable: 'botDefaults.oncallImproveRunError.model_key_unavailable',
+  model_request_failed: 'botDefaults.oncallImproveRunError.model_request_failed',
+  invalid_model_response: 'botDefaults.oncallImproveRunError.invalid_model_response',
+  invalid_analyzer_output: 'botDefaults.oncallImproveRunError.invalid_analyzer_output',
+  invalid_analyzer_edit: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit',
+  sensitive_target_content: 'botDefaults.oncallImproveRunError.sensitive_target_content',
+  unsafe_analyzer_edit: 'botDefaults.oncallImproveRunError.unsafe_analyzer_edit',
+  analyzer_input_too_large: 'botDefaults.oncallImproveRunError.analyzer_input_too_large',
+  skill_not_allowed: 'botDefaults.oncallImproveRunError.skill_not_allowed',
+  lark_temporarily_unavailable: 'botDefaults.oncallImproveRunError.lark_temporarily_unavailable',
+  authority_changed: 'botDefaults.oncallImproveRunError.authority_changed',
+} as const;
+
+const isolatedCliRunErrors = new Set([
+  'isolated_cli_unsupported',
+  'isolated_cli_native_required',
+  'isolated_cli_no_tool_mode_unverified',
+  'isolated_cli_unavailable',
+  'isolated_cli_login_required',
+  'isolated_cli_failed',
+  'isolated_cli_file_unsupported',
+]);
+
+function formatImprovementRunStatus(tr: ReturnType<typeof useT>, status: string): string {
+  const key = improvementRunStatusLabels[status as keyof typeof improvementRunStatusLabels];
+  return key ? tr(key) : tr('botDefaults.oncallImproveRunResult', { state: status });
+}
+
+function formatImprovementRunError(tr: ReturnType<typeof useT>, error?: string): string {
+  const code = error?.trim() || 'run_failed';
+  const key = improvementRunErrorLabels[code as keyof typeof improvementRunErrorLabels];
+  return key ? tr(key) : tr('botDefaults.oncallImproveRunErrorFallback', { code });
+}
+
+function sameRunIdentity(a: ImprovementView['run'], b: ImprovementView['run']): boolean {
+  if (!a || !b) return false;
+  if (a.id && b.id) return a.id === b.id;
+  return !a.id && !b.id && a.state === b.state && a.error === b.error
+    && a.date === b.date && a.startedAt === b.startedAt;
+}
 
 interface ImprovementAuthorizationResponse {
   readiness: ImprovementReadiness;
@@ -6675,9 +6735,14 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const scopeKey = JSON.stringify(draft.expansion ?? null);
   const [selected, setSelected] = useState<Record<string, string[]>>({});
   const [manualKey, setManualKey] = useState<string>();
+  const [pendingRun, setPendingRun] = useState<{ id?: string; baseline: ImprovementView['run'] | undefined } | null>(null);
+  const viewRunRef = useRef<ImprovementView['run'] | undefined>(undefined);
+  viewRunRef.current = view?.run;
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [pages, setPages] = useState<string[]>([]);
   const before = pages.at(-1);
   const working = bot.defaultOncall?.enabled === true;
+  const runPollingMs = pendingRun !== null || view?.run?.state === 'running' ? 1500 : 4000;
 
   useEffect(() => {
     if ((!active && (!onSummary || !working)) || busy) return;
@@ -6694,9 +6759,24 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
       } catch { /* A stopped daemon can still display the saved configuration. */ }
     };
     void refresh();
-    const timer = active ? setInterval(() => void refresh(), 4000) : undefined;
+    const timer = active ? setInterval(() => void refresh(), runPollingMs) : undefined;
     return () => { current = false; clearInterval(timer); };
-  }, [active, busy, before, browser, sendJson, url, onSummary, working]);
+  }, [active, busy, before, browser, sendJson, url, onSummary, working, runPollingMs]);
+
+  useEffect(() => {
+    setPendingRun(null);
+  }, [url]);
+
+  useEffect(() => {
+    if (pendingRun === null || !view?.run || view.run.state === 'running') return;
+    const settled = pendingRun.id && view.run.id === pendingRun.id
+      ? true
+      : !sameRunIdentity(view.run, pendingRun.baseline ?? null);
+    if (settled) {
+      setPendingRun(null);
+      setNotice(current => (current === tr('botDefaults.oncallImproveRunStatus.claimed') ? '' : current));
+    }
+  }, [pendingRun, tr, view?.run]);
 
   const action = useCallback(async (command: string, body: unknown = {}) => {
     setBusy(true);
@@ -6782,7 +6862,10 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
       }
       if (command === 'run') {
         setManualKey(undefined);
-        setNotice(tr('botDefaults.oncallImproveRunResult', { state: result.body.status }));
+        const status = String(result.body?.status ?? '');
+        const runId = typeof result.body?.id === 'string' && result.body.id ? result.body.id : undefined;
+        setPendingRun(status === 'claimed' ? { id: runId, baseline: viewRunRef.current } : null);
+        setNotice(formatImprovementRunStatus(tr, status));
       }
       if (command === 'authorize' && typeof result.body?.authUrl === 'string' && result.body.authUrl.startsWith('https://')) {
         const loopback = isLoopbackAuthUrl(result.body.authUrl, result.body?.diagnostics?.redirect?.url, responseReadiness?.source);
@@ -6903,6 +6986,29 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     { id: 'rules', label: tV2('Rules'), help: tV2('RulesHelp') },
   ] as const;
   const analyzerLabel = tr(draft.analyzer.kind === 'isolated-cli' ? 'botDefaults.oncallV2LocalAnalyzer' : 'botDefaults.oncallImproveHttp');
+  const switchToHttpAnalyzer = () => {
+    setDraft(current => (current.analyzer.kind === 'openai-compatible'
+      ? current
+      : { ...current, analyzer: { kind: 'openai-compatible', endpoint: '', model: '' } }));
+    setAdvancedOpen(true);
+  };
+  const latestRun = working ? view?.run ?? null : null;
+  const showRunStatusCard = Boolean(
+    latestRun && (
+      latestRun.state === 'failed'
+      || latestRun.state === 'running'
+      || latestRun.state === 'superseded'
+      || (latestRun.state === 'done' && (!activeProposal || (latestRun.id && activeProposal.id !== latestRun.id)))
+    ),
+  );
+  const runTimeLabel = latestRun?.startedAt
+    ? new Date(latestRun.startedAt).toLocaleString()
+    : latestRun?.date ?? '';
+  const canSwitchToHttp = Boolean(
+    latestRun?.state === 'failed'
+    && isolatedCliRunErrors.has(latestRun.error ?? '')
+    && draft.analyzer.kind === 'isolated-cli',
+  );
   const run = () => { const key = manualKey ?? oncallRequestId(); setManualKey(key); void action('run', { key }); };
   const authorize = () => void action('authorize', { config: draft });
   const editName = (name: string) => setDraft(current => ({ ...current, playbookSkillName: name,
@@ -7091,7 +7197,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
           </div>
         </div>
       </section>
-      <details className="oncall-v2-advanced">
+      <details className="oncall-v2-advanced" open={advancedOpen} onToggle={event => setAdvancedOpen(event.currentTarget.open)}>
         <summary><strong>{tV2('Advanced')}</strong><small>{tV2('AdvancedSummary', { zone: draft.timezone, analyzer: analyzerLabel })}</small></summary>
         <div className="oncall-improve-fields">
           <label><FieldTitle>{tr('botDefaults.oncallImproveTimezone')}</FieldTitle>
@@ -7134,9 +7240,58 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         </div>
       </footer>
     </section>}
+    {showRunStatusCard && latestRun && (latestRun.state === 'failed' ? (
+      <section className="oncall-v2-auth is-warn" data-oncall-run-status="failed" role="status">
+        <div className="oncall-v2-bar">
+          <div>
+            <div className="oncall-v2-inline">
+              <h4>{tr('botDefaults.oncallImproveRunState.failed')}</h4>
+              {runTimeLabel && <small className="oncall-v2-divider">{runTimeLabel}</small>}
+              {latestRun.error && <code className="oncall-v2-divider">{latestRun.error}</code>}
+            </div>
+            <p>{formatImprovementRunError(tr, latestRun.error)}</p>
+          </div>
+          {canSwitchToHttp && <div className="oncall-v2-actions">
+            <button type="button" className="btn-sm oncall-v2-amber" data-action="switch-oncall-http-analyzer"
+              disabled={disabled} onClick={switchToHttpAnalyzer}>{tr('botDefaults.oncallImproveRunSwitchHttp')}</button>
+          </div>}
+        </div>
+      </section>
+    ) : latestRun.state === 'running' ? (
+      <section className="oncall-v2-auth is-accent" data-oncall-run-status="running" role="status">
+        <div className="oncall-v2-bar">
+          <div>
+            <div className="oncall-v2-inline">
+              <h4>{tr('botDefaults.oncallImproveRunState.running')}</h4>
+              {runTimeLabel && <small className="oncall-v2-divider">{runTimeLabel}</small>}
+            </div>
+            <p>{tr('botDefaults.oncallImproveRunRunningHint')}</p>
+          </div>
+        </div>
+      </section>
+    ) : (
+      <section className="oncall-v2-mode" data-oncall-run-status={latestRun.state}>
+        <div className="oncall-v2-inline">
+          <span className={`oncall-improve-pill ${latestRun.state === 'done' ? 'is-ready' : 'is-muted'}`}>
+            {tr(latestRun.state === 'done' ? 'botDefaults.oncallImproveRunState.done' : 'botDefaults.oncallImproveRunState.superseded')}
+          </span>
+          {runTimeLabel && <span className="oncall-v2-divider">{runTimeLabel}</span>}
+          <span className="oncall-v2-divider">
+            {latestRun.state === 'done'
+              ? (latestRun.coverage
+                ? tr('botDefaults.oncallImproveRunDoneCoverage', {
+                  chats: latestRun.coverage.chatsRead,
+                  sessions: latestRun.coverage.sessionsRead,
+                })
+                : tr('botDefaults.oncallImproveRunDoneEmpty'))
+              : tr('botDefaults.oncallImproveRunSupersededHint')}
+          </span>
+        </div>
+      </section>
+    ))}
     {activeProposal ? <OncallV2Proposals view={view!} disabled={disabled} working={working} selected={selected} setSelected={setSelected}
       action={action} next={() => { if (view?.nextCursor) setPages([...pages, view.nextCursor]); }} prev={pages.length ? () => setPages(pages.slice(0, -1)) : undefined} />
-      : working && <section className="oncall-v2-mode"><span>{tV2('EmptyRuns', { time: draft.time })}</span></section>}
+      : working && !showRunStatusCard && <section className="oncall-v2-mode"><span>{tV2('EmptyRuns', { time: draft.time })}</span></section>}
   </div>;
 }
 
@@ -7909,6 +8064,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   const delegateOnMention = policy?.delegateOnMention !== false;
   const allowSpeakerSwitch = policy?.allowSpeakerSwitch === true;
   const gitCommitIdentity = policy?.gitCommitIdentity === true;
+  const allowBotActorOwner = policy?.allowBotActorOwner === true;
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [info, setInfo] = useState<{
@@ -8043,7 +8199,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
     if (!applied) setPolicyRefresh(value => value + 1);
   }
 
-  function policyWith(next: { capabilities?: typeof capabilities; credentialSource?: typeof credentialSource; delegateOnMention?: boolean; allowSpeakerSwitch?: boolean; gitCommitIdentity?: boolean; bytecloudExecution?: typeof execution }) {
+  function policyWith(next: { capabilities?: typeof capabilities; credentialSource?: typeof credentialSource; delegateOnMention?: boolean; allowSpeakerSwitch?: boolean; gitCommitIdentity?: boolean; allowBotActorOwner?: boolean; bytecloudExecution?: typeof execution }) {
     const { legacyCapabilities: _legacy, ...preserved } = policy ?? {};
     return {
       ...preserved,
@@ -8054,6 +8210,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
       delegateOnMention: next.delegateOnMention ?? delegateOnMention,
       allowSpeakerSwitch: next.allowSpeakerSwitch ?? allowSpeakerSwitch,
       gitCommitIdentity: next.gitCommitIdentity ?? gitCommitIdentity,
+      allowBotActorOwner: next.allowBotActorOwner ?? allowBotActorOwner,
       ...(legacyScope && !next.capabilities ? { legacyCapabilities: true } : {}),
     };
   }
@@ -8385,6 +8542,14 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
             title={tr('botDefaults.triggerUserAuthGitCommitIdentity')}
             help={tr('botDefaults.triggerUserAuthGitCommitIdentityHelp')}
             onChange={checked => saveWith({ gitCommitIdentity: checked })}
+          />
+          <ToggleRow
+            checked={allowBotActorOwner}
+            disabled={busy}
+            dataAction="toggle-trigger-user-auth-allow-bot-actor-owner"
+            title={tr('botDefaults.triggerUserAuthAllowBotActorOwner')}
+            help={tr('botDefaults.triggerUserAuthAllowBotActorOwnerHelp')}
+            onChange={checked => saveWith({ allowBotActorOwner: checked })}
           />
           <p className="bd-section-note">{tr(strict ? 'botDefaults.bytecloudBrokerAuthNote' : 'botDefaults.triggerUserAuthCapabilityNote')}</p>
           {capabilities.includes('bytecloud') && !strict ? (
@@ -10839,6 +11004,16 @@ export function PromptInjectionSection(props: { bot: BotDefaultsRow; patchBot: P
  *  为 send；两个方向都显式落盘。当前 CLI 没有转写采集通道时开关禁用并说明。 */
 export function ReplyDeliverySection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   const tr = useT();
+  // Through the provider's request context, like the sections beside it: a WeCom
+  // card stores the setting in its own configuration (wecom-bot-config.tsx).
+  const sendJson = useContext(BotProfileRequestContext);
+  const wecom = providerOf(props.bot) === 'wecom';
+  // The promptInjection==='none' lock and its "zero-injection auto-forwards"
+  // copy are Feishu transcript-delivery semantics. A WeCom connection runs the
+  // same self-send path under zero injection (the per-turn self-send line is
+  // retained and the CLI route is independent of prompt injection), so its
+  // toggle stays configurable with the WeCom copy.
+  const zeroInjectionLocked = !wecom && props.bot.promptInjection === 'none';
   const [transcript, setTranscript] = useState(props.bot.replyDelivery === 'transcript');
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
@@ -10851,14 +11026,14 @@ export function ReplyDeliverySection(props: { bot: BotDefaultsRow; patchBot: Pat
     const previous = transcript;
     setTranscript(next);
     await saveBotField({
-      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/reply-delivery`, { replyDelivery: next ? 'transcript' : 'send' }),
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/reply-delivery`, { replyDelivery: next ? 'transcript' : 'send' }),
       setStatus,
       setBusy,
       saved: tr('botDefaults.cardPrefSaved'),
       onSaved: body => {
         const saved = body.replyDelivery === 'transcript';
         setTranscript(saved);
-        props.patchBot(props.bot.larkAppId, { replyDelivery: saved ? 'transcript' : 'send' });
+        props.patchBot(providerBotKey(props.bot), { replyDelivery: saved ? 'transcript' : 'send' });
       },
       rollback: () => setTranscript(previous),
     });
@@ -10867,18 +11042,19 @@ export function ReplyDeliverySection(props: { bot: BotDefaultsRow; patchBot: Pat
   return (
     <section className="bd-section" data-reply-delivery>
       <h3 className="bd-section-title">{tr('botDefaults.replyDelivery')}</h3>
-      <TopicUnavailablePolicySection {...props} />
+      {wecom ? null : <TopicUnavailablePolicySection {...props} />}
       <ToggleRow
         checked={transcript}
-        disabled={busy || !supported || props.bot.promptInjection === 'none'}
+        disabled={busy || !supported || zeroInjectionLocked}
         dataAction="toggle-reply-delivery"
         title={tr('botDefaults.replyDeliveryTranscript')}
-        help={tr('botDefaults.replyDeliveryHelp')}
+        help={tr(wecom ? 'botDefaults.wecom.replyDeliveryHelp' : 'botDefaults.replyDeliveryHelp')}
         onChange={checked => void save(checked)}
       />
       <small className="bd-section-note">
-        {props.bot.promptInjection === 'none' ? tr('botDefaults.replyDeliveryZeroPrompt')
-          : supported ? tr('botDefaults.replyDeliveryNote', { defaultMode }) : tr('botDefaults.replyDeliveryUnsupported')}
+        {zeroInjectionLocked ? tr('botDefaults.replyDeliveryZeroPrompt')
+          : !supported ? tr('botDefaults.replyDeliveryUnsupported')
+          : tr(wecom ? 'botDefaults.wecom.replyDeliveryNote' : 'botDefaults.replyDeliveryNote', { defaultMode })}
       </small>
       <div className="actions">
         <StatusSpan status={status} attr={{ 'data-reply-delivery-status': '' }} />

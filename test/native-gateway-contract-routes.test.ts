@@ -25,6 +25,9 @@ import {
   nativeGatewaySlashPath,
   nativeGatewaySourceIdentityPath,
   nativeGatewayTriggerResultPath,
+  nativeGatewaySendsPath,
+  nativeGatewaySendSettlePath,
+  nativeGatewayCliSendPath,
   type NativeGatewaySessionAction,
 } from '../src/core/native-gateway-contract.js';
 
@@ -46,6 +49,10 @@ const GATEWAY_REQUESTS: ReadonlyArray<[method: 'GET' | 'POST', path: string]> = 
   ['GET', nativeGatewaySourceIdentityPath()],
   ['GET', nativeGatewaySourceIdentityPath(SESSION)],
   ['POST', nativeGatewayCoreProfilePath()],
+  ['GET', nativeGatewaySendsPath(SESSION, TRIGGER)],
+  ['POST', nativeGatewaySendSettlePath(SESSION)],
+  // The session CLI's `botmux send` (not the gateway's), built from the same contract.
+  ['POST', nativeGatewayCliSendPath(SESSION)],
 ];
 
 let server: IpcServerHandle | undefined;

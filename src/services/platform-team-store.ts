@@ -33,6 +33,7 @@ import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { replaceTeamGroupsByPrefix, listTeamGroups } from './team-groups-store.js';
 import { readPlatformBinding, readPlatformBindingRevision } from '../platform/binding.js';
+import { getBotUnionId } from './bot-union-ids-store.js';
 
 export interface PlatformTeamSyncOwner {
   platformUrl: string;
@@ -245,7 +246,13 @@ export function isPlatformTeamBot(dataDir: string, unionId: string | undefined):
   const data = readFile(dataDir, false, currentPrimaryOwner());
   if (!data) return false;
   for (const t of data.teams) {
-    for (const b of t.bots) if (!b.external && b.unionId === id) return true;
+    for (const b of t.bots) {
+      if (b.external) continue;
+      if (b.unionId === id) return true;
+      // team-sync may publish a same-machine bot's appId before its union_id is
+      // known; fall back to the union_id learned locally for that appId.
+      if (!b.unionId && getBotUnionId(dataDir, b.appId) === id) return true;
+    }
   }
   return false;
 }
@@ -288,7 +295,13 @@ export function isPlatformTeamBotTrustedBy(
   if (!data) return false;
   let senderAppIds: string[] | undefined;
   for (const t of data.teams) {
-    const sender = t.bots.find((b) => b.unionId === id && (!b.external || (!!senderApp && b.appId === senderApp)));
+    const sender = t.bots.find((b) => {
+      if (b.unionId === id) return !b.external || (!!senderApp && b.appId === senderApp);
+      // Roster entries for same-machine bots may arrive appId-only; resolve the
+      // union_id learned locally. External entries are member-supplied, so they
+      // never get this fallback.
+      return !b.unionId && !b.external && getBotUnionId(dataDir, b.appId) === id;
+    });
     if (!sender) continue;
     if (receiver && hasTeamBotmuxBot(t, receiver)) return true;
     // 外部机器人不跑在任何机器上：同机腿只认 botmux bot 条目。

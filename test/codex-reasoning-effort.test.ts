@@ -128,6 +128,36 @@ describe('Codex model-aware reasoning efforts', () => {
     expect(codexReasoningEffortsForModel('gateway/gpt-6-luna')).toEqual(five);
   });
 
+  it('adds native Seed Ultra orchestration without inventing a Max inference tier', () => {
+    for (const model of ['seed-evolving', 'seed-2.1-pro', 'seed-2.1-turbo']) {
+      for (const cliId of ['codex', 'codex-app']) {
+        expect(reasoningEffortsForCliModel(cliId, model)).toContain('ultra');
+        expect(cliModelSupportsReasoningEffort(cliId, model, 'max')).toBe(false);
+      }
+    }
+    expect(codexReasoningEffortsForModel(' SEED-2.1-PRO ')).toContain('ultra');
+    expect(codexReasoningEffortsForModel('seed-custom')).not.toContain('ultra');
+    expect(reasoningEffortsForCliModel('traex', 'seed-2.1-pro')).not.toContain('ultra');
+  });
+
+  it('maps transport-prefixed Seed names to the Ultra row and keeps the direct ceiling on reload', () => {
+    const seedUltraFive = ['low', 'medium', 'high', 'xhigh', 'ultra'];
+    for (const model of ['gateway/seed-evolving', 'custom.gateway/seed-2.1-pro', 'custom.seed-2.1-turbo']) {
+      expect(codexReasoningEffortsForModel(model)).toEqual(seedUltraFive);
+      expect(cliModelSupportsReasoningEffort('codex', model, 'ultra')).toBe(true);
+      expect(cliModelSupportsReasoningEffort('codex-app', model, 'max')).toBe(false);
+    }
+    // The exact bare name is a directly verified row: the config-load keep-rule
+    // enforces its ceiling (ultra keepable, the unverified max not keepable).
+    expect(cliModelMayKeepReasoningEffort('codex', 'seed-2.1-pro', 'ultra')).toBe(true);
+    expect(cliModelMayKeepReasoningEffort('codex', 'seed-2.1-pro', 'max')).toBe(false);
+    // A prefix-stripped row is only a fallback inference about the bare suffix:
+    // a saved level on the full prefixed slug stays keepable for a catalogue
+    // backed save, and the launch gate adjudicates with the live catalogue.
+    expect(cliModelMayKeepReasoningEffort('codex', 'gateway/seed-2.1-pro', 'ultra')).toBe(true);
+    expect(cliModelMayKeepReasoningEffort('codex', 'gateway/seed-2.1-pro', 'max')).toBe(true);
+  });
+
   it('fails closed to the four-level common intersection for unknown models', () => {
     expect(codexReasoningEffortsForModel('custom-model')).toEqual(['low', 'medium', 'high', 'xhigh']);
     expect(codexModelSupportsReasoningEffort('', 'max')).toBe(false);

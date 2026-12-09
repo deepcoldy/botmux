@@ -312,8 +312,12 @@ describe('drainAntigravityTranscript', () => {
     ].join(''));
 
     const r = drainAntigravityTranscript(path, 0);
-    expect(r.events.filter(e => !e.antigravityProgress).map(e => e.kind)).toEqual(['user']);
-    // The interim "Wait…" must NOT survive; only the real final is held.
+    expect(r.events.filter(e => !e.antigravityProgress && !e.antigravityBackgroundProgress).map(e => e.kind)).toEqual(['user']);
+    // The interim "Wait…" must NOT survive as provisionalFinal; only the real final is held,
+    // while the pre-wakeup candidate is preserved as non-terminal background progress.
+    expect(r.events.filter(e => e.antigravityBackgroundProgress).map(e => e.assistantMessage)).toEqual([
+      'Wait for task `build-1` to finish.',
+    ]);
     expect(r.state.provisionalFinal?.text).toBe('构建通过，产物已就绪。');
   });
 
@@ -510,9 +514,61 @@ describe('drainAntigravityTranscript', () => {
       line(BG_SYSTEM_RECORD),
     ].join(''));
     const r = drainAntigravityTranscript(path, 0);
-    expect(r.events.filter(e => !e.antigravityProgress).map(e => e.kind)).toEqual(['user']);
+    expect(r.events.filter(e => !e.antigravityProgress && !e.antigravityBackgroundProgress).map(e => e.kind)).toEqual(['user']);
+    expect(r.events.filter(e => e.antigravityBackgroundProgress).map(e => e.assistantMessage)).toEqual(['看似收尾']);
     expect(r.state.provisionalFinal).toBeUndefined();
     expect(r.state.hasPendingTask).toBeUndefined();
+  });
+
+  it('preserves a held answer on an ignored-daemon wakeup that preempts a timer (daemon callback branch)', () => {
+    // The ignoredDaemonCompletion branch only emits the preservation event when
+    // the callback also settles a preemptible timer (settledCount > 0); seed
+    // the folded state at that exact interleaving.
+    const daemonSender = 'conv-d/task-daemon7';
+    const timerId = 'conv-d/task-timer196';
+    const heldText = 'daemon 回调到达前模型已输出的完整结论，包含关键结果。';
+    const daemonWake = {
+      step_index: 198,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      created_at: '2026-12-08T10:00:10Z',
+      content: [
+        'The following is a <SYSTEM_MESSAGE> not actually sent by the user.',
+        '',
+        '<SYSTEM_MESSAGE>',
+        `[Message] timestamp=2026-12-08T10:00:10Z sender=${daemonSender} priority=MESSAGE_PRIORITY_HIGH content=daemon watcher callback preempts the one-shot timer`,
+        '</SYSTEM_MESSAGE>',
+      ].join('\n'),
+    };
+    writeFileSync(path, line(daemonWake));
+    const seeded: AntigravityTranscriptState = {
+      ignoredDaemonTaskIds: [daemonSender],
+      pendingTaskIds: [timerId],
+      taskRuns: [{ taskId: timerId, runningStep: 196, timerCondition: { kind: 'any' } }],
+      provisionalFinal: {
+        uuid: 'held-conclusion-uuid',
+        timestampMs: 1_796_000_000_000,
+        kind: 'assistant_final',
+        text: heldText,
+      },
+    };
+    const r = drainAntigravityTranscript(path, 0, seeded);
+    const preserved = r.events.filter(e => e.antigravityBackgroundProgress);
+    expect(preserved).toHaveLength(1);
+    expect(preserved[0]).toMatchObject({
+      uuid: 'held-conclusion-uuid',
+      kind: 'cot',
+      text: '',
+      assistantMessage: heldText,
+    });
+    expect(r.events.some(e => e.kind === 'assistant_final')).toBe(false);
+    // The wakeup clears the held candidate from folded state and settles the
+    // preempted timer; the ignored daemon id itself is retained.
+    expect(r.state.provisionalFinal).toBeUndefined();
+    expect(r.state.pendingTaskIds).toBeUndefined();
+    expect(r.state.ignoredDaemonTaskIds).toEqual([daemonSender]);
+    expect(r.state.pendingWakeupSignals?.some(s => s.sender === daemonSender && s.step === 198)).toBe(true);
   });
 
   it('newest content-only step wins and replaces the earlier held candidate', () => {
@@ -883,7 +939,7 @@ describe('hasAntigravityTranscriptPendingTasks & multi-task/daemon tracking', ()
     expect(hasAntigravityPendingTasks(finalDrain.state)).toBe(false);
     expect(finalDrain.state.provisionalFinal).toBeUndefined();
     expect(finalDrain.state.pendingTaskIds).toBeUndefined();
-    expect(finalDrain.events.map(e => e.text)).toEqual(['两个任务全部完成。']);
+    expect(finalDrain.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['两个任务全部完成。']);
   });
 
   it('abandons a killed background task via manage_task(Action="kill") without clearing other tasks', () => {
@@ -1128,7 +1184,7 @@ describe('hasAntigravityTranscriptPendingTasks & multi-task/daemon tracking', ()
     ].join(''));
     const finalDrain = drainAntigravityTranscript(path, drained.newOffset, drained.state, { flushTrailingFinal: true });
     expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
-    expect(finalDrain.events.map(event => event.text)).toEqual(['两个后台任务均已完成。']);
+    expect(finalDrain.events.filter(event => event.kind === 'assistant_final').map(event => event.text)).toEqual(['两个后台任务均已完成。']);
   });
 
   describe('parallel batch provenance across physical write reordering', () => {

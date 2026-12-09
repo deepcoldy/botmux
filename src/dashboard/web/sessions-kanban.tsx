@@ -2,6 +2,7 @@ import { isWecomSource, sessionSupports } from './providers/registry.js';
 import { useSessionWaitingNow } from './session-waiting-clock.js';
 import { sessionDisplayTitle, sessionLastActivityAt } from './sessions.js';
 import { ModelPinChip } from './model-pin.js';
+import { RuntimeModeBadge } from './session-qoder-metadata.js';
 import type React from 'react';
 import {
   memo,
@@ -359,13 +360,20 @@ type ExchangePreview = ReturnType<typeof sessionExchangePreview>;
  * 卡片上的最近一轮对话摘要 + 悬停弹层。弹层按 Markdown 渲染完整原文（previewMarkdownHtml
  * 已做链接白名单、图片降级为不发请求的占位），代替原生 title——那只能显示一坨未渲染的
  * Markdown 源码。弹层 portal 到 body，逃出卡片的 overflow:hidden。
+ *
+ * 传入 onOpenHistory（会话支持 history 且页面提供回调）时，预览框本身是打开「会话历史」
+ * 弹窗的热区：渲染成真实 <button>（Enter/Space 原生激活），点击 stopPropagation 并清掉
+ * 整卡的 220ms 打开详情定时器；不传时保持只读 <p>，点击照常冒泡给整卡打开详情。
  */
-function CardPreview(props: { exchange: ExchangePreview }): React.JSX.Element | null {
-  const { exchange } = props;
+function CardPreview(props: {
+  exchange: ExchangePreview;
+  onOpenHistory?: () => void;
+}): React.JSX.Element | null {
+  const { exchange, onOpenHistory } = props;
   const text = exchange.botText || exchange.userText;
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
-  const triggerRef = useRef<HTMLParagraphElement | null>(null);
+  const triggerRef = useRef<HTMLElement | null>(null);
   const popRef = useRef<HTMLDivElement | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -385,6 +393,12 @@ function CardPreview(props: { exchange: ExchangePreview }): React.JSX.Element | 
       setOpen(false);
       setPos(null);
     }, 150);
+  }, [clearTimer]);
+  // 点击热区时立即收起悬停弹层（含 150ms 关闭宽限定时器），不等它自己淡出。
+  const closeTooltip = useCallback(() => {
+    clearTimer();
+    setOpen(false);
+    setPos(null);
   }, [clearTimer]);
 
   useEffect(() => () => clearTimer(), [clearTimer]);
@@ -424,42 +438,79 @@ function CardPreview(props: { exchange: ExchangePreview }): React.JSX.Element | 
   }, [open]);
 
   if (!text) return null;
+
+  const handlePointerEnter = (event: React.PointerEvent<HTMLElement>) => {
+    if (event.pointerType !== 'touch') scheduleOpen();
+  };
+  const handlePointerLeave = (event: React.PointerEvent<HTMLElement>) => {
+    if (event.pointerType !== 'touch') scheduleClose();
+  };
+  const handleActivate = (event: React.MouseEvent<HTMLButtonElement>) => {
+    // 不冒泡到 <article> 的单击延迟计时器；父级回调还会 cancelOpen() 清掉可能已排队的
+    // 整卡打开详情定时器（例如先点了卡片其它区域又立刻点预览）。
+    event.stopPropagation();
+    closeTooltip();
+    onOpenHistory?.();
+  };
+
+  const tooltip = open && typeof document !== 'undefined' ? createPortal(
+    <div
+      ref={popRef}
+      className="session-card-exchange-tooltip"
+      role="tooltip"
+      style={{ top: pos?.top ?? -10_000, left: pos?.left ?? -10_000, visibility: pos ? 'visible' : 'hidden' }}
+      onPointerEnter={clearTimer}
+      onPointerLeave={scheduleClose}
+    >
+      <div className="session-card-exchange-tooltip-scroll">
+        {exchange.userFullText ? (
+          <div className="session-card-exchange-tooltip-line">
+            <span>{t('sessions.history.user')}</span>
+            <div className="session-card-exchange-md" dangerouslySetInnerHTML={rawHtml(previewMarkdownHtml(exchange.userFullText))} />
+          </div>
+        ) : null}
+        {exchange.botFullText ? (
+          <div className="session-card-exchange-tooltip-line bot">
+            <span>{t('sessions.history.bot')}</span>
+            <div className="session-card-exchange-md" dangerouslySetInnerHTML={rawHtml(previewMarkdownHtml(exchange.botFullText))} />
+          </div>
+        ) : null}
+      </div>
+    </div>,
+    document.body,
+  ) : null;
+
+  if (!onOpenHistory) {
+    return (
+      <>
+        <p
+          ref={node => { triggerRef.current = node; }}
+          className="kanban-card-preview"
+          onPointerEnter={handlePointerEnter}
+          onPointerLeave={handlePointerLeave}
+        >
+          {text}
+        </p>
+        {tooltip}
+      </>
+    );
+  }
+
   return (
     <>
-      <p
-        ref={triggerRef}
-        className="kanban-card-preview"
-        onPointerEnter={event => { if (event.pointerType !== 'touch') scheduleOpen(); }}
-        onPointerLeave={event => { if (event.pointerType !== 'touch') scheduleClose(); }}
+      <button
+        ref={node => { triggerRef.current = node; }}
+        type="button"
+        className="kanban-card-preview kanban-card-preview-history"
+        title={t('sessions.kanban.previewHistoryHint')}
+        aria-haspopup="dialog"
+        onClick={handleActivate}
+        onPointerEnter={handlePointerEnter}
+        onPointerLeave={handlePointerLeave}
       >
         {text}
-      </p>
-      {open && typeof document !== 'undefined' ? createPortal(
-        <div
-          ref={popRef}
-          className="session-card-exchange-tooltip"
-          role="tooltip"
-          style={{ top: pos?.top ?? -10_000, left: pos?.left ?? -10_000, visibility: pos ? 'visible' : 'hidden' }}
-          onPointerEnter={clearTimer}
-          onPointerLeave={scheduleClose}
-        >
-          <div className="session-card-exchange-tooltip-scroll">
-            {exchange.userFullText ? (
-              <div className="session-card-exchange-tooltip-line">
-                <span>{t('sessions.history.user')}</span>
-                <div className="session-card-exchange-md" dangerouslySetInnerHTML={rawHtml(previewMarkdownHtml(exchange.userFullText))} />
-              </div>
-            ) : null}
-            {exchange.botFullText ? (
-              <div className="session-card-exchange-tooltip-line bot">
-                <span>{t('sessions.history.bot')}</span>
-                <div className="session-card-exchange-md" dangerouslySetInnerHTML={rawHtml(previewMarkdownHtml(exchange.botFullText))} />
-              </div>
-            ) : null}
-          </div>
-        </div>,
-        document.body,
-      ) : null}
+      </button>
+      {tooltip}
     </>
   );
 }
@@ -543,6 +594,16 @@ function KanbanCardBase(props: {
   // 状态色条：需要你 / 进行中 / 没做完 / 已交付 / 空闲（deriveSessionBoardColumn）；已关闭单独一色。
   const signalKind = deriveSessionBoardColumn(row) ?? 'closed';
   const exchange = sessionExchangePreview(row);
+  // 预览热区仅在会话支持 history 且页面提供 onHistory 时可点；否则 CardPreview 退回只读
+  // <p>，点击照常冒泡给整卡打开详情。激活时先 cancelOpen() 撤掉整卡单击的 220ms 延迟
+  // 定时器——覆盖「先点卡片其它区域排了详情、紧接着点预览」的交叠，避免历史弹窗打开后
+  // 详情弹窗又被定时器弹出来。
+  const openHistoryFromPreview = sessionSupports(row, 'history') && callbacks.onHistory
+    ? () => {
+      props.cancelOpen();
+      callbacks.onHistory(row);
+    }
+    : undefined;
   const meta = [botName, chatTitle].filter(Boolean).join(' · ');
   const status = String(row.status ?? 'unknown');
   const isEditing = props.editingId === row.sessionId;
@@ -638,7 +699,7 @@ function KanbanCardBase(props: {
         <SessionSnapshotBadge stale={row.snapshotStale} />
         {row.adopt ?<span className="badge">adopt</span> : null}
         {row.locked ? <span className="session-lock-badge" title={t('sessions.locked')}>{t('sessions.locked')}</span> : null}
-        <SandboxDriftChip row={row} />{sessionSupports(row, 'modelPin') ? <ModelPinChip row={row} /> : null}
+        <RuntimeModeBadge row={row} /><SandboxDriftChip row={row} />{sessionSupports(row, 'modelPin') ? <ModelPinChip row={row} /> : null}
         {menuItems.length ? <CardMenu items={menuItems} /> : null}
       </div>
       <div className="kanban-card-title-row">
@@ -675,7 +736,7 @@ function KanbanCardBase(props: {
           {meta}
         </p>
       ) : null}
-      <CardPreview exchange={exchange} />
+      <CardPreview exchange={exchange} onOpenHistory={openHistoryFromPreview} />
       <div className="kanban-card-foot">
         <span className="kanban-card-updated">
           {t('sessions.kanban.updated', { time: relTime(sessionLastActivityAt(row) ?? 0) })}

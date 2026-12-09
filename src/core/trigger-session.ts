@@ -1843,12 +1843,13 @@ async function dispatchSessionTurn(
   const requestedHeadlessId = req.source.type === 'headless' && chatId.startsWith('headless_')
     ? chatId.slice('headless_'.length)
     : undefined;
-  let inChat = true;
   if (!httpVirtual) {
-    inChat = await groupsStore.isInChat(larkAppId, chatId);
-  }
-  if (!inChat) {
-    return { ok: false, errorCode: 'bot_not_in_chat', error: `bot ${larkAppId} is not in chat ${chatId}` };
+    const inChat = await groupsStore.botInChat(larkAppId, chatId);
+    if (inChat !== true) {
+      return inChat === false
+        ? { ok: false, errorCode: 'bot_not_in_chat', error: `bot ${larkAppId} is not in chat ${chatId}` }
+        : { ok: false, errorCode: 'bot_chat_membership_unverified', error: `could not verify membership of bot ${larkAppId} in chat ${chatId}` };
+    }
   }
   let runAsPerson: ResolvedSender | undefined;
   let runAsUnionId: string | undefined;

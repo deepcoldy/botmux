@@ -344,6 +344,38 @@ describe('PromptInjectionSection & ReplyDeliverySection', () => {
     }));
     expect(patchBot).toHaveBeenCalledWith('app_a', { replyDelivery: 'transcript' });
   });
+
+  it('ReplyDeliverySection: WeCom stays configurable under zero injection and shows the effective default checked state', () => {
+    const renderReply = (bot: Partial<BotDefaultsRow>) => {
+      let view!: TestRenderer.ReactTestRenderer;
+      act(() => {
+        view = TestRenderer.create(createElement(ReplyDeliverySection, {
+          bot: { larkAppId: '', ...bot } as BotDefaultsRow,
+          patchBot: vi.fn(),
+        }));
+      });
+      activeRenderers.push(view);
+      return view.root.findByProps({ 'data-action': 'toggle-reply-delivery' });
+    };
+    // WeCom + promptInjection=none: the Feishu zero-injection lock must not apply;
+    // the WeCom note (save-next-message copy) replaces the auto-forward lock copy.
+    const wecomZero = renderReply({
+      provider: 'wecom', providerBotId: 'wc1', cliId: 'codex', promptInjection: 'none',
+      replyDelivery: 'send', replyDeliveryDefault: 'send', replyDeliverySupported: true,
+    });
+    expect(wecomZero.props.disabled).toBe(false);
+
+    // Effective default rows (the WeCom card now passes the resolved value):
+    // doubao unset -> transcript -> checked; normal CLI unset -> send -> unchecked;
+    // explicit send on doubao -> unchecked.
+    expect(renderReply({ provider: 'wecom', cliId: 'doubao', replyDelivery: 'transcript', replyDeliveryDefault: 'transcript', replyDeliverySupported: true }).props.checked).toBe(true);
+    expect(renderReply({ provider: 'wecom', cliId: 'codex', replyDelivery: 'send', replyDeliveryDefault: 'send', replyDeliverySupported: true }).props.checked).toBe(false);
+    expect(renderReply({ provider: 'wecom', cliId: 'doubao', replyDelivery: 'send', replyDeliveryDefault: 'transcript', replyDeliverySupported: true }).props.checked).toBe(false);
+
+    // Feishu zero-injection still locks the toggle (existing semantics unchanged).
+    const feishuZero = renderReply({ larkAppId: 'app_a', cliId: 'claude-code', promptInjection: 'none', replyDelivery: 'transcript', replyDeliveryDefault: 'send', replyDeliverySupported: true });
+    expect(feishuZero.props.disabled).toBe(true);
+  });
 });
 
 describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & AutoStartControls', () => {

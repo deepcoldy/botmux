@@ -2051,8 +2051,10 @@ function createdSubagentIds(content: string): string[] {
 
 /** Only the notification header supplies provenance; a report body may quote
  *  other agents' sender= strings. */
-function systemMessageHeader(content: string): string {
-  return systemMessagePayload(content).match(/^\[Message\] ([^\n]*)/)?.[1] ?? '';
+export function parseAntigravitySystemMessage(content: string): { header: string; sender?: string } {
+  const header = systemMessagePayload(content).match(/^\[Message\] ([^\n]*)/)?.[1] ?? '';
+  const sender = systemMessageHeaderMeta(header).match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
+  return { header, sender };
 }
 
 /** Strip only agy's system envelope, so legacy unheaded task results can be
@@ -2627,9 +2629,7 @@ function foldRecord(
 
   if (type === 'SYSTEM_MESSAGE') {
     const content = typeof obj.content === 'string' ? obj.content : '';
-    const header = systemMessageHeader(content);
-    const headerMeta = systemMessageHeaderMeta(header);
-    const sender = headerMeta.match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
+    const { header, sender } = parseAntigravitySystemMessage(content);
     // Sender provenance is sufficient for command/timer wakeups: schedule
     // delivers arbitrary user-defined prompts, not a fixed completion phrase.
     // Exclude NotificationTimeoutSeconds progress reminders ("Background
@@ -2714,6 +2714,12 @@ function foldRecord(
       if (preempted.settledCount === 0) {
         return recordPendingWakeupSignal(daemonState, wakingSender, step);
       }
+      if (state.provisionalFinal && !state.endedWithError) {
+        events.push({
+          ...state.provisionalFinal, kind: 'cot', text: '',
+          assistantMessage: state.provisionalFinal.text, antigravityBackgroundProgress: true,
+        });
+      }
       const nextDaemonState = recordPendingWakeupSignal(preempted.state, wakingSender, step);
       return {
         ...turn,
@@ -2724,6 +2730,19 @@ function foldRecord(
         ...daemonHintState(daemonState),
         ...(adoptMode ? errorLatchState(daemonState, step) : errorLatchState(daemonState)),
       };
+    }
+    // A waking callback clears `provisionalFinal` so the post-wakeup reply can
+    // close the turn cleanly. Preserve a non-errored held answer as a
+    // background-progress event first (same uuid as the quiet-tick preview, so
+    // AntigravityBackgroundReplyPreview deduplicates when the preview already
+    // sent it): when the model already delivered its full conclusion before a
+    // stale/parallel background task finished, the post-wakeup step is often a
+    // one-line cleanup note and would otherwise swallow the substantive answer.
+    if (state.provisionalFinal && !state.endedWithError) {
+      events.push({
+        ...state.provisionalFinal, kind: 'cot', text: '',
+        assistantMessage: state.provisionalFinal.text, antigravityBackgroundProgress: true,
+      });
     }
     let nextState = taskCompletion || legacyTaskResult
       ? removePendingTaskId(state, terminalTaskId)
@@ -3063,9 +3082,7 @@ export function drainAntigravityTranscriptForRestartScan(
       crossTurnTimerHints = retainedStepHints;
     } else if (type === 'SYSTEM_MESSAGE') {
       const content = typeof obj.content === 'string' ? obj.content : '';
-      const header = systemMessageHeader(content);
-      const headerMeta = systemMessageHeaderMeta(header);
-      const sender = headerMeta.match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
+      const { header, sender } = parseAntigravitySystemMessage(content);
       const taskSender = sender !== undefined && TASK_NOTIFICATION_ID_RE.test(sender);
       const payload = header
         ? (header.match(/(?:^|\s)content=(.*)/)?.[1] ?? header)
@@ -3222,8 +3239,7 @@ function isExplicitUserInput(rec: any): boolean {
 function isTaskResultRecord(rec: any): boolean {
   if (rec?.type !== 'SYSTEM_MESSAGE' || typeof rec.content !== 'string') return false;
   const content = rec.content;
-  const header = systemMessageHeader(content);
-  const sender = systemMessageHeaderMeta(header).match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
+  const { header, sender } = parseAntigravitySystemMessage(content);
   if (sender !== undefined && /\/task-[A-Za-z0-9._-]+$/.test(sender)) return true;
   const payload = header
     ? (header.match(/(?:^|\s)content=(.*)/)?.[1] ?? header)

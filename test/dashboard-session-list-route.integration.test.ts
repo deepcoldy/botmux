@@ -147,6 +147,12 @@ describe('Dashboard session list route', () => {
     expect(legacy.body.sessions).toHaveLength(61);
     expect(legacy.body).not.toHaveProperty('closedCursor');
     expect(legacy.body.sessions.every((row: Row) => row.snapshotStale === undefined)).toBe(true);
+    expect(legacy.body.sessions.every((row: Row) => row.taskStatus === undefined)).toBe(true);
+
+    const withTaskStatus = await list('?include=taskStatus');
+    expect(withTaskStatus.status).toBe(200);
+    expect(withTaskStatus.body.sessions.find((row: Row) => row.sessionId === 'live-1')?.taskStatus)
+      .toMatchObject({ kind: 'working' });
 
     const board = await list('?view=board');
     expect(board.status).toBe(200);

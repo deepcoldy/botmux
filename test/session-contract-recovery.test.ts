@@ -613,6 +613,12 @@ describe('restored transcript terminal delivery', () => {
     const checkpoint = vi.fn(() => { throw Error('delivery reached'); });
     const emit = loadWorkerFunction<() => void>('emitReadyCodexTurns', {
       codexBridgeQueue: queue, workerSessionEventScope: scope, recoverTraexQuotaTurn: () => false,
+      // The extracted emit path evaluates zeroPromptTerminalSync() and the
+      // gate-input mapper while building the superseded-host gate; this
+      // Codex/tmux recovery fixture only exercises the queue/observer handoff
+      // and expects the checkpoint mock to throw 'delivery reached' next.
+      zeroPromptTerminalSync: () => false,
+      bridgeGateInputForTurn: () => ({}),
       universalOutputHandoff: undefined, checkpointCodexAdoptRecovery: checkpoint,
       // Only a persistent Codex tmux binding can still receive a host grant.
       lastInitConfig: { cliId: 'codex' }, effectiveBackendType: 'tmux',
