@@ -290,6 +290,10 @@ export interface QoderAcpSessionOptions {
   onUsageUpdate?: (usage: QoderAcpUsageUpdate) => void;
   onReplayUpdate?: (update: Json) => void;
   onStderr?: (chunk: string) => void;
+  /** Optional low-level observer invoked for each raw chunk written to the ACP
+   *  subprocess's `stdin.write()`. Intended for diagnostics/tests asserting exact
+   *  write boundaries; zero overhead when omitted. */
+  onStdinWrite?: (chunk: string) => void;
   /** Non-fatal gateway config reconcile warning (e.g. refused symlink path). */
   onWarning?: (warning: string) => void;
 }
@@ -1003,6 +1007,7 @@ interface OpenConnectionOptions {
   onUsageUpdate?: (usage: QoderAcpUsageUpdate) => void;
   onReplayUpdate?: (update: Json) => void;
   onStderr?: (chunk: string) => void;
+  onStdinWrite?: (chunk: string) => void;
   onDisconnected?: () => void;
   onWarning?: (warning: string) => void;
 }
@@ -1024,6 +1029,7 @@ class QoderAcpConnection {
   private readonly onUsageUpdate?: (usage: QoderAcpUsageUpdate) => void;
   private readonly onReplayUpdate?: (update: Json) => void;
   private readonly onStderr?: (chunk: string) => void;
+  private readonly onStdinWrite?: (chunk: string) => void;
   private readonly onDisconnected?: () => void;
   private readonly earlyUpdates: Json[] = [];
 
@@ -1070,6 +1076,7 @@ class QoderAcpConnection {
     this.onUsageUpdate = opts.onUsageUpdate;
     this.onReplayUpdate = opts.onReplayUpdate;
     this.onStderr = opts.onStderr;
+    this.onStdinWrite = opts.onStdinWrite;
     this.onDisconnected = opts.onDisconnected;
 
     let markExited!: () => void;
@@ -1726,14 +1733,11 @@ class QoderAcpConnection {
       : undefined;
     const effectiveGraceful = graceful && (!this.activeTurn || !!cooperativeCancel);
     if (!effectiveGraceful && !cooperativeCancel) {
-      if (this.activeTurn && !this.activeTurn.cancelRequested && this.sessionId && !this.failure && !this.wireClosed) {
+      if (this.activeTurn && !this.activeTurn.cancelRequested && this.sessionId && !this.failure && !this.wireClosed
+        && !this.child.stdin.destroyed && !this.child.stdin.writableEnded) {
+        this.activeTurn.cancelRequested = true;
         try {
-          this.unparkIncomingRequests(this.activeTurn);
-          this.child.stdin.write(`${JSON.stringify({
-            jsonrpc: '2.0',
-            method: 'session/cancel',
-            params: { sessionId: this.sessionId },
-          })}\n`);
+          this.writeCoalescedCancel(this.activeTurn);
         } catch { /* process teardown follows */ }
       }
       this.cancelGraceWait?.();
@@ -1750,6 +1754,27 @@ class QoderAcpConnection {
     return this.closedPromise;
   }
 
+  private writeCoalescedCancel(state: ActiveTurnState): void {
+    // Coalesce all pending interaction-cancel responses and `session/cancel`
+    // into a single `stdin.write` call so Qoder cannot act on an unparked
+    // interaction before `session/cancel` reaches the pipe.
+    const frames: string[] = [];
+    for (const [reqId, reqMethod] of state.incoming) {
+      const cancelResult = reqMethod === 'session/request_permission'
+        ? { outcome: { outcome: 'cancelled' } }
+        : { action: 'cancel' };
+      frames.push(`${JSON.stringify({ jsonrpc: '2.0', id: reqId, result: cancelResult })}\n`);
+    }
+    state.incoming.clear();
+    // `session/cancel` is a JSON-RPC notification (MUST have no `id`).
+    frames.push(`${JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/cancel',
+      params: { sessionId: this.sessionId },
+    })}\n`);
+    this.writeStdin(frames.join(''));
+  }
+
   private dispatchCancelNotification(state: ActiveTurnState, isAbort: boolean): boolean {
     if (state.closed) return false;
     const reason = isAbort ? 'qoder_acp_aborted' : 'qoder_acp_cancelled';
@@ -1759,15 +1784,10 @@ class QoderAcpConnection {
     if (state.cancelRequested) return true;
     state.cancelRequested = true;
 
-    if (this.sessionId && this.activeTurn === state && !this.failure && !this.wireClosed) {
+    if (this.sessionId && this.activeTurn === state && !this.failure && !this.wireClosed
+      && !this.child.stdin.destroyed && !this.child.stdin.writableEnded) {
       try {
-        this.unparkIncomingRequests(state);
-        // `session/cancel` is a JSON-RPC notification (MUST have no `id`).
-        this.child.stdin.write(`${JSON.stringify({
-          jsonrpc: '2.0',
-          method: 'session/cancel',
-          params: { sessionId: this.sessionId },
-        })}\n`);
+        this.writeCoalescedCancel(state);
         state.cancelTimer = setTimeout(() => {
           this.fail(new Error(reason));
         }, this.cancelGraceTimeoutMs);
@@ -1777,16 +1797,6 @@ class QoderAcpConnection {
     }
     this.fail(new Error(reason));
     return false;
-  }
-
-  private unparkIncomingRequests(state: ActiveTurnState): void {
-    for (const [reqId, reqMethod] of state.incoming) {
-      const cancelResult = reqMethod === 'session/request_permission'
-        ? { outcome: { outcome: 'cancelled' } }
-        : { action: 'cancel' };
-      this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: reqId, result: cancelResult })}\n`);
-    }
-    state.incoming.clear();
   }
 
   private async performClose(graceful: boolean, waitForCancel?: Promise<void>): Promise<void> {
@@ -1924,6 +1934,13 @@ class QoderAcpConnection {
     if (first) this.onDisconnected?.();
   }
 
+  private writeStdin(chunk: string): void {
+    this.child.stdin.write(chunk);
+    if (this.onStdinWrite) {
+      try { this.onStdinWrite(chunk); } catch { /* non-fatal diagnostic */ }
+    }
+  }
+
   private write(message: Json): void {
     if (this.failure || this.wireClosed || this.lifetime.signal.aborted) {
       throw this.failure ?? new Error('qoder_acp_closed');
@@ -1931,7 +1948,7 @@ class QoderAcpConnection {
     if (this.child.stdin.destroyed || this.child.stdin.writableEnded) {
       throw this.formatExitError('qoder_acp_transport_closed');
     }
-    this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
+    this.writeStdin(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
   }
 
   private request(
@@ -3056,6 +3073,7 @@ export class QoderAcpSession {
             : combined;
           this.opts.onStderr?.(chunk);
         },
+        onStdinWrite: this.opts.onStdinWrite,
         onWarning: warning => {
           try { this.opts.onWarning?.(warning); } catch { /* cosmetic observer */ }
         },

@@ -214,6 +214,12 @@ About `model` / `reasoningEffort`:
 
 ---
 
+### 4.6 Override the harness launch environment
+
+Send `POST /api/trigger` with the Dashboard administrator token. Provide a string-to-string map in `options.env`, for example `{"PROVIDER_API_KEY": "…", "PROVIDER_REGION": "example"}`. Use `source.type: "webhook"`, `target.kind: "turn"`, and `options.asyncReturnSessionId: true` for a virtual session with a locally launched harness. The environment follows the same worker launch path for Codex, Claude Code and other local harnesses. Remote and externally attached sessions use their own launch environment.
+
+Send `target.sessionId` and the same `options.env` on follow-up. Environment overrides apply when the process starts. Start a new session to change them. The durable session record stores only a validation digest. Use HTTPS to transfer the environment values.
+
 ## 5. Where the task lands, and what Feishu shows
 
 ### 5.1 No target → virtual session (zero Feishu noise)

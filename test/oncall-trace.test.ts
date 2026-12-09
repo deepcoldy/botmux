@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   appendFileSync, closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync,
@@ -15,6 +16,7 @@ import {
   captureOncallTraceInput, clearOncallTraceInputs, ensureSessionOncallTraceDir, isOncallTraceEligible, recordOncallTraceClosed, recordOncallTraceTurn,
   suggestOncallTraceDir, validateOncallTraceDir, type OncallTraceMeta,
 } from '../src/services/oncall-trace.js';
+import * as traceRepos from '../src/services/oncall-trace-repo.js';
 import { scrubTraceArtifactText, isTraceSecretKey } from '../src/services/oncall-trace-scrub.js';
 import { encodeTraceArtifact } from '../src/services/oncall-trace-artifact.js';
 import { readTranscriptArtifacts, traceTranscriptEnd, traceTranscriptSnapshot } from '../src/services/oncall-trace-transcript.js';
@@ -114,6 +116,68 @@ function artifact(path: string, leaf: string): Record<string, unknown> {
 }
 
 describe('Oncall trace selection and path validation', () => {
+  it('limits Git commands across simultaneous trace captures', async () => {
+    const roots = Array.from({ length: 16 }, (_, i) => join(dir, `repo-${i}`));
+    let active = 0;
+    let peak = 0;
+    const git = async (cwd: string, args: string[]) => {
+      active++;
+      peak = Math.max(peak, active);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      active--;
+      if (args.includes('--show-toplevel')) return cwd;
+      return args.includes('HEAD') ? 'a'.repeat(40) : '';
+    };
+    const [first, second] = await Promise.all([
+      traceRepos.traceRepoVersions(roots.slice(0, 8), git),
+      traceRepos.traceRepoVersions(roots.slice(8), git),
+    ]);
+    expect([...first, ...second].map(repo => repo.root)).toEqual(roots);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThan(roots.length / 2);
+  });
+
+  it('shares only an in-flight Git capture when directories resolve to the same root', async () => {
+    const root = join(dir, 'repo');
+    const head = 'a'.repeat(40);
+    let release!: () => void;
+    const holdStatus = new Promise<void>(resolve => { release = resolve; });
+    let rootLookups = 0;
+    let statusChecks = 0;
+    const git = async (_cwd: string, args: string[]) => {
+      if (args.includes('--show-toplevel')) {
+        rootLookups++;
+        return root;
+      }
+      if (args[0] === 'status') {
+        statusChecks++;
+        await holdStatus;
+      }
+      return args.includes('HEAD') ? head : '';
+    };
+    const first = traceRepos.traceRepoVersions([root, join(root, 'one')], git);
+    let second: ReturnType<typeof traceRepos.traceRepoVersions> | undefined;
+    try {
+      await vi.waitFor(() => expect(statusChecks).toBe(1));
+      second = traceRepos.traceRepoVersions([join(root, 'two'), join(root, 'three')], git);
+      await vi.waitFor(() => expect(rootLookups).toBe(4));
+    } finally { release(); }
+    expect(await first).toMatchObject([{ root, head }]);
+    expect(await second).toMatchObject([{ root, head }]);
+    expect(statusChecks).toBe(1);
+    await traceRepos.traceRepoVersions([root], git);
+    expect(statusChecks).toBe(2);
+  });
+
+  it.each([
+    ['https://user:fixture@secret@git.example.test/team/repo.git?access_token=fixture#marker', 'https://git.example.test/team/repo.git'],
+    ['ssh://operator@git.example.test:2222/repo.git#marker', 'ssh://git.example.test:2222/repo.git'],
+    ['git@git.example.test:team/repo.git', 'git.example.test:team/repo.git'],
+    ['https://%invalid/repo.git?credential=fixture', undefined],
+  ])('removes credentials and suffixes from a repository origin', (configured, expected) => {
+    expect(traceRepos.stripUrlCredentials(configured)).toBe(expected);
+  });
+
   it.each([
     ['/data00/home/user/vca-knowledge', '/data00/home/user/vca-knowledge-oncall-trace'],
     ['/data00/home/user/vca-knowledge/', '/data00/home/user/vca-knowledge-oncall-trace'],
@@ -196,7 +260,7 @@ describe('Oncall session trace files', () => {
       bot.skills = { include: ['skill:explicit'] };
 
       const path = prepare();
-      expect(path).toBe(join(bot.defaultOncall!.traceDir!, '2026-12-07', '080910-业务-Ops-abcdefgh'));
+      expect(path).toBe(join(bot.defaultOncall!.traceDir!, '2026-12-07', '20261207-080910-业务-Ops-abcdefgh'));
       expect(statSync(path).mode & 0o777).toBe(0o700);
       expect(statSync(dirname(path)).mode & 0o777).toBe(0o700);
       expect(statSync(join(path, 'meta.json')).mode & 0o777).toBe(0o600);
@@ -740,6 +804,176 @@ describe('Oncall session trace files', () => {
     expect(unchanged!.skillsHash).toEqual(first!.skillsHash);
     expect(changed!.skillsHash).toContainEqual({ name: 'target', path: skill, dirSha256: expected('second') });
     expect(readMeta(path).loadedSkills).toContainEqual({ name: 'large-entrypoint', path: join(largeEntry, 'SKILL.md'), skipped: 'too_large' });
+  });
+
+  it('writes the starting code version into meta.json before any turn', async () => {
+    const work = session.workingDir!;
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.test', '-C', work, ...args],
+      { encoding: 'utf8' }).trim();
+    git('init', '-q', '-b', 'main');
+    writeFileSync(join(work, 'README'), 'x');
+    git('add', '.'); git('commit', '-qm', 'init');
+    const path = prepare();
+    await vi.waitFor(() => expect(readMeta(path).startVersions).toMatchObject({
+      repos: [{ root: realpathSync(work), head: git('rev-parse', 'HEAD'), branch: 'main', dirty: false }],
+      versionsFile: expect.stringMatching(/^versions\/[a-f0-9]{32}\.json$/),
+    }));
+    expect(existsSync(join(path, 'events.jsonl'))).toBe(false);
+  });
+
+  it('carries a failed Git status check into the startup repository summary', async () => {
+    const repo = await traceRepos.traceRepoVersion(session.workingDir, async (cwd, args) => {
+      if (args[0] === 'rev-parse') return args[1] === 'HEAD' ? 'a'.repeat(40) : cwd;
+      if (args[0] === 'symbolic-ref') return 'main';
+      if (args[0] === 'submodule') return '';
+      return undefined;
+    });
+    vi.spyOn(traceRepos, 'traceRepoVersions').mockResolvedValue([repo!]);
+    const path = prepare();
+    await vi.waitFor(() => expect(readMeta(path).startVersions?.repos).toEqual([
+      { root: session.workingDir, head: 'a'.repeat(40), branch: 'main', dirty: false, incomplete: true },
+    ]));
+  });
+
+  it('captures startup Skill contents before a slow Git scan finishes', async () => {
+    const skill = join(session.workingDir!, '.agents', 'skills', 'playbook');
+    mkdirSync(skill, { recursive: true });
+    const entrypoint = join(skill, 'SKILL.md');
+    writeFileSync(entrypoint, 'Original instructions.');
+    let complete!: (versions: traceRepos.TraceRepoVersion[]) => void;
+    vi.spyOn(traceRepos, 'traceRepoVersions').mockReturnValue(new Promise(resolve => { complete = resolve; }));
+    const path = prepare();
+    writeFileSync(entrypoint, 'Revised instructions.');
+    complete([]);
+    await vi.waitFor(() => expect(readMeta(path).startVersions).toBeDefined());
+    const manifest = artifact(path, readMeta(path).startVersions!.versionsFile);
+    const skills = manifest.skills as Array<{ name: string; snapshot: string }>;
+    expect(artifact(path, skills.find(entry => entry.name === 'playbook')!.snapshot)).toMatchObject({
+      files: [{ path: 'SKILL.md', content: 'Original instructions.' }],
+    });
+  });
+
+  it('honors a durable protection record committed at the startup publication fence', async () => {
+    const skill = join(session.workingDir!, '.agents', 'skills', 'playbook');
+    mkdirSync(skill, { recursive: true });
+    writeFileSync(join(skill, 'SKILL.md'), 'Private instructions.');
+    const fence = protection.withTraceProtectionFence.bind(protection);
+    const publish = vi.spyOn(protection, 'withTraceProtectionFence').mockImplementation((chatId, operation) => {
+      protection.begin({
+        appId: bot.larkAppId, chatId, sessionId: session.sessionId, turnId: 'om_protected_launch',
+        ownerUnionId: 'on_fixture', pluginId: 'test-plugin',
+      }, 'during_launch', 'b'.repeat(64));
+      return fence(chatId, operation);
+    });
+    const path = prepare();
+    await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(1));
+    expect(protection.sessionHasProtection(bot.larkAppId, session.sessionId)).toBe(true);
+    expect(readMeta(path).startVersions).toBeUndefined();
+    expect(existsSync(join(path, 'skills'))).toBe(false);
+    expect(existsSync(join(path, 'versions'))).toBe(false);
+  });
+
+  it('keeps the latest launch version when an older Git scan finishes late', async () => {
+    const prior = session.workingDir!;
+    const next = join(dir, 'next-project');
+    mkdirSync(next);
+    let complete!: (versions: traceRepos.TraceRepoVersion[]) => void;
+    const older = new Promise<traceRepos.TraceRepoVersion[]>(resolve => { complete = resolve; });
+    vi.spyOn(traceRepos, 'traceRepoVersions')
+      .mockReturnValueOnce(older)
+      .mockResolvedValue([{ root: next, dirty: false, changedFiles: 0 }]);
+    const path = prepare();
+    expect(ensureSessionOncallTraceDir({ bot, session, protection, workingDir: next, now: later })).toBe(path);
+    await vi.waitFor(() => expect(readMeta(path).startVersions).toMatchObject({ at: later.toISOString(), repos: [{ root: next }] }));
+    complete([{ root: prior, dirty: false, changedFiles: 0 }]);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(readMeta(path).startVersions?.repos?.[0]?.root).toBe(next);
+  });
+
+  it('writes turns and close in order while a repository version is still pending', async () => {
+    let complete!: (versions: traceRepos.TraceRepoVersion[]) => void;
+    const heldGit = new Promise<traceRepos.TraceRepoVersion[]>(resolve => { complete = resolve; });
+    const snapshot = { root: session.workingDir!, dirty: false, changedFiles: 0 };
+    vi.spyOn(traceRepos, 'traceRepoVersions')
+      .mockResolvedValueOnce([snapshot])
+      .mockReturnValueOnce(heldGit)
+      .mockResolvedValue([snapshot]);
+    const path = prepare();
+    try {
+      appendTranscript([user('first trace turn')]);
+      const first = record('om_order_first');
+      await vi.waitFor(() => expect(readEvents(path)[0]?.turnId).toBe('om_order_first'));
+      appendTranscript([user('second trace turn', later)]);
+      await record('om_order_second');
+      await recordOncallTraceClosed({ bot, session, reason: 'closed' });
+      const [firstEvent, secondEvent, closeEvent] = readEvents(path);
+      expect([firstEvent?.turnId, secondEvent?.turnId, closeEvent?.type]).toEqual([
+        'om_order_first', 'om_order_second', 'session_closed',
+      ]);
+      expect(JSON.stringify(firstEvent?.conversationDelta)).toContain('first trace turn');
+      expect(JSON.stringify(firstEvent?.conversationDelta)).not.toContain('second trace turn');
+      expect(JSON.stringify(secondEvent?.conversationDelta)).toContain('second trace turn');
+      const manifest = join(path, String(firstEvent?.repoVersionsFile));
+      expect(existsSync(manifest)).toBe(false);
+      complete([snapshot]);
+      await first;
+      expect(JSON.parse(readFileSync(manifest, 'utf8')).repos).toEqual([snapshot]);
+    } finally { complete([snapshot]); }
+  });
+
+  it('records git checkouts with submodules, user-level Skill hashes and content-addressed Skill snapshots', async () => {
+    const git = (cwd: string, ...args: string[]) => execFileSync('git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@example.test', '-c', 'protocol.file.allow=always', '-C', cwd, ...args],
+      { encoding: 'utf8', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' } }).trim();
+    const lib = join(dir, 'lib-repo');
+    mkdirSync(lib);
+    git(lib, 'init', '-q', '-b', 'main');
+    writeFileSync(join(lib, 'README'), 'lib');
+    git(lib, 'add', '.'); git(lib, 'commit', '-qm', 'lib');
+    const work = session.workingDir!;
+    git(work, 'init', '-q', '-b', 'feature');
+    git(work, 'remote', 'add', 'origin', 'https://user:secret-token@git.example.test/team/repo.git');
+    git(work, 'submodule', '-q', 'add', lib, 'vendor/lib');
+    const skill = join(work, '.agents', 'skills', 'playbook');
+    mkdirSync(skill, { recursive: true });
+    writeFileSync(join(skill, 'SKILL.md'), '---\nname: playbook\n---\nStep one.');
+    writeFileSync(join(skill, 'notes.md'), 'api_key = sk-abcdefghijklmnopqrstuvwxyz0123456789');
+    writeFileSync(join(skill, 'auth.txt'), 'Authorization: Bearer fake-authorization-value');
+    git(work, 'add', '.'); git(work, 'commit', '-qm', 'init');
+    const head = git(work, 'rev-parse', 'HEAD');
+    const libHead = git(lib, 'rev-parse', 'HEAD');
+    const global = join(homedir(), '.agents', 'skills', 'global-helper');
+    mkdirSync(global, { recursive: true });
+    writeFileSync(join(global, 'SKILL.md'), 'global v1');
+
+    const path = prepare();
+    await record('om_versions_first');
+    await record('om_versions_same');
+    writeFileSync(join(skill, 'SKILL.md'), '---\nname: playbook\n---\nStep two.');
+    await record('om_versions_changed');
+    const [first, same, changed] = readEvents(path);
+
+    expect(same!.versionsFile).toBe(first!.versionsFile);
+    expect(changed!.versionsFile).not.toBe(first!.versionsFile);
+    const manifest = JSON.parse(readFileSync(join(path, first!.versionsFile as string), 'utf8'));
+    const repoManifest = artifact(path, first!.repoVersionsFile as string);
+    expect(repoManifest.repos).toMatchObject([{ root: realpathSync(work), head, branch: 'feature', dirty: false,
+      remote: 'https://git.example.test/team/repo.git',
+      submodules: [{ path: 'vendor/lib', commit: libHead, state: 'clean' }] }]);
+    expect(JSON.stringify(repoManifest)).not.toContain('secret-token');
+    expect(manifest.userSkills).toContainEqual({ name: 'global-helper', path: realpathSync(join(global, 'SKILL.md')),
+      scope: 'entrypoint', fileSha256: createHash('sha256').update('global v1').digest('hex') });
+    const playbook = manifest.skills.find((entry: { name: string }) => entry.name === 'playbook');
+    const saved = readFileSync(join(path, playbook.snapshot), 'utf8');
+    const snapshot = JSON.parse(saved);
+    expect(snapshot.files).toEqual([
+      { path: 'SKILL.md', encoding: 'utf8', content: '---\nname: playbook\n---\nStep one.' },
+      { path: 'auth.txt', omitted: 'possible_secret' },
+      { path: 'notes.md', omitted: 'possible_secret' },
+    ]);
+    expect(playbook.snapshot).toBe(`skills/${createHash('sha256').update(saved).digest('hex')}.json`);
+    expect(artifact(path, changed!.repoVersionsFile as string).repos).toMatchObject([{ dirty: true, changedFiles: 1 }]);
+    expect(readdirSync(join(path, 'skills'))).toHaveLength(2);
   });
 
   it('keeps unsafe turn IDs inside the archive and preserves an existing artifact across attempts', async () => {

@@ -9,6 +9,7 @@ import { isOrdinaryImTurnId } from '../src/core/ordinary-im-turn.js';
 import { parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
 import { decideDurableArgvReattachSubmission, decideFlushSubmissionRejectionSettlement } from '../src/services/queued-activation-reconcile.js';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
+import { isolationPanePolicyDigest } from '../src/adapters/cli/read-isolation.js';
 import type { PtyHandle } from '../src/adapters/cli/types.js';
 import { attentionSendSupported } from '../src/core/attention-send-capability.js';
 import {
@@ -273,6 +274,8 @@ async function runRealSpawnBody(opts: {
     join,
     homedir,
     tmpdir,
+    userInfo: () => ({ homedir: homedir() }),
+    isolationPanePolicyDigest,
     isAbsolute,
     fileURLToPath,
     existsSync: () => true,

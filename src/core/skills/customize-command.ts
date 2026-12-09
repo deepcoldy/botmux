@@ -39,6 +39,7 @@ import {
   customizationEnabled,
   setCustomizationEnabled,
   setPromptOverride,
+  setResponseStyle,
   setConditionalLine,
   setSkillOverrideBody,
   setSkillDisabled,
@@ -102,6 +103,7 @@ export function runCustomizeCommand(args: string[], env: NodeJS.ProcessEnv = pro
       case 'enable': return cmdEnable(true);
       case 'disable': return cmdEnable(false);
       case 'prompt': return cmdPrompt(rest);
+      case 'response-style': return cmdResponseStyle(rest);
       case 'condition': return cmdCondition(rest);
       case 'skill': return cmdSkill(rest);
       case 'reset-all': return cmdResetAll();
@@ -109,7 +111,7 @@ export function runCustomizeCommand(args: string[], env: NodeJS.ProcessEnv = pro
       case 'rollback': return cmdRollback(rest);
       case 'export': return cmdExport(rest);
       case 'import': return cmdImport(rest);
-      default: return err(`未知子命令：${sub}\n用法：botmux customize <status|enable|disable|prompt|condition|skill|reset-all|history|rollback|export|import>`, 2);
+      default: return err(`未知子命令：${sub}\n用法：botmux customize <status|enable|disable|prompt|response-style|condition|skill|reset-all|history|rollback|export|import>`, 2);
     }
   } catch (e: any) {
     return err(`错误：${e?.message ?? String(e)}`);
@@ -125,6 +127,7 @@ function cmdStatus(): CustomizeCommandResult {
   const lines = [
     `自定义：${customizationEnabled() ? '已启用' : '已停用（所有覆盖不生效）'}`,
     `prompt 片段覆盖：${promptCount}`,
+    `回复风格规则：${Object.values(state.responseStyle ?? {}).filter((v) => v?.trim()).length}`,
     `条件行覆盖：${condCount}`,
     `skill 正文覆盖：${skillOverrides}`,
     `skill 停用：${skillDisabled}`,
@@ -136,6 +139,34 @@ function cmdStatus(): CustomizeCommandResult {
 function cmdEnable(enabled: boolean): CustomizeCommandResult {
   setCustomizationEnabled(enabled);
   return ok(enabled ? '自定义已启用' : '自定义已停用（覆盖保留，不生效）');
+}
+
+/** `response-style [show|set|reset] [--locale zh|en]` — the optional extra
+ *  `<botmux_response_style>` contract appended to every turn. No shipped text:
+ *  unset means nothing is injected. Value comes from the positional arg or stdin. */
+function cmdResponseStyle(args: string[]): CustomizeCommandResult {
+  const [action = 'show', ...rest] = args;
+  const locale = resolveLocale(rest);
+  switch (action) {
+    case 'show': {
+      const current = readCustomizationState().responseStyle?.[locale];
+      return ok(current && current.trim()
+        ? `# response-style（locale=${locale}）\n${current}`
+        : `# response-style（locale=${locale}）\n（未设置，不注入 <botmux_response_style>）`);
+    }
+    case 'set': {
+      let value = rest[0] && !rest[0].startsWith('--') ? rest[0] : undefined;
+      if (value === undefined) value = readStdin();
+      if (value === undefined || value.trim() === '') return err('未提供回复风格规则（位置参数或 stdin）', 2);
+      setResponseStyle(locale, value);
+      return ok(`已设置 response-style（locale=${locale}）`);
+    }
+    case 'reset':
+      setResponseStyle(locale, null);
+      return ok(`已清除 response-style（locale=${locale}）`);
+    default:
+      return err('用法：botmux customize response-style [show|set|reset] [<value>] [--locale zh|en]', 2);
+  }
 }
 
 function cmdPrompt(args: string[]): CustomizeCommandResult {
