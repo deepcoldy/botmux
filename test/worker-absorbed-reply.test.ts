@@ -937,6 +937,88 @@ describe('worker: replies to folded Lark messages (adopt)', () => {
   });
 });
 
+describe('worker: replies to Lark messages folded into a private terminal-typed turn (not adopted)', () => {
+  const localTurn = (afterFold: TranscriptEvent[]) => [
+    user('uL', 'terminal typed prompt'), text('a0', 'LOCAL_NOTES'), tool('t0'), result('r0'),
+    fold('qB', PROMPT_B), ...afterFold, duration('dur'),
+  ];
+
+  it('answers the folded message with the model\'s first text after the fold and keeps the rest of the terminal turn private', () => {
+    const h = harness({ adoptMode: false, host: null });
+    h.live(localTurn([text('aB', 'THE_ANSWER'), tool('t1'), result('r1'), text('a-final', 'LOCAL_WRAP_UP', 'end_turn')]));
+    h.emit();
+    expect(h.finals()).toEqual([['om_B', 'THE_ANSWER']]);
+    expect(h.replies()).toEqual([]);
+    expect(h.terminals.filter(term => term.turnId === 'om_B').map(term => term.status)).toEqual(['completed']);
+  });
+
+  it('answers it with followUpReply switched off: it is the message\'s only reply', () => {
+    const h = harness({ adoptMode: false, host: null, followUpReply: false });
+    h.live(localTurn([text('aB', 'THE_ANSWER', 'end_turn')]));
+    h.emit();
+    expect(h.finals()).toEqual([['om_B', 'THE_ANSWER']]);
+  });
+
+  it('does not post a reply the model gave only in a thinking summary', () => {
+    const h = harness({ adoptMode: false, host: null });
+    h.live(localTurn([thinking('thB', 'PLAN_ONLY'), tool('t1'), result('r1'), text('a-final', 'LOCAL_WRAP_UP', 'end_turn')]));
+    h.emit();
+    expect(h.finals()).toEqual([]);
+  });
+
+  it('leaves a message folded into a Lark message turn to that turn\'s final', () => {
+    const h = harness({ adoptMode: false });
+    h.live([user('uA', PROMPT_A), tool('t0'), result('r0'), fold('qB', PROMPT_B),
+      text('aB', 'ANSWER_TO_BOTH', 'end_turn'), duration('dur')]);
+    h.emit();
+    expect(h.finals()).toEqual([['om_A', 'ANSWER_TO_BOTH']]);
+  });
+
+  it('posts nothing when the model went back to the terminal task before saying anything', () => {
+    const h = harness({ adoptMode: false, host: null });
+    h.live(localTurn([tool('t1'), result('r1'), text('a-final', 'LOCAL_WRAP_UP', 'end_turn')]));
+    h.emit();
+    expect(h.finals()).toEqual([]);
+  });
+
+  it('posts nothing when only an empty thinking block came before the tool call', () => {
+    const h = harness({ adoptMode: false, host: null });
+    h.live(localTurn([thinking('thB', ''), tool('t1'), result('r1'), text('a-final', 'LOCAL_WRAP_UP', 'end_turn')]));
+    h.emit();
+    expect(h.finals()).toEqual([]);
+  });
+
+  it('stops the answer at the end of the first response: a Stop-hook continuation stays private', () => {
+    const h = harness({ adoptMode: false, host: null });
+    const stopHookSummary = { type: 'system', subtype: 'stop_hook_summary', uuid: 'shs', timestamp: at() } as TranscriptEvent;
+    const stopHookFeedback = { ...user('shf', 'Stop hook feedback:\ncheck failed, keep going'), isMeta: true } as TranscriptEvent;
+    h.live(localTurn([text('aB', 'THE_ANSWER', 'end_turn'), stopHookSummary, stopHookFeedback,
+      text('a-cont', 'SECRET_CONTINUATION', 'end_turn')]));
+    h.emit();
+    expect(h.finals()).toEqual([['om_B', 'THE_ANSWER']]);
+  });
+
+  it('keeps every block of that first response, written as separate records', () => {
+    const h = harness({ adoptMode: false, host: null });
+    const same = { id: 'msg_answer', stop_reason: 'end_turn' };
+    h.live(localTurn([assistant('thB', { type: 'thinking', thinking: 'PLAN', signature: 'sig' }, same),
+      assistant('aB', { type: 'text', text: 'THE_ANSWER' }, same)]));
+    h.emit();
+    expect(h.finals()).toEqual([['om_B', 'THE_ANSWER']]);
+  });
+
+  it.each(['local-uL', 'om_B'])('does not repeat an answer sent with botmux send after the fold (credited to %s)', creditedTurnId => {
+    const h = harness({ adoptMode: false, host: null, replyDelivery: 'send', replyMarkers: [{
+      turnId: creditedTurnId, sessionId: 'session-under-test', sentAtMs: clock + 1_000,
+      responseKind: 'final', messageId: 'sent-answer', attachmentsExpected: 0,
+      deliveryKind: 'current_session_send', targetChatId: 'oc_chat', targetRootMessageId: 'om_root',
+    }] });
+    h.live(localTurn([text('aB', 'THE_ANSWER'), tool('t1'), result('r1'), text('a-final', 'LOCAL_WRAP_UP', 'end_turn')]));
+    h.emit();
+    expect(h.finals()).toEqual([]);
+  });
+});
+
 describe('worker: Codex mid-turn replies', () => {
   const steered = (overrides: Partial<CodexPendingTurn> = {}): CodexPendingTurn =>
     ({ turnId: 'om_followup', started: true, steeredMidTurn: true, transcriptStartTimeMs: 0, ...overrides }) as CodexPendingTurn;
