@@ -1066,7 +1066,7 @@ import { CodexSubagentLimitTracker } from './services/codex-subagent-limit-track
 import { bridgeTurnOutcome, createUsageLimitTracker } from './utils/usage-limit-tracker.js';
 import { DirectSubmitBindingTracker } from './services/direct-submit-binding.js';
 import { uploadImageBuffer } from './utils/lark-upload.js';
-import { applyOncallTraceDirEnv, applySessionOwnerEnv, isCliIdentityPath, isManagedBotHomeQoderPath, redactChildEnv, scrubClaudeSessionMarkerEnv, scrubSessionCliHomeEnv } from './utils/child-env.js';
+import { applyOncallTraceDirEnv, applySessionOwnerEnv, execEntriesWithCliIdentityShell, isCliIdentityPath, isManagedBotHomeQoderPath, redactChildEnv, scrubClaudeSessionMarkerEnv, scrubSessionCliHomeEnv } from './utils/child-env.js';
 import {
   combineSubmitCurrentFences,
   decideSubmitConfirmationAction,
@@ -47643,7 +47643,10 @@ async function spawnCliBody(
     };
     userPaths.readWrite = filterUserAllowsAgainstAtomcodeSeal(userPaths.readWrite, 'readWrite');
     userPaths.readOnly = filterUserAllowsAgainstAtomcodeSeal(userPaths.readOnly, 'readOnly');
-    const execDirs = [cliAdapter.resolvedBin, process.execPath, ...adapterExtraExecPaths]
+    const execDirs = execEntriesWithCliIdentityShell(
+      [cliAdapter.resolvedBin, process.execPath, ...adapterExtraExecPaths],
+      childEnv,
+    )
       .filter((p): p is string => typeof p === 'string' && !!p)
       .map(p => dirname(canonical(p)))
       .filter(dir => {
@@ -48396,9 +48399,10 @@ async function spawnCliBody(
         chdir: canonical(cfg.workingDir),
         home: sandboxHome,
         cliBin: sandboxWrapperLaunch?.bin ?? cliAdapter.resolvedBin,
-        extraExecEntries: [cliAdapter.resolvedBin, ...adapterExtraExecPaths,
+        extraExecEntries: execEntriesWithCliIdentityShell([
+          cliAdapter.resolvedBin, ...adapterExtraExecPaths,
           ...(preparedLarkToolBinding ? [preparedLarkToolBinding.realBinary] : []),
-          ...(childEnv.BOTMUX_IDENTITY_ORIG_SHELL ? [childEnv.BOTMUX_IDENTITY_ORIG_SHELL] : [])],
+        ], childEnv),
         cliArgs: sandboxWrapperLaunch?.args ?? args,
         ...(sandboxWrapperLaunch ? { cliNameLink: cliNameLink(sandboxWrapperLaunch.cliBin, defaultWrapperFsIo(() => undefined)) } : {}),
         tempDir: sessionScratchDir,

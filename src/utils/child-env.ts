@@ -1301,6 +1301,22 @@ export function isCliIdentityPath(value: string | undefined): boolean {
   return !!value && /(?:^|[\\/])cli-identity[\\/][^\\/]+\.bin(?:[\\/]|$)/.test(value);
 }
 
+/** The host shell behind an active per-session Bash shim, never another shim. */
+export function cliIdentityOriginalShell(env: NodeJS.ProcessEnv): string | undefined {
+  if (!isCliIdentityPath(env.SHELL)) return undefined;
+  const original = env.BOTMUX_IDENTITY_ORIG_SHELL?.trim();
+  return original && !isCliIdentityPath(original) ? original : undefined;
+}
+
+/** Add the real shell to sandbox exec grants only when its shim is active. */
+export function execEntriesWithCliIdentityShell(
+  entries: readonly string[],
+  env: NodeJS.ProcessEnv,
+): string[] {
+  const original = cliIdentityOriginalShell(env);
+  return original ? [...entries, original] : [...entries];
+}
+
 export function scrubCliIdentityEnv(env: NodeJS.ProcessEnv): void {
   delete env.BOTMUX_LARK_TOOL_BINDING;
   const bin = env.BOTMUX_IDENTITY_BIN?.replace(/[\\/]+$/, '');

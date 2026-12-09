@@ -146,6 +146,26 @@ describe('login shell command paths', () => {
     expect(result.stdout.trim()).toBe("1|arg0-name|hello world|quote's & $var|session-identity");
   });
 
+  it.skipIf(!bashAvailable).each(['+', '-', '--'])('bash shim treats bare %s as an option terminator without moving the command', marker => {
+    const f = fixture();
+    const machineBin = join(f.home, 'machine');
+    f.tool(machineBin, 'lark-cli', 'wrong-machine-identity');
+    expect(f.bashShim).toBeTruthy();
+
+    const args = [
+      '-ic', marker,
+      'printf "%s|%s|%s|%s\\n" "$0" "$1" "$2" "$(lark-cli)"',
+      'arg0-name', 'hello world', "quote's & $var",
+    ];
+    const control = spawnSync('bash', args, { env: f.env, encoding: 'utf8' });
+    expect(control.status, control.stderr).toBe(0);
+    expect(control.stdout.trim()).toBe("arg0-name|hello world|quote's & $var|wrong-machine-identity");
+
+    const result = spawnSync(f.bashShim!, args, { env: f.env, encoding: 'utf8' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe("arg0-name|hello world|quote's & $var|session-identity");
+  });
+
   it.skipIf(!bashAvailable)('bash shim restores session identity for interactive stdin bash (-i) via --rcfile', () => {
     const f = fixture();
     const machineBin = join(f.home, 'machine');
