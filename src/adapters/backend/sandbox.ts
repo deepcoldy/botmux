@@ -1254,6 +1254,13 @@ export function sandboxTarOptions(inherited: string | undefined, uid: number | u
   return current ? `${current} --no-same-owner` : '--no-same-owner';
 }
 
+/** bwrap 没有 --clearenv，子进程会继承 worker/tmux 环境；显式 --setenv 固定物理数据根或 --unsetenv 清除继承值。 */
+export function bwrapLarkCliDataDirArgs(dataDir: string | null | undefined): string[] {
+  return dataDir?.startsWith('/')
+    ? ['--setenv', 'LARKSUITE_CLI_DATA_DIR', dataDir]
+    : ['--unsetenv', 'LARKSUITE_CLI_DATA_DIR'];
+}
+
 export function prepareDirectSandbox(opts: {
   /** Broker credentials live on the host: PID namespace degradation is forbidden. */
   bytedcliBroker?: boolean;
@@ -1289,13 +1296,7 @@ export function prepareDirectSandbox(opts: {
   /** Exact localhost services re-exposed inside an isolated network namespace.
    *  Each declaration is route- and header-scoped at the trusted Unix guard. */
   localServiceBridges?: ProtectedLocalServiceLoopbackPlan[];
-  /** CANONICAL lark-cli data root (the parent of the frozen keystore dir, i.e.
-   *  `dirname(larkCliLinuxStore)`) the worker resolved + nearest-ancestor-canonicalized.
-   *  Pinned into the child as LARKSUITE_CLI_DATA_DIR so the in-sandbox lark-cli resolves
-   *  the SAME keystore the policy denied/carved-out — NOT the lexical env value, which on a
-   *  symlinked data root resolves to an unbound path inside the sandbox (ENOENT → auth
-   *  breaks) or a namespace the policy never anchored. Absent/empty →
-   *  unset in the child (default store, matching the policy's default resolution). */
+  /** 需要固定时传入密钥库的规范物理父目录（bwrap --setenv）；普通缺省环境或异名叶子降级时传 null（--unsetenv 清除继承值）。 */
   larkCliDataDir?: string | null;
   /** Keep the large bwrap option list out of tmux's command parser. */
   useBwrapArgsFile?: boolean;
@@ -1717,20 +1718,7 @@ export function prepareDirectSandbox(opts: {
   }
   args.push('--unsetenv', 'BOTS_CONFIG');
   args.push('--unsetenv', 'BOTMUX_HOST_RELAY_AUTHORIZED');
-  // LARKSUITE_CLI_DATA_DIR relocates the lark-cli keystore dir on Linux to
-  // `<value>/lark-cli`. Pin the child to the CANONICAL data root the worker resolved
-  // (opts.larkCliDataDir = dirname of the frozen keystore dir) so the in-sandbox lark-cli
-  // opens EXACTLY the keystore the policy denied/carved-out — same canonical namespace,
-  // not the lexical env value (which on a symlinked data root resolves to an unbound path
-  // inside the sandbox → ENOENT/auth-break, or a namespace the policy never anchored).
-  // Absent → unset so the child falls back to $HOME/.local/share,
-  // matching the policy's default resolution. Authoritative: applied last, and bwrap has
-  // no --clearenv so this overrides any inherited/rc-injected value.
-  if (opts.larkCliDataDir && opts.larkCliDataDir.startsWith('/')) {
-    args.push('--setenv', 'LARKSUITE_CLI_DATA_DIR', opts.larkCliDataDir);
-  } else {
-    args.push('--unsetenv', 'LARKSUITE_CLI_DATA_DIR');
-  }
+  args.push(...bwrapLarkCliDataDirArgs(opts.larkCliDataDir));
   for (const [k, v] of Object.entries(env)) args.push('--setenv', k, v);
   // Canonicalize the CLI binary before execvp: on a symlinked-$HOME host
   // (e.g. /home/u → /data00/home/u shared-drive mount) the worker hands us the

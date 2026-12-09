@@ -164,7 +164,7 @@ import {
   wrapperSandboxExitHint,
   type SandboxWrapperLaunch,
 } from './core/sandbox-wrapper-launch.js';
-import { buildFsPolicy, accessForPath, cleanPosixAbsPath, compileToSeatbelt, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, larkCliChildDataRoot, FsPolicyConfigError, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
+import { buildFsPolicy, accessForPath, cleanPosixAbsPath, compileToSeatbelt, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, resolveSandboxLarkCliDataDirPin, allowsLarkCliOwnKeys, FsPolicyConfigError, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
 import { botmuxInstallRootMaskPaths } from './adapters/cli/install-root-masks.js';
 import { plausibleConfiguredBotmuxHome } from './core/skills/snapshot.js';
 import { skillStoreDir } from './core/skills/registry-paths.js';
@@ -47461,6 +47461,17 @@ async function spawnCliBody(
     );
     const traceWritePaths = sandboxOncallTraceDir && canonicalPolicyPath(sandboxOncallTraceDir) === sandboxOncallTraceDir
       && existsSync(sandboxOncallTraceDir) ? [sandboxOncallTraceDir] : [];
+    // Linux lark-cli 密钥库按 `<clean(LARKSUITE_CLI_DATA_DIR)>/lark-cli`（否则 `$HOME/.local/share/lark-cli`，
+    // lark-cli 不读 XDG_DATA_HOME）解析。先在 resolveLarkCliLinuxStoreDir 内做 lexical Clean，再用
+    // canonicalNearestAncestor 解析最近的物理祖先，避免含 `..` 或尚未创建的目录漏保护；默认库与宿主选中库
+    // 独立解析，确保自定义数据根与默认库祖先 symlink 同时受文件策略保护。
+    const rawEnvDataDir = process.env.LARKSUITE_CLI_DATA_DIR;
+    const defaultLarkStore = resolveLarkCliLinuxStoreDir(undefined, lexicalHome);
+    const selectedLarkStore = resolveLarkCliLinuxStoreDir(rawEnvDataDir, lexicalHome);
+    const canonicalDefaultLarkStore = canonicalNearestAncestor(defaultLarkStore);
+    const canonicalSelectedLarkStore = selectedLarkStore === defaultLarkStore
+      ? canonicalDefaultLarkStore
+      : canonicalNearestAncestor(selectedLarkStore);
     const fsPolicyCtx = {
       platform: process.platform as 'darwin' | 'linux',
       homeDir: sandboxHome,
@@ -47511,23 +47522,8 @@ async function spawnCliBody(
       // arbitrary parent dir (`/tmp`, `/etc`, a project root) and bricking the
       // core CLI (codex P1). Canonicalized so it shares the roots' namespace.
       loadedBotsConfigPath: cfg.loadedBotsConfigPath ? canonical(cfg.loadedBotsConfigPath) : undefined,
-      // Linux lark-cli keystore (holds every bot's appsecret ciphertext + the shared
-      // master key). Resolve it EXACTLY as the in-sandbox lark-cli will:
-      // `<clean(LARKSUITE_CLI_DATA_DIR)>/lark-cli` when that env var is a valid ABSOLUTE
-      // path (lexically Cleaned — `..`/`.`/`//` resolved, control chars rejected), else
-      // `$HOME/.local/share/lark-cli` — lark-cli does NOT read XDG_DATA_HOME (verified by
-      // strace on v1.0.76 + its keychain_other.go::StorageDir / SafeEnvDirPath). The
-      // Clean happens INSIDE resolveLarkCliLinuxStoreDir (a `..`-bearing value
-      // must be normalized here, or realpath throws on the nonexistent leaf, the raw `..`
-      // survives, normalizeFsPath rejects it, and the policy anchors the DEFAULT store
-      // while lark-cli opens the Clean'd real one → leak). canonicalNearestAncestor then
-      // resolves any SYMLINKED ancestor even when the store leaf does not exist yet (a
-      // full-path realpath would throw and skip symlink resolution → policy/CLI namespace
-      // divergence). bwrap has no --clearenv, so the child inherits this bot's
-      // LARKSUITE_CLI_DATA_DIR from the worker's own (frozen, non-agent-controllable)
-      // process.env, and sandbox.ts pins the child to the SAME cleaned resolution
-      // (--setenv/--unsetenv) so policy == CLI by construction. Ignored on darwin.
-      larkCliLinuxStore: canonicalNearestAncestor(resolveLarkCliLinuxStoreDir(process.env.LARKSUITE_CLI_DATA_DIR, lexicalHome)),
+      larkCliLinuxStore: canonicalSelectedLarkStore,
+      larkCliLinuxDefaultStore: canonicalDefaultLarkStore,
       // Prevent wrapper bypasses from reading host credentials without hiding
       // the exact files needed by an explicitly native sibling capability.
       maskHostBytedcliCredentials: sandboxHostBytedcliMask,
@@ -47769,21 +47765,14 @@ async function spawnCliBody(
       publishSandboxRelayCapability();
       log(`Sandbox REATTACH (${cfg.cliId}): live pane CLI kept, re-wired outbox=${att.outbox}`);
     } else {
-      // Canonical lark-cli data root pinned into the child so the in-sandbox lark-cli
-      // resolves the SAME physical keystore the policy denied/carved-out (avoiding a
-      // symlinked-data-root namespace split). fsPolicyCtx.larkCliLinuxStore is the FULLY-canonical store dir (leaf
-      // symlinks followed) — the physical location the policy protects. The child opens
-      // `<pin>/lark-cli`, so pin = dirname(store) is same-source ONLY when the canonical
-      // store's basename is still `lark-cli` (the common case, incl. a symlink that
-      // resolves to another `lark-cli` dir). If the `lark-cli` leaf was a symlink to a
-      // DIFFERENTLY-named dir (basename !== 'lark-cli'), dirname(store)+'/lark-cli' would
-      // NOT equal the canonical store → child would open an unbound path (auth breaks) OR
-      // a foreign one. There is no leak either way (the policy still denies the real dir,
-      // and both candidate stores are locked), so degrade SAFELY: pin nothing → child
-      // falls back to the default store (also locked), and log the exotic layout.
+      // 仅在宿主显式指定、默认库发生物理偏移或受限会话时向子进程 pin 规范数据根；
+      // 若物理库目录名不再是 `lark-cli`（异名叶子 symlink），无法通过 LARKSUITE_CLI_DATA_DIR 表达，安全退化为 unset 并记录日志。
       const canonStore = fsPolicyCtx.larkCliLinuxStore;
-      const childLarkDataRoot = larkCliChildDataRoot(canonStore);
-      if (canonStore && childLarkDataRoot === null) {
+      const pin = resolveSandboxLarkCliDataDirPin({
+        rawEnvDataDir, canonicalStore: canonStore, sandboxHome,
+        allowDefaultUnset: allowsLarkCliOwnKeys(fsPolicyCtx),
+      });
+      if (canonStore && pin.mode === 'unset' && pin.reason === 'non-lark-cli-leaf') {
         log(`[sandbox] lark-cli keystore ${canonStore} does not end in 'lark-cli' (symlinked leaf?) — `
           + `not pinning a custom LARKSUITE_CLI_DATA_DIR into the sandbox; the in-sandbox lark-cli will `
           + `use the default store. The real keystore is still denied/carve-out'd by policy (no leak).`);
@@ -47824,7 +47813,7 @@ async function spawnCliBody(
             forwardHeaders: [...service.forwardHeaders],
             ...(service.attestProcessPeer ? { attestProcessPeer: true } : {}),
           })),
-        larkCliDataDir: childLarkDataRoot,
+        larkCliDataDir: pin.mode === 'set' ? pin.path : null,
         useBwrapArgsFile: effectiveBackendType === 'tmux' || effectiveBackendType === 'hc',
         minimaxDataDir: cliAdapter.id === 'minimax' ? cliAdapter.authPaths?.[0] : undefined,
         childTarOptions: perBotInjectEnv.TAR_OPTIONS ?? childEnv.TAR_OPTIONS,
