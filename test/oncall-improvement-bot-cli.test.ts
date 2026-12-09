@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -117,7 +117,9 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
   it.each([
     { cliId: 'traex' }, { cliId: 'opencode' }, { cliId: 'antigravity' },
     { wrapperCli: '/test/wrapper' }, { credentialsSourceDir: '/test/separate' }, { cliLaunchMode: 'forge-traex' },
-    { codexAuthSync: 'isolated' }, { codexProfile: 'alternate' }, { codexInstancePool: { enabled: false } },
+    { codexProfile: 'alternate' }, { codexInstancePool: { enabled: false } },
+    { codexAuthSync: 'isolated', env: { OPENAI_BASE_URL: 'https://example.test' } },
+    { codexAuthSync: 'isolated', env: { OPENAI_API_KEY: 'fixture' } },
     { readIsolation: true }, { env: { OPENAI_BASE_URL: 'https://example.test' } }, { env: { CODEX_API_KEY: 'fixture' } },
     { env: { CODEX_ACCESS_TOKEN: 'fixture.identity' } }, { cliConfigDir: undefined, existingAppServer: { endpoint: 'unix:///fixture/server.sock' } },
     { cliConfigDir: undefined, backendType: 'remote-runner' }, { cliConfigDir: undefined, backendType: 'riff' },
@@ -125,6 +127,97 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     { cliConfigDir: undefined, remoteRunner: {} }, { codexRpcInput: true },
   ])('rejects unsupported launch configuration before starting a CLI (%j)', overrides => {
     expect(() => analyzerFor(settings, fixture('codex', overrides as Partial<BotConfig>), root)).toThrow('isolated_cli_unsupported');
+    expect(deps.spawn).not.toHaveBeenCalled();
+  });
+
+  function isolatedFixture() {
+    const globalHome = join(root, '.codex');
+    const other = join(root, 'bots', 'cli_other', 'codex');
+    for (const [dir, key] of [[globalHome, 'global'], [other, 'other']] as const) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: key }));
+    }
+    vi.stubEnv('CODEX_HOME', other);
+    const bot = fixture('codex', { cliConfigDir: undefined, codexAuthSync: 'isolated' });
+    const dataDir = join(root, 'sessions');
+    const own = join(root, 'bots', bot.larkAppId, 'codex');
+    return { bot, dataDir, own, other, globalHome };
+  }
+
+  it('uses the isolated Bot login instead of the inherited sibling or global profile', async () => {
+    const { bot, dataDir, own } = isolatedFixture();
+    mkdirSync(own, { recursive: true });
+    writeFileSync(join(own, 'auth.json'), JSON.stringify({
+      auth_mode: 'chatgpt', tokens: { access_token: 'own-access', id_token: 'own-id', refresh_token: 'own-refresh' },
+    }));
+    const probe = childReturning(codexHelp);
+    const run = childReturning(codexEvents);
+    deps.spawn.mockReturnValueOnce(probe.child).mockReturnValueOnce(run.child);
+
+    await expect(analyzerFor(settings, bot, dataDir).analyze('Review', 'fixture evidence', signal)).resolves.toBe(answer);
+    expect(probe.credentials).toEqual([]);
+    expect(run.chunks.join('')).toBe('fixture evidence');
+    expect(JSON.parse(run.credentials.join('')).tokens).toEqual({
+      access_token: 'own-access', id_token: 'own-id', refresh_token: '',
+    });
+    const argv = deps.spawn.mock.calls[1]![1];
+    expect(argv).toEqual(expect.arrayContaining(['--sandbox', 'read-only', '--no-tools', '--ignore-user-config']));
+    expect(argv).not.toContain(own);
+  });
+
+  it.each(['missing', 'sibling directory', 'global directory', 'global auth symlink', 'global auth hard link'] as const)(
+    'does not send evidence from an isolated Bot with a %s login', async setup => {
+      const { bot, dataDir, own, other, globalHome } = isolatedFixture();
+      if (setup === 'sibling directory' || setup === 'global directory') {
+        mkdirSync(join(own, '..'), { recursive: true });
+        symlinkSync(setup === 'sibling directory' ? other : globalHome, own, 'dir');
+      } else if (setup !== 'missing') {
+        mkdirSync(own, { recursive: true });
+        const globalAuth = join(globalHome, 'auth.json');
+        const ownAuth = join(own, 'auth.json');
+        if (setup === 'global auth symlink') symlinkSync(globalAuth, ownAuth);
+        else linkSync(globalAuth, ownAuth);
+      }
+      const probe = childReturning(codexHelp);
+      deps.spawn.mockReturnValueOnce(probe.child);
+      await expect(analyzerFor(settings, bot, dataDir).analyze('Review', 'fixture evidence', signal))
+        .rejects.toThrow(setup.endsWith('directory') ? 'isolated_cli_unsupported' : 'isolated_cli_login_required');
+      expect(deps.spawn).toHaveBeenCalledTimes(1);
+      expect(probe.chunks.join('')).toBe('');
+      expect(probe.credentials).toEqual([]);
+    },
+  );
+
+  it('checks the isolated Bot config for custom endpoints before reading its login', async () => {
+    const { bot, dataDir, own } = isolatedFixture();
+    mkdirSync(own, { recursive: true });
+    writeFileSync(join(own, 'config.toml'), 'chatgpt_base_url = "https://example.test"');
+    deps.spawn.mockReturnValueOnce(childReturning(codexHelp).child);
+    await expect(analyzerFor(settings, bot, dataDir).analyze('Review', 'fixture evidence', signal))
+      .rejects.toThrow('isolated_cli_unsupported');
+    expect(deps.spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops if an isolated Bot switches to shared auth during the capability probe', async () => {
+    const { bot, dataDir, own } = isolatedFixture();
+    mkdirSync(own, { recursive: true });
+    writeFileSync(join(own, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'own' }));
+    let current = bot;
+    const probe = childReturning(codexHelp);
+    deps.spawn.mockImplementationOnce(() => {
+      current = { ...bot, codexAuthSync: 'shared' };
+      return probe.child;
+    });
+    await expect(analyzerFor(settings, bot, dataDir, () => current).analyze('Review', 'fixture evidence', signal))
+      .rejects.toThrow('authority_changed');
+    expect(deps.spawn).toHaveBeenCalledTimes(1);
+    expect(probe.credentials).toEqual([]);
+  });
+
+  it('keeps the legacy isolated-cli analyzer from using the global login for an isolated Bot', async () => {
+    const { bot, dataDir } = isolatedFixture();
+    await expect(analyzerFor({ kind: 'isolated-cli' }, bot, dataDir).analyze('Review', 'fixture evidence', signal))
+      .rejects.toThrow('isolated_cli_unsupported');
     expect(deps.spawn).not.toHaveBeenCalled();
   });
 
