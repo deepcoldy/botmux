@@ -8511,13 +8511,34 @@ const server = createServer(async (req, res) => {
     }
 
     // ─── Message listeners (proxy to daemon) ───────────────────────────────
+    const rejectDashboardPrecheckWrite = (rawBody: string): boolean => {
+      try {
+        const parsed = JSON.parse(rawBody);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+        const obj = parsed as Record<string, unknown>;
+        const nested = obj.listener && typeof obj.listener === 'object' && !Array.isArray(obj.listener)
+          ? obj.listener as Record<string, unknown>
+          : undefined;
+        if (Object.prototype.hasOwnProperty.call(obj, 'precheck')
+            || (nested && Object.prototype.hasOwnProperty.call(nested, 'precheck'))) {
+          res.writeHead(403, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'precheck_local_config_only' }));
+          return true;
+        }
+      } catch {
+        // Malformed JSON continues to daemon's 400 bad_json handler.
+      }
+      return false;
+    };
     const mGlobalListener = url.pathname.match(/^\/api\/global-message-listener\/([^/]+)$/);
     if (mGlobalListener && (req.method === 'GET' || req.method === 'PUT')) {
       const larkAppId = decodeURIComponent(mGlobalListener[1]);
       const chunks: Buffer[] = [];
       if (req.method === 'PUT') for await (const c of req) chunks.push(c as Buffer);
+      const putBody = req.method === 'PUT' ? (Buffer.concat(chunks).toString('utf8') || '{}') : '';
+      if (req.method === 'PUT' && rejectDashboardPrecheckWrite(putBody)) return;
       const upstream = await proxyToDaemon(larkAppId, '/api/global-message-listener', req.method === 'PUT'
-        ? { method: 'PUT', headers: { 'content-type': 'application/json' }, body: Buffer.concat(chunks).toString('utf8') || '{}' }
+        ? { method: 'PUT', headers: { 'content-type': 'application/json' }, body: putBody }
         : { method: 'GET' });
       res.writeHead(upstream.status, { 'content-type': 'application/json' }); res.end(await upstream.text()); return;
     }
@@ -8527,8 +8548,10 @@ const server = createServer(async (req, res) => {
       const chatId = mGroupListener[2] ? `/${encodeURIComponent(decodeURIComponent(mGroupListener[2]))}` : '';
       const chunks: Buffer[] = [];
       if (req.method === 'PUT') for await (const c of req) chunks.push(c as Buffer);
+      const putBody = req.method === 'PUT' ? (Buffer.concat(chunks).toString('utf8') || '{}') : '';
+      if (req.method === 'PUT' && rejectDashboardPrecheckWrite(putBody)) return;
       const upstream = await proxyToDaemon(larkAppId, `/api/group-message-listeners${chatId}`, req.method === 'PUT'
-        ? { method: 'PUT', headers: { 'content-type': 'application/json' }, body: Buffer.concat(chunks).toString('utf8') || '{}' }
+        ? { method: 'PUT', headers: { 'content-type': 'application/json' }, body: putBody }
         : { method: 'GET' });
       res.writeHead(upstream.status, { 'content-type': 'application/json' }); res.end(await upstream.text()); return;
     }
@@ -8561,6 +8584,7 @@ const server = createServer(async (req, res) => {
         const chunks: Buffer[] = [];
         for await (const c of req) chunks.push(c as Buffer);
         const raw = Buffer.concat(chunks).toString('utf8') || '{}';
+        if (rejectDashboardPrecheckWrite(raw)) return;
         const upstream = await proxyToDaemon(larkAppId, `/api/message-listeners/${encodeURIComponent(chatId)}/${op}`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -8584,6 +8608,7 @@ const server = createServer(async (req, res) => {
         const chunks: Buffer[] = [];
         for await (const c of req) chunks.push(c as Buffer);
         const raw = Buffer.concat(chunks).toString('utf8') || '{}';
+        if (rejectDashboardPrecheckWrite(raw)) return;
         const upstream = await proxyToDaemon(larkAppId, `/api/message-listeners/${encodeURIComponent(chatId)}`, {
           method: 'PUT',
           headers: { 'content-type': 'application/json' },

@@ -1,5 +1,5 @@
 import { agentCommand } from './mention-entry-agent.js';
-import { redactProtectedLarkEvent } from './protected-event.js';
+import { ProtectedResultReadError, redactProtectedLarkEvent } from './protected-event.js';
 import { OwnerGroupFollowStore } from '../../services/owner-group-follow-store.js';
 import { canInviterTalkToMeeting } from '../../services/vc-meeting-inviter-access.js';
 /**
@@ -18,10 +18,13 @@ import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
 import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage } from './client.js';
 import { rememberVisibleThreadMessage } from './visible-thread-fallback.js';
+import { buildMarkdownCard } from './md-card.js';
+import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from './turn-reply-card-size.js';
 import * as larkClient from './client.js';
 import type { SubtopicMentionlessHandoff } from '../../services/subtopic-mentionless-handoff.js';
 import { listChats, type ChatBrief } from '../../services/groups-store.js';
 import { classifyLarkError, extractLarkErrorShape } from './error-classify.js';
+import { LARK_CODE_MESSAGE_BEING_SENT, LARK_CODE_MESSAGE_INTERNAL_ERROR } from './lark-errors.js';
 import { ListenerCircuitBreaker } from '../../services/listener-circuit-breaker.js';
 import { messageListenerTaskAnchor } from '../../core/message-listener-silence.js';
 import { logger } from '../../utils/logger.js';
@@ -29,13 +32,14 @@ import type { FetchedBotProfile } from '../../services/bot-profile-refresh.js';
 import { upsertBotInfoEntries } from '../../services/bots-info-store.js';
 import { BoundedMap } from '../../utils/bounded-map.js';
 import { serializeByAnchor } from '../../utils/anchor-serializer.js';
+import { expandHomePath } from '../../utils/working-dir.js';
 import { parseSlashCommandInvocation, resolvePassthroughCommands } from '../../core/command-handler.js';
 import { commandSpec, isBuiltinMentionlessInvocation, DAEMON_COMMANDS } from '../../core/command-schema.js';
 import { isTopicHeader, parseTopicHeader } from '../../core/topic-header.js';
 import { commandTriggerArgs, matchCommandTrigger, type CommandTriggerMatch } from '../../services/command-trigger.js';
 import { shouldAutoStartOnNewTopic } from '../../core/auto-start.js';
 import { observeSecretaryV2OwnerMessage, tryHandleSecretaryV2Command } from '../../secretary-v2/command.js';
-import { stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, extractResources, messageMentionsBot, isFooterOnlyBotCardMention, resolveNonsupportMessage, daemonCommandLanePreview, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
+import { stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, extractResources, messageMentionsBot, isFooterOnlyBotCardMention, resolveNonsupportMessage, hasResolvedCardText, daemonCommandLanePreview, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
 import { reportMentionDrop, type MentionDropReason } from './mention-drop-telemetry.js';
 import { matchesSubstituteKeywords } from '../../services/substitute-keywords.js';
 import { classifySubstituteIntent } from '../../core/plugins/substitute-intent/gateway.js';
@@ -100,7 +104,7 @@ import { ForwardFollowupBuffer, type ForwardFollowupSeed } from './forward-follo
 import { listForwardFollowups, putForwardFollowup, removeForwardFollowup } from './forward-followup-store.js';
 import {
   claimMessageOnce, hasClaimedMessage, hasListenerPreflightRejection, hasPendingListenerPreflight,
-  markListenerPreflightPending, markListenerPreflightRejected, _resetCacheForTest as _resetSeenMessagesForTest,
+  markListenerPreflightPending, markListenerPreflightRejected, releaseMessageClaim, _resetCacheForTest as _resetSeenMessagesForTest,
 } from '../../services/seen-message-store.js';
 import {
   acquireReverifySlot,
@@ -126,7 +130,8 @@ import { evaluatePrivateOncallAccess } from '../../services/oncall-private-acces
 import { classifyStreamingCardPostError } from '../../core/streaming-card-post-slot.js';
 import { isP2pForceTopicRoot, recordP2pForceTopicRoot } from '../../services/p2p-force-topic-store.js';
 import { classifyListenerMessage } from '../../services/message-listener-preflight.js';
-import { extractListenerMessageText, findMessageListenerForChat, listenerMessageRawContent, listenerPreflightRevision, evaluateMessageListenerWithDocumentTitles, resolveListenerSenderIdentity, buildListenerBotAppIdToOpenId, collectListenerBotAppIds, type MessageListenerMatch } from '../../services/message-listener.js';
+import { extractListenerMessageText, findMessageListenerForChat, listenerMessageRawContent, listenerPreflightRevision, evaluateMessageListenerWithDocumentTitles, refreshListenerCardTextFromResolved, resolveListenerSenderIdentity, buildListenerBotAppIdToOpenId, collectListenerBotAppIds, type MessageListenerMatch } from '../../services/message-listener.js';
+import { runPrecheck, runPrecheckRelease, type MessageListenerPrecheckConfig, type PrecheckInputPayload, type PrecheckReleasePayload, type PrecheckReleaseReason } from '../../services/precheck-runner.js';
 import {
   parseVcMeetingPushEvent,
   VC_BOT_MEETING_ACTIVITY_EVENT,
@@ -4100,6 +4105,14 @@ export interface RoutingContext {
     signal: AbortSignal;
     admissionEvidence?: { inputReachedWorker: boolean };
   };
+  /**
+   * Scoped to listener precheck only: records whether precheck already ran
+   * `resolveNonsupportMessage` on `data` (`'resolved'` lets handleNewTopic skip
+   * a duplicate REST fetch; `'failed'` lets handleNewTopic retry). Left unset
+   * on non-precheck and durable history-recovery paths so baseline behavior is
+   * unchanged.
+   */
+  precheckCardResolved?: 'resolved' | 'failed';
   /** Preserve confirmed command state while its task remains in the Inbox. */
   checkpointPreAdmissionSession?: (session: Session, isCurrent?: () => boolean) => Promise<void>;
   /** Durable-primary only: queue one provider effect behind fenced Session admission. */
@@ -4897,12 +4910,124 @@ function claimTopicLeaseForDispatch(payload: PendingForwardTopicPayload, appId: 
   return false;
 }
 
+export interface DispatchHumanMessageDeps {
+  resolveNonsupportMessage?: typeof resolveNonsupportMessage;
+  replyMessage?: (
+    larkAppId: string,
+    messageId: string,
+    content: string,
+    msgType?: string,
+    replyInThread?: boolean,
+    uuid?: string,
+  ) => Promise<string>;
+  runPrecheck?: typeof runPrecheck;
+  runPrecheckRelease?: typeof runPrecheckRelease;
+}
+
+function precheckCardSummary(text: string): string | undefined {
+  const firstLine = text
+    .split(/\r?\n/)
+    .map(line => line.replace(/^[#>*\-\s]+/, '').replace(/[*_`~]+/g, '').trim())
+    .find(Boolean);
+  if (!firstLine) return undefined;
+  return firstLine.length > 80 ? `${firstLine.slice(0, 79)}…` : firstLine;
+}
+
+/**
+ * Render precheck reply text as a borderless Lark Card 2.0 markdown card so
+ * bold/headings/inline-code render cleanly just like normal botmux replies,
+ * checking the real serialized Lark wire size (<= 30KB) with automatic plain-text fallback.
+ */
+function formatPrecheckReplyPayload(
+  text: string,
+  chatId: string,
+  replyUuid?: string,
+): { content: string; msgType: 'interactive' | 'text' } {
+  try {
+    const rawCardJson = buildMarkdownCard(text, undefined, '', undefined, undefined, 'disabled');
+    const parsed = JSON.parse(rawCardJson);
+    if (Array.isArray(parsed?.body?.elements) && parsed.body.elements.length > 0) {
+      const summary = precheckCardSummary(text);
+      if (summary) {
+        parsed.config = { ...(parsed.config ?? {}), summary: { content: summary } };
+      }
+      const cardJson = JSON.stringify(parsed);
+      if (turnReplyCardRequestBytes(cardJson, chatId, replyUuid) <= TURN_REPLY_CARD_MAX_BYTES) {
+        return { content: cardJson, msgType: 'interactive' };
+      }
+    }
+  } catch (err) {
+    logger.debug(`[listener-precheck] markdown card render failed, falling back to plain text: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return { content: text, msgType: 'text' };
+}
+
+/** Deterministic RFC-4122-shaped idempotency UUID for precheck reply delivery. */
+export function derivePrecheckReplyUuid(larkAppId: string, messageId: string): string {
+  const hash = createHash('sha256').update(`precheck-reply:${larkAppId}:${messageId}`).digest();
+  hash[6] = (hash[6]! & 0x0f) | 0x50;
+  hash[8] = (hash[8]! & 0x3f) | 0x80;
+  const hex = hash.subarray(0, 16).toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+/**
+ * Lark business error codes where message delivery state is explicitly
+ * in-flight or server-side ambiguous (the message may already have been
+ * accepted/sent under the deterministic reply UUID).
+ */
+const UNCERTAIN_PRECHECK_REPLY_LARK_CODES: ReadonlySet<number> = new Set([
+  LARK_CODE_MESSAGE_BEING_SENT, // 230049: message is still being sent
+  LARK_CODE_MESSAGE_INTERNAL_ERROR, // 2200: message API internal error
+  99991401, // system busy / server timeout
+  99991500, // server internal error
+]);
+
+/**
+ * Distinguish definite client/business rejection (`reply_error`: message was
+ * not posted) from network/timeout/5xx/in-flight errors (`reply_uncertain`:
+ * delivery to Lark is unknown and may have succeeded under the deterministic
+ * reply UUID).
+ */
+function classifyPrecheckReplyFailureReason(err: unknown): 'reply_error' | 'reply_uncertain' {
+  const { larkCode, httpStatus } = extractLarkErrorShape(err);
+  if (larkCode !== undefined && UNCERTAIN_PRECHECK_REPLY_LARK_CODES.has(larkCode)) {
+    return 'reply_uncertain';
+  }
+  if (httpStatus !== undefined) {
+    if (httpStatus >= 400 && httpStatus < 500 && httpStatus !== 408) {
+      return 'reply_error';
+    }
+    if (httpStatus >= 500 || httpStatus === 408) {
+      return 'reply_uncertain';
+    }
+  }
+  if (larkCode !== undefined && larkCode !== 0) {
+    return 'reply_error';
+  }
+  return 'reply_uncertain';
+}
+
+/**
+ * Resolve the trusted execution directory for precheck/release hooks.
+ * Only local-only `precheck.cwd` is accepted. The Dashboard-editable listener
+ * `workingDir`, bot `defaultWorkingDir`, and `defaultOncall.workingDir` are
+ * deliberately excluded: otherwise a Dashboard writer could change which
+ * relative executable the daemon runs. When omitted, the child inherits the
+ * daemon process cwd.
+ */
+function resolveListenerPrecheckCwd(precheckCfg: MessageListenerPrecheckConfig): string | undefined {
+  const raw = precheckCfg.cwd?.trim();
+  return raw ? expandHomePath(raw) : undefined;
+}
+
 async function dispatchHumanMessageViaHandlers(
   larkAppId: string,
   handlers: EventHandlers,
   payload: PendingForwardTopicPayload,
   capMs?: number,
   listenerBackfill?: { signal?: AbortSignal },
+  deps?: DispatchHumanMessageDeps,
 ): Promise<void> {
   const appId = payload.ctx.larkAppId ?? larkAppId;
   // This helper is also a dispatch seam for flows that may run without a registered
@@ -4928,6 +5053,9 @@ async function dispatchHumanMessageViaHandlers(
   };
   if (!preflight) claim();
   let completed = false;
+  let precheckIntercepted = false;
+  let replyFailedFallback = false;
+  let precheckCancelled = false;
   try {
     const signal = payload.ctx.durablePrimaryDispatch?.signal ?? listenerBackfill?.signal;
     let stillCurrent: (() => boolean) | undefined;
@@ -5015,6 +5143,16 @@ async function dispatchHumanMessageViaHandlers(
       return;
     }
     let stale = false;
+    const listenerMatch = payload.ctx.messageListener;
+    const precheckCfg = listenerMatch?.precheck;
+    const hasActivePrecheck = Boolean(
+      listenerMatch
+      && precheckCfg?.enabled === true
+      && Array.isArray(precheckCfg.command)
+      && precheckCfg.command.length > 0
+      && typeof precheckCfg.command[0] === 'string'
+      && precheckCfg.command[0].trim().length > 0,
+    );
     await serializeByAnchor(payload.ctx.anchor, async () => {
       if (!claimScreenedDispatch()) { stale = true; return; }
       if (payload.ctx.oncallPrivateIntake) {
@@ -5024,26 +5162,243 @@ async function dispatchHumanMessageViaHandlers(
         if (!hasOncallGroupChat(getBot(appId).config.oncallGroup, intake.groupChatId)) return;
         new OncallPrivateIntakeStore(config.session.dataDir).recordReply(intake, payload.ctx.messageId);
       }
-      return ownsSession()
-        ? handlers.handleThreadReply(payload.data, payload.ctx)
-        : handlers.handleNewTopic(payload.data, payload.ctx);
+      if (ownsSession()) {
+        return handlers.handleThreadReply(payload.data, payload.ctx);
+      }
+      if (hasActivePrecheck && listenerMatch && precheckCfg) {
+        // Durable inbox multi-process consumers can lose and re-claim events
+        // across workers; until claim-fenced replies with stable event UUIDs
+        // exist, skip side-effecting precheck on durable primary dispatches.
+        if (payload.ctx.durablePrimaryDispatch) {
+          logger.info(
+            `[listener-precheck:${appId}] decision=skipped kind=- latency_ms=0 ` +
+            `shadow=${precheckCfg.shadowOnly === true} fail_open_reason=durable_primary_unsupported`,
+          );
+          return handlers.handleNewTopic(payload.data, payload.ctx);
+        }
+
+        const resolveCard = deps?.resolveNonsupportMessage ?? resolveNonsupportMessage;
+        const sendReply = deps?.replyMessage ?? replyMessage;
+        const execPrecheck = deps?.runPrecheck ?? runPrecheck;
+        const execRelease = deps?.runPrecheckRelease ?? runPrecheckRelease;
+
+        // Revalidate the listener after every await with side effects. The
+        // rule may be disabled/replaced while the external command is running,
+        // and a poll backfill may have been abandoned by its watchdog.
+        const readCurrentListener = (): { known: boolean; revision?: string } => {
+          try {
+            const bot = getBot(appId);
+            const current = findMessageListenerForChat(bot, payload.ctx.chatId);
+            return {
+              known: true,
+              ...(current ? { revision: listenerPreflightRevision(current) } : {}),
+            };
+          } catch {
+            // Isolated dispatch tests and in-flight bot unregistration.
+            return { known: false };
+          }
+        };
+        const initialListener = readCurrentListener();
+        const initialKnown = initialListener.known;
+        const initialRevision = initialListener.revision;
+        const precheckStillCurrent = (): boolean => {
+          if (signal?.aborted) return false;
+          try {
+            if (stillCurrent && !stillCurrent()) return false;
+          } catch {
+            return false;
+          }
+          const current = readCurrentListener();
+          if (!current.known) return !initialKnown;
+          return current.revision !== undefined && current.revision === initialRevision;
+        };
+        const cancelPrecheck = (reason: string): void => {
+          precheckCancelled = true;
+          stale = true;
+          logger.info(
+            `[listener-precheck:${appId}] decision=cancelled kind=- latency_ms=0 ` +
+            `shadow=${precheckCfg.shadowOnly === true} fail_open_reason=${reason}`,
+          );
+        };
+        if (!precheckStillCurrent()) {
+          cancelPrecheck(signal?.aborted ? 'dispatch_aborted' : 'listener_changed_before_precheck');
+          return;
+        }
+
+        if (payload.data?.message) {
+          const origType = payload.data.message.message_type;
+          try {
+            await resolveCard(payload.data, appId);
+            // A nonsupport message's first resolution only reveals its real
+            // type. When that type is interactive, run the interactive resolver
+            // too so the hook sees the same merged card (buttons, URLs and
+            // lazy sub-cards) that the ensuing session would receive.
+            if (origType === 'nonsupport' && payload.data.message.message_type === 'interactive') {
+              await resolveCard(payload.data, appId);
+            }
+            const resolvedOk = origType === 'interactive'
+              ? hasResolvedCardText(payload.data.message.content)
+              : (origType === 'nonsupport'
+                  ? (payload.data.message.message_type !== 'nonsupport'
+                      && (payload.data.message.message_type !== 'interactive'
+                          || hasResolvedCardText(payload.data.message.content)))
+                  : false);
+            payload.ctx.precheckCardResolved = resolvedOk ? 'resolved' : 'failed';
+          } catch (err) {
+            if (err instanceof ProtectedResultReadError) {
+              logger.warn(`[listener-precheck:${appId}] protected read policy unavailable during card resolve; skipping precheck hook`);
+              return handlers.handleNewTopic(payload.data, payload.ctx);
+            }
+            payload.ctx.precheckCardResolved = 'failed';
+            logger.debug(`[listener-precheck:${appId}] card resolve failed before precheck: ${err instanceof Error ? err.message : String(err)}`);
+          }
+
+          try {
+            refreshListenerCardTextFromResolved(listenerMatch, payload.data.message, { upgradeNonsupport: true });
+          } catch (err) {
+            if (err instanceof ProtectedResultReadError) {
+              logger.warn(`[listener-precheck:${appId}] protected read policy unavailable; skipping precheck hook`);
+              return handlers.handleNewTopic(payload.data, payload.ctx);
+            }
+            throw err;
+          }
+        }
+
+        if (!precheckStillCurrent()) {
+          cancelPrecheck(signal?.aborted ? 'dispatch_aborted_before_command' : 'listener_changed_before_command');
+          return;
+        }
+
+        // Align root_message_id with handleNewTopic's persisted session anchor
+        // (`scope === 'thread' ? anchor : replyAnchorId`, see daemon.ts) while
+        // also passing Lark's original thread_root_id (`message.root_id` or `message_id`).
+        const sessionAnchorId = payload.ctx.scope === 'thread'
+          ? payload.ctx.anchor
+          : (payload.ctx.replyAnchorMessageId ?? messageId);
+        const threadRootId = (typeof payload.data?.message?.root_id === 'string' && payload.data.message.root_id.trim())
+          ? payload.data.message.root_id.trim()
+          : messageId;
+        const listenerName = listenerMatch.name ?? '';
+        const precheckPayload: PrecheckInputPayload = {
+          lark_app_id: appId,
+          chat_id: payload.ctx.chatId,
+          root_message_id: sessionAnchorId,
+          thread_root_id: threadRootId,
+          message_id: messageId,
+          listener_name: listenerName,
+          title: listenerMatch.messageTitle ?? '',
+          card_text: listenerMatch.messageText ?? '',
+          shadow_only: precheckCfg.shadowOnly === true,
+        };
+        const makeReleasePayload = (releaseReason: PrecheckReleaseReason): PrecheckReleasePayload => ({
+          lark_app_id: appId,
+          chat_id: payload.ctx.chatId,
+          root_message_id: sessionAnchorId,
+          thread_root_id: threadRootId,
+          message_id: messageId,
+          listener_name: listenerName,
+          release_reason: releaseReason,
+        });
+        const cwd = resolveListenerPrecheckCwd(precheckCfg);
+        const result = await execPrecheck(precheckCfg, precheckPayload, { cwd });
+        const decision = result.failOpen ? 'fail_open' : result.action;
+        logger.info(
+          `[listener-precheck:${appId}] decision=${decision} kind=${result.kind ?? '-'} ` +
+          `latency_ms=${result.latencyMs} shadow=${precheckCfg.shadowOnly === true} ` +
+          `fail_open_reason=${result.failOpenReason ?? '-'} reason=${result.reason ?? '-'}`,
+        );
+
+        if (precheckCfg.shadowOnly !== true && result.failOpen && result.maybeMutated === true) {
+          await execRelease(precheckCfg, makeReleasePayload('precheck_uncertain'), { cwd });
+        }
+
+        const shouldReleaseUnlessAdmitted = precheckCfg.shadowOnly !== true
+          && !result.failOpen
+          && result.action === 'allow';
+        if (!precheckStillCurrent()) {
+          if (shouldReleaseUnlessAdmitted) {
+            await execRelease(precheckCfg, makeReleasePayload('not_admitted'), { cwd });
+          }
+          cancelPrecheck(signal?.aborted ? 'dispatch_aborted_after_command' : 'listener_changed_after_command');
+          return;
+        }
+
+        if (precheckCfg.shadowOnly !== true && !result.failOpen && result.action === 'reply_and_skip') {
+          if (result.skip_reply === true || listenerMatch.replyMode === 'none') {
+            precheckIntercepted = true;
+            return;
+          }
+          const replyUuid = derivePrecheckReplyUuid(appId, messageId);
+          const replyInThread = listenerMatch.replyMode === 'thread';
+          const replyTargetId = replyInThread ? threadRootId : messageId;
+          const replyPayload = formatPrecheckReplyPayload(result.reply_text!, payload.ctx.chatId, replyUuid);
+          try {
+            await sendReply(appId, replyTargetId, replyPayload.content, replyPayload.msgType, replyInThread, replyUuid);
+            precheckIntercepted = true;
+            return;
+          } catch (err) {
+            const releaseReason = classifyPrecheckReplyFailureReason(err);
+            const failReason = `${releaseReason}:${err instanceof Error ? err.message : String(err)}`;
+            logger.warn(
+              `[listener-precheck:${appId}] decision=fail_open kind=${result.kind ?? '-'} ` +
+              `latency_ms=${result.latencyMs} shadow=false fail_open_reason=${failReason}`,
+            );
+            replyFailedFallback = true;
+            await execRelease(precheckCfg, makeReleasePayload(releaseReason), { cwd });
+            if (!precheckStillCurrent()) {
+              cancelPrecheck(signal?.aborted ? 'dispatch_aborted_after_reply_failure' : 'listener_changed_after_reply_failure');
+              return;
+            }
+          }
+        }
+
+        const admission = (payload.ctx.ingressAdmission ??= { admitted: false });
+        try {
+          await handlers.handleNewTopic(payload.data, payload.ctx);
+        } catch (err) {
+          if (shouldReleaseUnlessAdmitted && admission.admitted !== true) {
+            await execRelease(precheckCfg, makeReleasePayload('handle_new_topic_failed'), { cwd });
+          }
+          throw err;
+        }
+        if (shouldReleaseUnlessAdmitted && admission.admitted !== true) {
+          await execRelease(precheckCfg, makeReleasePayload('not_admitted'), { cwd });
+        }
+        return;
+      }
+      return handlers.handleNewTopic(payload.data, payload.ctx);
     }, capMs);
     completed = !stale;
   } finally {
     // A pre-admission failure can be retried by a later edit. Once admitted,
     // even a subsequent presentation error must not allow the task to run again.
-    if (messageId && shouldPersistTriggeredMessage({
-      durablePrimaryDispatch: !!payload.ctx.durablePrimaryDispatch,
-      handlerCompleted: completed,
-      admitted: payload.ctx.ingressAdmission?.admitted === true,
-      retryPending: !!payload.ctx.ingressAdmission?.retryReason,
-    })) {
+    // On a reply-failed precheck fallback, only mark triggered if downstream
+    // actually admitted the task (a non-admitting return like prompt.submit
+    // rejection must remain retryable).
+    const admitted = payload.ctx.ingressAdmission?.admitted === true;
+    const persistTriggered = precheckIntercepted || (replyFailedFallback
+      ? admitted
+      : shouldPersistTriggeredMessage({
+          durablePrimaryDispatch: !!payload.ctx.durablePrimaryDispatch,
+          handlerCompleted: completed,
+          admitted,
+          retryPending: !!payload.ctx.ingressAdmission?.retryReason,
+        }));
+    if (messageId && persistTriggered) {
       markMessageTriggered(appId, messageId);
       if (listenerBackfill) claimMessageOnce(appId, messageId);
-      const seedMessageId = payload.ctx.forwardSeedData?.message?.message_id;
-      if (typeof seedMessageId === 'string' && seedMessageId && seedMessageId !== messageId) {
-        markMessageTriggered(appId, seedMessageId);
+      if (!precheckIntercepted) {
+        const seedMessageId = payload.ctx.forwardSeedData?.message?.message_id;
+        if (typeof seedMessageId === 'string' && seedMessageId && seedMessageId !== messageId) {
+          markMessageTriggered(appId, seedMessageId);
+        }
       }
+    } else if (messageId && !admitted && (replyFailedFallback || precheckCancelled)) {
+      // Poll backfill claims before dispatch (and WS may have a persistent
+      // claim too). Release it when the precheck path was cancelled before
+      // admission or the reply-failure fallback was not admitted, so the next
+      // poll / redelivery can retry instead of skipping forever.
+      releaseMessageClaim(appId, messageId);
     }
     if (key && claimed) pendingMessageTriggers.delete(key);
   }
