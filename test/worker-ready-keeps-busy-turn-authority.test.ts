@@ -1723,6 +1723,48 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
     expect(h.antigravityFooterBackgroundTasks).toBe(0);
   });
 
+  // R9 regression (Shen Han wake-up relaying Kimi R8): the REAL repaint
+  // scenario — the second batch daemon's RUNNING lands and a NEW footer frame
+  // repaints raw 1 -> 2 (the attributable slot growth). The released hint
+  // reservation must be deducted by that raw growth instead of being
+  // indiscriminately converted to a floor that locks the turn forever.
+  it('R9: released hint slot attributed to raw 1->2 repaint does not latch floor and releases', () => {
+    const oneTask = '>\n────────\n? for shortcuts · 1 task(s) · /tasks\n';
+    const twoTasks = '>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
+    let screen = oneTask;
+    const { h, cid, transcriptPath } = sendModeHarness({ screen: oneTask, records: [] });
+    h.captureBackendScreen = () => screen;
+    h.captureAntigravityFooterScreen = () => screen;
+    h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+    loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+    const d1 = `${cid}/task-d1`;
+    const d2 = `${cid}/task-d2`;
+    appendFileSync(transcriptPath, [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n起两个常驻定时任务\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+        { name: 'schedule', args: { CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: 'cron1' } },
+        { name: 'schedule', args: { CronExpression: '*/10 * * * *', IsDaemon: true, Prompt: 'cron2' } },
+      ] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${d1}\nTask Description: Cron: */30 * * * *, Prompt: cron1\n` },
+    ].map(r => JSON.stringify(r) + '\n').join(''));
+    // First frame: only d1 is painted/proven; the d2 hint reserves one slot.
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(false);
+    expect(h.antigravityFooterTurnBaseline?.pendingExpectedDaemonSlots).toBe(1);
+
+    // d2's RUNNING + final land, and a genuine new footer frame repaints 1 -> 2.
+    appendFileSync(transcriptPath, [
+      { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${d2}\nTask Description: Cron: */10 * * * *, Prompt: cron2\n` },
+      { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '两个定时任务已配置。' },
+    ].map(r => JSON.stringify(r) + '\n').join(''));
+    screen = twoTasks;
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(false);
+    // A repeated observation on the same new frame must stay released.
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(false);
+    expect(h.antigravityFooterTurnBaseline?.pendingExpectedDaemonSlots ?? 0).toBe(0);
+    expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor ?? 0).toBe(0);
+    expect(h.antigravityFooterBackgroundTasks).toBe(0);
+  });
+
   // R7 guard (Kimi boundary): hint reservation is forbidden for a MIXED batch
   // (daemon launches + an ordinary sibling tool call). The unexplained footer
   // slot must latch the ordinary floor and keep the turn held even when the
