@@ -11,10 +11,11 @@ import { seedIsolatedCodexHome } from '../src/services/codex-isolated-config.js'
 import { validateCodexConfigHome } from '../src/services/codex-config-home.js';
 import { botHomePath } from '../src/adapters/cli/read-isolation.js';
 import { pendingInputMayFlush } from '../src/utils/pending-input-queue.js';
-import { applyOncallTraceDirEnv } from '../src/utils/child-env.js';
+import { applyOncallTraceDirEnv, applySessionOwnerEnv } from '../src/utils/child-env.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
+import { botInjectedEnv } from '../src/core/env-policy.js';
 
 const prompt = (role: string, text: string) =>
   `<role>${role}</role>\n\n<user_message>${text}</user_message>`;
@@ -430,8 +431,8 @@ function engageHarness(opts: {
     resolveBotmuxWrapperBinDir: () => '/bin',
     sessionMcpGatewayHost: null,
     MCP_GATEWAY_SOCKET_ENV: 'MCP_SOCKET', MCP_GATEWAY_REQUIRED_ENV: 'MCP_REQUIRED',
-    botInjectedEnv: () => ({}), clearBotmuxPromptEnv: noop, applyCodexInstanceEnv: noop,
-    applySessionOwnerEnv: noop, applyOncallTraceDirEnv, applySessionTagPathEnv: noop, usesLarkToolBinding: () => false, isWorkflowWorker: () => false,
+    botInjectedEnv, clearBotmuxPromptEnv: noop, applyCodexInstanceEnv: noop,
+    applySessionOwnerEnv, applyOncallTraceDirEnv, applySessionTagPathEnv: noop, usesLarkToolBinding: () => false, isWorkflowWorker: () => false,
     cleanupLarkToolBinding: noop, resolveIdentityStorageModel: () => 'none',
     prepareTurnGitConfigEnv: noop, parseDaemonIpcPort: noop, prepareLarkToolEnv: noop,
     workerCliExecutionReport: () => undefined,
@@ -468,6 +469,10 @@ function engageHarness(opts: {
   base.prepareFreshTraexFirstTurn = loadWorkerFunction('prepareFreshTraexFirstTurn', scope);
   base.publishTraexNativeContextReceipt = loadWorkerFunction('publishTraexNativeContextReceipt', scope);
   base.invalidateTraexNativeContextReceipt = loadWorkerFunction('invalidateTraexNativeContextReceipt', scope);
+  // engageCodexRpc merges per-request trigger env through this worker helper;
+  // register the real implementation so the strict harness fails loudly only
+  // on genuine missing dependencies.
+  base.validatedLaunchEnv = loadWorkerFunction('validatedLaunchEnv', scope);
   base.prepareIsolatedCodexRpcHome = loadWorkerFunction('prepareIsolatedCodexRpcHome', scope);
   const engage = loadWorkerFunction<(cfg: any) => Promise<string>>('engageCodexRpc', scope);
   const cfg: any = {
@@ -707,5 +712,43 @@ describe('actual worker TraeX RPC engagement', () => {
     await expect(pendingAttempt).rejects.toBeInstanceOf(superseded.base.CliSpawnSupersededError);
     expect(superseded.base.pendingInitialSkillCatalogFingerprint).toBe('fp-gen-2');
     expect(superseded.base.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
+  });
+});
+
+describe('trigger environment overrides in RPC engagement', () => {
+  it('layers request env over the composed session env and keeps the authenticated owner pinned', async () => {
+    const h = engageHarness({ firstOutcome: 'accepted' });
+    h.cfg.ownerOpenId = 'ou_owner_fixture';
+    h.cfg.env = {
+      PROVIDER_API_KEY: 'bot-config-key',
+      ANTHROPIC_BASE_URL: 'https://bot.example.invalid',
+    };
+    h.cfg.triggerEnv = { PROVIDER_API_KEY: 'request-key', PROVIDER_REGION: 'example' };
+    await h.engage();
+    const engineEnv = h.engines[0]!.opts.env as Record<string, string>;
+    // Per-request overrides win over the daemon-composed session env.
+    expect(engineEnv.PROVIDER_API_KEY).toBe('request-key');
+    expect(engineEnv.PROVIDER_REGION).toBe('example');
+    // Unrelated session env survives the overlay.
+    expect(engineEnv.ANTHROPIC_BASE_URL).toBe('https://bot.example.invalid');
+    // Owner identity is pinned after the config-controlled merge and cannot be
+    // touched by the request env layer (reserved keys are sanitized earlier).
+    expect(engineEnv.BOTMUX_OWNER_OPEN_ID).toBe('ou_owner_fixture');
+    expect(engineEnv.__OWNER_OPEN_ID).toBe('ou_owner_fixture');
+  });
+
+  it('fails closed when request env smuggles reserved owner keys through worker re-sanitization', () => {
+    const h = engageHarness({});
+    const validatedLaunchEnv = loadWorkerFunction<(cfg: any) => Record<string, string> | undefined>(
+      'validatedLaunchEnv',
+      h.base,
+    );
+    expect(() => validatedLaunchEnv({
+      triggerEnv: {
+        PROVIDER_API_KEY: 'fixture-key',
+        BOTMUX_OWNER_OPEN_ID: 'ou_forged',
+        __OWNER_OPEN_ID: 'ou_forged_union',
+      },
+    })).toThrow(/conflict with the model environment policy/);
   });
 });
