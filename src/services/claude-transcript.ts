@@ -1997,7 +1997,8 @@ export class AbsorbedReplyCollector {
 
   /** `firstResponseOnly`: only the model's first response to the input counts.
    *  A tool call before any output ends the run empty (the model went back to
-   *  its own work), and the run ends with that response: whatever follows it
+   *  its own work); a server-run tool counts, and so does any block other than
+   *  text or thinking. The run ends with that response: whatever follows it
    *  (a Stop-hook continuation, another nudge) is not part of the answer. */
   constructor(private readonly opts: { firstResponseOnly?: boolean } = {}) {}
 
@@ -2028,7 +2029,11 @@ export class AbsorbedReplyCollector {
     if (!Array.isArray(content)) return false;
     for (const block of content as any[]) {
       if (!block || typeof block !== 'object') continue;
-      if (block.type === 'tool_use') {
+      // firstResponseOnly guards a private turn: any block but the model's
+      // own words is a tool boundary — a server-run tool (`server_tool_use`,
+      // `mcp_tool_use`), its result, or a type not known here.
+      if (block.type === 'tool_use' || (this.opts.firstResponseOnly === true
+        && block.type !== 'text' && block.type !== 'thinking' && block.type !== 'redacted_thinking')) {
         if (this.run.length > 0 || this.opts.firstResponseOnly === true) this.complete = true;
         return this.complete;
       }

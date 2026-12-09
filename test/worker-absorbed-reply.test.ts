@@ -988,6 +988,34 @@ describe('worker: replies to Lark messages folded into a private terminal-typed 
     expect(h.finals()).toEqual([]);
   });
 
+  it.each(['server_tool_use', 'mcp_tool_use'])('posts nothing when the model first called a %s tool', type => {
+    const h = harness({ adoptMode: false, host: null });
+    const search = { id: 'msg_search', stop_reason: 'pause_turn' };
+    h.live(localTurn([assistant('sB', { type, id: 'srv_1', name: 'web_search', input: { query: 'q' } }, search),
+      assistant('sR', { type: 'web_search_tool_result', tool_use_id: 'srv_1', content: [] }, search),
+      assistant('a-final', { type: 'text', text: 'LOCAL_WRAP_UP' }, { id: 'msg_wrap_up', stop_reason: 'end_turn' })]));
+    h.emit();
+    expect(h.finals()).toEqual([]);
+  });
+
+  it('ends the answer at a server tool call inside the same response', () => {
+    const h = harness({ adoptMode: false, host: null });
+    const same = { id: 'msg_answer', stop_reason: 'end_turn' };
+    h.live(localTurn([assistant('aB', { type: 'text', text: 'THE_ANSWER' }, same),
+      assistant('sB', { type: 'server_tool_use', id: 'srv_1', name: 'web_search', input: { query: 'q' } }, same),
+      assistant('sR', { type: 'web_search_tool_result', tool_use_id: 'srv_1', content: [] }, same),
+      assistant('a-more', { type: 'text', text: 'LOCAL_FINDINGS' }, same)]));
+    h.emit();
+    expect(h.finals()).toEqual([['om_B', 'THE_ANSWER']]);
+  });
+
+  it('answers through a redacted thinking block before the text', () => {
+    const h = harness({ adoptMode: false, host: null });
+    h.live(localTurn([assistant('rB', { type: 'redacted_thinking', data: 'opaque' }), text('aB', 'THE_ANSWER', 'end_turn')]));
+    h.emit();
+    expect(h.finals()).toEqual([['om_B', 'THE_ANSWER']]);
+  });
+
   it('stops the answer at the end of the first response: a Stop-hook continuation stays private', () => {
     const h = harness({ adoptMode: false, host: null });
     const stopHookSummary = { type: 'system', subtype: 'stop_hook_summary', uuid: 'shs', timestamp: at() } as TranscriptEvent;
