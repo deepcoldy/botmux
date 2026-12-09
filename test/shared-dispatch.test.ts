@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { assertReplayWindow, createSharedRun, invalidSharedTreeQuery, mergeSharedErrorObservation, normalizeSharedFailure, recordSharedReport, restorePriorOriginFailure, sharedFailureFromDispatchError, sharedFailureFromLaunch, sharedLaunchId, sharedView, readSharedReport, sharedCard, sharedSpec, sharedTransaction, type SharedRun } from '../src/core/shared-dispatch.js';
+import { assertReplayWindow, authoritativeSharedFailures, createSharedRun, crossTurnRecovery, invalidSharedTreeQuery, mergeSharedErrorObservation, normalizeSharedFailure, recordSharedReport, restorePriorOriginFailure, sharedFailureFromDispatchError, sharedFailureFromLaunch, sharedLaunchId, sharedRow, sharedView, readSharedReport, sharedCard, sharedSpec, sharedTransaction, type SharedRun } from '../src/core/shared-dispatch.js';
 import { projectSharedRun } from '../src/services/shared-dispatch-projection.js';
 import { computeInputHash } from '../src/utils/canonical-input-hash.js';
 import { parseDispatchArgs } from '../src/cli/dispatch-args.js';
@@ -152,6 +152,28 @@ describe('shared failure diagnostics', () => {
     expect(view.rows[0]!.state).toBe('failed');
   });
 
+  it('clears a stale launch diagnostic once an authenticated report arrives', async () => {
+    await sharedTransaction(store, run.id, async (current, save) => {
+      const row = sharedRow(current, 'cli_a');
+      row.error = 'DELIVERY_UNKNOWN';
+      row.failure = { stage: 'start', reason: 'DELIVERY_UNKNOWN', recovery: 'verify_delivery' };
+      save();
+    });
+    await report('cli_a', 'r-done', 'completed', 'done');
+    const view = await sharedTransaction(store, run.id, async current => sharedView(current, false));
+    expect(view.rows[0]!.state).toBe('completed');
+    expect(view.rows[0]!.error).toBeUndefined();
+    expect(view.rows[0]!.failure).toBeUndefined();
+  });
+
+  it('keeps a duplicate report idempotent without re-adding diagnostics', async () => {
+    await report('cli_a', 'r1', 'in_progress', 'working');
+    await report('cli_a', 'r1', 'in_progress', 'working');
+    const stored = await sharedTransaction(store, run.id, async current => sharedRow(current, 'cli_a'));
+    expect(stored.reports).toHaveLength(1);
+    expect(stored.error).toBeUndefined();
+  });
+
   it('normalizes malformed or over-long IPC failures to a valid record', () => {
     expect(normalizeSharedFailure(undefined, 'POLICY_DENIED')).toEqual({
       stage: 'dispatch', reason: 'POLICY_DENIED', recovery: 'new_batch',
@@ -221,11 +243,45 @@ describe('shared failure diagnostics', () => {
 
     const prior = { error: 'POLICY_DENIED', failure: { stage: 'prepare' as const, reason: 'denied', recovery: 'new_batch' as const } };
     expect(restorePriorOriginFailure('launch_origin_changed', prior)).toEqual({ detail: 'POLICY_DENIED', failure: prior.failure });
-    // Without a new-batch prior diagnostic the generic origin error stays.
-    expect(restorePriorOriginFailure('launch_origin_changed', { error: 'X', failure: { stage: 'dispatch', reason: 'X', recovery: 'retry_same_turn' } }))
-      .toEqual({ detail: 'launch_origin_changed' });
+    // A stale same-turn retry is re-derived to new_batch for the later turn.
+    const retryPrior = { error: 'INTERNAL_ERROR', failure: { stage: 'start' as const, reason: 'INTERNAL_ERROR', recovery: 'retry_same_turn' as const } };
+    const restoredRetry = restorePriorOriginFailure('launch_origin_changed', retryPrior);
+    expect(restoredRetry.detail).toBe('INTERNAL_ERROR');
+    expect(restoredRetry.failure?.recovery).toBe('new_batch');
+    // Unknown delivery keeps requiring verification (never a blind new batch).
+    const unknownPrior = { error: 'DELIVERY_UNKNOWN', failure: { stage: 'start' as const, reason: 'DELIVERY_UNKNOWN', recovery: 'verify_delivery' as const } };
+    expect(restorePriorOriginFailure('launch_origin_changed', unknownPrior).failure?.recovery).toBe('verify_delivery');
     expect(restorePriorOriginFailure('POLICY_DENIED', prior)).toEqual({ detail: 'POLICY_DENIED' });
     expect(restorePriorOriginFailure('launch_origin_changed', undefined)).toEqual({ detail: 'launch_origin_changed' });
+  });
+
+  it('re-derives cross-turn recovery in the server merge', () => {
+    const origin = sharedFailureFromDispatchError('launch_origin_changed');
+    const internal = { stage: 'start' as const, reason: 'INTERNAL_ERROR', recovery: 'retry_same_turn' as const };
+    const mergedInternal = mergeSharedErrorObservation({ error: 'INTERNAL_ERROR', failure: internal }, 'launch_origin_changed', origin);
+    expect(mergedInternal.error).toBe('INTERNAL_ERROR');
+    expect(mergedInternal.failure.recovery).toBe('new_batch');
+    const unknown = { stage: 'start' as const, reason: 'DELIVERY_UNKNOWN', recovery: 'verify_delivery' as const };
+    const mergedUnknown = mergeSharedErrorObservation({ error: 'DELIVERY_UNKNOWN', failure: unknown }, 'launch_origin_changed', origin);
+    expect(mergedUnknown.failure.recovery).toBe('verify_delivery');
+    expect(crossTurnRecovery('WORKDIR_REQUIRED')).toBe('new_batch');
+    expect(crossTurnRecovery('delivery_unknown')).toBe('verify_delivery');
+  });
+
+  it('reconciles top-level failures with the authoritative server rows', () => {
+    const local = [
+      { row: 'cli_a', error: 'launch_origin_changed', failure: { stage: 'dispatch' as const, reason: 'launch_origin_changed', recovery: 'new_batch' as const } },
+      { row: 'cli_b', error: 'net_down' },
+    ];
+    const rows = [
+      { target: 'cli_a', error: 'DELIVERY_UNKNOWN', failure: { stage: 'start' as const, reason: 'DELIVERY_UNKNOWN', recovery: 'verify_delivery' as const } },
+      { target: 'cli_b' },
+    ];
+    const out = authoritativeSharedFailures(local, rows);
+    expect(out[0]!.error).toBe('DELIVERY_UNKNOWN');
+    expect(out[0]!.failure?.recovery).toBe('verify_delivery');
+    // An observe that never persisted keeps the local diagnostic.
+    expect(out[1]).toEqual(local[1]);
   });
 
   it('validates the shared-run query flag combinations', () => {

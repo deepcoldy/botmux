@@ -77,15 +77,27 @@ export function sharedFailureFromDispatchError(detail: string): SharedFailure {
   return { stage: 'dispatch', reason, recovery: recoveryForSharedError(detail) };
 }
 
+/** Recovery advice that stays valid when a LATER turn observes the origin pin.
+ *  A later turn cannot retry inside the owning turn (the reserve check keeps
+ *  rejecting it), so a stale same-turn retry becomes a new batch. Unknown
+ *  delivery still has to be verified before any new batch, because the launch
+ *  may already have reached the target. */
+export function crossTurnRecovery(code: string): SharedFailure['recovery'] {
+  if (code === 'DELIVERY_UNKNOWN' || code === 'delivery_unknown') return 'verify_delivery';
+  return 'new_batch';
+}
+
 /** A cross-turn reserve rejection masks the original actionable refusal.
- *  Restore the persisted prior diagnostic when it was already classified
- *  new-batch so the receipt tells the operator what to fix. */
+ *  Restore the persisted precise diagnosis (with cross-turn-valid recovery)
+ *  so the receipt tells the operator what to fix instead of the generic origin
+ *  error. */
 export function restorePriorOriginFailure(
   detail: string,
   previous: { error?: string; failure?: SharedFailure } | undefined,
 ): { detail: string; failure?: SharedFailure } {
-  if (detail === 'launch_origin_changed' && previous?.failure?.recovery === 'new_batch' && previous.error) {
-    return { detail: previous.error, failure: previous.failure };
+  if (detail === 'launch_origin_changed' && previous?.error && previous.error !== 'launch_origin_changed') {
+    const base = previous.failure ?? sharedFailureFromDispatchError(previous.error);
+    return { detail: previous.error, failure: { ...base, recovery: crossTurnRecovery(previous.error) } };
   }
   return { detail };
 }
@@ -94,16 +106,32 @@ export function restorePriorOriginFailure(
  *  rejection can arrive after the turn that owns the row already persisted the
  *  concrete refusal (concurrent/overlapping dispatch). The generic origin code
  *  must not downgrade that precise diagnosis, regardless of the caller's stale
- *  snapshot or CLI version. Returns the error/failure pair to persist. */
+ *  snapshot or CLI version; the recovery advice is re-derived for the later
+ *  turn so it never contradicts the row. Returns the pair to persist. */
 export function mergeSharedErrorObservation(
   stored: { error?: string; failure?: SharedFailure },
   incomingError: string,
   incomingFailure: SharedFailure,
 ): { error: string; failure: SharedFailure } {
   if (incomingError === 'launch_origin_changed' && stored.error && stored.error !== 'launch_origin_changed') {
-    return { error: stored.error, failure: stored.failure ?? sharedFailureFromDispatchError(stored.error) };
+    const base = stored.failure ?? sharedFailureFromDispatchError(stored.error);
+    return { error: stored.error, failure: { ...base, recovery: crossTurnRecovery(stored.error) } };
   }
   return { error: incomingError, failure: incomingFailure };
+}
+
+/** Reconcile the CLI's per-target failure list with the authoritative final
+ *  server view so the top-level `failures[]` can never contradict the inline
+ *  `rows[].failure`. Entries whose observe did not persist are kept locally. */
+export function authoritativeSharedFailures<T extends { row: string; error: string; failure?: SharedFailure }>(
+  local: readonly T[],
+  rows: ReadonlyArray<{ target: string; error?: string; failure?: SharedFailure }>,
+): T[] {
+  const byTarget = new Map(rows.map(row => [row.target, row]));
+  return local.map(entry => {
+    const server = byTarget.get(entry.row);
+    return server?.error ? { ...entry, error: server.error, failure: server.failure } : entry;
+  });
 }
 
 /** Validate the mutually exclusive `dispatch tree --shared-run` query flags. */
@@ -222,6 +250,11 @@ export function recordSharedReport(run: SharedRun, actor: { session: string; app
   const report: SharedReport = { session: actor.session, id, status, content, ...(run.delivery === 'publish-and-relay' ? { relay: { queuedAt: Date.now() } } : {}), publish: { queuedAt: Date.now() } };
   row.reports.push(report);
   row.accepted = true;
+  // An authenticated, binding-matching report proves the launch reached the
+  // target and is now working; any earlier launch/unknown-delivery diagnostic
+  // is stale and must not keep contradicting the report in the read view.
+  delete row.error;
+  delete row.failure;
   return report;
 }
 export function sharedView(run: SharedRun, cardEnabled: boolean) {

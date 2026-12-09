@@ -327,7 +327,13 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     if (operation.kickoff.payload.topicStart?.shared) {
       const currentPolicy = deps.resolvePolicy ? deps.resolvePolicy() : deps.target.policy;
       if (!currentPolicy?.enabled || !currentPolicy.allowedSourceAppIds.includes(operation.sourceLarkAppId)) {
-        return { ok: true, operation: failOperation(operation, 'POLICY_DENIED') };
+        // Persist the terminal operation, but return a concrete failure envelope
+        // so the source/CLI labels this as a fresh start refusal (stage=start)
+        // and keeps the actionable reason instead of collapsing it to a resume.
+        failOperation(operation, 'POLICY_DENIED');
+        return fail('POLICY_DENIED', !currentPolicy ? 'dispatchLaunchPolicy is not configured'
+          : !currentPolicy.enabled ? 'dispatchLaunchPolicy is disabled'
+          : 'source is not in dispatchLaunchPolicy.allowedSourceAppIds');
       }
     }
     if (expired(operation, deps.now())) {
