@@ -653,6 +653,8 @@ export type SessionEntryAgentHit = (
 };
 
 export interface Session {
+  /** Pins the environment overrides across continuation and daemon restarts. */
+  triggerEnvDigest?: string;
   /** Canonical directory assigned to this Oncall session. */
   oncallTraceDir?: string;
   /** Canonical Oncall root at allocation, independent of subsequent bot edits. */
@@ -2927,6 +2929,7 @@ export type DaemonToWorker = DaemonToWorkerTransport & {
 type DaemonToWorkerTransport = DaemonToWorkerBase extends infer Message
   ? Message extends { type: 'init' }
     ? Omit<Message, 'loadedBotsConfigPath' | 'adoptSource'> & {
+        triggerEnv?: Record<string, string>;
         sessionTag?: SessionTagState;
         adoptSource?: 'tmux' | 'herdr' | 'zellij' | 'orca';
         adoptOrcaIdentity?: import('./services/orca-cli.js').OrcaExpectedTerminalIdentity;

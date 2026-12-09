@@ -213,6 +213,7 @@ import { getCardFooterExtensionSegments } from '../services/card-footer-extensio
 import { cleanupTraexAskHooks, installHook } from '../adapters/hook-installer.js';
 import { cursorUsageHookCommand, hookCommandFor } from '../adapters/hook-command.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { triggerEnvDigest } from '../services/trigger-env.js';
 import { mayRestoreWriteAdmission } from '../adapters/backend/destroy-result.js';
 import { config } from '../config.js';
 import { archiveUndeliveredReply, shellQuoteDisplayDir } from '../services/undelivered-reply-archive.js';
@@ -23732,7 +23733,7 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
       const receipt = { token: selected.token, requestId: request.id, ownerEpoch: selected.ownerEpoch };
       executionCapacityOwnerReceipts.set(ds, { token: receipt.token, ownerEpoch: receipt.ownerEpoch });
       publishExecutionCapacity(ds);
-      let capacityForkOptions: ForkWorkerOptions | undefined;
+      let onCapacityForkAdmission: ForkWorkerOptions['onAdmission'];
       let capacityForkAdmission: WorkerForkAdmission | undefined;
       try {
         if (request.replyContext) {
@@ -23752,28 +23753,55 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
             trustedCaller }, receipt);
         } else {
           const options: ForkWorkerOptions = executionCapacityWaiterOptions.get(request.id) ?? request.forkOptions ?? {};
-          const originalOnAdmission = options.onAdmission;
-          options.onAdmission = value => {
-            capacityForkAdmission = value;
-            originalOnAdmission?.(value);
-            if (!originalOnAdmission && value !== 'deferred') {
-              settleResumeImportWithoutCallback(ds, getBot(ds.larkAppId).config, value);
-            }
-          };
-          capacityForkOptions = options;
           executionCapacityWaiterOptions.delete(request.id);
           const resume: Exclude<ForkResumeOrTurnId, boolean | string> = typeof request.resume === 'object' && request.resume !== null
             ? request.resume : { resume: typeof request.resume === 'boolean' ? request.resume
               : request.resume === undefined ? ds.hasHistory : false };
           // Launch identity comes from the committed request, never from the
           // Boolean shorthand or a stale nested resume carrier.
-          forkWorker(ds, request.payload, { ...resume, turnId: request.turnId,
-            dispatchAttempt: request.dispatchAttempt, atMostOnce: resume.atMostOnce ?? request.inputOptions?.atMostOnce,
-            trustedCaller }, { ...options, executionCapacityReceipt: receipt });
+          let failureReported = false;
+          const reportFailure = (error?: unknown): void => {
+            if (failureReported) return;
+            failureReported = true;
+            if (options.onDeferredLaunchFailed) {
+              options.onDeferredLaunchFailed(request.turnId, error);
+              return;
+            }
+            // After a daemon restart the callback-bearing waiter map is gone,
+            // while the durable async trigger remains pending. Reconstruct only
+            // that terminal obligation from the queued trigger id; ordinary
+            // forks have no such record and remain untouched.
+            try {
+              const pending = asyncTriggerStore.lookup(ds.session.sessionId, request.turnId);
+              if (isHttpVirtualSession(ds.chatId) && pending?.ownerLarkAppId === ds.larkAppId && pending.result.status === 'pending') {
+                asyncTriggerStore.recordFailedStrict(ds.session.sessionId, request.turnId, Date.now(), ds.larkAppId, 'dispatch_unknown');
+              }
+            } catch (persistError) {
+              logger.warn(`[${tag(ds)}] Could not persist restored async launch refusal: ${String(persistError)}`);
+            }
+          };
+          const originalOnAdmission = options.onAdmission;
+          onCapacityForkAdmission = value => {
+            capacityForkAdmission = value;
+            originalOnAdmission?.(value);
+            if (!originalOnAdmission && value !== 'deferred') {
+              settleResumeImportWithoutCallback(ds, getBot(ds.larkAppId).config, value);
+            }
+            if (value === 'rejected') reportFailure();
+          };
+          try {
+            const accepted = forkWorker(ds, request.payload, { ...resume, turnId: request.turnId,
+              dispatchAttempt: request.dispatchAttempt, atMostOnce: resume.atMostOnce ?? request.inputOptions?.atMostOnce,
+              trustedCaller }, { ...options, executionCapacityReceipt: receipt, onAdmission: onCapacityForkAdmission });
+            if (!accepted && capacityForkAdmission !== 'deferred') reportFailure();
+          } catch (error) {
+            reportFailure(error);
+            throw error;
+          }
         }
       } catch (error) {
         if (capacityForkAdmission !== 'accepted' && capacityForkAdmission !== 'rejected') {
-          capacityForkOptions?.onAdmission?.('rejected');
+          onCapacityForkAdmission?.('rejected');
         }
         failExecutionCapacityStart(appId, selected.sessionId, selected.token, `capacity_start_failed: ${String(error)}`, selected.ownerEpoch);
         logger.error(`[${tag(ds)}] Capacity dequeue failed: ${String(error)}`);
@@ -25981,6 +26009,10 @@ function forkWorkerAdmitted(
   resumeOrTurnId: ForkResumeOrTurnId,
   opts: ForkWorkerOptions,
 ): boolean {
+  if (ds.session.triggerEnvDigest && (!ds.triggerEnv || triggerEnvDigest(ds.triggerEnv) !== ds.session.triggerEnvDigest)) {
+    opts.onAdmission?.('rejected');
+    return false;
+  }
   // Record before ANY deferred/coalesced boundary. If an earlier ordinary fork
   // wins the replay, its options do not contain the terminal hold; this pending
   // intent is the merge channel. A worker already attached by that winner needs
@@ -27663,6 +27695,12 @@ function forkWorkerPrepared(
     botCfg.backendType,
     config.daemon.backendType,
   );
+  // External launches and managed credential sources own their environment.
+  if (ds.triggerEnv && (isRemoteBackendType(resolvedBackendType) || resolvedBackendType === 'orca'
+    || ds.session.adoptedFrom || existingAppServerEndpoint || agentCfg.cliLaunchMode
+    || ds.session.codexProfile || ds.session.cliInstanceBinding || botCfg.credentialsSourceDir)) {
+    throw new Error('This harness cannot be launched with trigger environment overrides');
+  }
   if (ds.session.cliId !== agentCfg.cliId || ds.session.backendType !== resolvedBackendType) {
     ds.session.cliId = agentCfg.cliId;
     ds.session.backendType = resolvedBackendType;
@@ -28005,6 +28043,7 @@ function forkWorkerPrepared(
   initMsg = {
     type: 'init',
     sessionId: ds.session.sessionId,
+    ...(ds.triggerEnv ? { triggerEnv: ds.triggerEnv } : {}),
     sessionTag: ds.session.sessionTag ? structuredClone(ds.session.sessionTag) : undefined,
     ...(initStatuslineLaunchGen ? { statuslineLaunchGen: initStatuslineLaunchGen } : {}),
     ...(finalOutputHandoffSupported(ds) ? { finalOutputHandoff: { version: 2 as const, token: randomUUID(), admitNew: finalOutputHandoffAdmitNew(ds),
