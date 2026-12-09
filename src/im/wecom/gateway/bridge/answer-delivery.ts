@@ -18,6 +18,9 @@ import type { Task, WecomBridgePolicy } from './types.js';
  *  verified to be accepted, so the card ends on one neutral line. */
 export const WECOM_SILENT_TURN_CLOSE = '已处理，无需回复。';
 
+/** Closes a stream card of a turn whose model sent its messages itself and ended without more to say. */
+export const WECOM_MODEL_SENT_CLOSE = '已处理。';
+
 /**
  * What is in front of the requester that the end of a turn without an answer
  * must close — decided from what the platform acknowledged, never from the
@@ -76,6 +79,26 @@ async function closeOpenStreamCard(bridge: WecomBridge, task: Task, text: string
 export async function deliverAnswer(bridge: WecomBridge, task: Task): Promise<Exclude<TaskStep, 'proceed'>> {
   const policy = bridge.policy();
   rememberSummary(bridge, task, policy);
+  const modelSends = task.modelSends;
+  if (modelSends?.final === 'delivered') {
+    // The model delivered its final answer itself (model-sends.ts): the turn's
+    // output is not posted again, as in Feishu. The auxiliary cards follow it.
+    task.delivered = true;
+    bridge.save();
+    await bridge.auxiliaryCards(task);
+    return 'nextTask';
+  }
+  if (task.silent && modelSends && Object.values(modelSends.settled)
+    .some(entry => entry.state === 'delivered' || entry.state === 'uncertain' || entry.state === 'attempted')) {
+    // The model said what it had to say itself and ended without more: nothing
+    // is posted; a card it did not close ends on a neutral line.
+    if (!modelSends.finalInCard) {
+      await closeOpenStreamCard(bridge, task, WECOM_MODEL_SENT_CLOSE);
+    }
+    task.delivered = true;
+    bridge.save();
+    return 'nextTask';
+  }
   if (task.silent) {
     // No reply, no proactive fallback, no auxiliary card. Only what
     // admission put in front of the requester is closed.

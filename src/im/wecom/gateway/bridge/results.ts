@@ -48,7 +48,11 @@ export async function auxiliaryCards(this: WecomBridge, task: Task): Promise<voi
     || task.stopRequested
     || !task.delivered
     // A silent turn posted no answer: no feedback or controls card for it.
-    || task.silent
+    // Exception: in the model-self-send path the turn's own output is empty
+    // (the model ends with BOTMUX_NOTHING_TO_SEND) but its final answer was
+    // already delivered via `botmux send` (modelSends.final === 'delivered');
+    // the feedback/controls cards must still follow, as in the transcript path.
+    || (task.silent && task.modelSends?.final !== 'delivered')
     // Its buttons would be refused (card-events.ts): no card, and nothing recorded.
     || taskCardActionsExpired(task)
     || !this.options.transport.sendCard
