@@ -493,6 +493,7 @@ export const messages: Record<string, string> = {
   'card.grant.duration_permanent': '永久',
   'card.grant.quota_label': '消息额度（条）',
   'card.grant.quota_placeholder': '留空不限',
+  'card.grant.quota_hint': '填 1–{max} 的整数，清空则不限条数。',
   'card.grant.note': '有效期或消息额度任一先到即自动收回授权。仅授予对话权（本群或全局）；/restart、/close、终端写入等敏感操作仍仅限 allowedUsers（Bot 管理员）。',
   'card.grant.toast_owner_only': '仅 Bot 管理员可操作',
   'card.grant.toast_expired': '该授权请求已失效',
