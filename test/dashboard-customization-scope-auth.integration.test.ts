@@ -200,6 +200,11 @@ it('accepts private chat from a Dashboard co-manager without granting owner-only
     for (const op of ['guide', 'publish-answer', 'ask', 'publish', 'inspect']) {
       expect((await send(base, 'POST', path, headers, { op })).status).toBe(403);
     }
+    const settingsManager = { ...manager, 'x-botmux-scopes': 'terminal:control,dashboard:manage' };
+    const settingsHeaders = { ...settingsManager, origin: base, 'x-botmux-csrf': await csrfFor(base, settingsManager) };
+    for (const op of ['guide', 'publish-answer', 'publish']) {
+      expect((await send(base, 'POST', path, settingsHeaders, { op })).status).toBe(403);
+    }
     expect((await send(base, 'POST', path, { ...manager, origin: base }, { op: 'append' })).status).toBe(403);
     const viewer = { cookie, 'x-botmux-role': 'guest', 'x-botmux-actor': 'on_reader' };
     expect((await send(base, 'GET', caps, viewer)).body.capabilities.canAppendPrivateHistory).not.toBe(true);

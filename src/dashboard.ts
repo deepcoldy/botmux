@@ -7844,7 +7844,9 @@ const server = createServer(async (req, res) => {
       const owner = aggregator.ownerOf(sid);
       if (!owner) return jsonRes(res, 404, { error: 'unknown_session' });
       const { op, text, images, attachments, revision, turnId, target, allowPublish } = (await readJsonBody(req, allowOwnerActor || coManager ? DASHBOARD_IMAGE_JSON_LIMIT : 48_000) ?? {}) as Record<string, unknown>;
-      if (coManager && !authed && op !== 'open' && op !== 'append') return jsonRes(res, 403, { error: '需要后台管理员身份' });
+      if (coManager && (op === 'publish' || (!authed && op !== 'open' && op !== 'append'))) {
+        return jsonRes(res, 403, { error: '需要后台管理员身份' });
+      }
       const privateAppend = op === 'append' && coManager && allowPublish !== true;
       if (!allowOwnerActor && !privateAppend && (op === 'append' || op === 'guide' || op === 'publish-answer')) {
         return jsonRes(res, 403, { error: '需要后台管理员身份' });

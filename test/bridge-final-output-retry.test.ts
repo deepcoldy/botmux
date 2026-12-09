@@ -418,6 +418,47 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       : { state: 'failed', answer: '', answeredAt: expect.any(Number) });
   });
 
+  it.each(['native', 'handoff'] as const)('restores a private answer without a live waiter through %s', async transport => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.larkAppId = ds.larkAppId;
+    ds.session.sessionId = `sid-duty-${transport}`;
+    const io: GuidanceIo = {
+      context: async () => ({ question: 'question' }), conversation: async () => [],
+      generate: async () => ({ answer: '', draft: '', waiting: true }), publish: vi.fn(),
+    };
+    const call = (input: object) => privateGuidance(config.session.dataDir, ds.session, input, io);
+    const opened = await call({ op: 'open' });
+    const queued = await call({ op: 'append', revision: opened.revision, text: 'queued private input' });
+    const turnId = queued.turns[0]!.dispatchTurnId!;
+    const sessionReply = vi.fn(async () => 'om_should_not_send');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const base = { ...finalOutputMsg(), sessionId: ds.session.sessionId, turnId, content: 'recovered answer' };
+    if (transport === 'native') {
+      ds.session.cliId = 'codex-app';
+      ds.session.codexAppDispatchLedger = [{ dispatchId: 'private-dispatch', turnId, state: 'prepared',
+        content: '', deliverySink: 'http_wait' }];
+      __testOnly_setupWorkerHandlers(ds, ds.worker!);
+      await ds.worker!.listeners('message')[0]({
+        ...base, codexAppSettlement: { requestId: 'private-settle', generation: 'private-generation', seq: 1,
+          dispatchId: 'private-dispatch' },
+      });
+      expect(ds.worker!.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'codex_app_dispatch_persisted', requestId: 'private-settle', ok: true,
+      }));
+    } else {
+      ds.initConfig = { ...ds.initConfig, finalOutputHandoff: { version: 2, token: 'private-handoff' } };
+      __testOnly_setupWorkerHandlers(ds, ds.worker!);
+      const snapshot = outputSnapshot(ds.larkAppId, base);
+      await ds.worker!.listeners('message')[0]({
+        ...base, handoff: { version: 2, token: 'private-handoff', id: snapshot.id, fingerprint: snapshot.fingerprint },
+      });
+      expect(outputDeliveryJournal(config.session.dataDir, ds.larkAppId).read(snapshot.id)?.state).toBe('settled');
+    }
+    expect((await call({ op: 'open' })).turns[0]).toMatchObject({ answer: base.content });
+    expect(sessionReply).not.toHaveBeenCalled();
+  });
+
   it.each([3_000_000, 8_000_000])('delivers a %i-byte MiniMax final as one Markdown file after a transient send failure', async size => {
     const ds = makeDs();
     ds.adoptedFrom = undefined;

@@ -22626,7 +22626,7 @@ function codexAppDeliveryMustFailClosed(
       : virtualDeliverySinkForChatId(ds.chatId) ?? 'lark');
   if (sink === 'suppressed') return true;
   if (sink === 'doc_comment') return !ds.docCommentTurns?.has(entry.turnId);
-  if (sink === 'http_wait') return !ds.pendingWaitPromises?.has(entry.turnId);
+  if (sink === 'http_wait') return !isHistoryInput(entry.turnId) && !ds.pendingWaitPromises?.has(entry.turnId);
   if (sink === 'http_async') return !ds.asyncTriggerResults?.has(entry.turnId);
   return false;
 }
@@ -30928,7 +30928,10 @@ function setupWorkerHandlers(
         const sink = record.sink;
         if (sink.kind === 'im') assertFrozenImDeliveryAllowed(ds, sink);
         if (sink.kind === 'http') {
-          if (sink.mode === 'wait' && !ds.pendingWaitPromises?.has(record.output.turnId) && !record.output.codexAppSettlement) return { status: 'captured', owner: 'expired_http_wait' };
+          if (sink.mode === 'wait' && !isHistoryInput(finalOutputPolicyTurnId(record.output))
+            && !ds.pendingWaitPromises?.has(record.output.turnId) && !record.output.codexAppSettlement) {
+            return { status: 'captured', owner: 'expired_http_wait' };
+          }
           if (sink.mode === 'async' && !ds.asyncTriggerResults?.has(record.output.turnId)) {
             const saved = asyncTriggerStore.lookupStrict(ds.session.sessionId, record.output.turnId);
             if ((!saved || saved.ownerLarkAppId !== ds.larkAppId) && !record.output.codexAppSettlement) throw new OutputDeliveryTerminalError('output_http_owner_unavailable');
