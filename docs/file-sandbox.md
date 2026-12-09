@@ -311,6 +311,8 @@ worker spawnCli
   独立的 `host-attachments/<appId>`，两个平台都对沙盒**强制只读**，用户 `sandboxPaths` 的更深可写授权也不能重新打开；
   原 `attachments/<appId>` 只保留给沙盒内 `quoted` 等确实需要自己写桶的流程。宿主不再往这个可写桶下载，因而
   「校验→open/rename」之间换目录的跨进程竞态在结构上不成立；relay 覆盖仍让两个根指向同一个宿主私有目录。
+  所有 direct sandbox 还统一 `cap-drop ALL + disable-userns`：命名空间 root 没有 `CAP_SYS_ADMIN`，不能把只读
+  bind remount 成可写（真实 bwrap 回归同时检查 remount 与宿主写回，不能只检查 argv 里有 `--ro-bind`）。
   `sandboxWithholdBotSecret` 打开时共享桶也保持只读。Range 下载的暂存文件在校验后同步打开、暂存名与目标文件名无关
   （避免 NAME_MAX）。
 
