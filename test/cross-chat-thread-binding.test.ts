@@ -1111,4 +1111,38 @@ describe('cross-chat followed thread binding', () => {
       sessions: [originSession],
     })).toBeNull();
   });
+
+  it('refuses a same-chat marker canonicalizing to the session own root even when the receipt matches', () => {
+    const SELF_ROOT = 'om_self_topic_root';
+    const CANDIDATE_RECEIPT = 'om_candidate_receipt';
+    const selfSession: CrossChatCandidateSession = {
+      sessionId: 'sess-self-root',
+      larkAppId: APP_ID,
+      chatId: GROUP_A,
+      rootMessageId: SELF_ROOT,
+      scope: 'thread',
+      status: 'active',
+    };
+    // A raw journal row that violates the write-side invariant: its target root
+    // is the session's own root while its receipt id matches the inbound
+    // candidate. Precedence 1 does not fire because SELF_ROOT is not itself a
+    // candidate root; the read-side self-root guard must still reject it.
+    writeHostBindings('sess-self-root', [
+      {
+        sentAtMs: 1000,
+        messageId: CANDIDATE_RECEIPT,
+        targetRootMessageId: SELF_ROOT,
+        deliveryKind: 'detoured_send',
+        targetChatId: GROUP_A,
+        crossChatFollowThread: 'at',
+      },
+    ]);
+    expect(resolveCrossChatFollowedThread({
+      dataDir: tempDir,
+      larkAppId: APP_ID,
+      chatId: GROUP_A,
+      candidateRootIds: [CANDIDATE_RECEIPT],
+      sessions: [selfSession],
+    })).toBeNull();
+  });
 });
