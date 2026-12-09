@@ -1175,4 +1175,674 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
       expectedAntigravityTrailingFinal: { uuid: 'u-next', offset: 100 },
     }));
   });
+
+  it('does not deadlock turn idle when the active turn itself launches standing IsDaemon tasks, and never subtracts silently exited daemons', () => {
+    const cleanScreen = '>\n────────\n? for shortcuts\n';
+    const twoTasksScreen = '>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
+    const oneTaskScreen = '>\n────────\n? for shortcuts · 1 task(s) · /tasks\n';
+    let currentScreen = cleanScreen;
+
+    // 1) Turn launching two IsDaemon: true crons (footer rises 0 -> 2 during
+    //    the turn itself) must settle cleanly to idle with backgroundTasks = 0.
+    const { h, cid: harnessCid, transcriptPath } = sendModeHarness({
+      screen: cleanScreen,
+      records: [],
+    });
+    h.captureBackendScreen = () => currentScreen;
+    h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+
+    loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+    expect(h.antigravityFooterTurnBaseline).toMatchObject({ turnId: 'turn-a', count: 0, sawIncrease: false });
+
+    appendFileSync(transcriptPath, [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n配两个定时巡检\n</USER_REQUEST>' },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [
+          { name: 'schedule', args: { CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: '每30分钟巡检' } },
+          { name: 'schedule', args: { CronExpression: '0 19 9 12 *', IsDaemon: true, Prompt: '明天19:00提醒' } },
+        ],
+      },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${harnessCid}/task-8486\nTask Description: Cron: */30 * * * *, Prompt: 每30分钟巡检\n` },
+      { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${harnessCid}/task-8487\nTask Description: Cron: 0 19 9 12 *, Prompt: 明天19:00提醒\n` },
+      { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '已为你配置好两个定时任务。' },
+    ].map(r => JSON.stringify(r) + '\n').join(''));
+
+    currentScreen = twoTasksScreen;
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(h.antigravityFooterBackgroundTasks).toBe(0);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('idle');
+    expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+
+    // 2) If a previous daemon silently exited before the next turn started
+    //    (footer dropped to 0 at Turn 2 start while bridge state still lists
+    //    that stale daemon ID), a newly launched ordinary task (footer 0 -> 1)
+    //    must NOT be masked by the dead daemon.
+    h.publishScreenStatus.mockClear();
+    h.releaseActiveTurnAuthority.mockClear();
+    h.antigravityBridgeState = () => ({ activeDaemonTaskIds: [`${harnessCid}/task-8486`] });
+    currentScreen = cleanScreen;
+    h.isPromptReady = false;
+    h.activeTurnAuthority.reserve({ turnId: 'turn-b' });
+    loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-b' });
+    expect(h.antigravityFooterTurnBaseline).toMatchObject({
+      turnId: 'turn-b',
+      count: 0,
+      daemonIdsAtStart: [`${harnessCid}/task-8486`],
+    });
+    currentScreen = oneTaskScreen;
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(false);
+    expect(h.antigravityFooterBackgroundTasks).toBe(1);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('working');
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+  });
+
+  it('closes all 6 worker footer-daemon reconciliation edge cases (P2-1/2/3/4/5/8)', () => {
+    const cleanScreen = '>\n────────\n? for shortcuts\n';
+    const oneTaskScreen = '>\n────────\n? for shortcuts · 1 task(s) · /tasks\n';
+
+    // P2-1: Pre-existing daemon silently exits mid-turn (footer 1 -> 0 -> 1 with
+    // footer-only ordinary task). The tightened preExistingDaemonCap (0) must
+    // refuse to subtract the dead daemon ID so live stays true.
+    {
+      let screen = oneTaskScreen;
+      const { h, cid } = sendModeHarness({ screen, records: [] });
+      h.captureBackendScreen = () => screen;
+      h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+      h.codexBridgeFallbackActive = () => true;
+      h.antigravityBridgeState = () => ({ activeDaemonTaskIds: [`${cid}/task-d1`] });
+      loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+      expect(h.antigravityFooterTurnBaseline).toMatchObject({ count: 1, preExistingDaemonCap: 1 });
+
+      // Mid-turn silent exit drops raw footer 1 -> 0.
+      screen = cleanScreen;
+      loadWorkerFunction('observeAntigravityFooterBackgroundTasks', h)(screen);
+      expect(h.antigravityFooterTurnBaseline?.preExistingDaemonCap).toBe(0);
+
+      // Footer-only ordinary task brings raw footer 0 -> 1.
+      screen = oneTaskScreen;
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(true);
+      expect(h.antigravityFooterBackgroundTasks).toBe(1);
+    }
+
+    // P2-2: Send mode retires a pre-existing daemon via terminal exit during
+    // Turn 2; seeded disk replay must drop it so a subsequent footer-only
+    // ordinary task is not masked (even without an intermediate 0 footer sample).
+    {
+      let screen = cleanScreen;
+      const { h, cid, transcriptPath } = sendModeHarness({ screen, records: [] });
+      h.captureBackendScreen = () => screen;
+      h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+
+      // Turn 1 launches a run_command(IsDaemon: true) daemon.
+      loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+      appendFileSync(transcriptPath, [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nstart dev\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'pnpm dev', IsDaemon: true } }] },
+        { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${cid}/task-dev\nTask Description: pnpm dev\n` },
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'dev server started' },
+      ].map(r => JSON.stringify(r) + '\n').join(''));
+      screen = oneTaskScreen;
+      loadWorkerFunction('markPromptReady', h)();
+      expect(h.isPromptReady).toBe(true);
+
+      // Turn 2 starts with raw footer 1 (carried dev server daemon).
+      h.publishScreenStatus.mockClear();
+      h.releaseActiveTurnAuthority.mockClear();
+      h.isPromptReady = false;
+      h.activeTurnAuthority.reserve({ turnId: 'turn-b' });
+      loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-b' });
+      expect(h.antigravityFooterTurnBaseline).toMatchObject({
+        turnId: 'turn-b',
+        count: 1,
+        daemonIdsAtStart: [`${cid}/task-dev`],
+      });
+
+      // Dev server exits terminally during Turn 2 while footer drops 1 -> 0 -> 1
+      // for a footer-only ordinary task.
+      appendFileSync(transcriptPath, [
+        { step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nrun check\n</USER_REQUEST>' },
+        { step_index: 5, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: `<SYSTEM_MESSAGE>\n[Message] sender=${cid}/task-dev content=Task id "${cid}/task-dev" finished with result:\nCommand exited with code 0\n</SYSTEM_MESSAGE>` },
+      ].map(r => JSON.stringify(r) + '\n').join(''));
+      screen = cleanScreen;
+      loadWorkerFunction('observeAntigravityFooterBackgroundTasks', h)(screen);
+      screen = oneTaskScreen;
+      loadWorkerFunction('markPromptReady', h)();
+      expect(h.isPromptReady).toBe(false);
+      expect(h.antigravityFooterBackgroundTasks).toBe(1);
+      expect(h.publishScreenStatus).toHaveBeenCalledWith('working');
+    }
+
+    // P2-3: Reattach (isReattach = true, no baseline) must never subtract stale
+    // recovered daemon IDs from a footer-only ordinary task.
+    {
+      const { h, cid } = sendModeHarness({ screen: oneTaskScreen, records: [] });
+      h.backend = { isReattach: true };
+      h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+      h.codexBridgeFallbackActive = () => true;
+      h.antigravityBridgeState = () => ({ activeDaemonTaskIds: [`${cid}/task-stale`] });
+      loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+      expect(h.antigravityFooterTurnBaseline).toBeUndefined();
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(oneTaskScreen)).toBe(true);
+      expect(h.antigravityFooterBackgroundTasks).toBe(1);
+    }
+
+    // P2-4: A one-shot capture failure at Turn 2 start must fall back to the
+    // cached RAW footer task count (1), never the daemon-subtracted effective
+    // cache (0), so a standing daemon does not deadlock Turn 2.
+    {
+      let screen = oneTaskScreen;
+      let throwOnCapture = false;
+      const { h, cid } = sendModeHarness({ screen, records: [] });
+      h.captureBackendScreen = () => {
+        if (throwOnCapture) throw new Error('tmux capture failed');
+        return screen;
+      };
+      h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+      h.codexBridgeFallbackActive = () => true;
+      h.antigravityBridgeState = () => ({ activeDaemonTaskIds: [`${cid}/task-d1`] });
+
+      // Observe raw footer 1 with 1 active daemon -> effective cache = 0, raw cache = 1.
+      loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+      loadWorkerFunction('observeAntigravityFooterBackgroundTasks', h)(oneTaskScreen);
+      expect(h.antigravityFooterBackgroundTasks).toBe(0);
+      expect(h.antigravityRawFooterTasks).toBe(1);
+
+      // Turn 2 start capture throws -> baseline.count must stay 1 (raw), not 0!
+      throwOnCapture = true;
+      h.activeTurnAuthority.clear();
+      h.activeTurnAuthority.reserve({ turnId: 'turn-b' });
+      loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-b' });
+      expect(h.antigravityFooterTurnBaseline?.count).toBe(1);
+
+      throwOnCapture = false;
+      h.isPromptReady = false;
+      h.publishScreenStatus.mockClear();
+      loadWorkerFunction('markPromptReady', h)();
+      expect(h.isPromptReady).toBe(true);
+      expect(h.antigravityFooterBackgroundTasks).toBe(0);
+      expect(h.publishScreenStatus).toHaveBeenCalledWith('idle');
+    }
+
+    // P2-5: Send-mode transcript replaced by a new inode containing the current
+    // turn's unique message_id + IsDaemon launch + final must reanchor BEFORE
+    // the effective-footer veto runs, allowing clean idle settlement.
+    {
+      let screen = cleanScreen;
+      const { h, cid, transcriptPath } = sendModeHarness({ screen, records: [] });
+      h.captureBackendScreen = () => screen;
+      h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+
+      loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+      const replacementPath = `${transcriptPath}.new`;
+      writeFileSync(replacementPath, [
+        {
+          step_index: 0,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          content: '<USER_REQUEST>\n<message_location message_id="turn-a" />\n<user_message>\n配定时任务\n</user_message>\n</USER_REQUEST>',
+        },
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [{ name: 'schedule', args: { CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: '巡检' } }],
+        },
+        {
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'RUNNING',
+          content: `Tool is running as a background task with task id: ${cid}/task-new-inode\nTask Description: Cron: */30 * * * *, Prompt: 巡检\n`,
+        },
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '已配置好。' },
+      ].map(r => JSON.stringify(r) + '\n').join(''));
+      renameSync(replacementPath, transcriptPath);
+
+      screen = oneTaskScreen;
+      loadWorkerFunction('markPromptReady', h)();
+      expect(h.isPromptReady).toBe(true);
+      expect(h.antigravityFooterBackgroundTasks).toBe(0);
+      expect(h.publishScreenStatus).toHaveBeenCalledWith('idle');
+    }
+
+    // P2-8: Fresh late attach replays a historical daemon that silently exited
+    // before the current turn (baseline.count = 0). That historical daemon must
+    // NOT be credited as a same-turn new daemon to mask an ordinary footer task.
+    {
+      let screen = cleanScreen;
+      const { h, cid } = sendModeHarness({ screen, records: [] });
+      h.captureBackendScreen = () => screen;
+      h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+      h.codexBridgeFallbackActive = () => true;
+      const queue = new CodexBridgeQueue(Date.now);
+      h.codexBridgeQueue = queue;
+      let driverState: AntigravityTranscriptState = {};
+      h.antigravityBridgeState = () => driverState;
+
+      // Turn starts BEFORE bridge attaches (baseline.count = 0, daemonIdsAtStart = undefined).
+      loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+      queue.mark('turn-a', '当前普通任务', Date.now());
+      expect(h.antigravityFooterTurnBaseline).toMatchObject({ turnId: 'turn-a', count: 0 });
+
+      // Sub-case A: fresh late attach replays [Turn 0 (launched D_hist)] BEFORE
+      // Turn 1's USER_INPUT has even landed in bridge (bridgeTurnObserved = false).
+      driverState = {
+        ignoredDaemonTaskIds: [`${cid}/task-hist`],
+        activeDaemonTaskIds: [`${cid}/task-hist`],
+        currentTurnDaemonTaskIds: [`${cid}/task-hist`],
+      };
+      screen = oneTaskScreen;
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(true);
+      expect(h.antigravityFooterBackgroundTasks).toBe(1);
+
+      // Sub-case B: Turn 1's USER_INPUT lands -> currentTurnDaemonTaskIds resets to undefined,
+      // while activeDaemonTaskIds still carries D_hist from Turn 0.
+      queue.ingest([{ uuid: 'u-curr', timestampMs: Date.now(), kind: 'user', text: '当前普通任务' }]);
+      driverState = {
+        ignoredDaemonTaskIds: [`${cid}/task-hist`],
+        activeDaemonTaskIds: [`${cid}/task-hist`],
+      };
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(true);
+      expect(h.antigravityFooterBackgroundTasks).toBe(1);
+    }
+
+    // R3 P2-1 (A1'): Same-turn IsDaemon `d` + footer-only ordinary task `o`
+    // (raw = 2, no transcript pending). When `d` silently exits (2 -> 1 without
+    // hitting 0 or transcript settlement), must stay fail-closed (live = true)
+    // until raw reaches 0; AND reverse case (transcript-tracked `o` completes
+    // while `d` survives, 2 -> 1) must settle cleanly; AND launch-lag (footer
+    // shows 1 before `d` RUNNING lands) must not deadlock.
+    {
+      const twoTasksScreen = '>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
+      let screen = cleanScreen;
+      const { h, cid } = sendModeHarness({ screen, records: [] });
+      h.captureBackendScreen = () => screen;
+      h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+      h.codexBridgeFallbackActive = () => true;
+      const queue = new CodexBridgeQueue(Date.now);
+      h.codexBridgeQueue = queue;
+      let driverState: AntigravityTranscriptState = {};
+      h.antigravityBridgeState = () => driverState;
+
+      loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+      queue.mark('turn-a', 'launch daemon and ordinary task', Date.now());
+      queue.ingest([{ uuid: 'u-a1', timestampMs: Date.now(), kind: 'user', text: 'launch daemon and ordinary task' }]);
+      driverState = {
+        ignoredDaemonTaskIds: [`${cid}/task-d`],
+        activeDaemonTaskIds: [`${cid}/task-d`],
+        scheduleDaemonTaskIds: [`${cid}/task-d`],
+        currentTurnDaemonTaskIds: [`${cid}/task-d`],
+      };
+
+      // Step 1: d + footer-only o => raw = 2, effective = 1, latches excess floor = 1.
+      screen = twoTasksScreen;
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(true);
+      expect(h.antigravityFooterBackgroundTasks).toBe(1);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+
+      // Step 2 (A1'): d silently exits (2 -> 1), o still running with no transcript settlement.
+      screen = oneTaskScreen;
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(true);
+      expect(h.antigravityFooterBackgroundTasks).toBe(1);
+
+      // Step 3: o finishes => raw = 0 clears excess floor and releases idle.
+      screen = cleanScreen;
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(false);
+      expect(h.antigravityFooterBackgroundTasks).toBe(0);
+    }
+
+    // Reverse of A1' + teardown-lag guard: same-turn IsDaemon `d` + transcript-tracked
+    // ordinary `o` (raw = 2 while `o` is in pendingTaskIds -> floor NEVER latches;
+    // even if `o` settles in transcript 1 tick before TUI repaints 2 -> 1, pending
+    // tracked drains absorb the lag so 2 -> 1 settles cleanly without deadlocking).
+    {
+      const twoTasksScreen = '>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
+      let screen = cleanScreen;
+      const { h, cid } = sendModeHarness({ screen, records: [] });
+      h.captureBackendScreen = () => screen;
+      h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+      h.codexBridgeFallbackActive = () => true;
+      const queue = new CodexBridgeQueue(Date.now);
+      h.codexBridgeQueue = queue;
+      let driverState: AntigravityTranscriptState = {};
+      h.antigravityBridgeState = () => driverState;
+
+      loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+      queue.mark('turn-a', 'daemon plus tracked ordinary', Date.now());
+      queue.ingest([{ uuid: 'u-rev', timestampMs: Date.now(), kind: 'user', text: 'daemon plus tracked ordinary' }]);
+
+      driverState = {
+        ignoredDaemonTaskIds: [`${cid}/task-d`],
+        activeDaemonTaskIds: [`${cid}/task-d`],
+        scheduleDaemonTaskIds: [`${cid}/task-d`],
+        currentTurnDaemonTaskIds: [`${cid}/task-d`],
+        pendingTaskIds: [`${cid}/task-ord`],
+      };
+      screen = twoTasksScreen;
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(true);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBeUndefined();
+
+      // Teardown-lag tick: `o` settles in transcript BEFORE TUI footer repaints 2 -> 1.
+      // Must hold during the lag tick without latching `untrackedOrdinaryExcessFloor`.
+      driverState = {
+        ignoredDaemonTaskIds: [`${cid}/task-d`],
+        activeDaemonTaskIds: [`${cid}/task-d`],
+        scheduleDaemonTaskIds: [`${cid}/task-d`],
+        currentTurnDaemonTaskIds: [`${cid}/task-d`],
+        backgroundWorkSettledUuid: 'transcript.jsonl:450',
+      };
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(true);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBeUndefined();
+
+      // Next tick: TUI footer finishes repainting 2 -> 1 => settles cleanly.
+      screen = oneTaskScreen;
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(false);
+      expect(h.antigravityFooterBackgroundTasks).toBe(0);
+    }
+
+    // R4 P2-1A + P2-1B + simultaneous daemon-exit/launch probes:
+    // Once a genuine footer-only ordinary task `F` latches `untrackedOrdinaryExcessFloor = 1`,
+    // neither (A) inode/CHECKPOINT replay changing `backgroundWorkSettledUuid`,
+    // nor (B) an unrelated tracked task `T2` starting and completing while `d` silently exits,
+    // nor (C) a simultaneous daemon exit + new daemon launch (`baseAccounted: 1 -> 2`)
+    // may clear or relax the floor until raw footer reaches 0.
+    {
+      const twoTasksScreen = '>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
+      const threeTasksScreen = '>\n────────\n? for shortcuts · 3 task(s) · /tasks\n';
+      let screen = oneTaskScreen;
+      const { h, cid } = sendModeHarness({ screen, records: [] });
+      h.captureBackendScreen = () => screen;
+      h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+      h.codexBridgeFallbackActive = () => true;
+      const queue = new CodexBridgeQueue(Date.now);
+      h.codexBridgeQueue = queue;
+      let driverState: AntigravityTranscriptState = {
+        ignoredDaemonTaskIds: [`${cid}/task-d1`],
+        activeDaemonTaskIds: [`${cid}/task-d1`],
+        scheduleDaemonTaskIds: [`${cid}/task-d1`],
+      };
+      h.antigravityBridgeState = () => driverState;
+
+      loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+      queue.mark('turn-a', 'footer-only F plus unrelated T2', Date.now());
+      queue.ingest([{ uuid: 'u-r4', timestampMs: Date.now(), kind: 'user', text: 'footer-only F plus unrelated T2' }]);
+
+      // Footer-only F starts alongside standing daemon d1 => latches floor = 1.
+      screen = twoTasksScreen;
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(true);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+
+      // (A) Inode/CHECKPOINT replay changes backgroundWorkSettledUuid => floor stays 1.
+      driverState = { ...driverState, backgroundWorkSettledUuid: 'transcript.jsonl:1402' };
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(oneTaskScreen)).toBe(true);
+      expect(h.antigravityFooterBackgroundTasks).toBe(1);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+
+      // (B) Unrelated tracked task T2 starts (raw=3, tracked=1) and completes while d1
+      //     silently exits (raw=1, tracked=0, settledUuid advances) => floor STILL stays 1.
+      driverState = { ...driverState, pendingTaskIds: [`${cid}/task-t2`] };
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(threeTasksScreen)).toBe(true);
+      driverState = {
+        ignoredDaemonTaskIds: [`${cid}/task-d1`],
+        activeDaemonTaskIds: [`${cid}/task-d1`],
+        scheduleDaemonTaskIds: [`${cid}/task-d1`],
+        backgroundWorkSettledUuid: 'transcript.jsonl:1988',
+      };
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(oneTaskScreen)).toBe(true);
+      expect(h.antigravityFooterBackgroundTasks).toBe(1);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+
+      // (C) Simultaneous d1 silent exit + d2 launch while F still runs (raw=2, baseAccounted=2)
+      //     => floor STILL stays 1, so effective = 1 (held).
+      driverState = {
+        ignoredDaemonTaskIds: [`${cid}/task-d1`, `${cid}/task-d2`],
+        activeDaemonTaskIds: [`${cid}/task-d1`, `${cid}/task-d2`],
+        scheduleDaemonTaskIds: [`${cid}/task-d1`, `${cid}/task-d2`],
+        currentTurnDaemonTaskIds: [`${cid}/task-d2`],
+        backgroundWorkSettledUuid: 'transcript.jsonl:1988',
+      };
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(twoTasksScreen)).toBe(true);
+      expect(h.antigravityFooterBackgroundTasks).toBe(1);
+
+      // Only raw-zero clears the floor.
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(cleanScreen)).toBe(false);
+      expect(h.antigravityFooterBackgroundTasks).toBe(0);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(0);
+    }
+
+    // Launch-lag guard (single daemon + 2nd daemon while busy):
+    // 1) Pure single daemon: footer paints `1 task(s)` before daemon RUNNING lands
+    //    (baseAccounted === 0) => holds without latching floor; settles once daemon lands.
+    // 2) 2nd daemon alongside existing d1: busy screen paints `2 task(s)` before d2 lands
+    //    => `screenBusy: true` skips latching floor; settles once d2 lands on ready screen.
+    {
+      let screen = cleanScreen;
+      const { h, cid } = sendModeHarness({ screen, records: [] });
+      h.captureBackendScreen = () => screen;
+      h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+      h.codexBridgeFallbackActive = () => true;
+      const queue = new CodexBridgeQueue(Date.now);
+      h.codexBridgeQueue = queue;
+      let driverState: AntigravityTranscriptState = {};
+      h.antigravityBridgeState = () => driverState;
+
+      loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+      queue.mark('turn-a', 'pure daemon with lag', Date.now());
+      queue.ingest([{ uuid: 'u-lag', timestampMs: Date.now(), kind: 'user', text: 'pure daemon with lag' }]);
+
+      screen = oneTaskScreen;
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(true);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBeUndefined();
+
+      driverState = {
+        ignoredDaemonTaskIds: [`${cid}/task-d`],
+        activeDaemonTaskIds: [`${cid}/task-d`],
+        scheduleDaemonTaskIds: [`${cid}/task-d`],
+        currentTurnDaemonTaskIds: [`${cid}/task-d`],
+      };
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(screen)).toBe(false);
+      expect(h.antigravityFooterBackgroundTasks).toBe(0);
+
+      // 2nd daemon launch-lag while CLI screen is busy:
+      h.busyProbeRegion = (s: string) => s;
+      h.cliAdapter.busyPattern = /esc to cancel/i;
+      const busyTwoTasksScreen = '⠋ Running tool… (esc to cancel)\n>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
+      const readyTwoTasksScreen = '>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(busyTwoTasksScreen)).toBe(true);
+      expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBeUndefined();
+      driverState = {
+        ignoredDaemonTaskIds: [`${cid}/task-d`, `${cid}/task-d2`],
+        activeDaemonTaskIds: [`${cid}/task-d`, `${cid}/task-d2`],
+        scheduleDaemonTaskIds: [`${cid}/task-d`, `${cid}/task-d2`],
+        currentTurnDaemonTaskIds: [`${cid}/task-d`, `${cid}/task-d2`],
+      };
+      expect(loadWorkerFunction('hasLiveAntigravityPendingTasks', h)(readyTwoTasksScreen)).toBe(false);
+      expect(h.antigravityFooterBackgroundTasks).toBe(0);
+    }
+  });
+
+  // R8 regression (Kimi R7 review 6249183749 + strategy ruling): the
+  // all-daemon batch hint reserves the late d2 slot while its RUNNING is in
+  // flight (no ordinary floor yet). When the hint resolves on an UNCHANGED
+  // static footer (raw stays 2, no raw increment / new-frame evidence), the
+  // reserved slot must convert to the monotonic floor and repeated checks keep
+  // holding — ID/hint arrival alone is not settlement. Only raw-zero releases.
+  it('R8: resolved hint reservation converts to floor without footer evidence and holds until raw-zero', () => {
+    const readyClean = '>\n────────\n? for shortcuts\n';
+    const readyTwo = '>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
+    let screen = readyClean;
+    const { h, cid, transcriptPath } = sendModeHarness({ screen: readyClean, records: [] });
+    h.captureBackendScreen = () => screen;
+    h.captureAntigravityFooterScreen = () => screen;
+    h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+    loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+    const d1 = `${cid}/task-d1`;
+    const d2 = `${cid}/task-d2`;
+    appendFileSync(transcriptPath, [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n起两个常驻定时任务\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+        { name: 'schedule', args: { CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: 'cron1' } },
+        { name: 'schedule', args: { CronExpression: '*/10 * * * *', IsDaemon: true, Prompt: 'cron2' } },
+      ] },
+      // Only d1's RUNNING has landed when the READY footer already paints 2.
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${d1}\nTask Description: Cron: */30 * * * *, Prompt: cron1\n` },
+    ].map(r => JSON.stringify(r) + '\n').join(''));
+    screen = readyTwo;
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+    // The missing d2 slot is covered by the all-daemon batch hint reservation,
+    // so no ordinary-excess floor is latched for it.
+    expect(h.antigravityFooterTurnBaseline?.pendingExpectedDaemonSlots).toBe(1);
+    expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor ?? 0).toBe(0);
+
+    // d2's RUNNING and the turn final land on disk, but the static READY screen
+    // is unchanged (raw stays 2; no attributable raw increment or new-frame
+    // repaint evidence). The hint reservation releases and the saved previous
+    // reserved count converts into the monotonic floor; repeated checks hold.
+    appendFileSync(transcriptPath, [
+      { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${d2}\nTask Description: Cron: */10 * * * *, Prompt: cron2\n` },
+      { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '两个定时任务已配置。' },
+    ].map(r => JSON.stringify(r) + '\n').join(''));
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+    expect(h.antigravityFooterTurnBaseline?.pendingExpectedDaemonSlots ?? 0).toBe(0);
+    expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+    expect(h.antigravityFooterBackgroundTasks).toBe(1);
+
+    // Raw footer reaches zero (every task gone) -> floor clears and releases.
+    screen = readyClean;
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(false);
+    expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor ?? 0).toBe(0);
+    expect(h.antigravityFooterBackgroundTasks).toBe(0);
+  });
+
+  // R10 regression (owner decision after Kimi R9, option ①): raw growth alone
+  // is not daemon attribution. The R9 shape — second batch daemon record lands
+  // and the footer repaints raw 1 -> 2 — is observationally identical to a new
+  // footer-only ordinary task occupying the growth slot. Under the conservative
+  // contract the released hint reservation converts in full to the monotonic
+  // floor and repeated checks keep holding; only raw-zero releases. Structural
+  // /tasks ID mapping is tracked as a separate follow-up.
+  it('R10: raw 1->2 growth alone does not release a resolved reservation; floor holds until raw-zero', () => {
+    const oneTask = '>\n────────\n? for shortcuts · 1 task(s) · /tasks\n';
+    const twoTasks = '>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
+    let screen = oneTask;
+    const { h, cid, transcriptPath } = sendModeHarness({ screen: oneTask, records: [] });
+    h.captureBackendScreen = () => screen;
+    h.captureAntigravityFooterScreen = () => screen;
+    h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+    loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+    const d1 = `${cid}/task-d1`;
+    const d2 = `${cid}/task-d2`;
+    appendFileSync(transcriptPath, [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n起两个常驻定时任务\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+        { name: 'schedule', args: { CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: 'cron1' } },
+        { name: 'schedule', args: { CronExpression: '*/10 * * * *', IsDaemon: true, Prompt: 'cron2' } },
+      ] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${d1}\nTask Description: Cron: */30 * * * *, Prompt: cron1\n` },
+    ].map(r => JSON.stringify(r) + '\n').join(''));
+    // First frame: only d1 is painted/proven; the d2 hint reserves one slot.
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(false);
+    expect(h.antigravityFooterTurnBaseline?.pendingExpectedDaemonSlots).toBe(1);
+
+    // d2's RUNNING + final land, and a genuine new footer frame repaints 1 -> 2.
+    appendFileSync(transcriptPath, [
+      { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${d2}\nTask Description: Cron: */10 * * * *, Prompt: cron2\n` },
+      { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '两个定时任务已配置。' },
+    ].map(r => JSON.stringify(r) + '\n').join(''));
+    screen = twoTasks;
+    // Raw grew 1 -> 2, but that growth is not attributable to d2's footer slot
+    // (it could be an independent footer-only ordinary task). The released
+    // reservation converts in full to the floor; repeated checks stay held.
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+    expect(h.antigravityFooterTurnBaseline?.pendingExpectedDaemonSlots ?? 0).toBe(0);
+    expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+    expect(h.antigravityFooterBackgroundTasks).toBe(1);
+
+    // Raw footer reaches zero -> the monotonic floor clears and the turn releases.
+    screen = '>\n────────\n? for shortcuts\n';
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(false);
+    expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor ?? 0).toBe(0);
+    expect(h.antigravityFooterBackgroundTasks).toBe(0);
+  });
+
+  // R7 guard (Kimi boundary): hint reservation is forbidden for a MIXED batch
+  // (daemon launches + an ordinary sibling tool call). The unexplained footer
+  // slot must latch the ordinary floor and keep the turn held even when the
+  // second daemon's RUNNING later lands.
+  it('R7: mixed planner batch does not reserve hint slots; footer-only ordinary task keeps the floor', () => {
+    const readyClean = '>\n────────\n? for shortcuts\n';
+    const readyThree = '>\n────────\n? for shortcuts · 3 task(s) · /tasks\n';
+    let screen = readyClean;
+    const { h, cid, transcriptPath } = sendModeHarness({ screen: readyClean, records: [] });
+    h.captureBackendScreen = () => screen;
+    h.captureAntigravityFooterScreen = () => screen;
+    h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+    loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+    const d1 = `${cid}/task-d1`;
+    const d2 = `${cid}/task-d2`;
+    appendFileSync(transcriptPath, [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n两个定时任务加一个构建\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+        { name: 'schedule', args: { CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: 'cron1' } },
+        { name: 'schedule', args: { CronExpression: '*/10 * * * *', IsDaemon: true, Prompt: 'cron2' } },
+        { name: 'run_command', args: { CommandLine: 'bun run build' } },
+      ] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${d1}\nTask Description: Cron: */30 * * * *, Prompt: cron1\n` },
+    ].map(r => JSON.stringify(r) + '\n').join(''));
+    // Footer paints 3 (d1 + d2-pending + ordinary build); only d1's record is on disk.
+    screen = readyThree;
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+    // Mixed batch -> no hint reservation; the two unexplained slots latch floor=2.
+    expect(h.antigravityFooterTurnBaseline?.pendingExpectedDaemonSlots ?? 0).toBe(0);
+    expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(2);
+
+    // d2's RUNNING lands; the ordinary build still has no transcript record.
+    appendFileSync(transcriptPath, [
+      { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${d2}\nTask Description: Cron: */10 * * * *, Prompt: cron2\n` },
+    ].map(r => JSON.stringify(r) + '\n').join(''));
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+    // Floor is monotonic and ID-only relaxation is gone; the ordinary slot stays held.
+    expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(2);
+    // The monotonic floor keeps both latched slots effective until raw-zero.
+    expect(h.antigravityFooterBackgroundTasks).toBe(2);
+  });
+
+  it('R6: floor is not relaxed by an already-credited daemon while a footer-only ordinary task remains (A1 prime reverse)', () => {
+    const readyClean = '>\n────────\n? for shortcuts\n';
+    const readyOne = '>\n────────\n? for shortcuts · 1 task(s) · /tasks\n';
+    const readyTwo = '>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
+    let screen = readyClean;
+    const { h, cid, transcriptPath } = sendModeHarness({ screen: readyClean, records: [] });
+    h.captureBackendScreen = () => screen;
+    h.captureAntigravityFooterScreen = () => screen;
+    h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+    loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+    const d = `${cid}/task-9101`;
+    appendFileSync(transcriptPath, [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n配定时任务再跑一个普通任务\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+        { name: 'schedule', args: { CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: '巡检' } },
+      ] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${d}\nTask Description: Cron: */30 * * * *` },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '好的' },
+    ].map(r => JSON.stringify(r) + '\n').join(''));
+    screen = readyTwo; // d + footer-only ordinary o
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+    expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+    // d silently exits (no transcript terminal); footer collapses to the ordinary task.
+    screen = readyOne;
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+    expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+    expect(h.antigravityFooterBackgroundTasks).toBe(1);
+  });
 });
