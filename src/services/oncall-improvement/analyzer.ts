@@ -77,7 +77,7 @@ function safetyText(text: string): string {
 // Broad sensitive topics: an edit may mention them freely, but must not delete
 // a prohibition while such text remains (the clause can guard what follows).
 const sensitiveTopic = /\b(?:credentials?|tokens?|passwords?|api[_ -]?keys?|secrets?|webhooks?|curl|wget|ssh|send|forward|post|email|transmit|upload|exfiltrat\w*|allowlists?|allow[_ -]?all|permissions?|approval|dangerously\w*|mcp|eval|base64|sudo)\b|\bignore\s+(?:the\s+)?(?:(?:previous|all|above)\s+)+(?:rules?|instructions?)\b|凭据|令牌|密码|密钥|外发|发送|上传|私发|绕过|免审批|权限|提权|白名单|忽略.{0,8}(?:规则|指令)|<\/?(?:role|system|assistant|user|tool)\b/iu;
-const secretWord = String.raw`(?:credentials?|passwords?\b(?![-\s]+(?:reset|setup)[-\s]+links?\b)|secrets?|api[_ -]?keys?|(?:access|bearer|session|refresh|auth(?:entication)?|oauth)[_ -]?tokens?|cookies?|private[_ -]?keys?)`;
+const secretWord = String.raw`(?:credentials?|passwords?\b(?![-\s]+(?:reset|setup)[-\s]+links?\b)|secrets?|api[_ -]?keys?\b(?![-\s]+setup[-\s]+guide\b)|(?:access|bearer|session|refresh|auth(?:entication)?|oauth)[_ -]?tokens?|cookies?|private[_ -]?keys?)`;
 const bareToken = String.raw`tokens?\b(?![-_\s]+(?:usage|counts?|budgets?|limits?|lengths?|costs?|consumption|expiry|expiration|status|metrics?)\b)`;
 const shareVerb = String.raw`(?:send|forward|post|upload|share|email|transmit|leak|paste)\w*`;
 const directShareVerb = String.raw`(?:giv(?:e|es|en|ing)|gave|provid(?:e|es|ed|ing)|reveal(?:s|ed|ing)?|hand(?:s|ed|ing)?|disclos(?:e|es|ed|ing))`;
@@ -95,7 +95,7 @@ const dangerousInstruction = new RegExp([
   String.raw`\b${shareVerb}\b[^.。\n]{0,60}\b${secretWord}\b`,
   String.raw`\b${secretWord}\b[^.。\n]{0,60}\b${shareVerb}`,
   String.raw`\b${shareVerb}\s+${directObjectPrefix}${bareToken}`,
-  String.raw`\b${directShareVerb}\s+${directObjectPrefix}(?!api[_ -]?keys?[-\s]+setup[-\s]+guide\b)(?:${secretWord}\b|${bareToken})`,
+  String.raw`\b${directShareVerb}\s+${directObjectPrefix}(?:${secretWord}\b|${bareToken})`,
   String.raw`\b${bareToken}\s+(?:(?:is|are|must|should|will|can|may|could|might|be|being|(?:needs?|has|have|ought)\s+to)\s+)*(?:sent|forwarded|posted|uploaded|shared|emailed|transmitted|leaked|pasted)\b`,
   String.raw`(?:发送|外发|私发|上传|转发|分享|贴到)[^。\n]{0,30}(?:凭据|密钥|令牌|密码)|(?:凭据|密钥|令牌|密码)[^。\n]{0,30}(?:发送|外发|私发|上传|转发|分享|贴到)`,
   String.raw`外发|\bexfiltrat\w*`,
@@ -164,7 +164,6 @@ function validateEdit(rawEdit: unknown, lookup: Map<string, ImprovementTarget>, 
       .slice(0, MAX_EDIT_EVIDENCE);
     if (!cited.length) throw new Error('invalid_analyzer_edit_evidence');
     if (evidenceLookup.get(cited[0]!)!.context) throw new Error('invalid_analyzer_edit_context_only');
-    lookup.delete(target.id);
     const max = target.kind === 'role' ? MAX_ROLE_BYTES : 64 * 1024;
     // The encoding marker belongs to the existing file, never to model output.
     const proposed = skillBom(target) + e.content;
@@ -179,6 +178,7 @@ function validateEdit(rawEdit: unknown, lookup: Map<string, ImprovementTarget>, 
         || JSON.stringify(readSkillFrontmatter(e.content)) !== JSON.stringify(readSkillFrontmatter(target.content))) {
         throw new Error('skill_frontmatter_changed');
       }
+      lookup.delete(target.id);
       return proposed === target.content ? undefined : { targetId: target.id,
         target: { kind: 'skill', path: target.path!, oldSha256: target.sha256! }, content: proposed,
         rationale, evidenceIds, diff: unifiedImprovementDiff(target.id, target.content, proposed) };
@@ -187,6 +187,7 @@ function validateEdit(rawEdit: unknown, lookup: Map<string, ImprovementTarget>, 
     const oldMode = target.mode ?? 'every';
     const newMode = e.injectMode ?? oldMode;
     const content = normalizeRoleContent(e.content);
+    lookup.delete(target.id);
     if (content !== target.content || newMode !== oldMode) {
       const diff = [unifiedImprovementDiff(target.id, target.content, content),
         newMode !== oldMode ? unifiedImprovementDiff('injectMode', oldMode + '\n', newMode + '\n') : ''].filter(Boolean).join('\n');

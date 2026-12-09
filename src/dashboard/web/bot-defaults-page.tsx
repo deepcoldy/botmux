@@ -6637,6 +6637,7 @@ const improvementRunErrorLabels = {
   invalid_model_response: 'botDefaults.oncallImproveRunError.invalid_model_response',
   invalid_analyzer_output: 'botDefaults.oncallImproveRunError.invalid_analyzer_output',
   invalid_analyzer_edit: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit',
+  invalid_inject_mode: 'botDefaults.oncallImproveRunError.invalid_inject_mode',
   invalid_analyzer_edit_target: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_target',
   skill_frontmatter_changed: 'botDefaults.oncallImproveRunError.skill_frontmatter_changed',
   proposal_too_large: 'botDefaults.oncallImproveRunError.proposal_too_large',

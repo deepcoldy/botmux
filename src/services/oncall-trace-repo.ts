@@ -24,6 +24,10 @@ export interface TraceSubmoduleVersion {
 type Git = (cwd: string, args: string[]) => Promise<string | undefined>;
 
 const gitTimeoutMs = 5_000;
+const maxConcurrentGitCalls = 4;
+const gitWaiters: Array<() => void> = [];
+let activeGitCalls = 0;
+const capturing = new WeakMap<Git, Map<string, Promise<TraceRepoVersion>>>();
 
 const runGit: Git = (cwd, args) => new Promise(resolve => {
   execFile('git', ['-C', cwd, ...args], {
@@ -32,6 +36,19 @@ const runGit: Git = (cwd, args) => new Promise(resolve => {
     env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' },
   }, (error, stdout) => resolve(error ? undefined : stdout));
 });
+
+async function gitWithLimit(git: Git, cwd: string, args: string[]): Promise<string | undefined> {
+  if (activeGitCalls >= maxConcurrentGitCalls) await new Promise<void>(resolve => gitWaiters.push(resolve));
+  else activeGitCalls++;
+  try {
+    return await git(cwd, args);
+  } finally {
+    // Hand off the occupied slot directly to the next waiting command.
+    const next = gitWaiters.shift();
+    if (next) next();
+    else activeGitCalls--;
+  }
+}
 
 /** Keep only the transport, host and path. Unrecognized addresses stay out of the trace. */
 export function stripUrlCredentials(url: string): string | undefined {
@@ -53,16 +70,17 @@ const submoduleState: Record<string, TraceSubmoduleVersion['state']> = {
   ' ': 'clean', '+': 'moved', '-': 'uninitialized', U: 'conflict',
 };
 
-export async function traceRepoVersion(dir: string | undefined, git: Git = runGit): Promise<TraceRepoVersion | undefined> {
-  if (!dir) return undefined;
-  const root = (await git(dir, ['rev-parse', '--show-toplevel']))?.trim();
-  if (!root) return undefined;
+async function repoRoot(dir: string, git: Git): Promise<string | undefined> {
+  return (await gitWithLimit(git, dir, ['rev-parse', '--show-toplevel']))?.trim() || undefined;
+}
+
+async function captureRepoVersion(root: string, git: Git): Promise<TraceRepoVersion> {
   const [head, branch, remote, status, submodules] = await Promise.all([
-    git(root, ['rev-parse', 'HEAD']),
-    git(root, ['symbolic-ref', '-q', '--short', 'HEAD']),
-    git(root, ['config', '--get', 'remote.origin.url']),
-    git(root, ['status', '--porcelain=v1', '--untracked-files=normal']),
-    git(root, ['submodule', 'status', '--recursive']),
+    gitWithLimit(git, root, ['rev-parse', 'HEAD']),
+    gitWithLimit(git, root, ['symbolic-ref', '-q', '--short', 'HEAD']),
+    gitWithLimit(git, root, ['config', '--get', 'remote.origin.url']),
+    gitWithLimit(git, root, ['status', '--porcelain=v1', '--untracked-files=normal']),
+    gitWithLimit(git, root, ['submodule', 'status', '--recursive']),
   ]);
   const changed = status?.split('\n').filter(Boolean) ?? [];
   const changedPaths = new Set(changed.map(line => line.slice(3)));
@@ -87,14 +105,29 @@ export async function traceRepoVersion(dir: string | undefined, git: Git = runGi
   };
 }
 
+function captureOnce(root: string, git: Git): Promise<TraceRepoVersion> {
+  let roots = capturing.get(git);
+  if (!roots) capturing.set(git, roots = new Map());
+  const ongoing = roots.get(root);
+  if (ongoing) return ongoing;
+  const capture = captureRepoVersion(root, git).finally(() => roots.delete(root));
+  roots.set(root, capture);
+  return capture;
+}
+
+export async function traceRepoVersion(dir: string | undefined, git: Git = runGit): Promise<TraceRepoVersion | undefined> {
+  const root = dir && await repoRoot(dir, git);
+  return root ? captureOnce(root, git) : undefined;
+}
+
 /**
  * Version every git checkout behind the given directories (the session's
  * working directory, Skill folders, ...), once per repository root.
  */
 export async function traceRepoVersions(dirs: Array<string | undefined>, git: Git = runGit): Promise<TraceRepoVersion[]> {
   const unique = [...new Set(dirs.filter((dir): dir is string => !!dir))].slice(0, 16);
-  const found = await Promise.all(unique.map(dir => traceRepoVersion(dir, git).catch(() => undefined)));
-  const byRoot = new Map<string, TraceRepoVersion>();
-  for (const repo of found) if (repo && !byRoot.has(repo.root)) byRoot.set(repo.root, repo);
-  return [...byRoot.values()];
+  const roots = await Promise.all(unique.map(dir => repoRoot(dir, git).catch(() => undefined)));
+  const distinctRoots = new Set(roots.filter((root): root is string => !!root));
+  const found = await Promise.all([...distinctRoots].map(root => captureOnce(root, git).catch(() => undefined)));
+  return found.filter((repo): repo is TraceRepoVersion => !!repo);
 }

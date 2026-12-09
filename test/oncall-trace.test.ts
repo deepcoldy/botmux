@@ -116,6 +116,59 @@ function artifact(path: string, leaf: string): Record<string, unknown> {
 }
 
 describe('Oncall trace selection and path validation', () => {
+  it('limits Git commands across simultaneous trace captures', async () => {
+    const roots = Array.from({ length: 16 }, (_, i) => join(dir, `repo-${i}`));
+    let active = 0;
+    let peak = 0;
+    const git = async (cwd: string, args: string[]) => {
+      active++;
+      peak = Math.max(peak, active);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      active--;
+      if (args.includes('--show-toplevel')) return cwd;
+      return args.includes('HEAD') ? 'a'.repeat(40) : '';
+    };
+    const [first, second] = await Promise.all([
+      traceRepos.traceRepoVersions(roots.slice(0, 8), git),
+      traceRepos.traceRepoVersions(roots.slice(8), git),
+    ]);
+    expect([...first, ...second].map(repo => repo.root)).toEqual(roots);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThan(roots.length / 2);
+  });
+
+  it('shares only an in-flight Git capture when directories resolve to the same root', async () => {
+    const root = join(dir, 'repo');
+    const head = 'a'.repeat(40);
+    let release!: () => void;
+    const holdStatus = new Promise<void>(resolve => { release = resolve; });
+    let rootLookups = 0;
+    let statusChecks = 0;
+    const git = async (_cwd: string, args: string[]) => {
+      if (args.includes('--show-toplevel')) {
+        rootLookups++;
+        return root;
+      }
+      if (args[0] === 'status') {
+        statusChecks++;
+        await holdStatus;
+      }
+      return args.includes('HEAD') ? head : '';
+    };
+    const first = traceRepos.traceRepoVersions([root, join(root, 'one')], git);
+    let second: ReturnType<typeof traceRepos.traceRepoVersions> | undefined;
+    try {
+      await vi.waitFor(() => expect(statusChecks).toBe(1));
+      second = traceRepos.traceRepoVersions([join(root, 'two'), join(root, 'three')], git);
+      await vi.waitFor(() => expect(rootLookups).toBe(4));
+    } finally { release(); }
+    expect(await first).toMatchObject([{ root, head }]);
+    expect(await second).toMatchObject([{ root, head }]);
+    expect(statusChecks).toBe(1);
+    await traceRepos.traceRepoVersions([root], git);
+    expect(statusChecks).toBe(2);
+  });
+
   it.each([
     ['https://user:fixture@secret@git.example.test/team/repo.git?access_token=fixture#marker', 'https://git.example.test/team/repo.git'],
     ['ssh://operator@git.example.test:2222/repo.git#marker', 'ssh://git.example.test:2222/repo.git'],
