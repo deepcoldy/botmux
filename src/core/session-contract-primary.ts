@@ -1,13 +1,22 @@
 import type { DurableSessionFacade } from '../services/durable-session-facade.js';
-import type { DurableJson } from '../services/durable-coordination.js';
+import type { DurableCoordinationStore, DurableJson } from '../services/durable-coordination.js';
 import type { SessionContractSnapshot } from '../services/session-contract-store.js';
 import type { Session } from '../types.js';
 import { successorPrimarySessionValue } from '../services/durable-session-primary.js';
 import { sessionKey, storedSessionAnchorId } from './types.js';
 
-const primaryFacades = new Map<string, { facade: DurableSessionFacade; fence(sessionId: string): void }>();
-export function registerSessionContractPrimary(appId: string, facade: DurableSessionFacade, fence: (sessionId: string) => void): void {
-  primaryFacades.set(appId, { facade, fence });
+const primaryFacades = new Map<string, {
+  facade: DurableSessionFacade;
+  fence(sessionId: string): void;
+  store?: Pick<DurableCoordinationStore, 'readSession'>;
+}>();
+export function registerSessionContractPrimary(
+  appId: string,
+  facade: DurableSessionFacade,
+  fence: (sessionId: string) => void,
+  store?: Pick<DurableCoordinationStore, 'readSession'>,
+): void {
+  primaryFacades.set(appId, { facade, fence, store });
 }
 export function sessionContractPrimary(appId: string) { return primaryFacades.get(appId); }
 
