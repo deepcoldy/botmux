@@ -607,20 +607,7 @@ import {
 } from './services/cli-install-identity.js';
 import { captureTraexPromptCheckpoint, inspectTraexFailedPrompt, withTraexFailedPrompt, type TraexPromptCheckpoint } from './services/traex-prompt-checkpoint.js';
 import { purgeTraexToolImages, resolveTraexImagePurgeTarget, TRAEX_TOOL_IMAGE_UPLOAD_ERROR_CODE } from './services/traex-tool-image-recovery.js';
-import { pinWorkerTraeHome, resolveTraexChildHome, traeSessionsRoot } from './services/traex-paths.js';
-import {
-  acquireTraexRuntimeLease,
-  acquireTraexRuntimePeerLease,
-  acquireTraexRuntimeOccupancy,
-  applyTraexRuntimeOwnershipEnv,
-  assertTraexOpaqueLaunchEntry,
-  captureTraexRunningPidContentIdentity,
-  daemonBirthIdentity,
-  traexLaunchUsesSharedRuntimeGate,
-  type TraexRuntimeBlocker,
-  type TraexRuntimeLease,
-} from './services/traex-runtime-gate.js';
-import { releaseDirForExecutable } from './services/traex-runtime-snapshot.js';
+import { pinWorkerTraeHome, traeSessionsRoot } from './services/traex-paths.js';
 import { TRAEX_CAPACITY_ERROR_CODE, drainTraexRollout, traexResumeTargetLeftInDefaultHome, resolveTraexResumeSessionId, findTraexRolloutBySessionId, findTraexRolloutByPid, findTraexRolloutSetByPid, readLatestTraexRuntime, traexHistorySidIsOwned, traexSessionIdFromRolloutPath, traexProcessFileSource, type TraexDrainResult, type TraexRuntimeSnapshot } from './services/traex-transcript.js';
 import { bridgeCodexUserInput, postCodexAsk } from './services/codex-user-input.js';
 import { TraexQuestionBridge } from './core/traex-question-bridge.js';
@@ -745,7 +732,7 @@ import {
   clamp,
   resolveRenderDimensions,
 } from './utils/render-dimensions.js';
-import { bridgeSpecFor, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveCommandReal, resolveEffectiveCliId } from './adapters/cli/registry.js';
+import { bridgeSpecFor, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveEffectiveCliId } from './adapters/cli/registry.js';
 import { resolveOpenCode2ResumeSessionId } from './adapters/cli/opencode2.js';
 import { parsePiInstallUpdatedNotice, readPiInstallVersion } from './adapters/cli/pi.js';
 import { appendCursorInputMarker, applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, CURSOR_FOLLOW_UPS_PANEL, cursorOpeningBridgeMarkInput, cursorStopLeftParkedFollowUp, prepareCursorManagedWrite } from './adapters/cli/cursor.js';
@@ -1508,42 +1495,14 @@ function notifyRpcTeardownBeforeActivation(
   });
 }
 
-let traexRpcLeaseContext: TraexSpawnLeaseContext | undefined;
 let pendingRpcEngagement: {
   engine?: CodexRpcEngine;
-  lease?: TraexSpawnLeaseContext;
   cancelled: boolean;
 } | undefined;
-function settleTraexRpcLease(context = traexRpcLeaseContext): Promise<void> {
-  if (!context) return Promise.resolve();
-  return settleTraexSpawnLease(context).then(() => {
-    if (traexRpcLeaseContext === context) traexRpcLeaseContext = undefined;
-  }).catch(err => {
-    log(`[traex-runtime] RPC lease settlement failed: ${err instanceof Error ? err.message : String(err)}`);
-  });
-}
 
-async function settleTraexLeasesForShutdown(): Promise<void> {
-  stopTraexLeaseHeartbeat();
-  const settlements = new Set(traexLeaseSettlements);
-  const abandon = pendingTraexSpawnAbandon;
-  if (abandon) settlements.add(abandon());
-  else if (traexRuntimeLeaseContext) settlements.add(settleTraexSpawnLease(traexRuntimeLeaseContext));
-  if (traexRpcLeaseContext) settlements.add(settleTraexRpcLease());
-  if (settlements.size === 0) return;
-  const timeout = new Promise<void>(resolve => {
-    const timer = setTimeout(resolve, 3_000);
-    timer.unref?.();
-  });
-  await Promise.race([
-    Promise.allSettled(settlements).then(() => undefined),
-    timeout,
-  ]);
-}
-
-/** Stop owned processes BEFORE their registry leases can be settled. False
- * means death could not be proven; callers must leave the occupant for prune. */
-async function stopOwnedProcessesForTraexSettlement(opts: { destroyBackend?: boolean } = {}): Promise<boolean> {
+/** Stop owned processes before the worker exits, waiting briefly for backend
+ * and RPC teardown so a replacement does not overlap the old process tree. */
+async function stopOwnedProcessesForShutdown(opts: { destroyBackend?: boolean } = {}): Promise<boolean> {
   closeRequested = true;
   const rpcTeardown = stopCodexRpcEngine();
   const victim = opts.destroyBackend === false ? undefined : backend;
@@ -1589,10 +1548,6 @@ function stopCodexRpcEngine(): Promise<boolean> {
     try { pending.engine?.stop(); } catch { /* best effort */ }
   }
   const engine = codexRpcEngine;
-  const publishedLease = traexRpcLeaseContext;
-  // teardown now exclusively owns settlement. A concurrent shutdown may only
-  // await it, never race a second release against stopAndWait/deathUnproven.
-  traexRpcLeaseContext = undefined;
   taskContinuationRpcGeneration = undefined;
   const ownedRpcTurns = new Set([
     ...rpcTurnsAwaitingActivation.keys(),
@@ -1617,27 +1572,18 @@ function stopCodexRpcEngine(): Promise<boolean> {
         if (typeof owned.stopAndWait === 'function') {
           const stopped = await owned.stopAndWait();
           if (stopped === false && owned.appServerPid) {
-            const lease = owned === engine ? publishedLease : pending?.engine === owned ? pending.lease : undefined;
-            if (lease) await lease.lease.markDeathUnproven(owned.appServerPid);
             processesStopped = false;
           }
         }
       }
       catch (error) {
-        const lease = owned === engine ? publishedLease : pending?.engine === owned ? pending.lease : undefined;
-        if (lease && owned.appServerPid) await lease.lease.markDeathUnproven(owned.appServerPid);
         processesStopped = false;
         log(`RPC app-server teardown could not prove process death: ${String(error)}`);
       }
     }
     if (!processesStopped) return false;
-    for (const lease of new Set([publishedLease, pending?.lease])) {
-      if (lease) await settleTraexRpcLease(lease);
-    }
     return true;
   })();
-  traexLeaseSettlements.add(teardown);
-  void teardown.then(() => traexLeaseSettlements.delete(teardown), () => traexLeaseSettlements.delete(teardown));
   // A native terminal can arrive synchronously from engine.stop() while its
   // turn/start continuation is still awaiting activation. handleRpcTurnTerminal
   // buffers that exact terminal; settle it now, before teardown clears the
@@ -2212,14 +2158,11 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
   const engagementLease = rpcEngagementFence.begin();
   const engagement = { cancelled: false } as {
     engine?: CodexRpcEngine;
-    lease?: TraexSpawnLeaseContext;
     cancelled: boolean;
   };
   pendingRpcEngagement = engagement;
   let published = false;
-  let rpcLeaseAttachment: Promise<void> | undefined;
   let engine: CodexRpcEngine | undefined;
-  let rpcLeaseContext: TraexSpawnLeaseContext | undefined;
   let enginePidMarker: string | null = null;
   let freshDeliveryOwned = false;
   const assertRpcEngagementCurrent = (): void => {
@@ -2241,62 +2184,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     // The RPC engine spawns with cwd=cfg.workingDir, so a relative override must
     // be anchored to the worker cwd (the pre-#4544 realpath block did this)
     // while the named symlink entry is retained for name-sensitive dispatchers.
-    let cliBin = cfg.cliId === 'codex' ? resolveCommandEntry(resolvedCliBin) : resolvedCliBin;
-    const traexGateByMode = cfg.cliId === 'traex' && traexLaunchUsesSharedRuntimeGate(cfg);
-    const traexGateByEntry = traexGateByMode && traexLaunchUsesSharedRuntimeGate({}, resolvedCliBin);
-    const traexOpaqueScriptEntry = traexGateByMode && !traexGateByEntry;
-    if (traexGateByEntry) {
-      const fixedPath = typeof cfg.cliPathOverride === 'string' && cfg.cliPathOverride.trim().length > 0;
-      const configuredEntry = fixedPath ? resolveCommandEntry(cfg.cliPathOverride!.trim()) : resolveCommandEntry('traex');
-      const resolvedEntry = resolveCommandReal(configuredEntry);
-      const gate = await acquireTraexRuntimeLease({
-        workerPid: process.pid,
-        workerStart: readProcessStartIdentity(process.pid),
-        ...daemonBirthIdentity(),
-        traeHome: resolveTraexChildHome({
-          baseEnv: process.env,
-          envPolicy: cfg.envPolicy,
-          envUnset: cfg.envUnset,
-          perBotEnv: botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy),
-        }),
-        releaseDir: releaseDirForExecutable(resolvedEntry),
-        entryPath: configuredEntry,
-        fixedPath,
-        ...(fixedPath ? { fixedExecutablePath: resolvedEntry } : {}),
-        materialize: true,
-        coordinate: true,
-        waitMs: Number.POSITIVE_INFINITY,
-        pollMs: 500,
-        abort: () => closeRequested || engagement.cancelled || !rpcEngagementFence.isCurrent(engagementLease)
-          ? 'spawn-superseded' : undefined,
-        onBlocked: (blockers, detail) => {
-          send({
-            type: 'traex_runtime_deferred',
-            preBinding: true,
-            blockers: blockers.map(blocker => ({
-              occupantId: blocker.occupantId, comboKey: blocker.comboKey, phase: blocker.phase,
-              ...(blocker.fixedPath ? { fixedPath: true } : {}),
-              ...(blocker.pid !== undefined ? { pid: blocker.pid } : {}),
-            })),
-            detail,
-            ...(cfg.turnId ? { turnId: cfg.turnId } : {}),
-            ...(cfg.dispatchAttempt !== undefined ? { dispatchAttempt: cfg.dispatchAttempt } : {}),
-          });
-        },
-      });
-      if (gate.kind === 'aborted') throw new CliSpawnSupersededError();
-      if (gate.kind !== 'granted') {
-        const detail = gate.kind === 'blocked' ? gate.detail : `${gate.reason}${gate.detail ? `: ${gate.detail}` : ''}`;
-        throw new Error(`TRAE runtime gate refused the RPC start: ${detail}`);
-      }
-      rpcLeaseContext = createTraexSpawnLeaseContext(gate.lease);
-      engagement.lease = rpcLeaseContext;
-      rpcLeaseContext.configuredEntry = configuredEntry;
-      rpcLeaseContext.sourceInstallIdentity = gate.lease.snapshot.sourceInstallIdentity
-        ?? resolveInstallIdentity(configuredEntry);
-      assertRpcEngagementCurrent();
-      cliBin = gate.lease.snapshot.traexPath;
-    }
+    const cliBin = cfg.cliId === 'codex' ? resolveCommandEntry(resolvedCliBin) : resolvedCliBin;
     const engineEnv: NodeJS.ProcessEnv = {
       ...buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy),
     };
@@ -2325,9 +2213,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     // injects into the TUI — else a 3rd-party-provider bot's app-server silently
     // falls back to the default provider. Re-sanitized (crossed IPC).
     Object.assign(engineEnv, botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy));
-    if (rpcLeaseContext?.lease.snapshot.helperPath) engineEnv.TRAEX_CODE_MODE_HOST_PATH = rpcLeaseContext.lease.snapshot.helperPath;
-    else delete engineEnv.TRAEX_CODE_MODE_HOST_PATH;
-    applyTraexRuntimeOwnershipEnv(engineEnv, rpcLeaseContext?.lease);
+    delete engineEnv.TRAEX_CODE_MODE_HOST_PATH;
     applySessionTagPathEnv(engineEnv, cfg.sessionTag);
     if (cfg.promptInjection === 'none') clearBotmuxPromptEnv(engineEnv);
     applyCodexInstanceEnv(engineEnv, cfg.cliInstanceBinding);
@@ -2388,13 +2274,15 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     const engineReasoningEffort = cfg.cliId === 'codex' && cfg.reasoningEffort && (!wantResume || cfg.codexModelPinApply)
       ? await codexLaunchReasoningEffort(cfg, cliBin, engineEnv)
       : cfg.reasoningEffort;
+    const engineInstallEntry = cfg.cliId === 'traex' ? cliBin : undefined;
+    let engineInstallAtSpawn: ExecutableIdentity | undefined;
     engine = new CodexRpcEngine({
       cliBin, cwd: cfg.workingDir, env: engineEnv, sessionId: cfg.sessionId,
-      // The engine has awaited service-tier and port preparation since the
-      // initial classification. Recheck the mutable alias immediately before
-      // its real exec; a native replacement must restart through the full gate.
-      beforeSpawn: traexOpaqueScriptEntry
-        ? () => assertTraexOpaqueLaunchEntry(resolveCommandReal(cliBin)) : undefined,
+      // Capture only at the real spawn boundary: service-tier/port preparation
+      // can yield while the configured install alias advances to another release.
+      beforeSpawn: engineInstallEntry
+        ? () => { engineInstallAtSpawn = resolveInstallIdentity(engineInstallEntry); }
+        : undefined,
       model: cfg.model, modelBackendVariant: cfg.modelBackendVariant, reasoningEffort: engineReasoningEffort, serviceTier: cfg.serviceTier, log: (m: string) => log(m),
       appServerFeatures: cfg.cliId === 'traex' ? ['default_mode_request_user_input'] : undefined,
       bypassHookTrust: cfg.cliId === 'traex'
@@ -2404,18 +2292,6 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       appServerConfig: cfg.cliId === 'traex'
         ? [traexNativeSubagentHookConfig(nativeSubagentRuntimeHookCommand())]
         : undefined,
-      onAppServerSpawn: (pid) => {
-        const context = rpcLeaseContext;
-        if (!context || context.settled) return;
-        context.running = true;
-        startTraexSpawnLeaseHeartbeat(context);
-        const attachment = context.lease.markRunning(pid, readProcessStartIdentity(pid)).catch(err => {
-          log(`[traex-runtime] failed to record RPC app-server identity: ${err instanceof Error ? err.message : String(err)}`);
-          throw err;
-        });
-        rpcLeaseAttachment = attachment;
-        void attachment.catch(() => { /* surfaced by the engagement await below */ });
-      },
       onRequestUserInput: (params, signal, identity) => bridgeCodexUserInput({
         sessionId: cfg.sessionId, larkAppId: cfg.larkAppId, chatId: cfg.chatId,
         rootMessageId: cfg.rootMessageId, originTurnId: identity?.turnId,
@@ -2454,7 +2330,6 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     engagement.engine = engine;
     await engine.start();
     assertRpcEngagementCurrent();
-    if (rpcLeaseAttachment) await rpcLeaseAttachment;
     assertRpcEngagementCurrent();
     // Shell tools run under the app-server process tree, not the viewer TUI.
     // Mark its pid before the first turn so `botmux send` resolves the current
@@ -2468,7 +2343,10 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     // The opening turn can start executing tools before the remote viewer TUI
     // exists. Publish the independently attested engine root immediately so
     // current-actor remains available during that narrow startup window.
-    publishLocalProcessAttestation(undefined, engine.appServerPid);
+    publishLocalProcessAttestation(undefined, engine.appServerPid, {
+      ...(engineInstallEntry ? { engineInstallEntry } : {}),
+      ...(engineInstallAtSpawn ? { engineInstallAtSpawn } : {}),
+    });
     const applyPin = cfg.cliId === 'codex' && cfg.codexModelPinApply
       ? { ...cfg.codexModelPinApply, reasoningEffort: engineReasoningEffort } : undefined;
     const pinStartedAtMs = Date.now();
@@ -2653,7 +2531,6 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       outcome = first.outcome; // accepted | ambiguous — both stay engaged, prompt never re-queued
     }
     codexRpcEngine = engine;
-    traexRpcLeaseContext = rpcLeaseContext;
     published = true;
     if (pendingRpcEngagement === engagement) pendingRpcEngagement = undefined;
     taskContinuationRpcGeneration = randomBytes(16).toString('hex');
@@ -2672,7 +2549,6 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     log(`Codex RPC input engaged (${outcome}${wantResume ? '/resume' : '/fresh'}): app-server ${engine.wsUrl} thread ${threadId}`);
     return outcome;
   } catch (err: any) {
-    if (err instanceof Error && err.message.startsWith('TRAE runtime gate refused the RPC start:')) throw err;
     if (err instanceof CliSpawnSupersededError
       || !rpcEngagementFence.isCurrent(engagementLease)) {
       log('Codex RPC engagement was superseded; stopping only its local app-server and preserving the replacement generation');
@@ -2709,21 +2585,11 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     return 'not-engaged';
   } finally {
     if (!published) {
-      let processesStopped = true;
       try {
-        if (engine && typeof engine.stopAndWait === 'function') {
-          const stopped = await engine.stopAndWait();
-          if (stopped === false && engine.appServerPid) {
-            if (rpcLeaseContext) await rpcLeaseContext.lease.markDeathUnproven(engine.appServerPid);
-            processesStopped = false;
-          }
-        }
+        if (engine && typeof engine.stopAndWait === 'function') await engine.stopAndWait();
       } catch (error) {
-        if (rpcLeaseContext && engine?.appServerPid) await rpcLeaseContext.lease.markDeathUnproven(engine.appServerPid);
-        processesStopped = false;
         log(`RPC engagement teardown could not prove process death: ${String(error)}`);
       }
-      if (processesStopped) await settleTraexRpcLease(rpcLeaseContext);
     }
     if (pendingRpcEngagement === engagement) pendingRpcEngagement = undefined;
   }
@@ -2930,20 +2796,6 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
     delete context.scope.operationId;
     delete context.bindingId;
   }
-  // Runtime-handoff waits are emitted BEFORE a CLI can acquire a runtime.
-  // Keep the pending binding and restart operation as wait-episode fences, not
-  // runtime authority. RPC engages before spawnCli creates that binding, so a
-  // previous runtime's binding must not be borrowed for the new app-server.
-  if (msg.type === 'traex_runtime_deferred') {
-    if (msg.preBinding) {
-      context.runtimeWaitOrigin = context.scope.runtime
-        ? { runtime: structuredClone(context.scope.runtime) } : {};
-      delete context.bindingId;
-      delete context.scope.operationId;
-      if (activeRestartAttemptId) context.scope.operationId = activeRestartAttemptId;
-    }
-    delete context.scope.runtime;
-  }
   // turn_input_rejected is a worker-scoped event (workerEvents) that may reject
   // a predecessor execution (execution_reconciliation_required) from inside a
   // replacement runtime binding; omit runtime/bindingId so SessionEventGateway
@@ -3121,21 +2973,9 @@ let activeRestartEpisode = 0;
 /** The pane is a launch layer. Keep it out of CLI lineage even after a
  * same-generation payload becomes available. */
 let deferredNativeRelayOwnership: { generation: number; panePid?: number; payloadPid?: number } | undefined;
-/** The operator-configured TRAE entry (never the snapshot) of the current
- *  spawn. Kept apart from the actual exec target so the install watcher can
- *  tell "the configured install changed" from "we exec a frozen copy". */
-let traexConfiguredEntryAtSpawn: { generation: number; entry: string; identity: ExecutableIdentity | undefined } | undefined;
-/** The frozen object the current spawn actually execs. `identity` is captured
- *  right after materialisation, before exec, so a later source change cannot
- *  silently relabel it. */
-let traexLaunchTargetAtSpawn: {
-  generation: number;
-  path: string;
-  identity: ExecutableIdentity | undefined;
-  comboKey: string;
-  snapshotDir?: string;
-  helperPath?: string;
-} | undefined;
+/** What the TRAE install entry resolved to right before the spawn of
+ *  `generation`. Published only while that spawn is still the current one. */
+let traexInstallAtSpawn: { generation: number; identity: ExecutableIdentity | undefined } | undefined;
 /** Number of normal turn writes started in the current CLI generation.
  *  Standalone botmux-send activation proof (without transcript/recheck
  *  corroboration) is only accepted on the opening write (count === 1), where
@@ -4655,178 +4495,8 @@ let lastCliExitSignal: string | null = null;
 let isPipeMode = false;
 let effectiveBackendType: BackendType = 'pty';
 
-/** Abandons a `starting` TRAE runtime reservation when this spawn dies before
- *  the CLI is proven running (superseded generation, spawn failure, worker
- *  shutdown). Cleared as soon as the CLI pid is recorded, so a normal exit
- *  releases instead of abandoning. Without this a pre-exec death would leave a
- *  permanent `starting` occupancy that no liveness proof can clear. */
-interface TraexSpawnLeaseContext {
-  readonly lease: TraexRuntimeLease;
-  running: boolean;
-  settled: boolean;
-  cliPid?: number;
-  cliStart?: string;
-  /** Monotonic ownership selection and its ordered persistent write chain. */
-  attachRevision?: number;
-  attachWriteChain?: Promise<void>;
-  retryAttachWrite?: () => void;
-  /** The registry removal committed; later callbacks belong to a retired attachment. */
-  attachmentsRetired?: boolean;
-  /** Exact detach operation shared by inner/outer exits and shutdown. */
-  settlement?: Promise<void>;
-  settlementRetry?: ReturnType<typeof setTimeout>;
-  configuredEntry?: string;
-  sourceInstallIdentity?: ExecutableIdentity;
-  heartbeat: ReturnType<typeof setInterval> | undefined;
-  readonly abandon: () => Promise<void>;
-}
-let pendingTraexSpawnAbandon: (() => Promise<void>) | undefined;
-let traexRuntimeLeaseContext: TraexSpawnLeaseContext | undefined;
-function stopTraexLeaseHeartbeat(context = traexRuntimeLeaseContext): void {
-  if (context?.heartbeat !== undefined) {
-    clearInterval(context.heartbeat);
-    context.heartbeat = undefined;
-  }
-}
-const traexLeaseSettlements = new Set<Promise<unknown>>();
-function settleTraexSpawnLease(context: TraexSpawnLeaseContext, abandonAfterDeathProof = false): Promise<void> {
-  if (context.settled) return context.settlement ?? Promise.resolve();
-  if (context.settlement) return context.settlement;
-  const operation = (async () => {
-    // Flush PID persistence before release, including close-during-reattach.
-    // This chain must not wait for the asynchronous content hash.
-    while (context.attachWriteChain) {
-      const tail = context.attachWriteChain;
-      try {
-        await tail;
-      } catch (error) {
-        if (context.attachWriteChain !== tail) continue;
-        // Replaying the write, not the rejected promise, lets the existing
-        // settlement retry recover from a transient persistence failure.
-        context.retryAttachWrite?.();
-        throw error;
-      }
-      if (context.attachWriteChain === tail) break;
-    }
-    const tail = context.attachWriteChain;
-    const revision = context.attachRevision;
-    if (abandonAfterDeathProof) await context.lease.abandon();
-    else await (context.running ? context.lease.release({
-      isCurrent: () => context.attachWriteChain === tail && context.attachRevision === revision,
-      onReleased: () => { context.attachmentsRetired = true; },
-    }) : context.lease.abandon());
-    context.attachmentsRetired = true;
-    context.settled = true;
-    if (context.settlementRetry) clearTimeout(context.settlementRetry);
-    context.settlementRetry = undefined;
-    stopTraexLeaseHeartbeat(context);
-    if (traexRuntimeLeaseContext === context) {
-      traexRuntimeLeaseContext = undefined;
-      if (pendingTraexSpawnAbandon === context.abandon) pendingTraexSpawnAbandon = undefined;
-    }
-  })();
-  context.settlement = operation;
-  traexLeaseSettlements.add(operation);
-  void operation.then(
-    () => { traexLeaseSettlements.delete(operation); },
-    () => {
-      traexLeaseSettlements.delete(operation);
-      if (context.settlement === operation) context.settlement = undefined;
-      if (!context.settled && context.settlementRetry === undefined) {
-        context.settlementRetry = setTimeout(() => {
-          context.settlementRetry = undefined;
-          if (!context.settled) void settleTraexSpawnLease(context);
-        }, 5_000);
-        context.settlementRetry.unref?.();
-      }
-    },
-  );
-  return operation;
-}
-function startTraexSpawnLeaseHeartbeat(context: TraexSpawnLeaseContext): void {
-  if (context.heartbeat !== undefined || context.settled) return;
-  context.heartbeat = setInterval(() => {
-    if (context.settled) return;
-    void context.lease.heartbeat().catch((err) => {
-      log(`[traex-runtime] heartbeat failed: ${err instanceof Error ? err.message : String(err)}`);
-    });
-  }, 20_000);
-  context.heartbeat.unref?.();
-}
-function resolveTraexRpcViewerLease(
-  cfg: { existingAppServerEndpoint?: unknown },
-  engine: unknown,
-  context: TraexSpawnLeaseContext | undefined,
-): TraexSpawnLeaseContext | undefined {
-  // Owned RPC engagements have no existingAppServerEndpoint; that field belongs
-  // to external Codex attachment. The engaged local app-server is the proof that
-  // this viewer must share its already-frozen runtime lease.
-  if (!context || context.settled) return undefined;
-  if (cfg.existingAppServerEndpoint === undefined && !engine) return undefined;
-  return context;
-}
-async function prepareTraexRpcViewerLease(
-  context: TraexSpawnLeaseContext,
-  abort?: () => string | undefined,
-): Promise<{
-  context: TraexSpawnLeaseContext;
-  cliPathOverride: string;
-  configuredEntry: { entry: string; identity: ExecutableIdentity | undefined };
-  launchTarget: {
-    path: string;
-    identity: ExecutableIdentity | undefined;
-    comboKey: string;
-    snapshotDir?: string;
-    helperPath?: string;
-  };
-  helperPath?: string;
-}> {
-  const gate = await acquireTraexRuntimePeerLease(context.lease, {
-    workerPid: process.pid,
-    workerStart: readProcessStartIdentity(process.pid),
-    ...daemonBirthIdentity(),
-    waitMs: Number.POSITIVE_INFINITY,
-    abort,
-  });
-  if (gate.kind === 'aborted') throw new CliSpawnSupersededError();
-  if (gate.kind !== 'granted') throw new Error(`TRAE runtime gate refused the RPC viewer: ${gate.kind === 'blocked' ? gate.detail : gate.reason}`);
-  const peer = createTraexSpawnLeaseContext(gate.lease);
-  peer.configuredEntry = context.configuredEntry;
-  peer.sourceInstallIdentity = context.sourceInstallIdentity;
-  return {
-    context: peer,
-    cliPathOverride: context.lease.snapshot.traexPath,
-    configuredEntry: {
-      entry: context.configuredEntry ?? context.lease.snapshot.traexPath,
-      identity: context.sourceInstallIdentity,
-    },
-    launchTarget: {
-      path: context.lease.snapshot.traexPath,
-      identity: resolveInstallIdentity(context.lease.snapshot.traexPath),
-      comboKey: context.lease.snapshot.comboKey,
-      ...(context.lease.snapshot.snapshot ? { snapshotDir: context.lease.snapshot.dir } : {}),
-      ...(context.lease.snapshot.helperPath ? { helperPath: context.lease.snapshot.helperPath } : {}),
-    },
-    helperPath: context.lease.snapshot.helperPath,
-  };
-}
-function createTraexSpawnLeaseContext(lease: TraexRuntimeLease): TraexSpawnLeaseContext {
-  const context: TraexSpawnLeaseContext = {
-    lease,
-    running: false,
-    settled: false,
-    attachRevision: 0,
-    heartbeat: undefined,
-    abandon: () => {
-      // Once exec has been attested, only the verified exit path may release.
-      if (context.running) return Promise.resolve();
-      return settleTraexSpawnLease(context);
-    },
-  };
-  return context;
-}
-
 /**
+ * Whether a screen snapshot can safely drive state changes or synthetic input.
  * Whether a screen snapshot can safely drive state changes or synthetic input.
  * ZMX exposes full history but not the authoritative current PTY geometry; a
  * local attach can resize it persistently, making a bounded render include
@@ -32760,6 +32430,93 @@ async function handleTrustedCodexAppMarker(
     else send({ type: 'atomcode_config_result', ...resultFields });
     return true;
   }
+  if (kind === 'usage_update' && acpRuntimeCliId === 'atomcode') {
+    if (typeof payload.threadId !== 'string' || !lastInitConfig?.cliSessionId || payload.threadId !== lastInitConfig.cliSessionId) {
+      return false;
+    }
+    const isNonNegInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+    const isNonNegFinite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+    const hasUsed = payload.used !== undefined;
+    const hasSize = payload.size !== undefined;
+    if (hasUsed !== hasSize) return false;
+    if (hasUsed && (!isNonNegInt(payload.used) || !isNonNegInt(payload.size))) return false;
+    if (payload.percentUsed !== undefined && (typeof payload.percentUsed !== 'number' || !Number.isFinite(payload.percentUsed) || payload.percentUsed < 0 || payload.percentUsed > 100)) {
+      return false;
+    }
+    const hasCostAmount = payload.costAmount !== undefined;
+    const hasCostCurrency = payload.costCurrency !== undefined;
+    if (hasCostAmount !== hasCostCurrency) return false;
+    if (hasCostAmount && (
+      !isNonNegFinite(payload.costAmount)
+      || typeof payload.costCurrency !== 'string'
+      || !payload.costCurrency.trim()
+      || payload.costCurrency.trim().length > 16
+      || /[\x00-\x1f\x7f-\x9f]/.test(payload.costCurrency)
+    )) return false;
+    if (payload.credits !== undefined && !isNonNegFinite(payload.credits)) return false;
+    if (payload.inputTokens !== undefined && !isNonNegInt(payload.inputTokens)) return false;
+    if (payload.outputTokens !== undefined && !isNonNegInt(payload.outputTokens)) return false;
+    if (payload.cacheReadTokens !== undefined && !isNonNegInt(payload.cacheReadTokens)) return false;
+    if (payload.cacheWriteTokens !== undefined && !isNonNegInt(payload.cacheWriteTokens)) return false;
+    const usage: import('./services/atomcode-acp.js').AtomcodeAcpUsageUpdate = {
+      ...(hasUsed ? { used: payload.used as number, size: payload.size as number } : {}),
+      ...(typeof payload.percentUsed === 'number' ? { percentUsed: payload.percentUsed } : {}),
+      ...(hasCostAmount ? { costAmount: payload.costAmount as number, costCurrency: (payload.costCurrency as string).trim() } : {}),
+      ...(typeof payload.credits === 'number' ? { credits: payload.credits } : {}),
+      ...(typeof payload.inputTokens === 'number' ? { inputTokens: payload.inputTokens } : {}),
+      ...(typeof payload.outputTokens === 'number' ? { outputTokens: payload.outputTokens } : {}),
+      ...(typeof payload.cacheReadTokens === 'number' ? { cacheReadTokens: payload.cacheReadTokens } : {}),
+      ...(typeof payload.cacheWriteTokens === 'number' ? { cacheWriteTokens: payload.cacheWriteTokens } : {}),
+    };
+    if (Object.keys(usage).length === 0) return false;
+    send({
+      type: 'atomcode_usage_update',
+      nativeSessionId: payload.threadId,
+      usage,
+    });
+    return true;
+  }
+  if (kind === 'session_info' && acpRuntimeCliId === 'atomcode') {
+    if (typeof payload.threadId !== 'string' || !lastInitConfig?.cliSessionId || payload.threadId !== lastInitConfig.cliSessionId) {
+      return false;
+    }
+    const info: import('./services/atomcode-acp.js').AtomcodeAcpSessionInfo = {};
+    if (Object.hasOwn(payload, 'title') && payload.title !== undefined) {
+      if (payload.title === null) {
+        info.title = null;
+      } else if (
+        typeof payload.title === 'string'
+        && payload.title.trim().length > 0
+        && payload.title.length <= 512
+        && !/[\x00-\x1f\x7f-\x9f]/.test(payload.title)
+      ) {
+        info.title = payload.title.trim();
+      } else {
+        return false;
+      }
+    }
+    if (Object.hasOwn(payload, 'updatedAt') && payload.updatedAt !== undefined) {
+      if (payload.updatedAt === null) {
+        info.updatedAt = null;
+      } else if (
+        typeof payload.updatedAt === 'string'
+        && payload.updatedAt.trim().length > 0
+        && payload.updatedAt.length <= 128
+        && !/[\x00-\x1f\x7f-\x9f]/.test(payload.updatedAt)
+      ) {
+        info.updatedAt = payload.updatedAt.trim();
+      } else {
+        return false;
+      }
+    }
+    if (Object.keys(info).length === 0) return false;
+    send({
+      type: 'atomcode_session_info',
+      nativeSessionId: payload.threadId,
+      info,
+    });
+    return true;
+  }
   if (kind === 'effort_rejected' && acpRuntimeCliId === 'qodercli') {
     if ((payload.model !== undefined && (typeof payload.model !== 'string' || payload.model.length > 256))
       || (payload.effort !== undefined && (typeof payload.effort !== 'string' || payload.effort.length > 32))
@@ -42640,23 +42397,13 @@ async function spawnCli(
     /** Linux scratch only: re-prepare around the existing COW view that killCli
      *  kept (preserveSandboxForRespawn) instead of retiring it. */
     reuseExistingScratchTree?: boolean;
-    /** Per-spawn ownership channel. A superseded spawn's catch must never read
-     *  the module-global callback installed by a newer generation. */
-    traexSpawnAbandonRef?: { current?: () => Promise<void> };
   } = {},
 ): Promise<SpawnEffectiveInitialPrompt<CodexAppTurnInput>> {
   if (closeRequested) throw new CliSpawnSupersededError();
-  const traexSpawnAbandonRef: { current?: () => Promise<void> } = {};
-  const bodyOpts = { ...opts, traexSpawnAbandonRef };
   if (!workerSessionEventScope) {
     try {
-      return await spawnCliBody(cfg, bodyOpts);
+      return await spawnCliBody(cfg, opts);
     } catch (error) {
-      const abandon = traexSpawnAbandonRef.current;
-      if (abandon) {
-        try { await abandon(); }
-        catch (err) { log(`[traex-runtime] lease abandonment failed after spawn error: ${err instanceof Error ? err.message : String(err)}`); }
-      }
       throw error;
     }
   }
@@ -42742,14 +42489,9 @@ async function spawnCli(
       // Every reserved runtime needs its own snapshot: a failed predecessor
       // may have lost its deferred announcement when its binding was aborted.
       setCaptureIdentity(currentBotmuxTurnId, currentBotmuxDispatchAttempt, currentBotmuxCallerOpenId, true);
-      spawnOutcome = await spawnCliBody(cfg, bodyOpts);
+      spawnOutcome = await spawnCliBody(cfg, opts);
     }
     catch (error) {
-      const abandon = traexSpawnAbandonRef.current;
-      if (abandon) {
-        try { await abandon(); }
-        catch (err) { log(`[traex-runtime] lease abandonment failed after spawn error: ${err instanceof Error ? err.message : String(err)}`); }
-      }
       // A replacement that never published an identity releases its
       // reservation; otherwise it would mask the surviving runtime's exit.
       if (!binding.identity) {
@@ -42767,80 +42509,6 @@ async function spawnCli(
     }
     return spawnOutcome;
   }, execution);
-}
-
-async function registerAdoptedTraexRuntime(
-  cfg: Extract<DaemonToWorker, { type: 'init' }>,
-  adoptBackendPid?: number | null,
-): Promise<TraexSpawnLeaseContext | undefined> {
-  if (cfg.adoptMode !== true || cfg.cliId !== 'traex') return undefined;
-  // Explicit wrappers/forge never need an executable probe for classification.
-  if (!traexLaunchUsesSharedRuntimeGate(cfg)) return undefined;
-  const fixedPath = typeof cfg.cliPathOverride === 'string' && cfg.cliPathOverride.trim().length > 0;
-  const configuredEntry = fixedPath ? resolveCommandEntry(cfg.cliPathOverride!.trim()) : resolveCommandEntry('traex');
-  const resolvedEntry = resolveCommandReal(configuredEntry);
-  if (!traexLaunchUsesSharedRuntimeGate(cfg, resolvedEntry)) return undefined;
-  const candidatePid = cfg.adoptCliPid && isTraexProcess(cfg.adoptCliPid)
-    ? cfg.adoptCliPid : adoptBackendPid;
-  const cliPid = candidatePid && isTraexProcess(candidatePid) ? candidatePid : undefined;
-  const cliStart = cliPid ? readProcessStartIdentity(cliPid) : undefined;
-  const gate = await acquireTraexRuntimeOccupancy({
-    traeHome: resolveTraexChildHome({
-      baseEnv: process.env,
-      envPolicy: cfg.envPolicy,
-      envUnset: cfg.envUnset,
-      perBotEnv: botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy),
-    }),
-    releaseDir: releaseDirForExecutable(resolvedEntry),
-    ...(cliPid ? { cliPid } : {}),
-    ...(cliStart ? { cliStart } : {}),
-    workerPid: process.pid,
-    workerStart: readProcessStartIdentity(process.pid),
-    ...daemonBirthIdentity(),
-    fixedPath,
-    existingRuntime: true,
-    coordinate: true,
-  });
-  if (gate.kind !== 'granted') {
-    throw new Error(`TRAE adopted runtime occupancy refused: ${gate.kind === 'blocked' ? gate.detail : gate.reason}`);
-  }
-  const context = createTraexSpawnLeaseContext(gate.lease);
-  context.running = true;
-  if (cliPid) context.cliPid = cliPid;
-  traexRuntimeLeaseContext = context;
-  startTraexSpawnLeaseHeartbeat(context);
-  if (cliPid) {
-    void captureTraexRunningPidContentIdentity(cliPid, cliStart)
-      .catch(error => {
-        log(`[traex-runtime] adopted runtime content proof unavailable: ${String(error)}`);
-        return undefined;
-      })
-      // Acquisition can inherit a key for this PID/birth, but exec preserves
-      // both. An unreadable fresh image must revoke that historical authority.
-      .then(identity => context.settled ? undefined : identity
-        ? context.lease.markRunning(cliPid, cliStart, identity)
-        : context.lease.markUnknown(cliPid, cliStart))
-      .catch(error => log(`[traex-runtime] adopted runtime identity backfill failed: ${String(error)}`));
-  }
-  return context;
-}
-
-function settleAdoptedTraexRuntime(
-  context: TraexSpawnLeaseContext | undefined,
-  observer: SessionBackend | null,
-): void {
-  if (!context) return;
-  // A pipe-pane/Zellij exit is useful only when the backend can independently
-  // prove the adopted pane is gone. Orca's stopped flag and Herdr's attach
-  // disconnect do not prove CLI death and therefore cannot release occupancy.
-  if ((effectiveBackendType === 'tmux' || effectiveBackendType === 'zellij')
-    && isObserveBackend(observer) && !observer.isPaneAlive()) {
-    // A recorded PID always requires kernel death proof, even when pane_alive
-    // is false. Only a PID-less pane may use its death proof to abandon.
-    void settleTraexSpawnLease(context, context.cliPid === undefined);
-    return;
-  }
-  log('[traex-runtime] adopted runtime death is unproven; occupancy retained');
 }
 
 async function spawnCliBody(
@@ -43122,14 +42790,12 @@ async function spawnCliBody(
       env: process.env as Record<string, string>,
     });
 
-    const adoptedTraexRuntime = await registerAdoptedTraexRuntime(cfg, backend?.getChildPid?.());
     setupAdoptTranscriptBridges(cfg);
     setupAdoptInputAdapter(cfg);
     setupAdoptIdleDetection(cfg, 'orca');
     backend.onData(bindSessionRuntimeCallback(onPtyData, true));
     backend.onExit(bindSessionBackendExit((code, signal) => {
       log(`Adopted Orca terminal ended (code: ${code}, signal: ${signal})`);
-      if (adoptedTraexRuntime) settleAdoptedTraexRuntime(adoptedTraexRuntime, backend);
       backend = null;
       revokePromptReadiness();
       stopBridgeWatcher();
@@ -43176,7 +42842,6 @@ async function spawnCliBody(
       env: process.env as Record<string, string>,
     });
 
-    const adoptedTraexRuntime = await registerAdoptedTraexRuntime(cfg, backend?.getChildPid?.());
     wireHerdrWebTerminalRelays(herdrBe);
     herdrBe.onPaneGridChange(() => {
       observedPaneGridRevision++;
@@ -43199,7 +42864,6 @@ async function spawnCliBody(
     }));
     backend.onExit(bindSessionBackendExit((code, signal) => {
       log(`Adopted herdr stream ended (code: ${code}, signal: ${signal})`);
-      if (adoptedTraexRuntime) settleAdoptedTraexRuntime(adoptedTraexRuntime, backend);
       backend = null;
       revokePromptReadiness();
       stopBridgeWatcher();
@@ -43247,7 +42911,6 @@ async function spawnCliBody(
       env: process.env as Record<string, string>,
     });
 
-    const adoptedTraexRuntime = await registerAdoptedTraexRuntime(cfg, backend?.getChildPid?.());
     // Seed the shared scrollback with the pane's current screen so any
     // already-connected (or future) WS clients render meaningful content
     // immediately, instead of waiting for the next observe tick.
@@ -43269,7 +42932,6 @@ async function spawnCliBody(
     }));
     backend.onExit(bindSessionBackendExit((code, signal) => {
       log(`Adopted pipe-pane stream ended (code: ${code}, signal: ${signal})`);
-      if (adoptedTraexRuntime) settleAdoptedTraexRuntime(adoptedTraexRuntime, backend);
       backend = null;
       revokePromptReadiness();
       stopBridgeWatcher();
@@ -45285,388 +44947,6 @@ async function spawnCliBody(
   // cannot leave a new stamp describing a generation that never launched. A
   // verified reattach keeps the existing record.
 
-  // ── TRAE shared-cache runtime gate ────────────────────────────────────────
-  // Every managed TRAE spawn that can write <TRAE_HOME>/skills/.system must be
-  // admitted by the cross-process registry keyed on the PHYSICAL skills dir.
-  // This is the single exec choke point, so it covers a daemon fork and an
-  // in-worker `restartCliProcess` alike. An incompatible old runtime keeps the
-  // domain until its CLI is proven gone; this worker keeps its input and waits
-  // instead of retargeting it. A non-fixed launch execs a verified private
-  // snapshot, so a later install switch cannot make this runtime load content
-  // it never registered.
-  let traexLaunchHelperPath: string | undefined;
-  // Captured by this spawn's backend exit callback. The module-level current
-  // pointer may already name a replacement when an old backend finally exits.
-  let traexSpawnLeaseContext: TraexSpawnLeaseContext | undefined;
-  let localTraexSpawnAbandon: (() => Promise<void>) | undefined;
-  const setLocalTraexSpawnAbandon = (abandon: () => Promise<void>): void => {
-    localTraexSpawnAbandon = abandon;
-    if (opts.traexSpawnAbandonRef) opts.traexSpawnAbandonRef.current = abandon;
-    pendingTraexSpawnAbandon = abandon;
-  };
-  const clearLocalTraexSpawnAbandon = (): void => {
-    if (pendingTraexSpawnAbandon === localTraexSpawnAbandon) pendingTraexSpawnAbandon = undefined;
-    localTraexSpawnAbandon = undefined;
-    if (opts.traexSpawnAbandonRef) opts.traexSpawnAbandonRef.current = undefined;
-  };
-  // Record the actual exec'd CLI against the reservation. Called with the
-  // backend child pid right after spawn and again whenever a launcher/sandbox
-  // leaf resolves, so the registry names the process that really writes the
-  // shared cache rather than a wrapper that may exit earlier.
-  const traexContentKeyInFlight = new Map<string, Promise<{
-    comboKey: string;
-    installSignature?: string;
-    validateContent: () => boolean;
-  } | undefined>>();
-  /**
-   * Content identity of the process actually running at `pid`.
-   *
-   * A record registered without proof (adopt/reattach) can still be identified
-   * after the fact: `/proc/<pid>/exe` names the kernel's own object, a BotMux
-   * snapshot records its `comboKey` and source signature in the manifest, and
-   * otherwise the running executable (plus its release siblings) is hashed.
-   * Any failure stays unknown — the caller then keeps the fail-closed record.
-   */
-  const captureRunningContentKey = async (
-    pid: number,
-    cliStart?: string,
-  ): Promise<{ comboKey: string; installSignature?: string; validateContent: () => boolean } | undefined> => {
-    try {
-      return await captureTraexRunningPidContentIdentity(pid, cliStart);
-    } catch (err) {
-      log(`[traex-runtime] could not capture content identity for pid ${pid}: ${err instanceof Error ? err.message : String(err)}`);
-      return undefined;
-    }
-  };
-  const attachTraexLeaseCli = (pid: number): void => {
-    const context = traexSpawnLeaseContext;
-    if (!context || context.settled || context.attachmentsRetired) return;
-    const cliStart = readProcessStartIdentity(pid);
-    const sameProcessAttachment = context.cliPid === pid && context.cliStart === cliStart;
-    context.cliPid = pid;
-    context.cliStart = cliStart;
-    // Re-attaching the same process must not cancel its own in-flight backfill.
-    // Equal PID with a new birth is a replacement and gets a fresh revision.
-    const revision = sameProcessAttachment ? context.attachRevision ?? 0 : (context.attachRevision ?? 0) + 1;
-    context.attachRevision = revision;
-    const lease = context.lease;
-    const commitAttach = (write: () => Promise<void>): void => {
-      const perform = async (): Promise<void> => {
-        if (context.settled || context.attachmentsRetired || context.attachRevision !== revision || context.cliPid !== pid) return;
-        // A same-numbered PID may have been recycled while this write waited.
-        const observedBirth = cliStart ? readProcessStartIdentity(pid) : undefined;
-        if (cliStart && observedBirth !== undefined && observedBirth !== cliStart) return;
-        // If it exited before this queued write, still persist the selected
-        // birth so release can prove death. An unreadable live PID stays
-        // unknown at the registry's liveness check; it is not a death proof.
-        await write();
-      };
-      const enqueue = (): void => {
-        const prior = context.attachWriteChain ?? Promise.resolve();
-        const operation = prior.catch(() => {}).then(perform);
-        context.attachWriteChain = operation;
-        void operation.catch((err) => {
-          log(`[traex-runtime] failed to record CLI identity ${pid}: ${err instanceof Error ? err.message : String(err)}`);
-        });
-      };
-      context.retryAttachWrite = enqueue;
-      enqueue();
-    };
-    // Prove the leaf really runs the frozen object this lease registered. A
-    // path that was swapped after materialisation would otherwise be recorded
-    // under the old content identity. `isTraexProcess` keeps a launcher pid
-    // (bwrap/forge/relay) from being judged as the CLI; the leaf re-attach
-    // below verifies the real one. When the identity cannot be read at all we
-    // fail closed and downgrade the occupant to unknown instead of trusting
-    // the reservation.
-    let proven = true;
-    if (process.platform === 'linux' && !lease.occupancyOnly && lease.snapshot.snapshot && isTraexProcess(pid)) {
-      const running = readRunningExeIdentity(pid, cliStart ?? undefined);
-      const expected = resolveInstallIdentity(lease.snapshot.traexPath);
-      proven = sameExecutableObject(running, expected);
-      if (!proven) {
-        log(
-          `[traex-runtime] pid ${pid} is not running the registered snapshot `
-          + `${lease.snapshot.traexPath}; marking the occupant unknown`,
-        );
-      }
-    }
-    // A record with no content identity (adopt/reattach) is backfilled once
-    // the real TRAE process is known. This stops a reconnected daemon from
-    // pinning the domain to unknown and restores its scheduling signature.
-    const backfill = proven && lease.snapshot.comboKey === '' && isTraexProcess(pid);
-    const captureKey = `${pid}:${cliStart ?? 'unknown'}`;
-    if (backfill) {
-      // Retain liveness even if this worker closes before hashing finishes.
-      if (!sameProcessAttachment) commitAttach(() => lease.markUnknown(pid, cliStart ?? undefined));
-      let capture = traexContentKeyInFlight.get(captureKey);
-      if (!capture) {
-        const created = captureRunningContentKey(pid, cliStart ?? undefined);
-        const tracked = created.finally(() => {
-          // Only this exact promise may clear the key. A later process birth or
-          // a later capture generation may already own the replacement entry.
-          if (traexContentKeyInFlight.get(captureKey) === tracked) {
-            traexContentKeyInFlight.delete(captureKey);
-          }
-        });
-        capture = tracked;
-        traexContentKeyInFlight.set(captureKey, tracked);
-      }
-      // Reuse an in-flight capture across A→B→A: the old revision's subscriber
-      // is fenced, while this latest subscriber still receives the identity.
-      void capture.then(identity => {
-        // A content proof can arrive while settlement is already draining or
-        // waiting on the registry. Do not drop it: enqueue the write anyway.
-        // Extending the attach chain changes the drain snapshot tail, so the
-        // in-flight release's fence goes stale and the 5s retry drains this
-        // write before releasing the current generation. Only drop the proof
-        // once settlement finished or the removal already committed (the
-        // occupant is gone and this callback belongs to a retired attachment).
-        if (context.settled || context.attachmentsRetired) return;
-        commitAttach(() => identity
-          ? lease.markRunning(pid, cliStart ?? undefined, identity)
-          : lease.markUnknown(pid, cliStart ?? undefined));
-      }).catch((err) => {
-        log(`[traex-runtime] failed to record CLI identity ${pid}: ${err instanceof Error ? err.message : String(err)}`);
-      });
-    } else {
-      commitAttach(() => proven
-        ? lease.markRunning(pid, cliStart ?? undefined)
-        : lease.markUnknown(pid, cliStart ?? undefined));
-    }
-    if (context.running) return;
-    context.running = true;
-    // From here the worker is not a "pre-exec" owner: an exit must release
-    // (verified) rather than abandon the reservation. Do not clear a newer
-    // generation's pending callback if this attachment completed late.
-    if (traexRuntimeLeaseContext === context && pendingTraexSpawnAbandon === localTraexSpawnAbandon) {
-      clearLocalTraexSpawnAbandon();
-    }
-    startTraexSpawnLeaseHeartbeat(context);
-  };
-  const traexRuntimeRelevant = effectiveCliId === 'traex' && !isRemoteBackendType(effectiveBackendType);
-  // Runtimes this worker does not exec itself: an adopted pane, a persistent
-  // reattach, or an already-running app-server. They are ALREADY alive, so they
-  // may be registered beside an occupant as unknown — but never authorize a
-  // parallel start, and are never killed or retargeted.
-  const traexExistingRuntime = traexRuntimeRelevant && (
-    cfg.adoptMode === true
-    || willReattachPersistent
-    || cfg.existingAppServerEndpoint !== undefined
-  );
-  // Wrapper/forge/script launches intentionally keep their pre-handoff behaviour.
-  // Their content cannot be proven before exec, so registering an unknown
-  // occupant would serialise all same-domain sessions without providing the
-  // version-safety guarantee this gate gives direct managed launches.
-  // Wrapper/forge launches are excluded without probing a standalone TRAE
-  // executable they may not even have installed. Only direct launches need the
-  // path read that distinguishes a native binary from an opaque script.
-  const traexLaunchModeExcluded = traexRuntimeRelevant && !traexLaunchUsesSharedRuntimeGate(cfg);
-  const traexConfiguredEntry = traexRuntimeRelevant && !traexLaunchModeExcluded
-    ? resolveCommandEntry(cfg.cliPathOverride?.trim() || 'traex') : undefined;
-  const traexResolvedEntry = traexConfiguredEntry ? resolveCommandReal(traexConfiguredEntry) : undefined;
-  const traexOpaqueScriptEntry = traexRuntimeRelevant && !traexLaunchModeExcluded
-    && !traexLaunchUsesSharedRuntimeGate({}, traexResolvedEntry);
-  const traexGateExcluded = traexLaunchModeExcluded || traexOpaqueScriptEntry;
-  if (traexGateExcluded) {
-    log('[traex-runtime] opaque wrapper/forge/script launch excluded from the shared-cache gate');
-  }
-  const sharedRpcViewerLease = traexRuntimeRelevant
-    ? resolveTraexRpcViewerLease(cfg, codexRpcEngine, traexRpcLeaseContext)
-    : undefined;
-  if (sharedRpcViewerLease) {
-    // The app-server already admitted a frozen runtime. The --remote viewer is
-    // a second ATTACHMENT to that same reservation, never a new start against
-    // the mutable install entry (which may already name an incompatible B).
-    const viewer = await prepareTraexRpcViewerLease(sharedRpcViewerLease, () => {
-      if (closeRequested) return 'worker-closing';
-      if (spawnGeneration !== cliSpawnGeneration) return 'spawn-superseded';
-      return undefined;
-    });
-    if (closeRequested || spawnGeneration !== cliSpawnGeneration) {
-      await viewer.context.abandon();
-      throw new CliSpawnSupersededError();
-    }
-    traexSpawnLeaseContext = viewer.context;
-    traexRuntimeLeaseContext = viewer.context;
-    setLocalTraexSpawnAbandon(viewer.context.abandon);
-    effectiveCliPathOverride = viewer.cliPathOverride;
-    cliAdapter = createAdapter();
-    traexConfiguredEntryAtSpawn = {
-      generation: cliSpawnGeneration,
-      ...viewer.configuredEntry,
-    };
-    traexLaunchTargetAtSpawn = {
-      generation: cliSpawnGeneration,
-      ...viewer.launchTarget,
-    };
-    traexLaunchHelperPath = viewer.helperPath;
-    log('[traex-runtime] viewer shares the RPC app-server snapshot and lease');
-  } else if (traexRuntimeRelevant && !traexGateExcluded) {
-    const fixedPath = typeof cfg.cliPathOverride === 'string' && cfg.cliPathOverride.trim().length > 0;
-    // Two different facts:
-    //   - configuredEntry: the UPDATABLE operator/PATH entry. It must keep its
-    //     last alias so the install watcher can observe `current -> B` later.
-    //   - resolvedEntry: the physical leaf now, used for the release layout,
-    //     snapshot materialisation and exec.
-    const configuredEntry = traexConfiguredEntry!;
-    const resolvedEntry = traexResolvedEntry!;
-    if (!isAbsolute(resolvedEntry) || !existsSync(resolvedEntry)) {
-      // Nothing can exec; let the existing launch preflight report the missing
-      // CLI instead of reserving a slot for a binary that does not exist.
-      log(`[traex-runtime] skipping gate: unresolved install entry ${resolvedEntry}`);
-    } else {
-      const workerStart = readProcessStartIdentity(process.pid);
-      const daemon = daemonBirthIdentity();
-      // The shared cache is decided by the FINAL child env, not the worker's
-      // ambient TRAE_HOME. `envUnset` can remove TRAE_HOME (the CLI then falls
-      // back to $HOME/.trae) and a per-bot `env.TRAE_HOME` reaches only the
-      // child. The gate must reserve exactly the domain the CLI will write.
-      const gateTraeHome = resolveTraexChildHome({
-        baseEnv: process.env,
-        envPolicy: cfg.envPolicy,
-        envUnset: cfg.envUnset,
-        perBotEnv: botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy),
-        mojoEnv: effectiveBackendType === 'mojo'
-          ? (riffBackendConfig as EffectiveMojoConfig | undefined)?.env
-          : undefined,
-      });
-      const common = {
-        traeHome: gateTraeHome,
-        releaseDir: releaseDirForExecutable(resolvedEntry),
-        workerPid: process.pid,
-        ...(workerStart ? { workerStart } : {}),
-        daemonPid: daemon.daemonPid,
-        ...(daemon.daemonStart ? { daemonStart: daemon.daemonStart } : {}),
-      };
-      const onBlocked = (blockers: TraexRuntimeBlocker[], detail: string): void => {
-        log(`[traex-runtime] waiting for an incompatible TRAE runtime: ${detail}`);
-        send({
-          type: 'traex_runtime_deferred',
-          blockers: blockers.map((blocker) => ({
-            occupantId: blocker.occupantId,
-            comboKey: blocker.comboKey,
-            phase: blocker.phase,
-            ...(blocker.fixedPath ? { fixedPath: true } : {}),
-            ...(blocker.pid !== undefined ? { pid: blocker.pid } : {}),
-          })),
-          detail,
-          ...(currentBotmuxTurnId ? { turnId: currentBotmuxTurnId } : {}),
-          ...(currentBotmuxDispatchAttempt !== undefined ? { dispatchAttempt: currentBotmuxDispatchAttempt } : {}),
-        });
-      };
-      const gateAbort = (): string | undefined => {
-        if (closeRequested) return 'worker-closing';
-        if (spawnGeneration !== cliSpawnGeneration) return 'spawn-superseded';
-        return undefined;
-      };
-      // An already-alive runtime may already have a proven TRAE pid. Recording
-      // it at registration (instead of only after the first attach) gives the
-      // registry a real process to prune and lets it inherit a known content
-      // identity. A launcher pid is never used: only the TRAE leaf writes the
-      // shared cache.
-      const knownExistingPid = traexExistingRuntime
-        ? (cfg.adoptMode === true ? cfg.adoptCliPid : backend?.getChildPid?.() ?? undefined)
-        : undefined;
-      const knownExistingStart = knownExistingPid !== undefined && isTraexProcess(knownExistingPid)
-        ? readProcessStartIdentity(knownExistingPid)
-        : undefined;
-      const knownExisting = knownExistingPid !== undefined && isTraexProcess(knownExistingPid)
-        ? { cliPid: knownExistingPid, ...(knownExistingStart ? { cliStart: knownExistingStart } : {}) }
-        : undefined;
-      const gate = traexExistingRuntime
-        // Already alive: register as unknown beside an occupant, never authorize
-        // a parallel start.
-        ? await acquireTraexRuntimeOccupancy({
-            ...common,
-            ...(knownExisting ?? {}),
-            fixedPath,
-            existingRuntime: true,
-            coordinate: !scratchRequested,
-            abort: gateAbort,
-          })
-        : await acquireTraexRuntimeLease({
-            ...common,
-            // Re-resolved on every wait iteration so A→B→C is observed rather
-            // than frozen to the release that was current when we arrived.
-            entryPath: configuredEntry,
-            fixedPath,
-            ...(fixedPath ? { fixedExecutablePath: resolvedEntry } : {}),
-            // Always exec a frozen copy — including pinned and sandboxed
-            // launches. A pinned config stays untouched; only the runtime
-            // object is frozen so a switch between materialisation and exec
-            // cannot make this process load content it never registered.
-            materialize: true,
-            // Scratch is a session-private COW home: no cross-process domain.
-            coordinate: !scratchRequested,
-            waitMs: Number.POSITIVE_INFINITY,
-            pollMs: 500,
-            abort: gateAbort,
-            onBlocked,
-          });
-      if (gate.kind === 'aborted') throw new CliSpawnSupersededError();
-      if (gate.kind === 'granted' && (closeRequested || spawnGeneration !== cliSpawnGeneration)) {
-        // killCli may have won between the gate's final read and this await's
-        // continuation, before pendingTraexSpawnAbandon could be installed.
-        await gate.lease.abandon();
-        throw new CliSpawnSupersededError();
-      }
-      if (gate.kind === 'blocked') {
-        throw new Error(`TRAE runtime gate stayed blocked: ${gate.detail}`);
-      }
-      if (gate.kind === 'error') {
-        throw new Error(`TRAE runtime gate refused the start (${gate.reason})${gate.detail ? `: ${gate.detail}` : ''}`);
-      }
-      traexSpawnLeaseContext = createTraexSpawnLeaseContext(gate.lease);
-      traexRuntimeLeaseContext = traexSpawnLeaseContext;
-      setLocalTraexSpawnAbandon(traexSpawnLeaseContext.abandon);
-      if (!gate.lease.occupancyOnly) {
-        // Configured entry (the mutable path the operator/bot selected) and
-        // the frozen object this generation will exec are DIFFERENT facts:
-        // the install watcher compares the former across time, while the
-        // attestation proves the latter is what the process runs.
-        traexConfiguredEntryAtSpawn = {
-          generation: cliSpawnGeneration,
-          entry: configuredEntry,
-          // The source observation captured together with the frozen content.
-          // Re-statting the mutable entry here would let an A→B switch between
-          // the lease and attestation label the running A snapshot as "B".
-          identity: gate.lease.snapshot.sourceInstallIdentity ?? resolveInstallIdentity(configuredEntry),
-        };
-        traexLaunchTargetAtSpawn = {
-          generation: cliSpawnGeneration,
-          path: gate.lease.snapshot.traexPath,
-          identity: resolveInstallIdentity(gate.lease.snapshot.traexPath),
-          comboKey: gate.lease.snapshot.comboKey,
-          ...(gate.lease.snapshot.snapshot ? { snapshotDir: gate.lease.snapshot.dir } : {}),
-          ...(gate.lease.snapshot.helperPath ? { helperPath: gate.lease.snapshot.helperPath } : {}),
-        };
-        traexLaunchHelperPath = gate.lease.snapshot.helperPath;
-      } else {
-        // Adopt/reattach: the configured entry is still the thing the install
-        // watcher should follow, but there is no frozen launch target to prove.
-        traexConfiguredEntryAtSpawn = {
-          generation: cliSpawnGeneration,
-          entry: configuredEntry,
-          identity: resolveInstallIdentity(configuredEntry),
-        };
-        traexLaunchTargetAtSpawn = undefined;
-        traexLaunchHelperPath = undefined;
-      }
-      if (gate.lease.snapshot.snapshot) {
-        // Exec the verified private copy instead of the mutable install entry.
-        // For a pinned runtime the operator's config is not rewritten; only
-        // this process's launch executable override is updated locally.
-        effectiveCliPathOverride = gate.lease.snapshot.traexPath;
-        cliAdapter = createAdapter();
-      }
-      log(
-        `[traex-runtime] admitted content ${gate.lease.snapshot.comboKey.slice(0, 12) || 'unknown'} `
-        + `(${gate.lease.occupancyOnly ? 'occupancy-only' : gate.lease.snapshot.snapshot ? (fixedPath ? 'pinned-snapshot' : 'snapshot') : 'direct'})`,
-      );
-    }
-  }
-
   // The worker establishes trust before any runner output can be parsed. A
   // fresh runner gets a new capability; a persistent reattach reloads the
   // capability created by that same runner generation.
@@ -46781,12 +46061,9 @@ async function spawnCliBody(
   // source-sliced and vm-evaluated by worker-protected-egress-observability
   // test, whose sandbox does not provide the module import binding.
   delete childEnv['BOTMUX_CLAUDE_NATIVE_WAKE'];
-  // Pair the CLI with the helper from the SAME frozen release. Without this
-  // the CLI may lazily locate a helper next to the mutable install entry,
-  // which can already be the next version.
-  if (traexLaunchHelperPath) childEnv.TRAEX_CODE_MODE_HOST_PATH = traexLaunchHelperPath;
-  else delete childEnv.TRAEX_CODE_MODE_HOST_PATH;
-  applyTraexRuntimeOwnershipEnv(childEnv, traexSpawnLeaseContext?.lease);
+  // A legacy worker may have exported a frozen helper path. Never carry it
+  // into a direct launch after upgrade.
+  delete childEnv.TRAEX_CODE_MODE_HOST_PATH;
   delete childEnv[PROTECTED_HTTP_EGRESS_SOCKET_ENV];
   delete childEnv[PROTECTED_HTTP_EGRESS_PROTOCOL_ENV];
   // Older callers interpret this retired flag as a required socket contract.
@@ -48627,7 +47904,6 @@ async function spawnCliBody(
         denyPaths: scratchDeny,
         subpathDenyPaths: scratchBytedcliDenyPaths,
         subpathNativeReadOnlyPaths: scratchBytedcliNativeCarves,
-        readOnlyPaths: traexSpawnLeaseContext?.lease.snapshot.snapshot ? [traexSpawnLeaseContext.lease.snapshot.dir] : [],
         mcpGatewaySocketPath: sessionMcpGatewayHost?.socketPath,
         net: spawnNetworkShape.netEnabled,
       });
@@ -49544,9 +48820,6 @@ async function spawnCliBody(
       if (binding) binding.configuredExecutable = captureConfiguredCodexExecutable(cfg.cliRuntime, spawnCliBin);
     }
     if (spawnGeneration !== cliSpawnGeneration) {
-      // The reservation belongs to a superseded generation; drop it before it
-      // can exec anything, then let the caller treat this as a normal abort.
-      await localTraexSpawnAbandon?.();
       throw new CliSpawnSupersededError();
     }
     let spawnedAntigravityAccountReport: { accountId: string } | undefined;
@@ -49622,22 +48895,8 @@ async function spawnCliBody(
       publish: send,
       spawn: () => {
         const backend = spawnBackend;
-        if (traexOpaqueScriptEntry && !traexExistingRuntime) {
-          // This is the last worker-side point before the backend execs the
-          // mutable alias. A native replacement must not inherit the script
-          // exemption granted earlier in this launch.
-          assertTraexOpaqueLaunchEntry(resolveCommandReal(spawnCliBin));
-        }
-        if (cfg.cliId === 'traex' && traexGateExcluded) {
-          // Preserve the pre-handoff install observation for wrapper/forge:
-          // they skip only the shared-domain lease, not #3252's install watch.
-          traexConfiguredEntryAtSpawn = {
-            generation: cliSpawnGeneration,
-            entry: spawnCliBin,
-            identity: resolveInstallIdentity(spawnCliBin),
-          };
-          traexLaunchTargetAtSpawn = undefined;
-          traexLaunchHelperPath = undefined;
+        if (cfg.cliId === 'traex') {
+          traexInstallAtSpawn = { generation: cliSpawnGeneration, identity: resolveInstallIdentity(spawnCliBin) };
         }
         if (credentialOnlyBwrap && !sandboxRequested && !!cfg.wrapperCli?.trim() && !!claudeDataDir) {
           // The running CLI must be compared with the install object that was
@@ -49744,12 +49003,6 @@ async function spawnCliBody(
       }
     }
   } catch (err) {
-    // A failed launch either never exec'd (drop the reservation) or already
-    // produced a backend child (keep it, and let the verified exit path release
-    // it). Never abandon a pid that may be writing the shared cache.
-    const spawnedPid = backend?.getChildPid?.();
-    if (spawnedPid) attachTraexLeaseCli(spawnedPid);
-    else await localTraexSpawnAbandon?.();
     cleanupCodexAppControlBootstrap();
     programStatusRelayPlanCleanup?.();
     if (!willReattachPersistent && sandboxTreeOutlivesPane) {
@@ -50042,7 +49295,6 @@ async function spawnCliBody(
   // The gate reservation became a real runtime the moment the backend child
   // exists; attach it before any other post-spawn bookkeeping so a crash in
   // between still leaves a `running` record (never a silent `starting` leak).
-  if (cliPid) attachTraexLeaseCli(cliPid);
   // A re-attached pane keeps the prompt it was launched with; follow it rather
   // than this init's delivery (a daemon upgrade or config edit since then).
   const followReattachedPaneReplyDelivery = (pid: number | null | undefined): void => {
@@ -50114,9 +49366,8 @@ async function spawnCliBody(
       if (typeof refreshActiveRuntimeContract === 'function') refreshActiveRuntimeContract();
       return false;
     }
-    // Keep the shared-cache reservation pointing at the process that actually
-    // runs TRAE, not a launcher layer that may exit before the CLI does.
-    if (cfg.cliId === 'traex') attachTraexLeaseCli(realPid);
+    // Attest the process that actually runs TRAE, not a launcher layer that
+    // may exit before the CLI does.
     return published;
   };
   const readStablePanePid = (): number | null | undefined => {
@@ -50619,7 +49870,6 @@ async function spawnCliBody(
         bridgeCliPid = realPid;
         if (typeof refreshActiveRuntimeContract === 'function') refreshActiveRuntimeContract();
         publishLocalProcessAttestation(realPid);
-        attachTraexLeaseCli(realPid);
       },
       schedule: (fn, ms) => { setTimeout(fn, ms); },
     });
@@ -50739,7 +49989,6 @@ async function spawnCliBody(
         publishLocalProcessAttestation(pid);
         // Backends that fork their pane asynchronously only expose the CLI pid
         // here; the gate reservation must not stay `starting` once it exists.
-        if (cfg.cliId === 'traex') attachTraexLeaseCli(pid);
         if (!cliPidMarker) writeStartupPidMarker(pid);
         if (cliAdapterBindsOwnershipPid(cfg.cliId, claudeDataDir)) {
           const ownershipPid = unwrapLaunchLayers(pid).pid;
@@ -51754,17 +51003,6 @@ async function spawnCliBody(
     restoreHerdrWebBindings();
   }
   backend.onExit(bindSessionBackendExit((code, signal) => {
-    // Settle this spawn's TRAE domain reservation before any other exit logic:
-    // a running CLI is released only once its pid is proven gone; a lease that
-    // never reached markRunning is abandoned (no CLI was ever exec'd).
-    // Settle ONLY this spawn's captured reservation. A delayed exit may run
-    // after a replacement has installed its own module-current context.
-    const exitLeaseContext = traexSpawnLeaseContext;
-    if (exitLeaseContext) {
-      void settleTraexSpawnLease(exitLeaseContext).catch((err) => {
-        log(`[traex-runtime] lease settlement failed: ${err instanceof Error ? err.message : String(err)}`);
-      });
-    }
     const intentionalRestart = intentionalRestartBackend === observedBackend;
     if (intentionalRestart) intentionalRestartBackend = null;
     // destroySession()/kill() may report exit after the 500ms replacement spawn
@@ -52547,13 +51785,6 @@ function killCli(opts: {
   // first prompt; the next spawn minting its own nonce re-arms from scratch.
   piSubmitReadyGate = new PiSubmitReadyGate();
   piSubmitReadyMarkerStream = null;
-  // A TRAE start that reserved the shared-cache domain but has not exec'd yet
-  // must not leave a permanent `starting` occupancy behind.
-  stopTraexLeaseHeartbeat();
-  const abandon = pendingTraexSpawnAbandon;
-  if (abandon) void abandon().catch(err => {
-    log(`[traex-runtime] lease abandonment failed: ${err instanceof Error ? err.message : String(err)}`);
-  });
   cliGenerationTurnWrites = 0;
   submitFailureChains?.clear?.();
   inputDeliveryEvidence?.clear?.();
@@ -52965,11 +52196,6 @@ async function restartCliProcess(
           `restart teardown not proven: ${teardownVerdict.reason ?? 'unknown'}`,
         ));
         return;
-      }
-      const abandon = pendingTraexSpawnAbandon;
-      if (abandon) {
-        try { await abandon(); }
-        catch (err) { log(`[traex-runtime] lease abandonment failed before restart: ${err instanceof Error ? err.message : String(err)}`); }
       }
       stopOwnedSessionScope('restart');
       killCli({
@@ -57962,6 +57188,9 @@ function publishLocalProcessAttestation(
     republishTurnOrigin?: boolean;
     expectedCliProcStart?: string;
     nativeStatusRelayWitness?: NativeStatusRelayWitness;
+    /** Install evidence for the RPC app-server, not the remote viewer. */
+    engineInstallEntry?: string;
+    engineInstallAtSpawn?: ExecutableIdentity;
   } = {},
 ): boolean {
   if (typeof deferredNativeRelayOwnership !== 'undefined' && deferredNativeRelayOwnership.generation === cliSpawnGeneration
@@ -58037,25 +57266,21 @@ function publishLocalProcessAttestation(
   const cliExe = lastInitConfig?.cliId === 'traex' && cliPid && isTraexProcess(cliPid)
     ? readRunningExeIdentity(cliPid, cliProcStart)
     : undefined;
-  // The configured install entry this worker was launched from. After the
-  // runtime gate rewrites `cliPathOverride` to a frozen snapshot, the adapter's
-  // `resolvedBin` names that snapshot — which is NOT the mutable install the
-  // daemon must watch. Prefer the gate-recorded configured entry for the
-  // current spawn; fall back to the adapter only when no gate ran (unresolved
-  // entry, where the launch fails and no reclaim can be authorized anyway).
-  const configuredAtSpawn = traexConfiguredEntryAtSpawn?.generation === cliSpawnGeneration
-    ? traexConfiguredEntryAtSpawn
+  // The RPC app-server executes model and tool work. Its image is independent
+  // of the viewer CLI and must remain visible to the install watcher on every
+  // attestation, including later viewer publications.
+  const engineExe = lastInitConfig?.cliId === 'traex' && enginePid && engineProcStart
+    ? readRunningExeIdentity(enginePid, engineProcStart)
     : undefined;
+  // The install entry this worker's adapter resolved at spawn. The daemon
+  // re-resolves it later to detect a replacement under the running process;
+  // this worker never re-runs a version probe for it.
   const cliInstallEntry = lastInitConfig?.cliId === 'traex'
-    ? (configuredAtSpawn?.entry ?? cliAdapter?.resolvedBin)
+    ? cliAdapter?.resolvedBin
     : undefined;
   // An earlier spawn's observation says nothing about the current process.
-  const cliInstallAtSpawn = cliInstallEntry ? configuredAtSpawn?.identity : undefined;
-  // The exact object this generation exec'd (frozen copy / pinned path). The
-  // daemon compares the leaf's kernel-reported image against this, so a source
-  // switch after materialisation can never be relabelled as "the same version".
-  const launchTarget = traexLaunchTargetAtSpawn?.generation === cliSpawnGeneration
-    ? traexLaunchTargetAtSpawn
+  const cliInstallAtSpawn = cliInstallEntry && traexInstallAtSpawn?.generation === cliSpawnGeneration
+    ? traexInstallAtSpawn.identity
     : undefined;
   const statuslineLaunchGen = statuslineLaunchGenAtSpawn?.generation === cliSpawnGeneration
     ? statuslineLaunchGenAtSpawn?.token
@@ -58069,18 +57294,15 @@ function publishLocalProcessAttestation(
     ...(cliExe ? { cliExe } : {}),
     ...(cliInstallEntry ? { cliInstallEntry } : {}),
     ...(cliInstallAtSpawn ? { cliInstallAtSpawn } : {}),
-    ...(launchTarget ? {
-      cliLaunchTarget: launchTarget.path,
-      ...(launchTarget.identity ? { cliLaunchTargetIdentity: launchTarget.identity } : {}),
-      cliLaunchComboKey: launchTarget.comboKey,
-      ...(launchTarget.snapshotDir ? { cliSnapshotDir: launchTarget.snapshotDir } : {}),
-    } : {}),
     cliSpawnGeneration,
     ...(statuslineLaunchGen ? { statuslineLaunchGen } : {}),
     ...(opts.statuslineReattach ? { statuslineReattach: true } : {}),
     ...(cliPid && cliProcStart && opts.nativeStatusRelayWitness ? { nativeStatusRelayWitness: opts.nativeStatusRelayWitness } : {}),
     ...(enginePid ? { enginePid } : {}),
     ...(engineProcStart ? { engineProcStart } : {}),
+    ...(engineExe ? { engineExe } : {}),
+    ...(opts.engineInstallEntry ? { engineInstallEntry: opts.engineInstallEntry } : {}),
+    ...(opts.engineInstallAtSpawn ? { engineInstallAtSpawn: opts.engineInstallAtSpawn } : {}),
   });
   const strictContract = lastInitConfig?.bytedcliContainment;
   if (strictContract && cliPid && cliProcStart) {
@@ -58205,7 +57427,7 @@ async function sendFatalWorkerErrorAndExit(
     ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
   });
   log('Fatal worker error delivered; exiting process');
-  if (await stopOwnedProcessesForTraexSettlement()) await settleTraexLeasesForShutdown();
+  await stopOwnedProcessesForShutdown();
   if (opts.hardExit) {
     // A fail-closed Codex App generation must produce a real OS-level worker
     // exit so the daemon can arm its worker-generation receipt fence. On some
@@ -59474,9 +58696,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         const closeUnderWay = closeRequested;
         if (!closeUnderWay) retiredRuntimeBackend = backend;
         closeRequested = true;
-        const processesStopped = await stopOwnedProcessesForTraexSettlement({ destroyBackend: false });
+        await stopOwnedProcessesForShutdown({ destroyBackend: false });
         stopBridgeWatcher(); stopScreenshotLoop(); killCli();
-        if (processesStopped) await settleTraexLeasesForShutdown();
         if (!closeUnderWay) armRetiredRuntimeExit(msg.bindingId);
       } else if (continuation || authorizationWasPending) void flushPending();
       // The host decided which restored executions this binding may observe;
@@ -61246,7 +60467,6 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       // interrupted turn can be restored), but a real close tears down the
       // session — purge both so a future re-use of the same sessionId starts
       // clean.
-      await settleTraexLeasesForShutdown();
       clearSendMarkers();
       clearBridgeTurnJournalFile();
       cleanup();
@@ -61277,7 +60497,6 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       // asking for this detach, so no in-flight turn is cut here. Relaxing that
       // gate would need preserveCliPidMarker here too.
       killCli({ preserveSandbox: true });
-      await settleTraexLeasesForShutdown();
       cleanup();
       await flushTransferDetachAck(msg.requestId);
       // NOTE: process.exit(0) can wedge in node-pty's native teardown when a
@@ -61532,7 +60751,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       // that rebuilds context from the on-disk transcript (same path the daemon
       // uses to recover sessions after a reboot kills the tmux server).
       revokeManagedTurnOriginForRestart();
-      const processesStopped = await stopOwnedProcessesForTraexSettlement();
+      await stopOwnedProcessesForShutdown();
       stopOwnedSessionScope('suspend');
       backend = null;
       if (typeof traexStartupWebRecheck !== 'undefined' && traexStartupWebRecheck) { clearTimeout(traexStartupWebRecheck); traexStartupWebRecheck = undefined; }
@@ -61551,7 +60770,6 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       if (sandboxStopWatcher) { try { sandboxStopWatcher(); } catch { /* */ } sandboxStopWatcher = null; }
       sandboxCleanup = null;           // drop the ref WITHOUT calling it (keep the tree)
       sandboxTeardownDone = true;      // make the process.on('exit') hook a no-op
-      if (processesStopped) await settleTraexLeasesForShutdown();
       cleanup();
       process.exit(0);
     }
@@ -61804,7 +61022,6 @@ async function shutdownWorkerForParentExitImpl(reason: string, exitCode = 0): Pr
       log(`Preserving the sandbox relay outbox for the surviving remote TUI during ${reason}`);
       sandboxCleanup = null;
     }
-    await settleTraexLeasesForShutdown();
     cleanup();
     process.exit(exitCode);
     return;
@@ -61838,7 +61055,6 @@ async function shutdownWorkerForParentExitImpl(reason: string, exitCode = 0): Pr
     log(`Leaving executing turn ${currentBotmuxTurnId.slice(0, 12)} in the CLI PID marker for the successor worker (${reason})`);
   }
   killCli({ preserveSandbox, preserveCliPidMarker });
-  await settleTraexLeasesForShutdown();
   cleanup();
   process.exit(exitCode);
 }

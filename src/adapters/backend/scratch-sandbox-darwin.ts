@@ -244,8 +244,6 @@ export function macScratchNativeCarvePaths(opts: {
 export function buildMacScratchProfile(input: {
   /** Scratch trees granted read+write (clone trees, session tmp/outbox/shim). */
   writable: readonly string[];
-  /** Exact read-only snapshot trees opened after authority seals. */
-  readOnlyPaths?: readonly string[];
   /** Secret/authority roots sealed READ+write before the scratch re-open. */
   authorityRootDenies?: readonly string[];
   /** Final file/subtree denies (read+write for secrets; write-only callers
@@ -298,11 +296,8 @@ export function buildMacScratchProfile(input: {
   // a `file-read*` seal on ~/.botmux makes that walk fail with EPERM before it
   // ever reaches the re-opened session tree (Codex: "failed to canonicalize
   // CODEX_HOME … Operation not permitted").
-  for (const dir of sealedAncestors([...(input.writable ?? []), ...(input.readOnlyPaths ?? [])], input.authorityRootDenies ?? [])) {
+  for (const dir of sealedAncestors(input.writable ?? [], input.authorityRootDenies ?? [])) {
     lines.push(`(allow file-read-metadata (literal "${escSb(dir)}"))`);
-  }
-  for (const dir of input.readOnlyPaths ?? []) {
-    lines.push(`(allow file-read* (subpath "${escSb(dir)}"))`);
   }
   if (input.mcpSocket) {
     lines.push(`(allow file-write* (literal "${escSb(input.mcpSocket)}"))`);
@@ -317,9 +312,6 @@ export function buildMacScratchProfile(input: {
   for (const raw of input.fileWriteDenyPaths ?? []) {
     if (typeof raw !== 'string' || !raw || !isAbsolute(raw)) continue;
     lines.push(`(deny file-write* (subpath "${escSb(raw)}"))`);
-  }
-  for (const dir of input.readOnlyPaths ?? []) {
-    lines.push(`(deny file-write* (subpath "${escSb(dir)}"))`);
   }
   // Native exceptions are emitted LAST: the real host stays read-only while
   // the cloned-home mirror keeps scratch's normal isolated-write behaviour.
@@ -355,8 +347,6 @@ export interface PrepareMacScratchOpts {
   /** Exact native files re-opened after the nested denies. Real host paths are
    *  read-only; their cloned-home mirrors stay writable (scratch COW semantics). */
   subpathNativeReadOnlyPaths?: readonly string[];
-  /** Exact read-only snapshot trees allowed to execute inside the sandbox. */
-  readOnlyPaths?: readonly string[];
   mcpGatewaySocketPath?: string;
   net?: boolean;
 }
@@ -1190,13 +1180,11 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
   });
 
   const profilePath = join(sessionRoot, 'scratch.sb');
-  const readOnlyPaths = (opts.readOnlyPaths ?? []).map(canonical);
   const lines = buildMacScratchProfile({
     net: opts.net !== false,
     authorityRootDenies: [...authorityRoots].sort((a, b) => b.length - a.length),
     writable: [homeCloneRoot, workCloneRoot, tmp, outbox, shimBin, ...extraConfigWritable],
     hostWritable,
-    readOnlyPaths,
     fileDenyPaths: [...new Set([...callerFileDenies, ...macLarkDenies, ...subpathDenies])],
     fileWriteDenyPaths: [...degradedWriteDeny, claudeMcpCache]
       .filter(p => !authorityRoots.has(p)),

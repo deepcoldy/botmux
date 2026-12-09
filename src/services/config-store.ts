@@ -43,6 +43,7 @@ export async function writeRawConfigAtomic(
   path: string,
   raw: any[],
   onAfterRename?: () => void | Promise<void>,
+  onBeforeRename?: () => void | Promise<void>,
 ): Promise<void> {
   assertDurableConfigMutationAllowed('bots');
   let previous: any[] = [];
@@ -57,7 +58,15 @@ export async function writeRawConfigAtomic(
   // bots.json 含 appSecret —— 临时文件即以 0o600 写入，rename 后保持私有权限。
   await withManagedDirectoriesAsync(raw, async () => {
     await fsp.writeFile(tmp, JSON.stringify(raw, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600 });
-    await fsp.rename(tmp, path);
+    try {
+      // A caller holding a logical generation can still abandon the commit after
+      // the tmp write but before it becomes the visible bots.json generation.
+      await onBeforeRename?.();
+      await fsp.rename(tmp, path);
+    } catch (error) {
+      await fsp.unlink(tmp).catch(() => {});
+      throw error;
+    }
     await onAfterRename?.();
   }, undefined, path);
 }
@@ -91,11 +100,16 @@ export function requireConfigPath(): string {
  * `options.onCommitted` 在 bots.json rename 成功后立即执行，早于 managed-directory
  * reservation release 与文件锁释放，供需要与磁盘代际严格有序的内存快照发布使用；
  * rename 失败的写入不会触发。
+ * `options.beforeCommit` 在 tmp 写完、rename 前执行，供逻辑代际守卫中止过期写入。
  */
 export async function rmwBotEntry<T>(
   larkAppId: string,
   mutate: (entry: any, raw: any[]) => { write: boolean; result: T } | T | Promise<{ write: boolean; result: T } | T>,
-  options: { path?: string; onCommitted?: () => void | Promise<void> } = {},
+  options: {
+    path?: string;
+    onCommitted?: () => void | Promise<void>;
+    beforeCommit?: () => void | Promise<void>;
+  } = {},
 ): Promise<{ ok: true; result: T } | { ok: false; reason: string }> {
   const path = options.path ?? requireConfigPath();
   return runDurableConfigMutation({
@@ -132,7 +146,7 @@ export async function rmwBotEntry<T>(
           // post-rename effects inside the managed-directory reservation.
           notifyReplyCardRecapRevocation(previousRaw, raw, larkAppId);
           await options.onCommitted?.();
-        });
+        }, options.beforeCommit);
         return { ok: true as const };
       };
       if (out && typeof out === 'object' && 'write' in (out as any)) {

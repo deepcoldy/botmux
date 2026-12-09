@@ -118,7 +118,7 @@ import {
 import type { DaemonSession } from '../src/core/types.js';
 import { resolveInstallIdentity } from '../src/services/cli-install-identity.js';
 import { observeTraexInstall, __testOnly_resetTraexInstallWatch } from '../src/services/traex-install-watch.js';
-import { materializeTraexSnapshot } from '../src/services/traex-runtime-snapshot.js';
+import { writeLegacyTraexSnapshot } from './helpers/traex-legacy-snapshot.js';
 import { observeTraexSnapshotSource } from '../src/services/traex-snapshot-install.js';
 import { beginFinalOutputDelivery } from '../src/core/final-output-delivery-drain.js';
 import * as sessionStore from '../src/services/session-store.js';
@@ -144,7 +144,7 @@ async function fixture() {
     symlinkSync(dir, join(root, 'current'));
   };
   select(a);
-  const snapshot = await materializeTraexSnapshot({ releaseDir: a, snapshotsRoot: join(root, 'snapshots') });
+  const snapshot = await writeLegacyTraexSnapshot({ releaseDir: a, snapshotsRoot: join(root, 'snapshots') });
   const running = resolveInstallIdentity(snapshot.traexPath)!;
   const worker = new EventEmitter() as any;
   Object.assign(worker, {

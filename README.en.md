@@ -78,6 +78,7 @@ The bot updates its card as it works and posts the result when finished. You can
 - **Supported AI tools**: 30+ CLI / agent adapters, including local NCA, AtomCode, CodeBuddy Code, and Qoder CLI. [See the full list and configuration](https://deepcoldy.github.io/botmux/en/adapters).
 - **Go deeper when needed**: [Command reference](https://deepcoldy.github.io/botmux/en/cli-commands) · [bots.json configuration](https://deepcoldy.github.io/botmux/en/bots-json) · [Zero prompt injection](https://deepcoldy.github.io/botmux/en/bots-json#zero-prompt-injection) · [Best practices](https://deepcoldy.github.io/botmux/en/best-practices) · [Architecture](https://deepcoldy.github.io/botmux/en/architecture)
 - **Multiple machines and teams**: self-host the open-source [Central Platform](https://deepcoldy.github.io/botmux/en/platform); a single machine doesn't need it.
+- **Multi-replica cluster operations**: replica pools, graceful drain/rolling updates, signed peer trigger forwarding, and Prometheus cluster observability; see the [Multi-Replica Operations Guide](docs/replicas.md) (not needed for single-host setups).
 - **Updates and maintenance**: [Upgrade guide](https://deepcoldy.github.io/botmux/en/cli-commands#upgrade) · [Global settings](https://deepcoldy.github.io/botmux/en/global-settings) · [Common pitfalls](https://deepcoldy.github.io/botmux/en/pitfalls)
 
 ## Community and contributing

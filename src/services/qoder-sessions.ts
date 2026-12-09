@@ -194,16 +194,17 @@ function isMissingFsError(err: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
+/** Errors that deterministically prove the path cannot be a readable session
+ *  file (missing path component or symlink loop). Other open/stat failures —
+ *  e.g. EMLINK/ENXIO/EOPNOTSUPP on FUSE/network/special filesystems — are
+ *  environment uncertainty and must stay `inconclusive` so the Tier-1
+ *  preflight returns undefined and the worker's Tier-2 real resume attempt runs;
+ *  treating them as definitive `invalid` can make a valid session bypass resume.
+ *  Symlink/FIFO/non-regular rejections are handled earlier by lstat/fstat type
+ *  checks, not by this error classification. */
 function isNonRegularOrMissingFsError(err: unknown): boolean {
   const code = (err as NodeJS.ErrnoException | undefined)?.code;
-  return (
-    code === 'ENOENT'
-    || code === 'ENOTDIR'
-    || code === 'ELOOP'
-    || code === 'EMLINK'
-    || code === 'ENXIO'
-    || code === 'EOPNOTSUPP'
-  );
+  return code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP';
 }
 
 function resolveHome(env?: NodeJS.ProcessEnv): string {

@@ -49,6 +49,8 @@ import {
   signalAttestedFleetProcess,
   type FleetProcessAttestation,
   type FleetProcessIdentityRuntime,
+  type FleetProcessInspection,
+  type InspectFleetProcessOptions,
   fleetProcessIdentityRuntime,
   inspectSupervisorState,
 } from './fleet-process-identity.js';
@@ -655,6 +657,8 @@ export interface FleetStatusRow {
 export interface FleetStatus {
   supervisorPid: number;
   supervisorAlive: boolean;
+  /** Three-state supervisor identity verification: exact (verified alive), stale (dead/recycled), unverifiable (live PID but identity probe failed). */
+  supervisorVerification: FleetProcessInspection['status'];
   supervisorStartedAt: string;
   rows: FleetStatusRow[];
 }
@@ -669,9 +673,11 @@ export function projectFleetStatus(
   isAlive: (pid: number) => boolean = pidAlive,
 ): FleetStatus {
   const supervisorPid = state?.supervisorPid ?? 0;
+  const supervisorAlive = isAlive(supervisorPid);
   return {
     supervisorPid,
-    supervisorAlive: isAlive(supervisorPid),
+    supervisorAlive,
+    supervisorVerification: supervisorAlive ? 'exact' : 'stale',
     supervisorStartedAt: state?.supervisorStartedAt ?? '',
     rows: (state?.procs ?? []).map((p) => ({
       name: p.name,
@@ -692,17 +698,47 @@ export function projectFleetStatus(
  * daemon actually died is reported alive:false — the supervisor reconciles it
  * on its next tick, but status should never lie about liveness in the meantime.
  */
-export function readFleetStatus(statePath: string = fleetStatePath()): FleetStatus {
-  return readFleetStatusSnapshot(statePath).status;
+export function readFleetStatus(
+  statePath: string = fleetStatePath(),
+  runtime: FleetProcessIdentityRuntime = fleetProcessIdentityRuntime,
+): FleetStatus {
+  return readFleetStatusSnapshot(statePath, runtime).status;
 }
 
-export function readFleetStatusSnapshot(statePath: string = fleetStatePath()) {
+export function readFleetStatusSnapshot(
+  statePath: string = fleetStatePath(),
+  runtime: FleetProcessIdentityRuntime = fleetProcessIdentityRuntime,
+  options?: InspectFleetProcessOptions,
+) {
   const { kind, state } = readFleetStateSnapshot(statePath);
   const status = projectFleetStatus(state);
   if (state && state.supervisorPid > 1) {
-    status.supervisorAlive = inspectSupervisorState(state).status === 'exact';
+    const inspection = inspectSupervisorState(state, runtime, options);
+    status.supervisorVerification = inspection.status;
+    status.supervisorAlive = inspection.status === 'exact';
+  } else {
+    status.supervisorVerification = 'stale';
+    status.supervisorAlive = false;
   }
   return { kind, status };
+}
+
+/** True only when no supervisor is verified or unverifiable-alive and no member rows exist. */
+export function isFleetStatusStoppedEmpty(status: Pick<FleetStatus, 'supervisorAlive' | 'supervisorVerification' | 'rows'>): boolean {
+  return !status.supervisorAlive
+    && status.supervisorVerification !== 'unverifiable'
+    && status.rows.length === 0;
+}
+
+/** Format the top supervisor summary line for `botmux status`. */
+export function formatSupervisorStatusHeader(status: Pick<FleetStatus, 'supervisorPid' | 'supervisorAlive' | 'supervisorVerification' | 'supervisorStartedAt'>): string {
+  if (status.supervisorAlive) {
+    return `supervisor 在线 (pid ${status.supervisorPid}${status.supervisorStartedAt ? `, 自 ${status.supervisorStartedAt}` : ''})`;
+  }
+  if (status.supervisorVerification === 'unverifiable') {
+    return `supervisor 状态未知 (pid ${status.supervisorPid} 存活，但进程身份核验失败，可能因高负载超时或权限受限；下方为上次记录的状态)`;
+  }
+  return 'supervisor 未在运行（下方为上次记录的状态）';
 }
 
 /** Block for `ms` without a busy-spin (one-shot CLI; stalling its loop is fine). */

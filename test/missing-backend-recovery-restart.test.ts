@@ -124,7 +124,6 @@ describe('missing backend recovery across the real restart continuation', () => 
       stopScreenshotLoop: vi.fn(),
       codexRpcEngine: { stop: vi.fn(), stopAndWait: vi.fn(() => new Promise<boolean>(r => { releaseShutdown = () => r(true); })) },
       clearRpcEnginePidMarker: vi.fn(), codexBridgeQueue: { peek: () => [] }, stopStructuredStartGraceRecheck: vi.fn(),
-      settleTraexLeasesForShutdown: vi.fn(async () => {}),
       handsCliPidMarkerToSuccessor: () => false,
       cleanup: () => h.controller.dispose(),
       process: { env: process.env, exit: vi.fn() },
@@ -243,8 +242,7 @@ describe('missing backend recovery across the real restart continuation', () => 
     Object.assign(h.scope, {
       process: { env: process.env, exit: vi.fn() },
       sendAndFlush: vi.fn(async () => {}), chatSafeFatalErrorMessage: (error: any) => error.message,
-      sandboxNamespaceDiagnosis: () => undefined, stopOwnedProcessesForTraexSettlement: vi.fn(async () => true),
-      settleTraexLeasesForShutdown: vi.fn(async () => {}),
+      sandboxNamespaceDiagnosis: () => undefined, stopOwnedProcessesForShutdown: vi.fn(async () => true),
       RuntimeReservationExpiredError: class extends Error {}, RuntimeReservationRefusedError: class extends Error {},
     });
     h.scope.sendFatalWorkerErrorAndExit = loadWorkerFunction('sendFatalWorkerErrorAndExit', h.scope);
@@ -263,7 +261,7 @@ describe('missing backend recovery across the real restart continuation', () => 
     Object.assign(h.scope, {
       process: { env: process.env, exit: vi.fn() },
       stopScreenshotLoop: vi.fn(), stopBridgeWatcher: vi.fn(), destroyCrashDiagnosticTerminal: vi.fn(),
-      stopOwnedProcessesForTraexSettlement: vi.fn(() => new Promise<boolean>(resolve => { finishSuspend = resolve; })),
+      stopOwnedProcessesForShutdown: vi.fn(() => new Promise<boolean>(resolve => { finishSuspend = resolve; })),
       revokePromptReadiness: vi.fn(), sandboxStopWatcher: null, sandboxCleanup: null, sandboxTeardownDone: false,
       cleanup: vi.fn(),
     });
@@ -290,8 +288,7 @@ describe('missing backend recovery across the real restart continuation', () => 
       sendAndFlush: vi.fn((message: any) => message.type === 'error' ? new Promise<void>(r => { releaseError = r; }) : Promise.resolve()),
       chatSafeFatalErrorMessage: (error: any) => error.message,
       sandboxNamespaceDiagnosis: () => undefined,
-      stopOwnedProcessesForTraexSettlement: vi.fn(async () => { h.scope.closeRequested = true; return true; }),
-      settleTraexLeasesForShutdown: vi.fn(async () => {}),
+      stopOwnedProcessesForShutdown: vi.fn(async () => { h.scope.closeRequested = true; return true; }),
       RuntimeReservationExpiredError: class extends Error {}, RuntimeReservationRefusedError: class extends Error {},
     });
     h.scope.sendFatalWorkerErrorAndExit = loadWorkerFunction('sendFatalWorkerErrorAndExit', h.scope);

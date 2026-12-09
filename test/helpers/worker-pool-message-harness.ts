@@ -86,6 +86,11 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // and cannot see module-scope declarations, so wire the real implementation.
   if (!('clearRemoteTurnTiming' in scope)) scope.clearRemoteTurnTiming = loadWorkerPoolFunction('clearRemoteTurnTiming', scope);
   if (!('observeCapacity' in scope)) scope.observeCapacity = loadWorkerPoolFunction('observeCapacity', scope);
+  if (!('syncBackgroundOnlyProjection' in scope)) {
+    scope.syncBackgroundOnlyProjection = loadWorkerPoolFunction('syncBackgroundOnlyProjection', scope);
+  }
+  if (!('backgroundOnlyPatch' in scope)) scope.backgroundOnlyPatch = loadWorkerPoolFunction('backgroundOnlyPatch', scope);
+  if (!('dashboardEventBus' in scope)) scope.dashboardEventBus = { publish: () => {} };
   // Required-reply terminal settlement crosses these module-level seams. Inject
   // the real extracted functions without importing worker-pool itself: that
   // would load the full daemon graph and conflict with isolated test mocks.
