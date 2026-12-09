@@ -689,6 +689,9 @@ export interface BytedCliIdentity extends TurnBound {
    *  text for a missing region. See {@link BytedcliRegionalJwtSource}. */
   regionalCloudJwtSource?: BytedcliRegionalJwtSource;
   regionalCloudJwtStates?: BytedcliPublishedRegionStates;
+  /** Generic, token-free platform credentials page URL surfaced when a
+   *  platform-backed regional call is refused for missing site authorization. */
+  platformCredentialsUrl?: string;
   /** This proven publication can ask the platform again within the turn. */
   retryRegionalCloudJwts?: true;
   /** See {@link LarkCliIdentity.openId}. */
@@ -858,6 +861,23 @@ const BYTEDCLI_REGIONAL_STATE_VARS: Record<BytedcliRegion, string> = {
   cn: 'BOTMUX_IDENTITY_REGIONAL_STATE_CN',
 };
 const BYTEDCLI_REGIONAL_RETRY_VAR = 'BOTMUX_IDENTITY_REGIONAL_RETRY';
+const BYTEDCLI_PLATFORM_CREDENTIALS_URL_VAR = 'BOTMUX_IDENTITY_PLATFORM_CREDENTIALS_URL';
+
+/** Accept only a plain http(s) URL without userinfo, query or fragment so a
+ *  refusal hint never relays a personal token or one-time OAuth link. */
+function safePlatformCredentialsUrl(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  try {
+    const parsed = new URL(url);
+    if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:')
+      || parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return undefined;
+    }
+    return parsed.href;
+  } catch {
+    return undefined;
+  }
+}
 const BYTEDCLI_REGION_STATE_HINTS: Partial<Record<BytedcliPublishedRegionState, string>> = {
   not_authorized: '发起人尚未授权这个站点，请前往平台凭据页授权后发一条新消息再试。',
   reauth_required: '发起人在这个站点的授权已失效，请前往平台凭据页重新授权后发一条新消息再试。',
@@ -1031,6 +1051,12 @@ function bytedcliRegionalSelection(): string[] {
     `        __botmux_hint=${shellSingleQuote('平台本次没有返回该分区的票。' + retryHint + '若仍缺这张票，请在平台凭据页确认该站点授权。')}`,
     '      fi ;;',
     '    esac',
+    `    if [ -n "$${BYTEDCLI_PLATFORM_CREDENTIALS_URL_VAR}" ]; then`,
+    `      case "$__botmux_state:$${BYTEDCLI_REGIONAL_SOURCE_VAR}" in`,
+    '        pending:*|failed:*|*:local|*:platform-legacy) ;;',
+    `        *) __botmux_hint="$__botmux_hint"${shellSingleQuote(' 平台凭据页：')}"$${BYTEDCLI_PLATFORM_CREDENTIALS_URL_VAR}" ;;`,
+    '      esac',
+    '    fi',
     // printf's format carries no prose: the site is the caller's argument.
     "    printf '%s%s%s%s%s%s%s\\n' "
       + `${shellSingleQuote('botmux: bytedcli 这次调用的站点 ')} "$__botmux_gsite" `
@@ -1045,7 +1071,7 @@ function bytedcliRegionalSelection(): string[] {
     // Once the fallback was selected, a concurrent publication that gains a
     // regional JWT must not replace the default ticket we actually resolved.
     '  if [ -n "$__botmux_regional" ] && [ "$__botmux_followup_region" != default ]; then BYTEDCLI_USER_CLOUD_JWT=$__botmux_regional; fi',
-    `  unset __botmux_site __botmux_gsite __botmux_next __botmux_skip __botmux_arg __botmux_region __botmux_regional __botmux_state __botmux_requested_region __botmux_codebase __botmux_global_region __botmux_selected_region __botmux_global_regional __botmux_followup_region ${BYTEDCLI_REGIONAL_SOURCE_VAR} ${BYTEDCLI_REGIONAL_RETRY_VAR} ${Object.values(BYTEDCLI_REGIONAL_JWT_VARS).join(' ')} ${Object.values(BYTEDCLI_REGIONAL_STATE_VARS).join(' ')}`,
+    `  unset __botmux_site __botmux_gsite __botmux_next __botmux_skip __botmux_arg __botmux_region __botmux_regional __botmux_state __botmux_requested_region __botmux_codebase __botmux_global_region __botmux_selected_region __botmux_global_regional __botmux_followup_region ${BYTEDCLI_REGIONAL_SOURCE_VAR} ${BYTEDCLI_REGIONAL_RETRY_VAR} ${BYTEDCLI_PLATFORM_CREDENTIALS_URL_VAR} ${Object.values(BYTEDCLI_REGIONAL_JWT_VARS).join(' ')} ${Object.values(BYTEDCLI_REGIONAL_STATE_VARS).join(' ')}`,
   ];
 }
 
@@ -1113,6 +1139,8 @@ export function renderIdentityEnv(identity: CliIdentity): string {
       const key = BYTEDCLI_REGIONAL_STATE_VARS[region as BytedcliRegion];
       if (key && state) pairs.push([key, state]);
     }
+    const platformCredentialsUrl = safePlatformCredentialsUrl(identity.platformCredentialsUrl);
+    if (platformCredentialsUrl) pairs.push([BYTEDCLI_PLATFORM_CREDENTIALS_URL_VAR, platformCredentialsUrl]);
     // Same variable the lark-cli device-code identity uses: the wrapper scopes
     // HOME to this exec only (see renderIdentityWrapper).
     if (identity.home) pairs.push([HOME_VAR, identity.home]);

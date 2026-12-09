@@ -287,13 +287,85 @@ describe('platform grant', () => {
     await publishFor('platform', ALICE);
     const refused = bytedcli('--site', 'i18n-tt', 'aa', 'query');
     expectRefused(refused, 'i18n', storageModel === 'proven' ? '重试本命令' : '发一条新消息');
+    expect(refused.stderr).toContain('平台凭据页：https://platform.example.test/credentials');
     expect(bytedcli('aa', 'query')).toMatchObject({ status: 0, jwt: jwt('cn', 'on_alice') });
+  });
+
+  it('includes the platform credentials URL for not_authorized and reauth_required, but omits it for pending/failed', async () => {
+    for (const [state, phrase, expectsUrl] of [
+      ['not_authorized', '发起人尚未授权这个站点', true],
+      ['reauth_required', '授权已失效', true],
+      ['pending', '平台仍在签发', false],
+      ['failed', '平台本次未能签发', false],
+    ] as const) {
+      platform = { upToDate: true, partitions: {}, regionalStates: { i18n: state } };
+      await publishFor('platform', ALICE, `om_turn_${state}`);
+      const refused = bytedcli('--site', 'i18n-tt', 'aa', 'query');
+      expectRefused(refused, 'i18n', phrase);
+      if (expectsUrl) {
+        expect(refused.stderr).toContain('平台凭据页：https://platform.example.test/credentials');
+      } else {
+        expect(refused.stderr).not.toContain('https://platform.example.test/credentials');
+      }
+    }
+  });
+
+  it('does not leak BOTMUX_IDENTITY_PLATFORM_CREDENTIALS_URL to the child process and drops non-generic URLs', async () => {
+    const clean = renderIdentityEnv({
+      tool: 'bytedcli',
+      cloudJwt: jwt('cn', 'alice'),
+      regionalCloudJwtSource: 'platform',
+      platformCredentialsUrl: 'https://platform.example.test/credentials',
+      turnId: 'om_turn_url_clean',
+      openId: ALICE,
+    });
+    expect(clean).toContain("BOTMUX_IDENTITY_PLATFORM_CREDENTIALS_URL='https://platform.example.test/credentials'");
+
+    for (const unsafe of [
+      'https://platform.example.test/credentials?token=secret',
+      'https://platform.example.test/credentials#frag',
+      'https://user:pass@platform.example.test/credentials',
+      'javascript:alert(1)',
+    ]) {
+      const envText = renderIdentityEnv({
+        tool: 'bytedcli',
+        cloudJwt: jwt('cn', 'alice'),
+        regionalCloudJwtSource: 'platform',
+        platformCredentialsUrl: unsafe,
+        turnId: 'om_turn_url_unsafe',
+        openId: ALICE,
+      });
+      expect(envText).not.toContain('BOTMUX_IDENTITY_PLATFORM_CREDENTIALS_URL');
+    }
+
+    platform.partitions.on_alice = ['i18n'];
+    await publishFor('platform', ALICE, 'om_turn_url_leak_check');
+    const wrapper = join(dir, 'bytedcli-env-leak-check');
+    const tool = join(dir, 'fake-bytedcli-env-check');
+    writeFileSync(tool, '#!/bin/sh\nprintf "%s|%s" "${BYTEDCLI_USER_CLOUD_JWT:-}" "${BOTMUX_IDENTITY_PLATFORM_CREDENTIALS_URL:-}"\n', { mode: 0o755 });
+    let resolver: string[] | undefined;
+    if (storageModel === 'proven') {
+      const body = recallProvenIdentityContent(dir, SESSION, lastTurn, 'bytedcli') ?? '';
+      expect(body).toContain("BOTMUX_IDENTITY_PLATFORM_CREDENTIALS_URL='https://platform.example.test/credentials'");
+      const resolverPath = join(dir, 'resolve-env-check');
+      writeFileSync(resolverPath, `#!/bin/sh\ncat <<'BOTMUX_IDENTITY_EOF'\n${body}BOTMUX_IDENTITY_EOF\n`, { mode: 0o755 });
+      resolver = [resolverPath];
+    }
+    writeFileSync(wrapper, renderIdentityWrapper('bytedcli', tool, storageModel, resolver));
+    const res = spawnSync('/bin/sh', [wrapper, '--site', 'i18n-tt', 'aa', 'query'], {
+      encoding: 'utf8',
+      env: { PATH: '/usr/bin:/bin', SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION },
+    });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toBe(`${jwt('i18n', 'on_alice')}|`);
   });
 
   it('says the platform must be upgraded when it does not issue partition tokens at all', async () => {
     platform = { upToDate: false, partitions: { on_alice: ['i18n', 'i18nbd', 'tx'] } };
     await publishFor('platform', ALICE);
-    expectRefused(bytedcli('--site', 'i18n-tt', 'aa', 'query'), 'i18n', '升级平台');
+    const refused = bytedcli('--site', 'i18n-tt', 'aa', 'query');
+    expectRefused(refused, 'i18n', '升级平台');
+    expect(refused.stderr).not.toContain('https://platform.example.test/credentials');
     expect(bytedcli('--site', 'cn', 'aa', 'query')).toMatchObject({ status: 0, jwt: jwt('cn', 'on_alice') });
     expect(bytedcli('aa', 'query')).toMatchObject({ status: 0, jwt: jwt('cn', 'on_alice') });
   });
