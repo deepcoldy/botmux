@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -34,6 +35,36 @@ import type { DaemonToWorker } from '../src/types.js';
 import { killProcessTree } from './helpers/process-tree.js';
 import { spawnNodeTsScript, spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
 import { waitForJsonFile } from './helpers/wait-for-json-file.js';
+
+/**
+ * Remove a per-test temp tree. Scratch deny-mask directories are created with
+ * mode 000 (`sandboxes/<session>/empty`); a non-root user cannot traverse
+ * them for a recursive rm and Node's `rmSync({ force })` still raises EACCES.
+ * Restore owner write/execute bits on every directory first. The final removal
+ * error is intentionally not swallowed: a leaked temp tree is a test-hygiene
+ * failure that must surface in afterEach.
+ */
+function removeTempTree(rootPath: string): void {
+  const restorePermissions = (dir: string): void => {
+    let entries: import('node:fs').Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        try { chmodSync(full, 0o700); } catch { /* chmod itself best-effort */ }
+        restorePermissions(full);
+      } else if (!entry.isSymbolicLink()) {
+        try { chmodSync(full, 0o600); } catch { /* chmod itself best-effort */ }
+      }
+    }
+  };
+  restorePermissions(rootPath);
+  rmSync(rootPath, { recursive: true, force: true });
+}
 
 const FAKE_ATOMCODE_ACP_CAPTURE = `
 import { appendFileSync } from 'node:fs';
@@ -193,8 +224,8 @@ describe('AtomCode 5.2.9 native ACP parity: --add-dir & dynamic HTTP/stdio mcpSe
     // prepareScratchSandbox returns null and no stack is created.
     try {
       teardownScratchSession('atom-scratch-1', join(root, '.botmux', 'data'));
-    } catch { /* best-effort cleanup */ }
-    rmSync(root, { recursive: true, force: true });
+    } catch { /* best-effort unmount; removeTempTree restores mask perms */ }
+    removeTempTree(root);
     vi.unstubAllEnvs();
   });
 
@@ -933,7 +964,7 @@ setInterval(() => {}, 1000);
       if (capProbe.ok) {
         try { capProbe.spawn.cleanup(); } catch { /* best-effort unmount */ }
       }
-      try { rmSync(join(root, 'scratch-cap-data'), { recursive: true, force: true }); } catch { /* best-effort */ }
+      removeTempTree(join(root, 'scratch-cap-data'));
 
       const { captured: scratch, logs: scratchLogs } = await launchWorkerAndCapture({
         sessionId: 'atom-scratch-1',
