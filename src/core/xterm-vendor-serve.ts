@@ -11,6 +11,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { gunzipSync } from 'node:zlib';
 
 import { matchXtermVendorPath, type XtermVendorAsset } from './xterm-vendor-assets.js';
+import { markCompressionHandled } from '../utils/http-compression.js';
 
 interface AssetBody {
   gzip: Buffer;
@@ -94,6 +95,8 @@ export async function serveXtermVendorAsset(
   res: ServerResponse,
   asset: XtermVendorAsset | null,
 ): Promise<void> {
+  // 该模块自带构建期预压缩 gzip 与 Vary/ETag 协商，中央缓冲压缩不得再插手。
+  markCompressionHandled(res);
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     plain(res, 405, 'Method Not Allowed', { allow: 'GET, HEAD' });
     return;

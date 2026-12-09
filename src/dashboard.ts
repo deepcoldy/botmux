@@ -112,6 +112,7 @@ import {
 import { pickCreatorForGroup } from './dashboard/operator-selector.js';
 import { buildTeamGroupCreatePayload, planGroupCreator } from './dashboard/team-group.js';
 import { jsonRes } from './dashboard/http.js';
+import { installBufferedCompression, sendStaticAsset } from './utils/http-compression.js';
 import { handleCustomizationApi } from './dashboard/customization-api.js';
 import { handleV3RunsApi } from './dashboard/v3-runs-api.js';
 import { handleWorkflowSidebar } from './dashboard/workflow-sidebar-api.js';
@@ -3275,29 +3276,27 @@ function serveStatic(
     // 注入 CSRF 票据的壳是每次请求现生成的：ETag 只反映磁盘文件，走 304 会让浏览
     // 器复用上一次（可能已随认证结束作废）的票据，所以这条路径不缓存、不 304。
     const dynamicIndex = devIndex || (isIndex && !!options.injectHtml);
-    const headers: Record<string, string> = {
-      'content-type': MIME[extname(fp)] ?? 'application/octet-stream',
-      'cache-control': dynamicIndex ? 'no-store' : immutableChunk ? 'public, max-age=31536000, immutable' : 'no-cache',
-      etag,
-    };
-    if (!dynamicIndex && req.headers['if-none-match'] === etag) {
-      res.writeHead(304, headers);
-      res.end();
-      return true;
-    }
-    res.writeHead(200, headers);
-    if (req.method === 'HEAD') {
-      res.end();
-      return true;
-    }
-    if (dynamicIndex) {
-      let html = readFileSync(fp, 'utf8');
-      if (options.injectHtml) html = options.injectHtml(html);
-      if (devIndex) html = injectDevReload(html);
-      res.end(html);
-    } else {
-      res.end(readFileSync(fp));
-    }
+    const contentType = MIME[extname(fp)] ?? 'application/octet-stream';
+    const cacheControl = dynamicIndex
+      ? 'no-store'
+      : immutableChunk ? 'public, max-age=31536000, immutable' : 'no-cache';
+    sendStaticAsset({
+      req,
+      res,
+      relPath: relToRoot,
+      baseEtag: etag,
+      contentType,
+      cacheControl,
+      size: st.size,
+      dynamic: dynamicIndex,
+      loadRaw: () => {
+        if (!dynamicIndex) return readFileSync(fp);
+        let html = readFileSync(fp, 'utf8');
+        if (options.injectHtml) html = options.injectHtml(html);
+        if (devIndex) html = injectDevReload(html);
+        return Buffer.from(html, 'utf8');
+      },
+    });
     return true;
   } catch {
     return false;
@@ -4779,6 +4778,8 @@ const companionApi = (() => {
 })();
 
 const server = createServer(async (req, res) => {
+  // 完整缓冲 JSON/文本响应的统一压缩兜底（静态资源在 sendStaticAsset 内自行处理并标记）。
+  installBufferedCompression(req, res);
   try {
     if (earlyGuardPluginProxyRequest(req, res)) return;
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
