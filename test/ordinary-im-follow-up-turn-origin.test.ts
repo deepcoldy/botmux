@@ -228,12 +228,16 @@ describe('ordinary IM follow-up turn origin', () => {
         .filter(line => line.includes('Ignored stale live capability in managed turn origin revoke'));
 
       if (republished) {
+        // Retire the old token first, then publish its same-turn replacement.
+        // The second arrival of the old revoke must not ride the idempotent
+        // post-terminal exemption: a real turn-bearing origin is still live.
+        await s.scope.run(s.binding, () => s.toDaemon({
+          type: 'managed_turn_origin_revoked', sessionId: SESSION, capability: firstCapability, turnId: FOLLOW_UP,
+        }));
         currentCapability = await s.republishTurn(FOLLOW_UP, caller('ou_follow_up_sender'));
         await s.scope.run(s.binding, () => s.toDaemon({
           type: 'managed_turn_origin_revoked', sessionId: SESSION, capability: firstCapability, turnId: FOLLOW_UP,
         }));
-        // A tombstoned old token is still hostile while a real turn is live:
-        // it must warn and leave the replacement capability untouched.
         expect(s.ds.managedTurnOrigin).toMatchObject({ turnId: FOLLOW_UP, capability: currentCapability });
         expect(staleWarnings()).toHaveLength(1);
       }
@@ -249,6 +253,85 @@ describe('ordinary IM follow-up turn origin', () => {
       expect(s.ds.revokedManagedOriginCapabilities?.tokens.has(currentCapability)).toBe(true);
     },
   );
+
+  it('does not let a primary-flush delay overwrite a successor with a pre-terminal publication after lost revoke', async () => {
+    const { s } = await runToFollowUp();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let blockNextFlush = true;
+    vi.spyOn(s.controller, 'flushPrimary').mockImplementation(() => {
+      if (blockNextFlush) { blockNextFlush = false; return gate; }
+      return Promise.resolve();
+    });
+    const emit = (message: any) => {
+      const payload = s.scope.run(s.binding, () => {
+        s.scope.enterTurn(FOLLOW_UP);
+        return s.ws.sessionEventMetadata(s.ws.workerIpcPayload(message));
+      });
+      return Promise.all(s.worker.listeners('message').map((listener: any) => listener.call(s.worker, payload)));
+    };
+    const send = async (message: any) => s.scope.run(s.binding, async () => {
+      const turnId = message.turnId as string;
+      if (!s.scope.executionForTurn(turnId, message.dispatchAttempt)) {
+        const execution = s.controller.admitInput(turnId);
+        s.scope.rememberExecution(execution, s.binding);
+      }
+      s.scope.enterTurn(turnId);
+      await s.toDaemon(message);
+    });
+
+    // On-wire order is origin(A) -> terminal(A) -> origin(B). The daemon's A
+    // origin handler is held at its real primary-flush await until B is live.
+    const publication = emit({ type: 'managed_turn_origin', sessionId: SESSION, capability: 'late-rotated-capability',
+      policyCapability: 'policy-capability', trustedCaller: caller('ou_follow_up_sender'),
+      identityTurnId: FOLLOW_UP, turnId: FOLLOW_UP });
+    try {
+      await emit({ type: 'turn_terminal', sessionId: SESSION, turnId: FOLLOW_UP, status: 'completed' });
+      expect(s.ds.managedTurnOrigin?.turnId).toBeUndefined();
+      await send({ type: 'managed_turn_origin', sessionId: SESSION, capability: 'successor-capability',
+        policyCapability: 'policy-capability', trustedCaller: caller('ou_next_sender'),
+        identityTurnId: 'om_next_turn', turnId: 'om_next_turn' });
+      expect(s.ds.managedTurnOrigin).toMatchObject({ turnId: 'om_next_turn', capability: 'successor-capability' });
+    } finally {
+      release();
+    }
+    await publication;
+
+    const peer = { pid: process.pid, procStart: readProcessStartIdentity(process.pid)! };
+    const actor = await resolveDaemonCurrentActor({
+      sessionId: SESSION, peer, findSession: id => id === SESSION ? s.ds : undefined,
+      resolveIdentity: async (_appId, openId) => ({ openId, type: 'user', email: `${openId}@example.test` }) as any,
+    });
+    expect(actor).toEqual({ ok: true, document: {
+      schema: 'botmux.current-actor.v2', status: 'verified', chatId: 'oc_group', turnId: 'om_next_turn',
+      actor: { email: 'ou_next_sender@example.test' },
+    } });
+    expect(s.ds.managedTurnOrigin).toMatchObject({ turnId: 'om_next_turn', capability: 'successor-capability' });
+  });
+
+  it('allows background-held republication but fences the same execution after its final revoke', async () => {
+    const { s } = await runToFollowUp();
+    const firstCapability = s.ds.managedTurnOrigin!.capability;
+    await s.scope.run(s.binding, async () => {
+      s.scope.enterTurn(FOLLOW_UP);
+      await s.toDaemon({ type: 'turn_terminal', sessionId: SESSION, turnId: FOLLOW_UP,
+        status: 'completed', authorityHeldForBackground: true, backgroundTasks: 1 });
+    });
+    expect(s.ds.managedTurnOrigin).toMatchObject({ turnId: FOLLOW_UP, capability: firstCapability });
+
+    const heldCapability = await s.republishTurn(FOLLOW_UP, caller('ou_follow_up_sender'));
+    expect(s.ds.managedTurnOrigin).toMatchObject({ turnId: FOLLOW_UP, capability: heldCapability });
+    await s.scope.run(s.binding, async () => {
+      s.scope.enterTurn(FOLLOW_UP);
+      await s.toDaemon({ type: 'managed_turn_origin_revoked', sessionId: SESSION,
+        capability: heldCapability, turnId: FOLLOW_UP });
+    });
+    expect(s.ds.managedTurnOrigin?.turnId).toBeUndefined();
+
+    const lateCapability = await s.republishTurn(FOLLOW_UP, caller('ou_follow_up_sender'));
+    expect(s.ds.managedTurnOrigin?.turnId).toBeUndefined();
+    expect(s.ds.managedTurnOrigin?.capability).not.toBe(lateCapability);
+  });
 
   it.skipIf(process.platform !== 'linux')('serves the follow-up sender to actor current and the lark-tool user route', async () => {
     const { s } = await runToFollowUp();

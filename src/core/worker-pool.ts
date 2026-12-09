@@ -39119,6 +39119,23 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Dropped managed_turn_origin whose capability was already revoked in this worker generation`);
           break;
         }
+        // A publication can be newer than the capability the terminal happened
+        // to see, so token tombstones alone cannot close the async flushPrimary()
+        // race. Fence the exact execution as well. A non-retained terminal has
+        // already replaced its origin with policy-only residue (or cleared it),
+        // whereas an explicitly background-retained terminal deliberately keeps
+        // the same turn/attempt origin and may still legitimately republish it.
+        const exactExecutionTerminal = msg.turnId !== undefined
+          && ds.replyExecutionTerminals?.has(JSON.stringify([workerGeneration, msg.turnId, msg.dispatchAttempt ?? null]));
+        const currentOrigin = ds.managedTurnOrigin;
+        const sameBackgroundHeldOrigin = exactExecutionTerminal === true
+          && currentOrigin !== undefined
+          && currentOrigin.turnId === msg.turnId
+          && currentOrigin.dispatchAttempt === msg.dispatchAttempt;
+        if (exactExecutionTerminal && !sameBackgroundHeldOrigin) {
+          logger.warn(`[${t}] Dropped managed_turn_origin for a terminal execution in this worker generation`);
+          break;
+        }
         // Isolated children use one stable per-session pathname visible through
         // an exact Seatbelt/bwrap read carve-out.
         // Only the daemon handler for the CURRENT ChildProcess generation may
