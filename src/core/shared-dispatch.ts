@@ -122,16 +122,39 @@ export function mergeSharedErrorObservation(
 
 /** Reconcile the CLI's per-target failure list with the authoritative final
  *  server view so the top-level `failures[]` can never contradict the inline
- *  `rows[].failure`. Entries whose observe did not persist are kept locally. */
-export function authoritativeSharedFailures<T extends { row: string; error: string; failure?: SharedFailure }>(
-  local: readonly T[],
-  rows: ReadonlyArray<{ target: string; error?: string; failure?: SharedFailure }>,
-): T[] {
+ *  `rows[].failure`.
+ *  - server still carries an error: use it; keep the local structured failure
+ *    when an older daemon returns error-only rows.
+ *  - server error is gone but a report now exists: the diagnostic was cleared
+ *    by an authenticated report (resolved) → drop the local entry.
+ *  - server has neither error nor report: the observe may not have persisted →
+ *    keep the local diagnostic so a real failure is not hidden. */
+export function authoritativeSharedFailures(
+  local: ReadonlyArray<{ row: string; error: string; failure?: SharedFailure }>,
+  rows: ReadonlyArray<{ target: string; error?: string; failure?: SharedFailure; status?: ReportStatus }>,
+): Array<{ row: string; error: string; failure?: SharedFailure }> {
   const byTarget = new Map(rows.map(row => [row.target, row]));
-  return local.map(entry => {
+  const out: Array<{ row: string; error: string; failure?: SharedFailure }> = [];
+  for (const entry of local) {
     const server = byTarget.get(entry.row);
-    return server?.error ? { ...entry, error: server.error, failure: server.failure } : entry;
-  });
+    if (server?.error) {
+      out.push({ row: entry.row, error: server.error, failure: server.failure ?? entry.failure });
+    } else if (server?.status) {
+      continue;
+    } else {
+      out.push({ row: entry.row, error: entry.error, failure: entry.failure });
+    }
+  }
+  return out;
+}
+
+const TERMINAL_LAUNCH_STATES = new Set(['failed', 'cancelled', 'delivery_unknown']);
+/** Classify a terminal start() receipt as a fresh start failure vs a replay of
+ *  an operation prepare already returned in a terminal state. Non-terminal
+ *  outcomes (e.g. awaiting_proof) need no failure stage. */
+export function sharedLaunchStage(preparedState: string | undefined, operationState: string): SharedFailure['stage'] | undefined {
+  if (!TERMINAL_LAUNCH_STATES.has(operationState)) return undefined;
+  return preparedState && TERMINAL_LAUNCH_STATES.has(preparedState) ? 'resume' : 'start';
 }
 
 /** Validate the mutually exclusive `dispatch tree --shared-run` query flags. */
@@ -164,7 +187,7 @@ export interface SharedViewPublication {
 export interface SharedViewRow {
   target: string; role?: string; startedAt?: number; kickoff?: string;
   accepted?: boolean; timedOut?: boolean; status?: ReportStatus;
-  state: ReportStatus | 'in_progress' | 'failed' | 'unaccepted';
+  state: ReportStatus | 'in_progress' | 'failed' | 'unaccepted' | 'dispatched';
   updatedAt: number; summary?: string; error?: string; failure?: SharedFailure;
   reportRef?: SharedViewReportRef; publications: SharedViewPublication[];
 }
@@ -263,10 +286,25 @@ export function sharedView(run: SharedRun, cardEnabled: boolean) {
     card: cardEnabled ? run.card?.id ?? 'pending' : 'disabled',
     rows: run.rows.map(row => {
       const latest = row.reports.at(-1);
-      return { target: row.target, role: row.role, startedAt: row.kickoff?.at, kickoff: row.kickoff?.id,
+      const kickoffId = row.kickoff?.id;
+      // Legacy ou_ targets have no app-authenticated report/acceptance probe;
+      // a stored kickoff is the same delivery evidence the CLI success check uses.
+      const legacyDispatched = row.target.startsWith('ou_') && !!kickoffId;
+      const state = latest?.status
+        ?? (row.accepted ? 'in_progress'
+          : row.error ? 'failed'
+          : legacyDispatched ? 'dispatched'
+          : 'unaccepted');
+      const effectTimes = [
+        row.updatedAt ?? 0,
+        latest?.publish.queuedAt ?? 0, latest?.publish.at ?? 0,
+        latest?.relay?.queuedAt ?? 0, latest?.relay?.at ?? 0,
+        row.kickoff?.at ?? run.root.at,
+      ];
+      return { target: row.target, role: row.role, startedAt: row.kickoff?.at, kickoff: kickoffId,
         accepted: row.accepted ?? false, timedOut: row.timedOut, status: latest?.status,
-        state: latest?.status ?? (row.accepted ? 'in_progress' : row.error ? 'failed' : 'unaccepted'),
-        updatedAt: Math.max(row.updatedAt ?? 0, latest?.publish.queuedAt ?? 0, row.kickoff?.at ?? run.root.at),
+        state,
+        updatedAt: Math.max(...effectTimes),
         summary: latest?.content.slice(0, 200), error: row.error, failure: row.failure,
         reportRef: latest && { runId: run.id, row: row.target, reportId: latest.id },
         publications: row.reports.map(r => ({ reportId: r.id, messageId: r.publish.id, unknown: r.publish.unknown, error: r.publish.error, relay: r.relay })) };

@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { assertReplayWindow, authoritativeSharedFailures, createSharedRun, crossTurnRecovery, invalidSharedTreeQuery, mergeSharedErrorObservation, normalizeSharedFailure, recordSharedReport, restorePriorOriginFailure, sharedFailureFromDispatchError, sharedFailureFromLaunch, sharedLaunchId, sharedRow, sharedView, readSharedReport, sharedCard, sharedSpec, sharedTransaction, type SharedRun } from '../src/core/shared-dispatch.js';
+import { assertReplayWindow, authoritativeSharedFailures, createSharedRun, crossTurnRecovery, invalidSharedTreeQuery, mergeSharedErrorObservation, normalizeSharedFailure, recordSharedReport, restorePriorOriginFailure, sharedFailureFromDispatchError, sharedFailureFromLaunch, sharedLaunchId, sharedLaunchStage, sharedRow, sharedView, readSharedReport, sharedCard, sharedSpec, sharedTransaction, type SharedRun } from '../src/core/shared-dispatch.js';
 import { projectSharedRun } from '../src/services/shared-dispatch-projection.js';
 import { computeInputHash } from '../src/utils/canonical-input-hash.js';
 import { parseDispatchArgs } from '../src/cli/dispatch-args.js';
@@ -120,6 +120,34 @@ it('commits a new report while a previous publication is waiting and starts repl
   await projectSharedRun(store, run.id, run.sourceApp, undefined, io);
   expect(io.replyMessage).toHaveBeenCalledTimes(2);
   expect(io.sendMessage).not.toHaveBeenCalled();
+});
+
+it('uses the injected unified display-name resolver for card titles', async () => {
+  await report('cli_a', 'a1', 'completed', 'A done');
+  const sent: string[] = [];
+  const io = {
+    replyMessage: vi.fn(async () => 'om_reply'),
+    sendMessage: vi.fn(async (_app: string, _chat: string, content: string) => { sent.push(content); return 'om_card'; }),
+    updateMessage: vi.fn(async () => {}), isTaskTreeCardGone: () => false,
+    isDispatchTaskTreeCardEnabled: () => true, getMessageThreadId: async () => null, relay: vi.fn(async () => {}),
+  };
+  await projectSharedRun(store, run.id, run.sourceApp, 'feishu', io, (id) => id === 'cli_a' ? '显式别名' : undefined);
+  expect(sent.join('')).toContain('显式别名');
+});
+
+it('advances row updatedAt when a report publication commits', async () => {
+  await report('cli_a', 'a1', 'completed', 'A');
+  await sharedTransaction(store, run.id, async (current, save) => { sharedRow(current, 'cli_a').updatedAt = 0; save(); });
+  const io = {
+    replyMessage: vi.fn(async () => 'om_reply'),
+    sendMessage: vi.fn(async () => 'om_card'), updateMessage: vi.fn(async () => {}),
+    isTaskTreeCardGone: () => false, isDispatchTaskTreeCardEnabled: () => false,
+    getMessageThreadId: async () => null, relay: vi.fn(async () => {}),
+  };
+  await projectSharedRun(store, run.id, run.sourceApp, undefined, io);
+  const row = await sharedTransaction(store, run.id, async current => sharedRow(current, 'cli_a'));
+  expect(row.reports[0]!.publish.id).toBe('om_reply');
+  expect(row.updatedAt).toBeGreaterThan(0);
 });
 
 it('polls mixed rows with the card disabled and resolves an unpublished full report', async () => {
@@ -280,8 +308,53 @@ describe('shared failure diagnostics', () => {
     const out = authoritativeSharedFailures(local, rows);
     expect(out[0]!.error).toBe('DELIVERY_UNKNOWN');
     expect(out[0]!.failure?.recovery).toBe('verify_delivery');
-    // An observe that never persisted keeps the local diagnostic.
-    expect(out[1]).toEqual(local[1]);
+    // An observe that never persisted and a row with no report keeps the local diagnostic.
+    expect(out[1]).toEqual({ row: 'cli_b', error: 'net_down' });
+  });
+
+  it('drops a local failure once a report cleared the server error, but keeps structured failure for error-only old daemons', () => {
+    const local = [
+      { row: 'cli_done', error: 'DELIVERY_UNKNOWN', failure: { stage: 'start' as const, reason: 'DELIVERY_UNKNOWN', recovery: 'verify_delivery' as const } },
+      { row: 'cli_old', error: 'POLICY_DENIED', failure: { stage: 'prepare' as const, reason: 'dispatchLaunchPolicy is disabled', recovery: 'new_batch' as const } },
+    ];
+    const rows = [
+      { target: 'cli_done', status: 'completed' as const },
+      { target: 'cli_old', error: 'POLICY_DENIED' },
+    ];
+    const out = authoritativeSharedFailures(local, rows);
+    expect(out).toHaveLength(1);
+    expect(out[0]!.row).toBe('cli_old');
+    expect(out[0]!.failure?.reason).toBe('dispatchLaunchPolicy is disabled');
+  });
+
+  it('classifies fresh vs replayed start terminal outcomes', () => {
+    expect(sharedLaunchStage('prepared', 'failed')).toBe('start');
+    expect(sharedLaunchStage('prepared', 'delivery_unknown')).toBe('start');
+    expect(sharedLaunchStage('preparing', 'failed')).toBe('start');
+    expect(sharedLaunchStage('failed', 'failed')).toBe('resume');
+    expect(sharedLaunchStage('delivery_unknown', 'delivery_unknown')).toBe('resume');
+    expect(sharedLaunchStage('prepared', 'awaiting_proof')).toBeUndefined();
+  });
+
+  it('marks legacy ou_ rows with a kickoff as dispatched rather than unaccepted', () => {
+    run.rows = [
+      { target: 'ou_legacy', role: 'bot', reports: [], kickoff: { at: 1, id: 'om_kick' } },
+      { target: 'ou_none', role: 'bot', reports: [] },
+    ] as SharedRun['rows'];
+    const view = sharedView(run, false);
+    expect(view.rows[0]!.state).toBe('dispatched');
+    expect(view.rows[1]!.state).toBe('unaccepted');
+  });
+
+  it('advances updatedAt when publication/relay effect timestamps exist', () => {
+    run.rows[0]!.kickoff = { at: 1, id: 'om_kick' };
+    run.rows[0]!.reports = [{
+      session: 's', id: 'r1', status: 'in_progress', content: 'x',
+      publish: { queuedAt: 1000, at: 5000, id: 'om_pub' },
+      relay: { queuedAt: 1000, at: 7000, id: 'relay_1' },
+    }];
+    const view = sharedView(run, false);
+    expect(view.rows[0]!.updatedAt).toBe(7000);
   });
 
   it('validates the shared-run query flag combinations', () => {

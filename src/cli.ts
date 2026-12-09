@@ -201,7 +201,7 @@ import { scheduleTimeZone } from './utils/timezone.js';
 import { expandHomePath, invalidWorkingDirs } from './utils/working-dir.js';
 import { firstPositional, unknownFlags } from './cli/arg-utils.js';
 import { defaultStatFile, parseSendInvocation, validateClientSendInvocation, type ClientSendPlan } from './cli/send-invocation.js';
-import { SHARED_ROUTE, authoritativeSharedFailures, invalidSharedTreeQuery, restorePriorOriginFailure, sharedFailureFromDispatchError, sharedFailureFromLaunch, type SharedFailure, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
+import { SHARED_ROUTE, authoritativeSharedFailures, invalidSharedTreeQuery, restorePriorOriginFailure, sharedFailureFromDispatchError, sharedFailureFromLaunch, sharedLaunchStage, type SharedFailure, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
 import { computeInputHash } from './utils/canonical-input-hash.js';
 import { decodeDispatchBriefBase64, dispatchRelayTimeoutMs, parseDispatchArgs, topicDispatchDirectory, type DispatchArgs } from './cli/dispatch-args.js';
 import { renderDispatchTaskTreeText, safeRequirementUrl, type TaskTree } from './core/dispatch-task-tree.js';
@@ -19106,7 +19106,12 @@ function dispatchTreeWantsJson(rest: readonly string[]): boolean {
 }
 
 function isDispatchTreeJsonInvocation(cmd: string | undefined, rest: readonly string[]): boolean {
-  return cmd === 'dispatch' && rest[0] === 'tree' && dispatchTreeWantsJson(rest.slice(1));
+  if (cmd !== 'dispatch' || rest[0] !== 'tree') return false;
+  const treeArgs = rest.slice(1);
+  // The shared-run query promises a fixed JSON contract even without --json, so
+  // the early workflow/Riff/transport guards must emit structured errors too.
+  const sharedQuery = treeArgs.some(token => token === '--shared-run' || token.startsWith('--shared-run='));
+  return dispatchTreeWantsJson(treeArgs) || sharedQuery;
 }
 
 /** Exit a `dispatch tree` invocation with either the human line or the
@@ -20007,6 +20012,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     const started = await coordinator.start(dispatchId);
     if (!started.ok) return { success: false, targetAppIds: [target.appId], dispatchId, stage: 'start' as const, ...started };
     const operation = started.operation;
+    const launchStage = sharedLaunchStage(prepared.operation.state, operation.state);
     return {
       success: operation.state === 'awaiting_proof',
       taskSent: operation.state === 'awaiting_proof',
@@ -20018,6 +20024,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       threadId: null,
       chatId: targetChatId,
       repo: startTopic?.workingDir ?? repo ?? null,
+      ...(launchStage ? { stage: launchStage } : {}),
       ...('errorCode' in operation ? { errorCode: operation.errorCode } : {}),
       ...dispatchLaunchInspection(operation),
     };
