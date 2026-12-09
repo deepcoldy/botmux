@@ -155,20 +155,22 @@ it('rechecks recipient classification after an operator changes the turn while l
 });
 it.each(['token', 'recipient', 'verify', 'transfer'] as const)('settles the route deadline during %s and fences its late SDK continuation', async boundary => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] }); let waiting = false, settled = false;
-  const slow = async () => { waiting = true; await new Promise(r => setTimeout(r, 200000)); };
+  // Signal promises replace fixed-count setImmediate pumps: under saturated CI
+  // shards a 200-turn bound is exhausted before the loopback request reaches the
+  // mock. Awaiting the signal is load-tolerant and never advances fake timers.
+  let markWaiting: () => void = () => {};
+  const waitingReached = new Promise<void>(resolve => { markWaiting = resolve; });
+  const slow = async () => { waiting = true; markWaiting(); await new Promise(r => setTimeout(r, 200000)); };
   if (boundary === 'token') vi.mocked(bots.getBotClient).mockReturnValue({ tokenManager: { getTenantAccessToken: async () => { await slow(); return 'bot-token'; } } } as any);
   if (boundary === 'recipient') vi.mocked(recipients.resolveLarkDocumentRecipient).mockImplementation(async () => { await slow(); return { memberType: 'openid', memberId: 'ou_requester', openId: 'ou_requester', source: 'requester' }; });
   if (boundary === 'verify') vi.mocked(executor.verifyLarkDocumentOwner).mockReset().mockImplementation(async () => { await slow(); return false; });
   if (boundary === 'transfer') { vi.mocked(executor.verifyLarkDocumentOwner).mockResolvedValue(false); vi.mocked(executor.transferLarkDocumentOwner).mockImplementation(slow); }
-  const operation = create().then(async response => { settled = true; return response.json(); });
-  for (let i = 0; i < 200 && !waiting; i++) await new Promise(r => setImmediate(r));
+  let markSettled: () => void = () => {};
+  const settledReached = new Promise<void>(resolve => { markSettled = resolve; });
+  const operation = create().then(async response => { settled = true; markSettled(); return response.json(); });
+  await waitingReached;
   expect(waiting).toBe(true); await vi.advanceTimersByTimeAsync(150001);
-  // Poll real setImmediate turns until the deadline response propagates. A fixed
-  // small pump count is starved under saturated CI shards (the deep recipient
-  // rejection -> IPC -> HTTP -> fetch chain needs more turns), which falsely
-  // sampled deadlineSettled=false. setImmediate is not faked here, so pumping it
-  // cannot advance the late 200s SDK timer and does not weaken the fence proof.
-  for (let i = 0; i < 2000 && !settled; i++) await new Promise(r => setImmediate(r));
+  await settledReached;
   const deadlineSettled = settled;
   const createsAtDeadline = vi.mocked(executor.executeHostLarkDocument).mock.calls.length;
   const transfersAtDeadline = vi.mocked(executor.transferLarkDocumentOwner).mock.calls.length;
@@ -181,13 +183,16 @@ it.each(['token', 'recipient', 'verify', 'transfer'] as const)('settles the rout
 
 it('permits recovery before the retired verification finishes and preserves the new committed state', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] }); let waiting = false, settled = false;
-  vi.mocked(executor.verifyLarkDocumentOwner).mockReset().mockImplementation(async () => { waiting = true; await new Promise(r => setTimeout(r, 200000)); return false; });
-  const operation = create().then(async response => { settled = true; return response.json(); });
-  for (let i = 0; i < 200 && !waiting; i++) await new Promise(r => setImmediate(r));
+  let markWaiting: () => void = () => {};
+  const waitingReached = new Promise<void>(resolve => { markWaiting = resolve; });
+  vi.mocked(executor.verifyLarkDocumentOwner).mockReset().mockImplementation(async () => { waiting = true; markWaiting(); await new Promise(r => setTimeout(r, 200000)); return false; });
+  let markSettled: () => void = () => {};
+  const settledReached = new Promise<void>(resolve => { markSettled = resolve; });
+  const operation = create().then(async response => { settled = true; markSettled(); return response.json(); });
+  await waitingReached;
   expect(waiting).toBe(true); await vi.advanceTimersByTimeAsync(150001);
-  for (let i = 0; i < 2000 && !settled; i++) await new Promise(r => setImmediate(r));
+  await settledReached;
   const settledAtDeadline = settled;
-  if (!settled) { await vi.advanceTimersByTimeAsync(50000); await operation; }
   expect(settledAtDeadline).toBe(true); const first = await operation;
   expect(first).toMatchObject({ result: { document_delivery: { status: 'timed_out', document_id: 'doc_created' } } });
   session.managedTurnOrigin.turnId = 'om_recovery'; session.managedTurnOrigin.identityTurnId = 'om_recovery';
