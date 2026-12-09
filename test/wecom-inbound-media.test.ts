@@ -15,6 +15,7 @@ import {
 } from '../src/im/wecom/gateway/media.js';
 import { normalizeWecomMessage } from '../src/im/wecom/protocol/messages.js';
 import { WecomBridge, type WecomCore } from '../src/im/wecom/gateway/bridge.js';
+import { CoreRejectedError } from '../src/im/wecom/gateway/core-client.js';
 import type { WecomInboundMessage } from '../src/im/wecom/protocol/types.js';
 import type { TriggerRequest } from '../src/services/trigger-types.js';
 
@@ -215,5 +216,100 @@ describe('企微入站媒体：桥接', () => {
     expect(request.envelope.rawText).toContain('解释一下');
     expect(request.instruction).not.toContain('<attachments>');
     expect(f.transport.reply).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'm3' }), expect.stringContaining('图片、文件'));
+  });
+});
+
+// 独立评审补充：把变异分析中没有区分力的几条新防线/接线钉成行为测试。
+describe('企微入站媒体：评审补充的完整性与交叠覆盖', () => {
+  it('填充长度自洽但内部填充字节错误时拒绝（逐字节校验不能省）', () => {
+    const key = Buffer.from(aesKey, 'base64');
+    // 末字节是合法 pad=3，但倒数第二个填充字节被改成 0。
+    const bad = Buffer.alloc(32, 0);
+    bad[29] = 3;
+    bad[30] = 0;
+    bad[31] = 3;
+    const cipher = createCipheriv('aes-256-cbc', key, key.subarray(0, 16));
+    cipher.setAutoPadding(false);
+    const ciphertext = Buffer.concat([cipher.update(bad), cipher.final()]);
+    expect(() => decryptWecomMedia(ciphertext, aesKey)).toThrow(/padding/);
+  });
+
+  it('密文落在读取上限内、解密后明文却超过上限时拒收', async () => {
+    const dir = tempDir();
+    const plain = randomBytes(11);
+    await expect(saveWecomAttachments('m-plain-cap', [{ type: 'file', url: 'https://w/plain', aesKey }], {
+      dir, maxBytes: 10,
+      download: downloads({ 'https://w/plain': { body: encrypt(plain, aesKey) } }),
+    })).rejects.toMatchObject({ reason: 'too_large' });
+  });
+
+  it('无 Content-Length 的流式响应超限时取消读取，不在内存里攒完整响应', async () => {
+    const dir = tempDir();
+    let cancelled = false;
+    const stream = new ReadableStream({
+      start(controller) {
+        for (let i = 0; i < 8; i++) controller.enqueue(Buffer.alloc(8, 0x61));
+        controller.close();
+      },
+      cancel() { cancelled = true; },
+    });
+    const download = vi.fn(async () => new Response(stream, { status: 200 })) as unknown as typeof fetch;
+    await expect(saveWecomAttachments('m-stream-cap', [{ type: 'file', url: 'https://w/stream' }], {
+      dir, maxBytes: 10, download,
+    })).rejects.toMatchObject({ reason: 'too_large' });
+    expect(cancelled).toBe(true);
+  });
+
+  function bridgeFixture(download?: typeof fetch, trigger?: WecomCore['trigger']) {
+    const dir = tempDir();
+    const transport = { reply: vi.fn(async () => {}), send: vi.fn(async () => {}) };
+    const core: WecomCore = {
+      trigger: trigger ?? vi.fn(async (_r: TriggerRequest) => ({ ok: true, triggerId: 't1', target: { kind: 'turn', sessionId: 's1' } })),
+      result: vi.fn(async () => ({ ok: true, state: 'completed', output: { content: 'answer' } })),
+      interrupt: vi.fn(async () => {}),
+    };
+    const mediaDir = join(dir, 'attachments', 'local_wecom_x');
+    const bridge = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice'], transport, core,
+      media: { dir: mediaDir, download },
+    } as any);
+    return { bridge, core, transport, mediaDir };
+  }
+  const imageMessage = (messageId: string): WecomInboundMessage => ({
+    messageId, userId: 'alice', conversationId: 'alice', chatType: 'single', text: '',
+    attachments: [{ type: 'image', url: 'https://w/img', aesKey }], replyContext: { requestId: `req-${messageId}` },
+  });
+
+  it('桥接：引用消息里的图片在媒体开启时下载并以 source="quote" 列入清单', async () => {
+    const f = bridgeFixture(downloads({ 'https://w/q': { body: encrypt(png, aesKey) } }));
+    const message: WecomInboundMessage = {
+      messageId: 'mq1', userId: 'alice', conversationId: 'alice', chatType: 'single', text: '解释一下',
+      attachments: [],
+      quote: { type: 'image', text: '', attachments: [{ type: 'image', url: 'https://w/q', aesKey }] },
+      replyContext: { requestId: 'req-mq1' },
+    };
+    await f.bridge.receive(message);
+    await f.bridge.tick();
+    expect(f.core.trigger).toHaveBeenCalledTimes(1);
+    const request = vi.mocked(f.core.trigger).mock.calls[0][0];
+    const path = join(f.mediaDir, 'wecom-mq1', 'image-1.png');
+    expect(request.instruction).toContain(`<image n="1" path="${path}" mime_type="image/png" source="quote" />`);
+    expect(request.envelope.rawText).toContain('解释一下');
+  });
+
+  it('桥接：core 会话失效而重建新会话时，原附件清单仍带进新请求', async () => {
+    const trigger = vi.fn()
+      .mockRejectedValueOnce(new CoreRejectedError('session gone', 404, 'session_not_found'))
+      .mockResolvedValueOnce({ ok: true, triggerId: 't2', target: { kind: 'turn', sessionId: 'sess-new' } });
+    const f = bridgeFixture(downloads({ 'https://w/img': { body: encrypt(png, aesKey) } }), trigger);
+    const message = imageMessage('mrenew');
+    f.bridge.state.routes[f.bridge.routeForMessage(message)] = 'sess-old';
+    await f.bridge.receive(message);
+    await f.bridge.tick();
+    expect(trigger).toHaveBeenCalledTimes(2);
+    const renewed = trigger.mock.calls[1][0] as TriggerRequest;
+    expect(renewed.target.sessionId).toBeUndefined();
+    expect(renewed.instruction).toContain(join(f.mediaDir, 'wecom-mrenew', 'image-1.png'));
+    expect(renewed.instruction).toContain('<attachments>');
   });
 });
