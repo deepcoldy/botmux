@@ -238,9 +238,16 @@ describe('WeCom gateway control, config discovery, and native command triggers',
     cleanups.push(() => rmSync(root2, { recursive: true, force: true }));
     mkdirSync(join(root2, 'unscanned'));
     writeFileSync(join(root2, 'unscanned', 'hidden.json'), '{}');
-    await Promise.all([registerWecomConfig(join(root2, 'one.json'), root2), registerWecomConfig(join(root2, 'two.json'), root2)]);
-    expect(readWecomConfigPaths(root2)).toEqual(expect.arrayContaining([join(root2, 'config.json'), join(root2, 'one.json'), join(root2, 'two.json')]));
-    expect(readWecomConfigPaths(root2)).toHaveLength(3);
+    // Wide concurrent fan-out: every registration serializes on the same
+    // config-registry lock and performs a durable fsync write inside it. The
+    // old 100ms lock-wait budget turned this shape into FILE_LOCK_TIMEOUT on a
+    // loaded CI runner (two registrations already reproduced it); all
+    // registrations must succeed and every path must land exactly once.
+    const concurrentFiles = Array.from({ length: 12 }, (_, i) => join(root2, `concurrent-${i}.json`));
+    await Promise.all(concurrentFiles.map(file => registerWecomConfig(file, root2)));
+    const expectedPaths = [join(root2, 'config.json'), ...concurrentFiles];
+    expect(readWecomConfigPaths(root2)).toEqual(expect.arrayContaining(expectedPaths));
+    expect(readWecomConfigPaths(root2)).toHaveLength(expectedPaths.length);
   });
 
   it('WeCom native command triggers render scoped templates, freeze admitted requests, and reject forbidden commands', async () => {
