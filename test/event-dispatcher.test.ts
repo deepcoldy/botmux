@@ -345,6 +345,7 @@ vi.mock('../src/im/lark/transport/resilient-ws-client.js', () => ({
 
 import { __resetAnchorQueues } from '../src/utils/anchor-serializer.js';
 import { clearVisibleThreadMessages, getVisibleThreadMessage } from '../src/im/lark/visible-thread-fallback.js';
+import { threadPositionCache } from '../src/im/lark/thread-position-cache.js';
 import { __pollMessageListenersOnceForTest, __recoverDurablePrimaryIngressOnceForTest, __resetListenerCircuitsForTest, __setListenerClockForTest, __resetMessageListenerPollCursorForTest, __resetEventClaimsForTest, __resetChatStatsForTest, canOperate, canTalk, createLarkEventDispatcherRuntime, decideRouting, ensureBotOpenId, getGroupStats, isBotMentioned, learnSameOwnerSiblingCrossRef, maybeApplyForceTopicOverride, mentionsAnotherInChatMember, mentionsAnotherMember, markForwardFollowupsSessionsReady, primaryIngressRecoveryScope, rawMessageIngressAnchor, startLarkEventDispatcher, updateBotOpenIdCrossRef, writeBotInfoFile, type EventHandlers } from '../src/im/lark/event-dispatcher.js';
 import * as secretaryV2Command from '../src/secretary-v2/command.js';
 import { resetAssistantMultiUserNoticesForTest } from '../src/im/lark/assistant-command.js';
@@ -417,6 +418,77 @@ beforeEach(() => {
   // leak one scenario's group shape into the next.
   mockGetChatInfo.mockReset().mockResolvedValue({ userCount: 3, botCount: 1 });
   mockIsChatManager.mockReset().mockResolvedValue(false);
+});
+
+describe('im.message.receive_v1 — board topic observation', () => {
+  it.each(['direct', 'durable'] as const)('refreshes 73 -> 74 -> 73 after a threadless recall through the %s dispatcher with group context disabled', async kind => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    setGroupContextSettingsResolver(() => ({ enabled: false, maxContextChars: 4000 }));
+    const enqueuePrimary = vi.fn(async () => ({ kind: 'inserted' as const }));
+    const persistPrimaryGroupContextRecall = vi.fn(async () => undefined);
+    const runtime = createLarkEventDispatcherRuntime(MY_APP_ID, 'secret', { ...makeHandlers(), captureHumanInput: vi.fn(() => true) },
+      'feishu', undefined, kind === 'durable' ? { enqueuePrimary, persistPrimaryGroupContextRecall } : {});
+    runtime.connect();
+    const thread = `omt_board_recall_${kind}`;
+    let finishLookup!: (position: number) => void;
+    const load = vi.fn<() => Promise<number>>()
+      .mockResolvedValueOnce(73)
+      .mockImplementationOnce(() => new Promise(resolve => { finishLookup = resolve; }))
+      .mockResolvedValueOnce(73);
+    const consume = (eventType: 'lark.im.message.receive_v1' | 'lark.im.message.recalled_v1', data: any) => runtime.processDurableMessage({
+      eventType, eventId: `${eventType}:${MY_APP_ID}:board-${kind}`,
+      partitionKey: `lark-message-routing:${MY_APP_ID}:chat-board`, larkAppId: MY_APP_ID,
+      messageId: 'msg-board-recalled-latest', attempts: 1, data,
+    }, {
+      claim: { event: { eventId: `board-${kind}`, partitionKey: `board-${kind}`, payload: {}, visibleAt: 1, createdAt: 1 },
+        workerId: 'primary-worker', claimEpoch: 1, claimUntil: Date.now() + 60_000, attempts: 1 },
+      signal: new AbortController().signal, queuePostAdmissionOutput: () => undefined,
+    });
+    try {
+      await threadPositionCache.refresh(MY_APP_ID, [thread], load)?.wait;
+      expect(threadPositionCache.get(MY_APP_ID, thread)).toBe(73);
+      const received = makeUserMessageEvent({ senderOpenId: USER_OPEN_ID, content: JSON.stringify({ text: 'progress' }),
+        threadId: thread, messageId: 'msg-board-recalled-latest', chatId: 'chat-board' });
+      await capturedHandlers['im.message.receive_v1'](received);
+      expect(load).toHaveBeenCalledOnce();
+      const refreshed = threadPositionCache.refresh(MY_APP_ID, [thread], load);
+      await Promise.resolve();
+      expect(load).toHaveBeenCalledTimes(2);
+      if (kind === 'durable') await consume('lark.im.message.receive_v1', received);
+      finishLookup(74);
+      await refreshed?.wait;
+      expect(threadPositionCache.get(MY_APP_ID, thread)).toBe(74);
+      const recalled = { event_id: `board-recall-${kind}`, chat_id: 'chat-board', message_id: 'msg-board-recalled-latest', recall_time: String(Date.now()) };
+      await capturedHandlers['im.message.recalled_v1'](recalled);
+      if (kind === 'durable') await consume('lark.im.message.recalled_v1', recalled);
+      expect(load).toHaveBeenCalledTimes(2);
+      expect(threadPositionCache.get(MY_APP_ID, thread)).toBe(74);
+      await threadPositionCache.refresh(MY_APP_ID, [thread], load)?.wait;
+      expect(threadPositionCache.get(MY_APP_ID, thread)).toBe(73);
+      expect(load).toHaveBeenCalledTimes(3);
+      expect(persistPrimaryGroupContextRecall).not.toHaveBeenCalled();
+    } finally {
+      runtime.close();
+      _resetGroupContextIngestForTest();
+    }
+  });
+  it('dirties an already tracked native topic before an early capture, without querying', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    const handlers = { ...makeHandlers(), captureHumanInput: vi.fn(() => true) };
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+    const load = vi.fn(async () => 17);
+    await threadPositionCache.refresh(MY_APP_ID, ['omt_board_observed'], load)?.wait;
+    const event = makeUserMessageEvent({ senderOpenId: USER_OPEN_ID, content: JSON.stringify({ text: 'progress' }),
+      threadId: 'omt_board_observed', messageId: 'msg-board-observation' });
+    capturedHandlers['im.message.receive_v1'](event);
+    expect(handlers.captureHumanInput).toHaveBeenCalledOnce();
+    expect(load).toHaveBeenCalledOnce();
+    await threadPositionCache.refresh(MY_APP_ID, ['omt_board_observed'], load)?.wait;
+    expect(load).toHaveBeenCalledTimes(2);
+    capturedHandlers['im.message.receive_v1']({ ...event, message: { ...event.message, thread_id: 'omt_untracked' } });
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(threadPositionCache.get(MY_APP_ID, 'omt_untracked')).toBeUndefined();
+  });
 });
 
 describe('im.message.receive_v1 — forwarded topic clarification coalescing', () => {

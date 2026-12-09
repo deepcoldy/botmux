@@ -16,6 +16,7 @@ import {
 } from './adapters/cli/codex-app-turn.js';
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
 import { CODEX_APP_ACTIVE_WRITER_EXIT_CODE } from './services/codex-app-runner-protocol.js';
+import { CODEX_RATE_LIMIT_ERROR_CODE } from './services/codex-transcript.js';
 import { codexAppTurnFailureCode } from './services/codex-app-failure.js';
 import { captureCodexAppProcessIdentity, type CodexAppProcessIdentity } from './services/codex-app-process-attestation.js';
 import {
@@ -926,6 +927,7 @@ function emitRunnerState(
     // signed state. The worker uses this field as a runtime type-ahead gate;
     // authentication alone never releases a prompt.
     acceptingInput: runnerReady,
+    emitsTerminalRateLimit: true,
     ...(runnerReady && threadId ? { sideQuestionThreadId: threadId } : {}),
     ...(busy && tracksTurn && activeReplyTurnId ? { activeReplyTurnId } : {}),
     ...(client?.processIdentity ? { processIdentity: client.processIdentity } : {}),
@@ -1412,9 +1414,22 @@ function rebuildReconciledFinal(turn: JsonObject, userItemIndex: number): string
   return '';
 }
 
+function applyNativeFailure(turn: ActiveTurn, nativeTurn: JsonObject): void {
+  turn.failureCode = turn.interruptRequested && nativeTurn.status === 'interrupted'
+    ? 'cancelled' : codexAppTurnFailureCode(nativeTurn);
+  if (nativeTurn.status !== 'failed') return;
+  const error = nativeTurn.error;
+  const status = error?.codexErrorInfo?.responseTooManyFailedAttempts?.httpStatusCode
+    ?? error?.codex_error_info?.response_too_many_failed_attempts?.http_status_code;
+  if (status === 429) {
+    turn.failureCode = CODEX_RATE_LIMIT_ERROR_CODE;
+    turn.finalText = typeof error.message === 'string' && error.message
+      ? `Codex App turn failed: ${error.message}` : 'Codex App turn failed: HTTP 429';
+  }
+}
+
 function completeActiveTurnFromNative(turn: ActiveTurn, nativeTurn: JsonObject, exactIndex?: number): void {
   if (activeTurn !== turn || turn.completed || !isTerminalNativeTurn(nativeTurn)) return;
-  turn.failureCode = turn.interruptRequested && nativeTurn.status === 'interrupted' ? 'cancelled' : codexAppTurnFailureCode(nativeTurn);
   if (exactIndex !== undefined) {
     turn.finalText = rebuildReconciledFinal(nativeTurn, exactIndex);
     turn.allAgentText = '';
@@ -1423,6 +1438,7 @@ function completeActiveTurnFromNative(turn: ActiveTurn, nativeTurn: JsonObject, 
   } else if (nativeTurn?.error?.message && !turn.finalText) {
     turn.finalText = `Codex App turn failed: ${String(nativeTurn.error.message)}`;
   }
+  applyNativeFailure(turn, nativeTurn);
   if (typeof nativeTurn?.id === 'string') {
     turn.nativeTurnId = nativeTurn.id;
     if (nativeActiveTurnId === nativeTurn.id) nativeActiveTurnId = undefined;
@@ -2344,7 +2360,7 @@ function settleSteeredCompletion(turn: ActiveTurn, nativeTurn: JsonObject): void
     turn.knownAgentItemIds.clear();
   }
   turn.terminalCompletion = nativeTurn;
-  turn.failureCode = turn.interruptRequested && nativeTurn.status === 'interrupted' ? 'cancelled' : codexAppTurnFailureCode(nativeTurn);
+  applyNativeFailure(turn, nativeTurn);
   if (typeof nativeTurn?.id === 'string' && nativeActiveTurnId === nativeTurn.id) {
     nativeActiveTurnId = undefined;
   }
@@ -2408,7 +2424,7 @@ async function reconcileSteeredGroupFromHistory(
       turn.itemText.clear();
       turn.knownAgentItemIds.clear();
       turn.terminalCompletion = matched;
-      turn.failureCode = turn.interruptRequested && matched.status === 'interrupted' ? 'cancelled' : codexAppTurnFailureCode(matched);
+      applyNativeFailure(turn, matched);
       // R4-B3: the matched turn is now the authoritative native identity for this
       // group — the final marker, native id, and usage drain must all key off
       // matched.id, not the stale pre-history canonical. Compare-and-clear the OLD
@@ -2668,7 +2684,9 @@ function finalizeAcceptedGroup(turn: ActiveTurn): void {
       ...(replyTurnId ? { turnId: replyTurnId } : {}),
       ...(turn.nativeTurnId ? { nativeTurnId: turn.nativeTurnId } : {}),
       content: isReal ? finalText : turn.dutyGuided && isHistoryInput(replyTurnId) ? guidanceReceipt(replyTurnId!) : '',
-      ...(turn.failureCode && (turn.dutyGuided || isReal || cancelled) ? { errorCode: turn.failureCode } : {}),
+      ...(turn.failureCode && (turn.dutyGuided || isReal || cancelled) ? {
+        errorCode: !isReal && turn.failureCode === CODEX_RATE_LIMIT_ERROR_CODE ? 'codex_app_turn_failed' : turn.failureCode,
+      } : {}),
       // The real answer's clock starts at the LAST accepted dispatch so a
       // botmux-send marker emitted before the follow-up landed cannot race
       // ahead and suppress it. A single-member group keeps the turn's own

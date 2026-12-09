@@ -2,7 +2,7 @@ import type { StreamStatus } from '../types.js';
 
 export const SESSION_WAIT_REASONS = [
   'host_memory', 'activation', 'previous_turn', 'cli_start', 'workspace',
-  'repository', 'model_capacity', 'model_limit', 'tool', 'user_input',
+  'repository', 'model_capacity', 'model_limit', 'tool', 'user_input', 'cli_input',
 ] as const;
 export type SessionWaitReason = typeof SESSION_WAIT_REASONS[number];
 
