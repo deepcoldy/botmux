@@ -230,14 +230,19 @@ export function isCorruptSqliteOpenError(err: unknown): boolean {
 }
 
 /**
- * Test-only fault injection for the corruption-recovery race. Invoked from
- * `open()`'s catch after the corruption signature is confirmed and BEFORE
- * lock acquisition, so tests can deterministically widen the cross-process
- * rename window instead of relying on scheduler luck (the 6-process storm
- * only reproduces it under heavy runner load — CI run 48294813953).
+ * Test-only fault injection for the corruption-recovery race.
+ *  - `afterCorruptOpenCatch`: after a corruption signature is confirmed,
+ *    inside the recovery lock, before quarantine/recreate. Lets a test move
+ *    the file to widen the ENOENT window.
+ *  - `afterMainRename`: inside quarantine, immediately after the corrupt main
+ *    DB has been renamed aside but BEFORE its `-wal`/`-shm` companions are
+ *    moved. Lets a deterministic two-process probe hold the recoverer at the
+ *    exact window where a lock-free implicit creator could materialize a fresh
+ *    DB whose active WAL/SHM the recoverer would then rename.
  */
 export interface ProviderUuidRegistryTestHooks {
   afterCorruptOpenCatch?: (path: string, err: unknown) => void;
+  afterMainRename?: (path: string) => void;
 }
 let registryTestHooks: ProviderUuidRegistryTestHooks | undefined;
 export function __testOnly_setProviderUuidRegistryHooks(hooks?: ProviderUuidRegistryTestHooks): void {
@@ -253,35 +258,31 @@ export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
   static open(dbPath?: string): SqliteProviderUuidRegistry {
     const path = dbPath ?? join(botmuxHome(), 'provider-uuid-registry.sqlite');
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    try {
-      return SqliteProviderUuidRegistry.openHealthy(path);
-    } catch (err) {
-      // Only quarantine a genuine corruption of an actual regular DB file.
-      // Permission/busy/path/IO errors must be rethrown without renaming
-      // anything: an unreadable-but-healthy DB opened by another uid must not
-      // be replaced by an empty DB, or two processes would mint different
-      // UUIDs for the same lineage.
-      if (!isCorruptSqliteOpenError(err)) throw err;
-      registryTestHooks?.afterCorruptOpenCatch?.(path, err);
-      // Genuine corruption signature. Serialize quarantine/recreate across
-      // processes so a storm of concurrent openers cannot rename the same
-      // files or race fresh-DB creation. The file-kind
-      // gate runs INSIDE the lock: a peer may have just renamed the main file
-      // away and not yet recreated it, so a pre-lock stat can observe ENOENT
-      // and wrongly rethrow, killing a concurrent opener (self-hosted CI run
-      // 48294813953, bun shard 1/3).
-      const lockPath = `${path}.quarantine.lock`;
-      return withFileLockSync(lockPath, () => {
-        // Inside the lock, re-verify the path first: another process may
-        // already have recovered a healthy registry, in which case use it.
-        try {
-          return SqliteProviderUuidRegistry.openHealthy(path);
-        } catch (recheckErr) {
-          if (!isCorruptSqliteOpenError(recheckErr)) throw recheckErr;
-        }
+    // EVERY open/create/recovery decision shares one cross-process mutex. The
+    // SQLite constructor implicitly CREATES a missing file; if the fast path
+    // ran lock-free, a process could materialize a fresh DB in the window
+    // where the recovery holder has renamed the corrupt main but not yet moved
+    // its -wal/-shm, and the holder would then rename the new opener's active
+    // WAL/SHM — splitting one lineage into two provider UUIDs (a deterministic
+    // two-process probe reproduces the split). Serializing the whole decision
+    // makes that interleaving impossible; the critical section is a local
+    // SQLite open plus DDL, and each process opens this registry at most once.
+    const lockPath = `${path}.quarantine.lock`;
+    return withFileLockSync(lockPath, () => {
+      try {
+        return SqliteProviderUuidRegistry.openHealthy(path);
+      } catch (err) {
+        // Only quarantine a genuine corruption of an actual regular DB file.
+        // Permission/busy/path/IO errors must be rethrown without renaming
+        // anything: an unreadable-but-healthy DB opened by another uid must not
+        // be replaced by an empty DB, or two processes would mint different
+        // UUIDs for the same lineage. The mutex is already held, so no peer can
+        // recover the file between this failed open and the quarantine below.
+        if (!isCorruptSqliteOpenError(err)) throw err;
+        registryTestHooks?.afterCorruptOpenCatch?.(path, err);
         return SqliteProviderUuidRegistry.quarantineAndRecreate(path, err);
-      }, { maxWaitMs: 30_000 });
-    }
+      }
+    }, { maxWaitMs: 30_000 });
   }
 
   /**
@@ -310,14 +311,19 @@ export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
     const message = (originalErr as Error)?.message ?? String(originalErr);
     logger.warn(`[provider-uuid-registry] corrupt registry (${message}); quarantining and recreating under lock`);
     const stamp = Date.now();
-    for (const suffix of ['', '-wal', '-shm']) {
+    const quarantineRename = (suffix: string): void => {
       const file = `${path}${suffix}`;
-      if (existsSync(file)) {
-        try { renameSync(file, `${file}.corrupt-${stamp}`); } catch (renameErr) {
-          logger.warn(`[provider-uuid-registry] quarantine rename failed for ${file}: ${(renameErr as Error)?.message ?? String(renameErr)}`);
-        }
+      if (!existsSync(file)) return;
+      try { renameSync(file, `${file}.corrupt-${stamp}`); } catch (renameErr) {
+        logger.warn(`[provider-uuid-registry] quarantine rename failed for ${file}: ${(renameErr as Error)?.message ?? String(renameErr)}`);
       }
-    }
+    };
+    // Main first: once it is renamed the path is absent, so the test hook
+    // pauses here to expose the implicit-create window to a lock-free opener.
+    quarantineRename('');
+    registryTestHooks?.afterMainRename?.(path);
+    quarantineRename('-wal');
+    quarantineRename('-shm');
     return SqliteProviderUuidRegistry.openHealthy(path);
   }
 
