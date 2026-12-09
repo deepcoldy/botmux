@@ -367,7 +367,9 @@ fill('waitFor', async <T>(
   const timeout = typeof options === 'number' ? options : options?.timeout ?? 1000;
   const interval = typeof options === 'number' ? 50 : options?.interval ?? 50;
   const step = Math.max(1, interval);
-  const deadline = Date.now() + timeout;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeout;
+  let nextPollAt = startedAt;
   // Track how far the FAKE clock has been pumped. A faked `Date.now()` need not
   // advance, so this is the only honest elapsed measure on that path — and it has
   // to be a hard bound, not a generous one: with slack, a condition that only
@@ -400,24 +402,28 @@ fill('waitFor', async <T>(
       await Promise.resolve();
     } else {
       // Real timers: match vitest's `setTimeout(handleTimeout, timeout)` +
-      // `setInterval(checkCallback, interval)` semantics — once wall-clock time
-      // reaches `deadline`, reject immediately with `lastError` without a
-      // post-deadline probe. Under runner CPU load, a sleep clamped to `remaining`
-      // can wake up after `deadline` once a late condition has already become true
-      // (#4866); probing after `deadline` accepted that late condition instead of
-      // timing out. Loop until either `deadline` expires or `nextPollAt` arrives
-      // strictly before `deadline`, so a 1ms-early timer wakeup when `step > remaining`
-      // also cannot trigger a premature probe.
-      const nextPollAt = Date.now() + step;
+      // `setInterval(checkCallback, interval)` semantics — anchor polling to a
+      // fixed cadence from `startedAt` so slow synchronous callbacks do not
+      // drift subsequent polls past the deadline, while strictly rejecting once
+      // wall-clock time reaches `deadline` without any post-deadline probe
+      // (#4866). Loop until either `deadline` expires or `nextPollAt` arrives
+      // strictly before `deadline`, so a 1ms-early timer wakeup when
+      // `nextPollAt > deadline` also cannot trigger a premature probe.
+      nextPollAt += step;
       for (;;) {
         const now = Date.now();
         if (now >= deadline) {
           throw lastError ?? new Error(`vi.waitFor timed out after ${timeout}ms`);
         }
+        if (now >= nextPollAt) {
+          // A slow callback overran one or more cadence slots while still
+          // strictly before `deadline`; catch up to the latest passed slot and
+          // probe immediately (matching setInterval).
+          nextPollAt += Math.floor((now - nextPollAt) / step) * step;
+          break;
+        }
         const wakeAt = Math.min(nextPollAt, deadline);
-        const sleepMs = wakeAt - now;
-        if (sleepMs <= 0) break;
-        await new Promise(resolve => setTimeout(resolve, sleepMs));
+        await new Promise(resolve => setTimeout(resolve, wakeAt - now));
       }
     }
   }

@@ -133,6 +133,29 @@ describe('vi shim parity (vitest reference / bun shim)', () => {
     }
   });
 
+  // Regression for P2 on #4916: under real timers, slow synchronous callbacks
+  // must not drift the polling cadence past the deadline. Vitest anchors probes
+  // to a fixed `setInterval(interval)` cadence from start (0/50/100/150ms) rather
+  // than sleeping a full `interval` after each callback returns.
+  it('waitFor under real timers keeps a fixed polling cadence when synchronous callbacks are slow', async () => {
+    const start = Date.now();
+    let calls = 0;
+    const got = await vi.waitFor(
+      () => {
+        calls += 1;
+        if (Date.now() - start >= 140) return 'fixed-cadence-ok';
+        if (calls === 2 || calls === 3) {
+          const end = Date.now() + 30;
+          while (Date.now() < end) { /* slow synchronous callback */ }
+        }
+        throw new Error('fixed-cadence-not-ready');
+      },
+      { interval: 50, timeout: 180 },
+    );
+    expect(got).toBe('fixed-cadence-ok');
+    expect(calls).toBeGreaterThanOrEqual(4);
+  });
+
   // Fake timers are a separate code path in the shim: vitest's waitFor pumps the
   // faked clock itself, so a naive real `setTimeout` sleep deadlocks there. These
   // four pin the boundary behaviour in both directions — the shim must neither
