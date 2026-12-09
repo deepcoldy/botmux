@@ -43,7 +43,11 @@ describe('identityRefusalLines', () => {
       'current_execution_unverified',
       'bytecloud_region_authorization_required',
     );
-    expect(withoutUrl[2]).toBe('botmux: 下一步：在平台凭据页检查该站点的授权，完成后稍等片刻再重试。');
+    // Behavior: with no URL the guidance must not embed any link; pin the stable
+    // code/reason lines, not the exact Chinese sentence wording.
+    expect(withoutUrl[0]).toBe('botmux: current_execution_unverified [reason=bytecloud_region_authorization_required]');
+    expect(withoutUrl[2]).toContain('平台凭据页');
+    expect(withoutUrl[2]).not.toMatch(/https?:\/\//);
 
     const unrelated = identityRefusalLines(
       'bytedcli',

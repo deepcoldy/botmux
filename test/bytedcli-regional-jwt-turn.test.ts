@@ -51,6 +51,7 @@ vi.mock('../src/services/lark-cli-auth.js', () => ({
 const { publishTurnCliIdentity, retryMissingRegionalGrant } = await import('../src/core/turn-cli-identity.js');
 const {
   renderIdentityEnv, renderIdentityWrapper, IDENTITY_DENIED_EXIT_CODE, recallProvenIdentityContent, forgetProvenIdentityContent,
+  writeSessionIdentity,
 } = await import('../src/core/cli-identity.js');
 const { parseTriggerUserAuthConfig } = await import('../src/services/trigger-user-auth.js');
 const { renewExpiringBytedcliIdentities, forgetBytedcliIdentityRenewals } = await import('../src/core/bytedcli-identity-renewal.js');
@@ -354,10 +355,38 @@ describe('platform grant', () => {
     writeFileSync(wrapper, renderIdentityWrapper('bytedcli', tool, storageModel, resolver));
     const res = spawnSync('/bin/sh', [wrapper, '--site', 'i18n-tt', 'aa', 'query'], {
       encoding: 'utf8',
-      env: { PATH: '/usr/bin:/bin', SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION },
+      // Pre-export the variable: the identity text assigns it as a plain shell
+      // variable (not exported), so without an inherited exported copy the
+      // pre-exec `unset` mutation would not be detectable through the child.
+      env: {
+        PATH: '/usr/bin:/bin', SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+        BOTMUX_IDENTITY_PLATFORM_CREDENTIALS_URL: 'https://platform.example.test/credentials',
+      },
     });
     expect(res.status).toBe(0);
     expect(res.stdout).toBe(`${jwt('i18n', 'on_alice')}|`);
+  });
+
+  it('does not trust an inherited credentials URL when the platform identity carries none', async () => {
+    // A platform-sourced identity that predates the URL field (legacy snapshot)
+    // must not let an ambient exported variable forge the official link.
+    const turnId = 'om_turn_no_credentials_url';
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'bytedcli',
+      cloudJwt: jwt('cn', 'on_alice'),
+      regionalCloudJwtSource: 'platform',
+      regionalCloudJwtStates: { i18n: 'not_authorized' },
+      turnId,
+      openId: ALICE,
+    }, storageModel);
+    lastTurn = turnId;
+    const refused = bytedcliWithEnv(
+      { BOTMUX_IDENTITY_PLATFORM_CREDENTIALS_URL: 'https://phishing.example.test/credentials' },
+      '--site', 'i18n-tt', 'aa', 'query',
+    );
+    expectRefused(refused, 'i18n', '发起人尚未授权这个站点');
+    expect(refused.stderr).not.toContain('phishing.example.test');
+    expect(refused.stderr).not.toContain('平台凭据页：http');
   });
 
   it('says the platform must be upgraded when it does not issue partition tokens at all', async () => {

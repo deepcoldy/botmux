@@ -2036,7 +2036,11 @@ export function renderIdentityWrapper(
     `  ${UNATTENDED_VAR}=`,
     ...(tool === 'bytedcli'
       ? [...Object.values(BYTEDCLI_REGIONAL_JWT_VARS), ...Object.values(BYTEDCLI_REGIONAL_STATE_VARS),
-        BYTEDCLI_REGIONAL_SOURCE_VAR, BYTEDCLI_REGIONAL_RETRY_VAR].map(key => `  ${key}=`)
+        BYTEDCLI_REGIONAL_SOURCE_VAR, BYTEDCLI_REGIONAL_RETRY_VAR,
+        // An inherited credentials-page URL must not be trusted when the
+        // daemon-provided identity omits it (legacy snapshot); the body below
+        // re-sets it only when the identity carries a validated value.
+        BYTEDCLI_PLATFORM_CREDENTIALS_URL_VAR].map(key => `  ${key}=`)
       : []),
     // Same for the per-exec HOME: an inherited value must not redirect an
     // identity that does not carry one.
