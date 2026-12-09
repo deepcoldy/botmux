@@ -27386,9 +27386,16 @@ function applyHerdrWebBindingResult(
  * grid rather than trusting the browser request.
  */
 function broadcastOwnedPaneReadOnlyFollowerGrid(): void {
-  if ((effectiveBackendType !== 'tmux' && effectiveBackendType !== 'hc') || !isPipeMode || lastInitConfig?.adoptMode) return;
-  const size = backend?.getPaneSize?.();
-  if (!size) return;
+  if (lastInitConfig?.adoptMode) return;
+  const supported = effectiveBackendType === 'pty'
+    || effectiveBackendType === 'tmux'
+    || (effectiveBackendType === 'hc' && isPipeMode);
+  if (!supported) return;
+  const size = backend?.getPaneSize?.()
+    ?? (typeof webResizedBackendGrid !== 'undefined' && webResizedBackendGrid?.backend === backend
+      ? { cols: webResizedBackendGrid.cols, rows: webResizedBackendGrid.rows }
+      : undefined);
+  if (!size || size.cols <= 0 || size.rows <= 0) return;
   const payload = `\x1b]1989;follower;${size.cols};${size.rows}\x07`;
   for (const client of wsClients) {
     if (client.readyState === WebSocket.OPEN && !authedClients.has(client)) {
@@ -29586,8 +29593,10 @@ async function captureAndUpload(): Promise<void> {
         const term = renderer.xterm;
         const startY = term.buffer.active.baseY;
         const snap = renderer.rawSnapshot();
+        const shotCols = clamp(term.cols, MIN_RENDER_COLS, MAX_RENDER_COLS);
+        const shotRows = clamp(term.rows, MIN_RENDER_ROWS, MAX_RENDER_ROWS);
         usageLimitContent = snap;
-        pixelHash = createHash('md5').update(snap).digest('hex');
+        pixelHash = `${shotCols}x${shotRows}:${createHash('md5').update(snap).digest('hex')}`;
         if (cliAdapter?.id !== 'antigravity' && dedupKey(pixelHash) === lastShotHash) return;
         usageAware = classifyScreenUsageLimit(snap, projectedRuntimeScreenStatus());
         const key = cliAdapter?.id === 'antigravity' ? dedupKey(pixelHash, usageAware) : dedupKey(pixelHash);
@@ -29595,8 +29604,6 @@ async function captureAndUpload(): Promise<void> {
         previousShotHash = lastShotHash;
         ownedKey = key;
         lastShotHash = key;
-        const shotCols = clamp(term.cols, MIN_RENDER_COLS, MAX_RENDER_COLS);
-        const shotRows = clamp(term.rows, MIN_RENDER_ROWS, MAX_RENDER_ROWS);
         // `captureToPng` is the module-scope lazy wrapper above: the canvas native
         // is still only loaded on first use, never at worker init.
         png = await captureToPng(term, { cols: shotCols, rows: shotRows, startY });
@@ -53141,12 +53148,15 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
         const initialHerdrSize = herdrWebBinding.sync().initialSize;
         // A view capability is observational: it must not resize a shared
         // terminal. Remote Runner already follows the provider grid; owned
-        // tmux pipe and hc sessions need the same rule because their live pane also
-        // drives the Lark screenshot. Letting a narrow read-only browser resize
-        // that pane leaves later screenshots permanently wrapped at its width.
+        // tmux, pty, and hc sessions need the same rule because their live pane/PTY
+        // also drives the Lark screenshot. Letting a read-only browser resize
+        // that shared terminal desyncs or permanently wraps later screenshots.
         const readOnlyFollowsBackendGrid = !hasWrite
           && (effectiveBackendType === 'remote-runner'
-            || ((effectiveBackendType === 'tmux' || effectiveBackendType === 'hc') && isPipeMode && !lastInitConfig?.adoptMode));
+            || (!lastInitConfig?.adoptMode
+              && (effectiveBackendType === 'pty'
+                || effectiveBackendType === 'tmux'
+                || (effectiveBackendType === 'hc' && isPipeMode))));
         if (initialHerdrSize) {
           ws.send(`\x1b]1989;follower;${initialHerdrSize.cols};${initialHerdrSize.rows}\x07`);
         }
@@ -53177,7 +53187,7 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
         // seed. Its FitAddon may still report the browser viewport below, but
         // that resize stays display-local and is not forwarded to the backend.
         if (readOnlyFollowsBackendGrid) {
-          const sz = backend?.getPaneSize?.() ?? { cols: renderCols, rows: renderRows };
+          const sz = backend?.getPaneSize?.() ?? currentWebResizedGridFor(backend) ?? { cols: renderCols, rows: renderRows };
           ws.send(`\x1b]1989;${sz.cols};${sz.rows}\x07`);
         }
         const seed = backend instanceof OrcaBackend
@@ -53215,6 +53225,16 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
               applyHerdrWebBindingResult(ws, result);
               if (!result.backend && !readOnlyFollowsBackendGrid) {
                 backend?.resize(msg.cols, msg.rows);
+                if (backend && !isObserveBackend(backend) && renderer) {
+                  // Non-observe backends (PtyBackend, legacy TmuxBackend) render
+                  // Lark screenshots from the long-lived headless renderer. Keep
+                  // its grid aligned with the live PTY so wide Ink/TUI relative
+                  // redraws (`\x1b[<n>A`) do not wrap and stack duplicated frames
+                  // in the screenshot while looking normal in the web terminal.
+                  renderer.resize(msg.cols, msg.rows);
+                  renderCols = msg.cols;
+                  renderRows = msg.rows;
+                }
                 if (backend) webResizedBackendGrid = { backend, cols: msg.cols, rows: msg.rows };
                 observedPaneGridRevision++;
                 if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
