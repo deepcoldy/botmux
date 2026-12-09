@@ -95,11 +95,12 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
       if (entry.clientAssertion !== undefined && !clientAssertion) {
         return { ok: false, message: `bots.json entry ${i} has invalid clientAssertion` };
       }
+      const hostedTransport = entry.larkTransport?.mode === 'hosted';
       if (entry.apiOnly === true) {
         if (entry.larkAppSecret !== undefined && typeof entry.larkAppSecret !== 'string') {
           return { ok: false, message: `bots.json entry ${i} has invalid larkAppSecret` };
         }
-      } else if (!clientAssertion && (typeof entry.larkAppSecret !== 'string' || entry.larkAppSecret.trim().length === 0)) {
+      } else if (!hostedTransport && !clientAssertion && (typeof entry.larkAppSecret !== 'string' || entry.larkAppSecret.trim().length === 0)) {
         return { ok: false, message: `bots.json entry ${i} is missing larkAppSecret or clientAssertion` };
       }
 

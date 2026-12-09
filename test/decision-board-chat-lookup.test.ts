@@ -193,6 +193,22 @@ describe('board-chat-probes', () => {
       .map(c => c.larkAppId)).toEqual(['cli_lark']);
   });
 
+  it('允许有独立 credentialRef 的 hosted Bot 参与同 owner 看板探测', () => {
+    const picked = siblingChatProbeConfigs({ larkAppId: 'cli_steward' }, [
+      cfg('cli_hosted', {
+        larkAppSecret: '',
+        larkTransport: {
+          mode: 'hosted', platformUrl: 'https://platform.example.com', credentialRef: '/private/hosted.json',
+        },
+      }),
+      cfg('cli_hosted_missing', {
+        larkAppSecret: '',
+        larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.com' },
+      }),
+    ], anyOwner);
+    expect(picked.map(c => c.larkAppId)).toEqual(['cli_hosted']);
+  });
+
   it('同 owner：对方发布的管理员是精确快照、非空，且都在管家的管理员里；任何一边判不出来都不算', () => {
     const snaps: Record<string, { admins: Set<string>; exact: boolean } | undefined> = {
       cli_steward: { admins: new Set(['on_owner', 'on_co']), exact: true },

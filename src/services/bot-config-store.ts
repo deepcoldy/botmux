@@ -1193,7 +1193,10 @@ export async function setBotAllowedUsers(
   const openIdEntries = [...new Set(rawEntries.filter(e => e.startsWith('ou_') && e !== senderOpenId))];
   if (openIdEntries.length > 0) {
     const unusableOpenIds = await detectUnusableOwnerEntries(
-      larkAppId, bot.config.larkAppSecret, bot.config.brand ?? 'feishu', openIdEntries, bot.config.openApiBaseUrl,
+      larkAppId, bot.config.larkAppSecret, bot.config.brand ?? 'feishu', openIdEntries, {
+        openApiBaseUrl: bot.config.openApiBaseUrl,
+        larkTransport: bot.config.larkTransport,
+      },
     );
     if (unusableOpenIds.length > 0) {
       logger.warn(`[config:${larkAppId}] allowedUsers set rejected: open_id(s) unusable by this app: ${unusableOpenIds.join(', ')}`);

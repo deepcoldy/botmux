@@ -1,6 +1,7 @@
-/** Construct a real Lark SDK Client whose only network destination is the hosted proxy. */
+/** Construct SDK clients through one credential-aware factory boundary. */
 import type { Client as LarkClient, Logger } from '@larksuiteoapi/node-sdk';
 import { createLarkUploadHttpPool } from '../../../utils/lark-http-pool.js';
+import { larkCredentialParams, type LarkClientAssertionConfig } from '../client-assertion.js';
 import { larkSdk } from '../lark-sdk.js';
 import { normalizeOpenApiBaseUrl } from '../open-api-base-url.js';
 import {
@@ -87,6 +88,38 @@ const silentHostedLogger: Logger = {
   debug: (..._msg: any[]) => {},
   trace: (..._msg: any[]) => {},
 };
+
+export interface CreateDirectLarkClientOptions {
+  appId: string;
+  appSecret?: string;
+  clientAssertion?: LarkClientAssertionConfig;
+  domain?: any;
+  logger?: Logger;
+  httpInstance?: any;
+  cache?: any;
+  disableTokenCache?: boolean;
+}
+
+/**
+ * Preserve the legacy direct SDK construction behind the same factory boundary.
+ * This function never selects hosted transport implicitly and never retries or
+ * adds rate limiting; those policies remain with their existing callers.
+ */
+export function createDirectLarkClient(options: CreateDirectLarkClientOptions): LarkClient {
+  const { Client } = larkSdk();
+  return new Client({
+    appId: options.appId,
+    ...larkCredentialParams({
+      larkAppSecret: options.appSecret,
+      clientAssertion: options.clientAssertion,
+    }),
+    domain: options.domain ?? larkSdk().Domain.Feishu,
+    ...(options.logger ? { logger: options.logger } : {}),
+    ...(options.httpInstance ? { httpInstance: options.httpInstance } : {}),
+    ...(options.cache ? { cache: options.cache } : {}),
+    ...(options.disableTokenCache !== undefined ? { disableTokenCache: options.disableTokenCache } : {}),
+  });
+}
 
 export function createHostedLarkClient(options: CreateHostedLarkClientOptions): LarkClient {
   const platformUrl = normalizeHostedPlatformUrl(options.platformUrl, {

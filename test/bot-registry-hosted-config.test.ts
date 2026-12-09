@@ -1,5 +1,7 @@
 import './helpers/require-fenced-data-dir.js';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { validateBotConfigEntries } from '../src/setup/bots-config-validation.js';
+import { validateCredentials } from '../src/setup/verify-permissions.js';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -67,6 +69,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.unstubAllGlobals();
   __testOnly_resetBotRegistry();
   if (stack) await stack.stop();
   stack = undefined;
@@ -92,6 +95,11 @@ describe('hosted larkTransport config schema', () => {
     }));
     expect(hosted.larkAppSecret).toBe('');
     expect(hosted.larkTransport).toEqual({ mode: 'hosted', platformUrl: 'https://platform.example.com' });
+    expect(validateBotConfigEntries([entry({
+      larkAppSecret: undefined,
+      larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.com' },
+    })])).toEqual({ ok: true, count: 1 });
+    expect(validateBotConfigEntries([entry({ larkAppSecret: undefined })])).toMatchObject({ ok: false });
     expect(() => parseOne(entry({ larkAppSecret: undefined }))).toThrow('larkAppSecret or clientAssertion is required');
   });
 
@@ -211,6 +219,31 @@ describe('hosted registry and detached client selection', () => {
     expect(chat.data.chat_id).toBe('oc_detached');
     expect((client as any).appSecret).not.toBe(MACHINE_SECRET_CANARY);
     expect(machineTrafficText(stack)).not.toContain(MACHINE_SECRET_CANARY);
+  });
+
+  it('keeps the legacy direct credential-validation signature independent of a registered hosted Bot', async () => {
+    const hosted = parseOne(entry({
+      larkAppSecret: undefined,
+      larkTransport: {
+        mode: 'hosted', platformUrl: 'https://platform.example.com', credentialRef: credentialFile(),
+      },
+    }));
+    registerBot(hosted);
+    const fetcher = vi.fn(async () => Response.json({
+      code: 0, tenant_access_token: 'direct-token', expire: 7200,
+    }));
+    vi.stubGlobal('fetch', fetcher);
+
+    await expect(validateCredentials(HOSTED_APP_ID, 'direct-secret', 'feishu')).resolves.toEqual({
+      ok: true, tenantAccessToken: 'direct-token', tokenExpiresIn: 7200,
+    });
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(String(fetcher.mock.calls[0]?.[0])).toBe(
+      'https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal',
+    );
+    expect(JSON.parse(String(fetcher.mock.calls[0]?.[1]?.body))).toEqual({
+      app_id: HOSTED_APP_ID, app_secret: 'direct-secret',
+    });
   });
 
   it('keeps direct SDK construction compatible and prevents transport identity hot reload', () => {

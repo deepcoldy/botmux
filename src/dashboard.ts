@@ -163,7 +163,7 @@ import {
 import { attachSessionTaskStatus, includesSessionTaskStatus } from './dashboard/session-task-status-include.js';
 import { handleWebhookRoute } from './dashboard/webhook-routes.js';
 import { handleUsageAnalyticsApi } from './dashboard/usage-analytics-api.js';
-import { handleSubstituteRoutesApi } from './dashboard/substitute-routes-api.js';
+import { canUseSubstituteRouteBot, handleSubstituteRoutesApi } from './dashboard/substitute-routes-api.js';
 import { createUsageAnalytics } from './services/usage-analytics.js';
 import { handleFeedbackAnalyticsApi } from './dashboard/feedback-analytics-api.js';
 import { handleFeedbackStorageApi } from './dashboard/feedback-storage-api.js';
@@ -395,7 +395,7 @@ import {
   enrichPacksForDashboard,
   sanitizeSkillForDashboard,
 } from './dashboard/skill-pack-response.js';
-import { createDetachedLarkClient, effectiveDefaultWorkingDir, getBot, getLoadedConfigPath, loadBotConfigs, loadBotConfigsCached, parseBotConfigsFromText, type BotConfig, type VcMeetingAgentConfig } from './bot-registry.js';
+import { effectiveDefaultWorkingDir, getBot, getLoadedConfigPath, loadBotConfigs, loadBotConfigsCached, parseBotConfigsFromText, type BotConfig, type VcMeetingAgentConfig } from './bot-registry.js';
 import { findRetiredCliBots, retiredCli } from './adapters/cli/retired-cli.js';
 import {
   findQuotaFallbackCycles,
@@ -479,8 +479,12 @@ import { maybeInstallTraexPluginOnSettingsChange, TRAEX_RECOMMENDED_SOURCE, TRAE
 import { deriveCreateGroupName, selectCreateSessionTargets } from './core/session-create.js';
 import { DASHBOARD_IMAGE_JSON_LIMIT, parseDashboardImageUploads } from './core/dashboard-images.js';
 import { checkLarkCliVersion, MIN_LARK_CLI_VERSION_FOR_VC_BOT } from './vc-agent/polling-source.js';
-import { larkHosts, normalizeBrand } from './im/lark/lark-runtime-hosts.js';
-import { raceDeadline } from './im/lark/client-assertion.js';
+import { normalizeBrand } from './im/lark/lark-runtime-hosts.js';
+import {
+  classifyLarkRequestError,
+  createLarkRequestExecutor,
+  larkRequestIdentityFromBot,
+} from './im/lark/hosted/request-executor.js';
 import { buildResourceMonitorDaemonSeeds, createResourceMonitorService, handleResourceMonitorApi, toResourceMonitorSessionSeed } from './dashboard/resource-monitor-service.js';
 import { handleReplicaPoolApi } from './dashboard/replica-pool-api.js';
 import {
@@ -2092,48 +2096,28 @@ async function broadcastOpenApiTransportReload(): Promise<void> {
  * Used after automateOpenPlatformSetup to verify that VC meeting scopes were
  * actually applied (not just "requested").
  */
-async function fetchGrantedScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'apiOnly' | 'clientAssertion' | 'openApiBaseUrl'>): Promise<{ ok: true; granted: Set<string> } | { ok: false; error: string }> {
-  // Core-only (apiOnly) bots have no real Feishu credentials — refuse the raw
-  // token/application fetch outright rather than dialing the open platform with
-  // a synthetic/empty secret. (Belt-and-suspenders: apiOnly is already excluded
-  // from listener options, but a pre-existing VC config could still reach here.)
+async function fetchGrantedScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'apiOnly' | 'clientAssertion' | 'openApiBaseUrl' | 'larkTransport'>): Promise<{ ok: true; granted: Set<string> } | { ok: false; error: string }> {
+  // Core-only (apiOnly) bots have no real Feishu credentials — refuse the
+  // application fetch outright rather than dialing with a synthetic identity.
   if (bot.apiOnly === true) {
     return { ok: false, error: 'api_only_bot_has_no_feishu_credentials' };
   }
-  const brand = bot.brand === 'lark' ? 'lark' : 'feishu';
-  const openApi = larkHosts(brand, bot.openApiBaseUrl).openApi;
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 10_000);
+  const executor = createLarkRequestExecutor(larkRequestIdentityFromBot(bot));
   try {
-    let tenantAccessToken: string | undefined;
-    if (bot.clientAssertion) {
-      // The SDK token call takes no AbortSignal; bound it with the same 10s
-      // budget as the raw fetches below so a stalled assertion provider cannot
-      // outlive the scope-check deadline.
-      tenantAccessToken = await raceDeadline(
-        (createDetachedLarkClient(bot) as any).tokenManager.getTenantAccessToken() as Promise<string>,
-        10_000,
-        'client assertion token',
-      );
-    } else {
-      const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ app_id: bot.larkAppId, app_secret: bot.larkAppSecret }),
-        signal: ac.signal,
-      });
-      const tokenData = await tokenRes.json() as any;
-      if (tokenData?.code !== 0 || typeof tokenData?.tenant_access_token !== 'string') {
-        return { ok: false, error: `invalid_credentials: code=${tokenData?.code ?? '?'} msg=${tokenData?.msg ?? ''}` };
+    const prepared = await executor.prepare({ signal: ac.signal, timeoutMs: 10_000 });
+    if (!prepared.ok) {
+      if (bot.clientAssertion && prepared.code === 0) {
+        return { ok: false, error: 'tenant_access_token unavailable' };
       }
-      tenantAccessToken = tokenData.tenant_access_token;
+      return { ok: false, error: `invalid_credentials: code=${prepared.code ?? '?'} msg=${prepared.msg ?? ''}` };
     }
-    if (!tenantAccessToken) return { ok: false, error: 'tenant_access_token unavailable' };
-    const infoRes = await fetch(
-      `${openApi}/open-apis/application/v6/applications/${bot.larkAppId}?lang=zh_cn`,
-      { headers: { Authorization: `Bearer ${tenantAccessToken}` }, signal: ac.signal },
-    );
-    const infoData = await infoRes.json() as any;
+    const infoData = await executor.requestJson<any>({
+      path: `/open-apis/application/v6/applications/${encodeURIComponent(bot.larkAppId)}`,
+      params: { lang: 'zh_cn' },
+      signal: ac.signal,
+    });
     if (infoData?.code === 99991672) {
       return { ok: false, error: 'missing application:application:self_manage' };
     }
@@ -2150,9 +2134,14 @@ async function fetchGrantedScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'lark
     );
     return { ok: true, granted };
   } catch (err: any) {
+    const classified = classifyLarkRequestError(err);
     return {
       ok: false,
-      error: ac.signal.aborted ? 'timeout' : `${err?.message ?? err}`,
+      error: ac.signal.aborted
+        ? 'timeout'
+        : classified.proxyError
+          ? `hosted_proxy_error: ${classified.proxyError}`
+          : `${err?.message ?? err}`,
     };
   } finally {
     clearTimeout(timer);
@@ -2166,7 +2155,7 @@ async function fetchGrantedScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'lark
  * VC_MEETING_REALTIME_VOICE_SCOPES. On Lark, scopes its developer console does not
  * offer are reported as a platform limit (`larkUnavailable`), not as missing.
  */
-async function validateVcMeetingScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'apiOnly' | 'clientAssertion' | 'vcMeetingAgent'>): Promise<{ ok: true } | { ok: false; error: string; larkUnavailable?: true }> {
+async function validateVcMeetingScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'apiOnly' | 'clientAssertion' | 'vcMeetingAgent' | 'openApiBaseUrl' | 'larkTransport'>): Promise<{ ok: true } | { ok: false; error: string; larkUnavailable?: true }> {
   const result = await fetchGrantedScopesForBot(bot);
   if (!result.ok) return { ok: false, error: result.error };
   return checkVcMeetingPreflightScopes(
@@ -5441,7 +5430,7 @@ const server = createServer(async (req, res) => {
     if (await handleSubstituteRoutesApi(req, res, url, {
       isHostOwner: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
       dataDir: config.session.dataDir,
-      findBot: appId => loadBotConfigsCached().find(bot => bot.larkAppId === appId && !bot.apiOnly && (!!bot.larkAppSecret || !!bot.clientAssertion)),
+      findBot: appId => loadBotConfigsCached().find(bot => bot.larkAppId === appId && canUseSubstituteRouteBot(bot)),
     })) return;
 
     if (url.pathname.startsWith('/api/feedback/analytics/')) {

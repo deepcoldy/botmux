@@ -82,8 +82,9 @@ import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
 import { parseExternalActorAuthorizationConfig } from './services/external-actor-authorizer.js';
 import { parseBudgetConfig } from './services/budget-tracker.js';
 import { type Brand, normalizeBrand, assertEffectiveClientAssertionCombo } from './im/lark/lark-runtime-hosts.js';
-import { assertLarkClientAssertionConfig, normalizeLarkClientAssertionConfig, larkCredentialParams, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
+import { assertLarkClientAssertionConfig, normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
 import {
+  createDirectLarkClient,
   createHostedLarkClient,
   hostedLoopbackHttpAllowed,
   normalizeHostedPlatformUrl,
@@ -3250,18 +3251,18 @@ function createRegisteredLarkClients(cfg: BotConfig, domain: string): { client: 
       uploadClient: createHostedLarkClientForConfig(cfg, domain, 'upload', larkLogger),
     };
   }
-  const { Client } = larkSdk();
   const clientParams = {
     appId: cfg.larkAppId,
-    ...larkCredentialParams(cfg),
+    appSecret: cfg.larkAppSecret,
+    clientAssertion: cfg.clientAssertion,
     domain,
     logger: larkLogger,
   };
-  const client = new Client(clientParams);
+  const client = createDirectLarkClient(clientParams);
   configureLarkClientHttpTimeout(client);
   const uploadHttpInstance = larkUploadHttpInstance();
   const uploadClient = uploadHttpInstance
-    ? new Client({ ...clientParams, httpInstance: uploadHttpInstance as any })
+    ? createDirectLarkClient({ ...clientParams, httpInstance: uploadHttpInstance })
     : client;
   return { client, uploadClient };
 }
@@ -3581,10 +3582,10 @@ export function createDetachedLarkClient(
   if (cfg.larkTransport?.mode === 'hosted') {
     return createHostedLarkClientForConfig(cfg, domain, 'probe', detachedLarkLogger, transport);
   }
-  const { Client } = larkSdk();
-  const client = new Client({
+  const client = createDirectLarkClient({
     appId: cfg.larkAppId,
-    ...larkCredentialParams(cfg),
+    appSecret: cfg.larkAppSecret,
+    clientAssertion: cfg.clientAssertion,
     domain,
     logger: detachedLarkLogger,
   });

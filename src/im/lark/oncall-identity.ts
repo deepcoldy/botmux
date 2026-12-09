@@ -7,18 +7,29 @@ import type { CardActionData } from './card-handler.js';
 import { resolveSender } from './identity-cache.js';
 import { larkGet } from './lark-get.js';
 import { normalizeBrand, sdkDomain } from './lark-runtime-hosts.js';
+import { createDirectLarkClient } from './hosted/hosted-client-factory.js';
 
-let shared: { settings: OncallIdentityApp; client: Client; tenantKey?: string; domain: string } | undefined;
+let shared: {
+  settings: OncallIdentityApp;
+  credentialKind: 'direct-independent';
+  client: Client;
+  tenantKey?: string;
+  domain: string;
+} | undefined;
 
 async function identityClient(settings: OncallIdentityApp, openApiBaseUrl?: string) {
   const domain = sdkDomain(settings.brand, openApiBaseUrl);
   if (!shared || shared.settings.appId !== settings.appId || shared.settings.appSecret !== settings.appSecret || shared.settings.brand !== settings.brand || shared.domain !== domain) {
-    const { Client, DefaultCache } = await import('@larksuiteoapi/node-sdk');
-    shared = { settings, domain, client: new Client({ appId: settings.appId, appSecret: settings.appSecret,
+    const { DefaultCache } = await import('@larksuiteoapi/node-sdk');
+    // This is a separate application, not another credential shape for the
+    // business Bot. Deliberately do not pass the Bot's hosted transport or hbt.
+    shared = { settings, domain, credentialKind: 'direct-independent', client: createDirectLarkClient({
+      appId: settings.appId, appSecret: settings.appSecret,
       // The SDK's default cache is process-global and keyed only by app ID.
       // Keep it per credential generation so rotation cannot reuse an old token.
       cache: new DefaultCache(), domain,
-      logger: { error() {}, warn() {}, info() {}, debug() {}, trace() {} } }) };
+      logger: { error() {}, warn() {}, info() {}, debug() {}, trace() {} },
+    }) };
   }
   return shared;
 }

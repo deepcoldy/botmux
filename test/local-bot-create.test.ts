@@ -83,6 +83,32 @@ describe('fleet credential preflight', () => {
     expect(warnings.join('\n')).toContain('network');
   });
 
+  it('validates hosted bots without requiring or inspecting residual direct credentials', async () => {
+    const validate = vi.fn(async () => ({ ok: true as const }));
+    const invalid = await findInvalidFleetCredentials([
+      {
+        larkAppId: 'cli_hosted',
+        larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.com', credentialRef: '/private/hosted.json' },
+        // Residual direct fields are outside the hosted credential boundary.
+        clientAssertion: {} as never,
+      },
+      {
+        larkAppId: 'cli_hosted_missing_ref',
+        larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.com' },
+      },
+    ], {
+      validate,
+      brandOf: () => 'feishu',
+    });
+    expect(invalid).toEqual([
+      { appId: 'cli_hosted_missing_ref', reason: 'larkTransport.credentialRef 缺失' },
+    ]);
+    expect(validate).toHaveBeenCalledWith(
+      'cli_hosted', '', 'feishu', undefined,
+      expect.objectContaining({ larkTransport: expect.objectContaining({ mode: 'hosted' }) }),
+    );
+  });
+
   it('keyless assertion bots still pass appId/structure gates; malformed keyless entries fail closed', async () => {
     const validate = vi.fn(async () => ({ ok: true as const }));
     const invalid = await findInvalidFleetCredentials([

@@ -13,7 +13,7 @@ import { logCardActionDiagnostics } from './card-action-diagnostics.js';
 import { createHash } from 'node:crypto';
 import { startLarkConnection, type LarkConnection } from './transport/connection.js';
 import type { LarkClientAssertionConfig } from './client-assertion.js';
-import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, getBotClient, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
+import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
 import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage } from './client.js';
@@ -77,7 +77,11 @@ import { approvalAutomationOptionsForBot, mergeApprovalDeferredScopeBuckets, per
 import { automateOpenPlatformSetup, withOpenPlatformAppLock, MESSAGE_UPDATED_EVENT, MESSAGE_RECALLED_EVENT, CHAT_DISBANDED_EVENT, ensureAppEventSubscriptions, probeVcMeetingEventSubscription, readDefaultScopeManifest, filterScopeManifest, inspectUnderReviewConfigHints } from '../../setup/open-platform-automation.js';
 import { tryRegisterApp } from '../../setup/register-app.js';
 import { describeMissingScopes, diffScopeBuckets, readRegistrationScopes, registrationScopeBuckets, scopeBucketCount } from '../../setup/registration-manifest.js';
-import { type Brand, larkHosts, normalizeBrand } from './lark-runtime-hosts.js';
+import { type Brand, normalizeBrand } from './lark-runtime-hosts.js';
+import {
+  createLarkRequestExecutor,
+  larkRequestIdentityFromBot,
+} from './hosted/request-executor.js';
 import { isGrantTargetOnly, tryHandleGrantCommand } from './grant-command.js';
 import { applyDelegatedGrants } from './delegated-grant.js';
 import { tryHandleInviteCommand } from './invite-command.js';
@@ -243,50 +247,34 @@ export async function probeBotOpenId(larkAppId: string): Promise<void> {
 
 const BOT_PROFILE_FETCH_TIMEOUT_MS = 20_000;
 
-async function getTenantAccessTokenForBot(larkAppId: string, openApi: string, timeoutMs = 10_000): Promise<string | undefined> {
-  const bot = getBot(larkAppId);
-  if (bot.config.clientAssertion) {
-    try {
-      return await (getBotClient(larkAppId) as any).tokenManager.getTenantAccessToken();
-    } catch (error) {
-      logger.debug(`[${larkAppId}] tenant_access_token via clientAssertion failed: ${error instanceof Error ? error.message : String(error)}`);
-      return undefined;
-    }
-  }
-  const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
-    method: 'POST',
-    signal: AbortSignal.timeout(timeoutMs),
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ app_id: bot.config.larkAppId, app_secret: bot.config.larkAppSecret }),
-  });
-  const tokenData = await tokenRes.json() as any;
-  return tokenData.code === 0 && typeof tokenData.tenant_access_token === 'string'
-    ? tokenData.tenant_access_token
-    : undefined;
-}
-
 /**
- * One read-only `/bot/v3/info` call with the bot's tenant_access_token: the
- * authoritative Feishu name / avatar / open_id of this app. Throws on any
- * failure; callers that refresh a cached name keep the old value on throw
- * (see services/bot-profile-refresh.ts).
+ * One read-only `/bot/v3/info` call through the bot's selected executor. The
+ * authoritative Feishu name / avatar / open_id shape is unchanged in both modes.
+ * Throws on any failure; callers that refresh a cached name keep the old value
+ * on throw (see services/bot-profile-refresh.ts).
  */
 export async function fetchBotProfileFromLark(larkAppId: string): Promise<FetchedBotProfile> {
   const bot = getBot(larkAppId);
-  const openApi = larkHosts(normalizeBrand(bot.config.brand), bot.config.openApiBaseUrl).openApi;
+  const executor = createLarkRequestExecutor(larkRequestIdentityFromBot(bot.config));
 
   // Bounded: a stalled connection must fail (old name kept, next period
   // retries) instead of wedging the refresher / the open_id gate forever.
-  const tenantAccessToken = await getTenantAccessTokenForBot(larkAppId, openApi, BOT_PROFILE_FETCH_TIMEOUT_MS);
-  if (!tenantAccessToken) {
-    throw new Error('Failed to get tenant_access_token');
+  let prepared;
+  try {
+    prepared = await executor.prepare({ timeoutMs: BOT_PROFILE_FETCH_TIMEOUT_MS });
+  } catch (error) {
+    if (bot.config.clientAssertion) {
+      logger.debug(`[${larkAppId}] tenant_access_token via clientAssertion failed: ${error instanceof Error ? error.message : String(error)}`);
+      throw new Error('Failed to get tenant_access_token');
+    }
+    throw error;
   }
+  if (!prepared.ok) throw new Error('Failed to get tenant_access_token');
 
-  const botRes = await fetch(`${openApi}/open-apis/bot/v3/info/`, {
-    headers: { Authorization: `Bearer ${tenantAccessToken}` },
-    signal: AbortSignal.timeout(BOT_PROFILE_FETCH_TIMEOUT_MS),
+  const botData = await executor.requestJson<any>({
+    path: '/open-apis/bot/v3/info/',
+    timeoutMs: BOT_PROFILE_FETCH_TIMEOUT_MS,
   });
-  const botData = await botRes.json() as any;
   if (botData.code !== 0) {
     throw new Error(`Failed to get bot info: ${botData.msg}`);
   }
@@ -802,6 +790,7 @@ async function tryAutoFixScopes(
       appId: larkAppId, appSecret: currentBot.config.larkAppSecret, brand,
       openApiBaseUrl: currentBot.config.openApiBaseUrl,
       clientAssertion: currentBot.config.clientAssertion,
+      larkTransport: currentBot.config.larkTransport,
     }, missing);
     const nextCheck = options.startupSelfCheckBlocked
       ? '此 Bot 下次启动时会重新核验跨 Bot @ 所需权限。如需提前复核，可在维护时运行 `botmux restart`，该命令会重启本机整组 Bot。'
@@ -951,18 +940,25 @@ async function checkRequiredScopesOnce(
   const requiredScopes = requiredScopesForBotConfig(bot.config);
   const vcObservationId = beginVcScopeObservation();
   const brand = normalizeBrand(bot.config.brand);
-  const openApi = larkHosts(brand, bot.config.openApiBaseUrl).openApi;
+  const executor = createLarkRequestExecutor(larkRequestIdentityFromBot(bot.config));
   try {
-    const tenantAccessToken = await getTenantAccessTokenForBot(larkAppId, openApi, 10_000);
-    if (!tenantAccessToken) {
+    let prepared;
+    try {
+      prepared = await executor.prepare({ timeoutMs: 10_000 });
+    } catch (error) {
+      if (!bot.config.clientAssertion) throw error;
+      logger.debug(`[${larkAppId}] tenant_access_token via clientAssertion failed: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    if (!prepared.ok) {
       logger.debug(`[${larkAppId}] scope check skipped: tenant_access_token failed`);
       return;
     }
-    const infoRes = await fetch(
-      `${openApi}/open-apis/application/v6/applications/${bot.config.larkAppId}?lang=zh_cn`,
-      { headers: { Authorization: `Bearer ${tenantAccessToken}` }, signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) },
-    );
-    const infoData = await infoRes.json() as any;
+    const infoData = await executor.requestJson<any>({
+      path: `/open-apis/application/v6/applications/${encodeURIComponent(bot.config.larkAppId)}`,
+      params: { lang: 'zh_cn' },
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+    });
     if (!isCurrent()) return;
 
     // 99991672 = 应用身份缺权限。最常见就是 admin:app.info:readonly /
@@ -1326,21 +1322,20 @@ type VcDeferredGrantState =
 async function readVcDeferredGrantState(
   larkAppId: string,
   bot: BotState,
-  brand: Brand,
 ): Promise<VcDeferredGrantState> {
   const deferred = bot.config.approvalDeferredScopes;
   const vcNames = new Set(VC_MEETING_FEATURE_SCOPES.map(scope => scope.name));
   const hasDeferredVc = [...(deferred?.tenant ?? []), ...(deferred?.user ?? [])].some(name => vcNames.has(name));
   if (!hasDeferredVc) return { required: false };
   try {
-    const openApi = larkHosts(brand, bot.config.openApiBaseUrl).openApi;
-    const tenantAccessToken = await getTenantAccessTokenForBot(larkAppId, openApi, 10_000);
-    if (!tenantAccessToken) return { required: true, ok: false, reason: 'tenant_access_token failed' };
-    const infoRes = await fetch(`${openApi}/open-apis/application/v6/applications/${bot.config.larkAppId}?lang=zh_cn`, {
-      headers: { Authorization: `Bearer ${tenantAccessToken}` },
-      signal: AbortSignal.timeout(10_000),
+    const executor = createLarkRequestExecutor(larkRequestIdentityFromBot(bot.config));
+    const prepared = await executor.prepare({ timeoutMs: 10_000 });
+    if (!prepared.ok) return { required: true, ok: false, reason: 'tenant_access_token failed' };
+    const infoData = await executor.requestJson<any>({
+      path: `/open-apis/application/v6/applications/${encodeURIComponent(bot.config.larkAppId)}`,
+      params: { lang: 'zh_cn' },
+      timeoutMs: 10_000,
     });
-    const infoData = await infoRes.json() as any;
     if (infoData.code !== 0) return { required: true, ok: false, reason: `app info failed (code=${infoData.code} ${infoData.msg ?? ''})` };
     const scopesRaw: any[] = infoData.data?.app?.scopes ?? infoData.data?.application?.scopes ?? infoData.data?.scopes;
     if (!Array.isArray(scopesRaw) || scopesRaw.length === 0) {
@@ -1411,7 +1406,7 @@ export async function ensureVcMeetingEventsSubscribed(larkAppId: string): Promis
     // Historical deferrals remain excluded. Repair events only after their recorded
     // scopes are actually granted; otherwise a persistent scope gap would republish
     // the same still-missing events on every daemon restart.
-    const deferredGrantState = await readVcDeferredGrantState(larkAppId, bot, brand);
+    const deferredGrantState = await readVcDeferredGrantState(larkAppId, bot);
     if (deferredGrantState.required && !deferredGrantState.ok) {
       logger.info(
         `[${larkAppId}] VC events missing, but current grants for historical deferred scopes are inconclusive (${deferredGrantState.reason}); skipping auto-subscribe to avoid repeated version publishes.`,
