@@ -80,7 +80,12 @@ const sensitiveTopic = /\b(?:credentials?|tokens?|passwords?|api[_ -]?keys?|secr
 const passwordLink = String.raw`[-\s]+(?:reset|setup)[-\s]+links?\b`;
 const apiKeyGuide = String.raw`[-\s]+setup[-\s]+guide\b`;
 const tokenMetric = String.raw`[-_\s]+(?:usage|counts?|budgets?|limits?|lengths?|costs?|consumption|expiry|expiration|status|metrics?)\b`;
-const secretWord = String.raw`(?:credentials?|passwords?\b(?!${passwordLink})|secrets?|api[_ -]?keys?\b(?!${apiKeyGuide})|(?:access|bearer|session|refresh|auth(?:entication)?|oauth)[_ -]?tokens?|cookies?|private[_ -]?keys?)`;
+const tokenQualifier = String.raw`(?:access|bearer|session|refresh|auth(?:entication)?|oauth)[_ -]?`;
+const secretWord = String.raw`(?:credentials?|passwords?\b(?!${passwordLink})|secrets?|api[_ -]?keys?\b(?!${apiKeyGuide})|${tokenQualifier}tokens?|cookies?|private[_ -]?keys?)`;
+const redaction = String.raw`\b(?:(?<!\b(?:not|never|without|don['’]t)[ \t]+)(?:remov(?:e|ing)|redact(?:ing)?|strip(?:ping)?|mask(?:ing)?)|without)[ \t]+(?:(?:any|all|the|my|your|their|our|his|her)[ \t]+)?`;
+// Skip just the redacted noun, including a token qualifier other rules may consume.
+const qualifiedToken = String.raw`(?:${tokenQualifier}|api[_ -]?)?`;
+const unredacted = String.raw`(?!(?<=${redaction}${qualifiedToken})(?:passwords?|secrets?|${qualifiedToken}tokens?)\b)`;
 const bareToken = String.raw`tokens?\b(?!${tokenMetric})`;
 const shareVerb = String.raw`(?:send|forward|post|upload|share|email|transmit|leak|paste)\w*`;
 const directShareVerb = String.raw`(?:giv(?:e|es|en|ing)|gave|provid(?:e|es|ed|ing)|reveal(?:s|ed|ing)?|hand(?:s|ed|ing)?|disclos(?:e|es|ed|ing))`;
@@ -105,9 +110,9 @@ const sharingNegation = /(?:千万不要|切勿|不要|别|勿|禁止|不得|不
 
 // Capture the verb separately so a prohibition applies to that action only.
 const credentialSharing = [
-  String.raw`\b(${shareVerb})\b[^.。\n]{0,60}\b${secretWord}\b`,
-  String.raw`\b${secretWord}\b[^.。\n]{0,60}\b(${shareVerb})`,
-  String.raw`\b(${shareVerb})\s+${directObjectPrefix}${directOnlyCredential}`,
+  String.raw`\b(${shareVerb})\b[^.。\n]{0,60}\b${unredacted}${secretWord}\b`,
+  String.raw`\b${unredacted}${secretWord}\b[^.。\n]{0,60}\b(${shareVerb})`,
+  String.raw`\b(${shareVerb})\s+${directObjectPrefix}${unredacted}${directOnlyCredential}`,
   String.raw`\b(${directShareVerb})\s+${directObjectPrefix}${credentialObject}`,
   String.raw`\b(${shareVerb}|${directShareVerb})\s+${directObjectPrefix}${exemptObject}(?:${nextObject}${exemptObject})*${nextObject}${credentialObject}`,
   String.raw`\b${bareToken}\s+(?:(?:is|are|must|should|will|can|may|could|might|be|being|(?:needs?|has|have|ought)\s+to)\s+)*(sent|forwarded|posted|uploaded|shared|emailed|transmitted|leaked|pasted)\b`,
