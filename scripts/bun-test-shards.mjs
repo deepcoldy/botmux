@@ -214,6 +214,21 @@ export const BUN_ISOLATED_FILES = new Set([
   // Keep this whole-repo computation out of shared batches (the scan itself is
   // now shared between its two cases rather than repeated).
   'test/vitest-only-allowlist.test.ts',
+  // Drives the schedule store/scheduler/authority singletons through
+  // process-global `config.session.dataDir` + `setScheduleScope(APP_ID)` +
+  // `setScheduleAuthorityStore(...)`, and reopens/closes the SQLite authority
+  // mid-file against fresh temp data dirs. In CI run 48115696583 shard 1
+  // (job 147661572035) its five `runtime rootMessageId binding …` cases
+  // returned `{ ok: false, error: "not_found" }` only inside the exact
+  // 50-file batch (co-batched with workflow-gate-actor-authority and
+  // message-listener-silent, which mutate the same dataDir/scope/authority
+  // globals); the whole batch's isolated one-file-per-process retries were
+  // all green and a faithful local replay of the same ordered 50-file batch
+  // (bun 1.4.4, 590 tests) stayed green — the interaction is
+  // process-state/timing dependent and the batch runner cannot attribute it
+  // to a single sibling. Keep the file's process boundary like the other
+  // global-singleton suites; the Vitest leg already forks a worker per file.
+  'test/schedule-precondition-config.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([

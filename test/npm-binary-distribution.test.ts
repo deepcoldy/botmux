@@ -42,6 +42,30 @@ function runNodeScript(script: string, env: NodeJS.ProcessEnv) {
 }
 
 /**
+ * Resolve a bare `botmux` through a login bash with a fixture-controlled PATH.
+ *
+ * `--noprofile` is mandatory on the Linux self-hosted runners (and any
+ * Debian/Ubuntu host): a plain `bash -lc` sources /etc/profile, whose stock
+ * Debian snippet UNCONDITIONALLY reassigns PATH to the system directories
+ * (and /etc/profile.d/*.sh then appends host paths), wiping the PATH the test
+ * injects to stand in for Volta's `~/.volta/bin` entry. That exact wash-out
+ * produced `bash: line 1: botmux: command not found` (status 127) for both
+ * Volta cases in CI run 48115696583 (bun-test 3/3, jobs 147661572159).
+ *
+ * Skipping profile startup files loses no coverage here: the fixture HOME is
+ * intentionally empty of .bashrc/.bash_profile/.profile, and the postinstall's
+ * refusal to write those files for a Volta staging layout is asserted by the
+ * callers (existsSync(...) === false). The rc-writing contract itself is
+ * pinned by the install-path-entry cases above.
+ */
+function runLoginShellBotmux(home: string, pathEntries: string[]) {
+  return spawnSync('bash', ['--noprofile', '-lc', 'botmux --version'], {
+    encoding: 'utf-8',
+    env: { HOME: home, PATH: pathEntries.join(':') },
+  });
+}
+
+/**
  * Pins the npm single-version binary distribution (PR #873).
  *
  * GOAL BEING PROTECTED: `npm i -g botmux` must produce exactly ONE global botmux
@@ -621,10 +645,7 @@ describe('postinstall-bin — writes the launcher ONLY for a real global install
     writeFileSync(voltaShim, '#!/bin/sh\necho "VOLTA-SHIM:$*"\n', { mode: 0o755 });
     chmodSync(voltaShim, 0o755);
 
-    const shellRun = spawnSync('bash', ['-lc', 'botmux --version'], {
-      encoding: 'utf-8',
-      env: { HOME: r.home, PATH: `${voltaBin}:/usr/bin:/bin` },
-    });
+    const shellRun = runLoginShellBotmux(r.home, [voltaBin, '/usr/bin', '/bin']);
     expect(shellRun.status, shellRun.stderr).toBe(0);
     expect(shellRun.stdout.trim()).toBe('VOLTA-SHIM:--version');
   });
@@ -687,10 +708,12 @@ describe('postinstall-bin — writes the launcher ONLY for a real global install
     writeFileSync(join(voltaBin, 'botmux'), '#!/bin/sh\necho "VOLTA-SHIM-OK"\n', { mode: 0o755 });
     chmodSync(join(voltaBin, 'botmux'), 0o755);
 
-    const shellRun = spawnSync('bash', ['-lc', 'botmux --version'], {
-      encoding: 'utf-8',
-      env: { HOME: r.home, PATH: `${join(r.home, '.botmux', 'bin')}:${voltaBin}:/usr/bin:/bin` },
-    });
+    const shellRun = runLoginShellBotmux(r.home, [
+      join(r.home, '.botmux', 'bin'),
+      voltaBin,
+      '/usr/bin',
+      '/bin',
+    ]);
     expect(shellRun.status, shellRun.stderr).toBe(0);
     expect(shellRun.stdout.trim()).toBe('VOLTA-SHIM-OK');
   });
