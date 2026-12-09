@@ -151,6 +151,7 @@ import { sanitizeClaudeInput } from '../../src/adapters/cli/claude-code.js';
 import { removePromptContextForTurn, rekeyPromptContextWithFallback, writePromptContext } from '../../src/services/prompt-context-store.js';
 import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from '../../src/core/local-passthrough-turn.js';
 import { isCompactCommandContent, isLocalCliCommand } from '../../src/core/passthrough-commands.js';
+import { sanitizeQoderRuntimeMode, validateQoderAvailableCommandsPayload } from '../../src/services/qoder-live-notifications.js';
 
 /** Failed-turn rewind wiring that emitTurnTerminal, flushPending and
  *  handleTermAction call into (see src/worker.ts startFailedTurnRewind):
@@ -550,6 +551,8 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // worker functions lose the module import, so the harness supplies the
     // real predicate for scopes that do not stub it (atomcode-runtime etc.).
     if (key === 'isNativeReasoningEffortForCli') return isNativeReasoningEffortForCli;
+    if (key === 'sanitizeQoderRuntimeMode') return sanitizeQoderRuntimeMode;
+    if (key === 'validateQoderAvailableCommandsPayload') return validateQoderAvailableCommandsPayload;
     if (key === 'readNativeReasoningFooter') return readNativeReasoningFooter;
     if (key === 'readGrokRuntimeObservation') return readGrokRuntimeObservation;
     if (typeof key === 'string' && Object.hasOwn(runtimeReservation, key)) return (runtimeReservation as Record<string, unknown>)[key];

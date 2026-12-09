@@ -442,6 +442,7 @@ import {
 } from './utils/bot-routing.js';
 import { botsInfoObjectEntries, isBotsInfoRouteEntry, normalizeBotsInfoRouteEntries } from './services/bots-info-shape.js';
 import { getDefaultLocale, isLocale, localeForBot, setDefaultLocale, SUPPORTED_LOCALES, t, type Locale } from './i18n/index.js';
+import { inNativeGatewaySession } from './core/native-gateway-session.js';
 import { sanitizeLocalAddressText, sanitizeLocalAddressNode } from './im/lark/local-address-policy.js';
 import { localAddressContextForBot } from './im/lark/local-address-context.js';
 import {
@@ -25540,6 +25541,38 @@ const LARK_FACING_COMMANDS = new Set([
   'tabs', 'top-notice',
   'vc-agent', 'report', 'actor', 'auth',
 ]);
+// `botmux send` in a native gateway (WeCom) session: that session has no Lark
+// transport, so the gate below would refuse it — but its gateway delivers what
+// the model sends (cli/native-gateway-send.ts). Only plain text, only there.
+if (command === 'send' && inNativeGatewaySession()) {
+  // The native path deliberately bypasses the Feishu transport gate below (a
+  // WeCom core session is apiOnly/virtual by design), but it must NOT bypass
+  // the tamper-resistant ancestry-vs-env session conflict check: a CLI whose
+  // ancestor pid-marker names another live session while BOTMUX_SESSION_ID
+  // names this one would otherwise hand the body to the env-named turn's core
+  // queue (trusted-host HMAC passes the core auth). Refuse through the same
+  // path as every Lark-facing command; a honest native session has no conflict.
+  const nativeOriginVerdict = resolveManagedOriginTransport();
+  if (nativeOriginVerdict.sessionConflict) {
+    console.error(managedOriginConflictMessage('send', nativeOriginVerdict.sessionConflict));
+    process.exit(2);
+  }
+  const { runNativeGatewaySend } = await import('./cli/native-gateway-send.js');
+  const { readFileSync: readContentFile } = await import('node:fs');
+  process.exit(await runNativeGatewaySend(process.argv.slice(3), {
+    env: process.env,
+    readStdin,
+    readFile: path => readContentFile(path, 'utf-8'),
+    sessionContext: sessionId => resolveSessionContext(resolveDataDir(), sessionId) ?? undefined,
+    post: async (path, body) => {
+      const daemon = findDaemon(process.env.BOTMUX_LARK_APP_ID);
+      if (!daemon) throw new Error('core not found');
+      return postAskIpc(daemon.ipcPort, path, body);
+    },
+    out: line => console.log(line),
+    err: line => console.error(line),
+  }));
+}
 const managedOriginVerdict = LARK_FACING_COMMANDS.has(command)
   ? resolveManagedOriginTransport()
   : undefined;

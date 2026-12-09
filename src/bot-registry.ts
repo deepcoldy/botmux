@@ -114,6 +114,7 @@ import { normalizeOncallGroupPolicy, type OncallGroupPolicy } from './services/o
 import { normalizeNoProgressNotifyPolicy, type NoProgressNotifyPolicy } from './services/no-progress-notify-policy.js';
 import { normalizePromptCacheConfig, type PromptCacheConfig } from './services/prompt-cache-policy.js';
 import { normalizeProviderRecoveryConfig, type ProviderRecoveryConfig } from './services/provider-recovery-policy.js';
+import { normalizeIdleAutoCompactConfig, type IdleAutoCompactConfig } from './services/idle-auto-compact-policy.js';
 import { normalizeLinkRefConfig } from './services/link-ref-config.js';
 import type { LinkRefConfig } from './services/link-ref-types.js';
 import { normalizeFeedbackPolicyLayer } from './services/feedback-policy-resolver.js';
@@ -1771,6 +1772,15 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * settles a pending automatic continuation.
    */
   providerRecovery?: ProviderRecoveryConfig;
+  /**
+   * Default `/idlecompact` for this bot's sessions that set none themselves,
+   * and which idle-compact notices reach the topic (`notify`). Each field
+   * overrides the machine-wide `idleAutoCompact` in config.json; unset fields
+   * inherit it (services/idle-auto-compact-policy.ts). Missing on both layers =
+   * off unless a session turns it on, every notice sent. Read live by the
+   * daemon's idle sweep.
+   */
+  idleAutoCompact?: IdleAutoCompactConfig;
   /**
    * Codex App only, explicit opt-in: expose a restricted browser dynamic tool
    * backed by the locally installed Codex Chrome/Edge extension plugin.
@@ -5165,6 +5175,18 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         } catch (error) {
           logger.warn(
             `[bot-registry:${entry.larkAppId}] ignoring invalid providerRecovery: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          return undefined;
+        }
+      })(),
+      idleAutoCompact: (() => {
+        if (entry.idleAutoCompact === undefined) return undefined;
+        try {
+          return normalizeIdleAutoCompactConfig(entry.idleAutoCompact);
+        } catch (error) {
+          logger.warn(
+            `[bot-registry:${entry.larkAppId}] ignoring invalid idleAutoCompact: `
             + `${error instanceof Error ? error.message : String(error)}`,
           );
           return undefined;

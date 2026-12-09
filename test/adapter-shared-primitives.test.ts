@@ -57,6 +57,19 @@ describe('tui-input', () => {
     expect(calls).toEqual(['sendText:"hello"', 'keys:Enter']);
   });
 
+  it('does not submit when the backend rejected the (possibly partial) text', async () => {
+    const calls: string[] = [];
+    const pty = {
+      write: () => true,
+      sendText: () => { calls.push('sendText'); return false; },
+      sendSpecialKeys: (key: string) => { calls.push(`keys:${key}`); return true; },
+    } as unknown as PtyHandle;
+    const done = writeTextThenEnter(pty, 'x'.repeat(20_000));
+    await flushFakeTimers(400);
+    expect(await done).toEqual({ submitted: false });
+    expect(calls).toEqual(['sendText']);
+  });
+
   it('raw PTY: write, 1s settle, CR', async () => {
     const { pty, calls } = recorderPty(false);
     const done = writeTextThenEnter(pty, 'hi');

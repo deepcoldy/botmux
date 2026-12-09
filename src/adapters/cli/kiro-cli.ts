@@ -51,9 +51,10 @@ export function createKiroCliAdapter(pathOverride?: string): CliAdapter {
       if (pty.sendText && pty.sendSpecialKeys) {
         const lines = content.split('\n');
         for (let i = 0; i < lines.length; i++) {
-          if (lines[i].length > 0) pty.sendText(lines[i]);
+          // A rejected (possibly partial) write must not be submitted.
+          if (lines[i].length > 0 && pty.sendText(lines[i]) === false) return;
           if (i < lines.length - 1) {
-            pty.sendSpecialKeys('C-j');
+            if (pty.sendSpecialKeys('C-j') === false) return;
             await delay(50);
           }
         }

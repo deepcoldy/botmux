@@ -614,6 +614,7 @@ import { captureTraexPromptCheckpoint, inspectTraexFailedPrompt, withTraexFailed
 import { purgeTraexToolImages, resolveTraexImagePurgeTarget, TRAEX_TOOL_IMAGE_UPLOAD_ERROR_CODE } from './services/traex-tool-image-recovery.js';
 import { pinWorkerTraeHome, traeSessionsRoot } from './services/traex-paths.js';
 import { TRAEX_CAPACITY_ERROR_CODE, drainTraexRollout, traexResumeTargetLeftInDefaultHome, resolveTraexResumeSessionId, findTraexRolloutBySessionId, findTraexRolloutByPid, findTraexRolloutSetByPid, readLatestTraexRuntime, traexHistorySidIsOwned, traexSessionIdFromRolloutPath, traexProcessFileSource, type TraexDrainResult, type TraexRuntimeSnapshot } from './services/traex-transcript.js';
+import { sanitizeQoderRuntimeMode, validateQoderAvailableCommandsPayload } from './services/qoder-live-notifications.js';
 import { bridgeCodexUserInput, postCodexAsk } from './services/codex-user-input.js';
 import { TraexQuestionBridge } from './core/traex-question-bridge.js';
 import { TraexTurnCompletionTracker } from './services/traex-turn-completion.js';
@@ -16717,7 +16718,7 @@ let lastResolvedSandboxMode: string | undefined;
 let piBridgeSessionDir: string | undefined;
 let codexAdoptRecoveryAttempted = false;
 let structuredBridgeRecoveryAttempted = false;
-let publishedActiveRuntime: TraexRuntimeSnapshot = {};
+let publishedActiveRuntime: TraexRuntimeSnapshot & { mode?: string } = {};
 let activeRuntimePublished = false;
 let publishedAutoModelVariant: 'standard' | 'max' | null | undefined;
 let publishedAutoModelStateKey: string | undefined;
@@ -16856,7 +16857,7 @@ const codexServiceTierTracker = new CodexServiceTierTracker(
   snapshot => send({ type: 'codex_service_tier', snapshot }),
 );
 
-function publishActiveRuntime(runtime: TraexRuntimeSnapshot, opts?: { seeded?: boolean }): void {
+function publishActiveRuntime(runtime: TraexRuntimeSnapshot & { mode?: string }, opts?: { seeded?: boolean }): void {
   const seeded = opts?.seeded === true;
   if (traexAutoModelRuntimeEligible() && runtime.model
     && !traexAutoModelSwitching && !traexAutoModelController?.currentTurnId()) {
@@ -16879,16 +16880,19 @@ function publishActiveRuntime(runtime: TraexRuntimeSnapshot, opts?: { seeded?: b
   if (autoState && lastInitConfig) lastInitConfig.traexAutoModelRuntime = autoState;
   const autoVariant = traexAutoModelRuntimeEligible()
     ? lastInitConfig?.modelBackendVariant ?? null : undefined;
-  const normalized: TraexRuntimeSnapshot = {
+  const sanitizedMode = sanitizeQoderRuntimeMode(runtime.mode);
+  const normalized: TraexRuntimeSnapshot & { mode?: string } = {
     ...(runtime.model?.trim() ? { model: runtime.model.trim() } : {}),
     ...(runtime.reasoningEffort?.trim()
       ? { reasoningEffort: runtime.reasoningEffort.trim() }
       : {}),
+    ...(sanitizedMode !== undefined ? { mode: sanitizedMode } : {}),
   };
   if (
     activeRuntimePublished
     && normalized.model === publishedActiveRuntime.model
     && normalized.reasoningEffort === publishedActiveRuntime.reasoningEffort
+    && normalized.mode === publishedActiveRuntime.mode
     && autoVariant === publishedAutoModelVariant
     && autoStateKey === publishedAutoModelStateKey
     && (seeded || !publishedActiveRuntimeSeeded)
@@ -16904,6 +16908,7 @@ function publishActiveRuntime(runtime: TraexRuntimeSnapshot, opts?: { seeded?: b
     type: 'active_runtime',
     model: normalized.model ?? null,
     reasoningEffort: normalized.reasoningEffort ?? null,
+    ...(normalized.mode !== undefined ? { mode: normalized.mode } : {}),
     ...(autoVariant !== undefined ? { modelBackendVariant: autoVariant } : {}),
     ...(autoState ? { traexAutoModelRuntime: autoState } : {}),
     ...(seeded ? { seeded: true } : {}),
@@ -32400,9 +32405,17 @@ async function handleTrustedCodexAppMarker(
         || payload.reasoningEffort.length > 32
         || ((acpRuntimeCliId === 'atomcode' || acpRuntimeCliId === 'qodercli') && !isNativeReasoningEffortForCli(acpRuntimeCliId, payload.reasoningEffort))
       ))) return false;
+    let mode: string | undefined;
+    if (payload.mode !== undefined) {
+      if (acpRuntimeCliId !== 'qodercli') return false;
+      const sanitizedMode = sanitizeQoderRuntimeMode(payload.mode);
+      if (!sanitizedMode) return false;
+      mode = sanitizedMode;
+    }
     publishActiveRuntime({
       ...(typeof payload.model === 'string' ? { model: payload.model } : {}),
       ...(typeof payload.reasoningEffort === 'string' ? { reasoningEffort: payload.reasoningEffort } : {}),
+      ...(mode !== undefined ? { mode } : {}),
     });
     return true;
   }
@@ -32731,6 +32744,19 @@ async function handleTrustedCodexAppMarker(
       type: 'qoder_session_info',
       nativeSessionId: payload.threadId,
       info,
+    });
+    return true;
+  }
+  if (kind === 'available_commands' && acpRuntimeCliId === 'qodercli') {
+    if (typeof payload.threadId !== 'string' || !lastInitConfig?.cliSessionId || payload.threadId !== lastInitConfig.cliSessionId) {
+      return false;
+    }
+    const commands = validateQoderAvailableCommandsPayload(payload.commands);
+    if (commands === undefined) return false;
+    send({
+      type: 'qoder_available_commands',
+      nativeSessionId: payload.threadId,
+      commands,
     });
     return true;
   }
@@ -35779,6 +35805,10 @@ function persistCliSessionId(cliSessionId: string, owner = {
     antigravityFooterSubagents = 0;
     antigravityHeldForFooterSubagents = false;
     refreshBackgroundWait();
+  }
+  if (lastInitConfig?.cliId === 'qodercli' && previousCliSessionId && previousCliSessionId !== cliSessionId) {
+    activeRuntimePublished = false;
+    publishedActiveRuntime = {};
   }
   const published = publishCliSessionIdToDaemon({
     cliSessionId,

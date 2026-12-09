@@ -306,6 +306,19 @@ function recordSettled(bridge: WecomBridge, task: Task, response: TriggerRespons
   if (silent) {
     task.silent = true;
   }
+  // The model delivered its final answer itself with `botmux send --response-kind
+  // final`. That delivered text is the turn's observable answer for summary /
+  // /summary / Dashboard history / the output-summary card: adopt it on a
+  // completed turn even when the core output also carried text (that output is
+  // suppressed by deliverAnswer because the model already sent the final), and
+  // never overwrite the interrupted/failed state messages. Sanitize with the
+  // current policy, exactly like the normal output path.
+  if (response.state === 'completed'
+    && task.modelSends?.final === 'delivered'
+    && task.modelSends.finalText) {
+    task.result = bridge.sanitize(task.modelSends.finalText, bridge.policy());
+    task.silent = false;
+  }
   bridge.reminders.clearLongTask(task);
   task.completedAt = Date.now();
   task.usage = response.usage;

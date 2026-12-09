@@ -23,7 +23,19 @@ import {
   type NativeGatewayProgressResponse,
   type NativeGatewayReminderStateResponse,
   type NativeGatewaySourceIdentity,
+  NATIVE_GATEWAY_CLI_SEND_PATTERN,
+  type NativeGatewayCliSendResponse,
+  type NativeGatewaySendKind,
+  type NativeGatewaySendOutcome,
+  type NativeGatewaySendSettleResponse,
+  type NativeGatewaySendsResponse,
 } from './native-gateway-contract.js';
+import {
+  awaitNativeGatewaySend,
+  enqueueNativeGatewaySend,
+  pendingNativeGatewaySends,
+  settleNativeGatewaySend,
+} from './native-gateway-sends.js';
 import { applyNativeGatewayCoreProfile } from './native-gateway-core-profile.js';
 import { nativeGatewayCoreCredential } from './native-gateway-credential.js';
 import { isCoreOnlyProcess, isNativeGatewayCoreProcess } from './runtime-mode.js';
@@ -763,6 +775,7 @@ import {
   type SessionRow,
 } from './dashboard-rows.js';
 import { projectRememberedSessionUsage } from './dashboard-usage-patch.js';
+import { attachSessionTaskStatus, includesSessionTaskStatus } from '../dashboard/session-task-status-include.js';
 import { getBotBrand, getBot, getBotClient, getBotOpenId, getOwnerOpenId, getLoadedConfigProvenance, loadBotConfigs, findOncallChat, listOncallChats, effectiveDefaultWorkingDir, readBotSkillPolicy, getBotTuiSlashAllow, reloadBotOpenApiBaseUrl, updateBotNativeSubagentRuntime, MAX_TURN_TIMEOUT_MS, normalizeDshProfile, LarkTransportDisabledError, type BotConfig, type NativeSubagentRuntimeConfigState, type UsageDisplayMode, type MessageListenerConfig } from '../bot-registry.js';
 import { generateAuthUrl, tryHandleCallbackUrl, getFeedGroupAuthStatus, isUsableOpenId, listAuthorizedUsers, FEED_GROUP_OAUTH_SCOPES, requestUserAuthorization, type UserAuthorizationPollResult } from '../utils/user-token.js';
 import { describeMissingUserScopes, type AppVersionReviewLookup } from '../utils/lark-app-version.js';
@@ -1721,7 +1734,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // 该会话的 rotating per-turn
   // capability 并绑定到 URL 里的 sessionId（同 /api/asks 姿势）——capability 只
   // 证明「我是这个会话当前这一轮的 CLI」，选不了别的会话。
-  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|task-routing|project-dispatch-policy|continuation|self-continue|dispatch-handoff|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status)$/.test(pathname)) return true;
+  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|task-routing|project-dispatch-policy|continuation|self-continue|dispatch-handoff|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status|native-gateway-send)$/.test(pathname)) return true;
   // UserPromptSubmit hook 的 envelope claim：沙箱内 hook 读不到 host secret，
   // 走 body 里的 per-turn capability；handler 内 sessionCliIpcAuth 绑定到 URL 的
   // sessionId + 按 managedTurnOrigin.turnId 权威取（同 /close 姿势）。
@@ -2791,7 +2804,8 @@ ipcRoute('GET', '/api/execution-capacity', async (req, res) => {
   catch { return jsonRes(res, 503, { ok: false, error: 'capacity_store_unavailable' }); }
 });
 
-ipcRoute('GET', '/api/sessions', async (_req, res) => {
+ipcRoute('GET', '/api/sessions', async (req, res) => {
+  const includeTaskStatus = includesSessionTaskStatus(new URL(req.url ?? '/', 'http://localhost').searchParams);
   // Runtime active first, then persisted active rows that restore deliberately
   // left detached, then closed history. Persisted-active must never be projected
   // through composeRowFromClosed: teardown uncertainty is not a close.
@@ -2802,7 +2816,7 @@ ipcRoute('GET', '/api/sessions', async (_req, res) => {
     try {
       const sessions = await durableSessionListHandler();
       return jsonRes(res, 200, {
-        sessions: composeDashboardSessionRows(bulkDashboardRowOptions, sessions),
+        sessions: attachSessionTaskStatus(composeDashboardSessionRows(bulkDashboardRowOptions, sessions), includeTaskStatus),
       });
     } catch (error) {
       return jsonRes(res, 503, {
@@ -2811,7 +2825,7 @@ ipcRoute('GET', '/api/sessions', async (_req, res) => {
       });
     }
   }
-  return jsonRes(res, 200, { sessions: composeDashboardSessionRows(bulkDashboardRowOptions) });
+  return jsonRes(res, 200, { sessions: attachSessionTaskStatus(composeDashboardSessionRows(bulkDashboardRowOptions), includeTaskStatus) });
 });
 
 // This route deliberately has NO session-capability/public allowlist entry.
@@ -9608,6 +9622,113 @@ ipcRoute('POST', NATIVE_GATEWAY_ROUTE_PATTERNS.asks, async (req, res, params) =>
   return jsonRes(res, 200, response);
 });
 
+/** How long `botmux send` in a native gateway session waits for its gateway to settle a message. */
+const NATIVE_GATEWAY_SEND_WAIT_MS = 55_000;
+
+/**
+ * The turn of a native gateway core's session that is running now: the last
+ * turn its gateway dispatched (core/trigger-session.ts beginAsyncTrigger),
+ * while that turn's result is still pending.
+ *
+ * Not the interactive-turn record `currentNativeGatewayAskOrigin` reads (via
+ * projectCoreOnlyProgress): a gateway session has no Lark owner, so its turns
+ * carry no trusted caller and the core never records them as the active
+ * interactive turn — with that check every send would be refused.
+ */
+function liveNativeGatewaySendTurn(sessionId: string): string | undefined {
+  const ds = findActiveBySessionId(sessionId);
+  let apiOnly = false;
+  try {
+    apiOnly = !!cachedLarkAppId && getBot(cachedLarkAppId).config.apiOnly === true;
+  } catch { /* fail closed */ }
+  if (!isNativeGatewayCoreProcess() || !apiOnly || !ds || ds.larkAppId !== cachedLarkAppId
+    || ds.session.larkAppId !== cachedLarkAppId || !isHttpVirtualSession(ds.chatId) || !ds.workerGeneration) {
+    return undefined;
+  }
+  const turnId = ds.latestAsyncTriggerId;
+  return turnId && ds.asyncTriggerResults?.get(turnId)?.status === 'pending' ? turnId : undefined;
+}
+
+/**
+ * `botmux send` in a native gateway session (cli/native-gateway-send.ts): the
+ * session's own CLI hands one message of its live turn to this core. Authority
+ * is the session's rotating turn capability bound to the live turn (the same
+ * as /api/asks); the turn the message belongs to is the live one, never one the
+ * caller names. Answers how the gateway settled it, waiting up to
+ * NATIVE_GATEWAY_SEND_WAIT_MS.
+ */
+ipcRoute('POST', NATIVE_GATEWAY_CLI_SEND_PATTERN, async (req, res, params) => {
+  if (!isNativeGatewayCoreProcess()) return jsonRes(res, 404, { ok: false, error: 'not_found' });
+  const body = await readJsonBodyOrBadJson<Record<string, unknown>>(req, res);
+  if (body === BAD_JSON) return;
+  const ds = findActiveBySessionId(params.sessionId);
+  const auth = sessionCliIpcAuth(req, ds, params.sessionId, body);
+  if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
+  const turnId = liveNativeGatewaySendTurn(params.sessionId);
+  if (!turnId) {
+    return jsonRes(res, 409, { ok: false, error: 'turn_not_live' });
+  }
+  // As for asks (native-gateway-ask-dispatch.ts): the turn the caller froze at
+  // its start can only refuse — a send from a turn that has ended is never
+  // re-bound to the one live now. (The capability rotates per turn; a host
+  // HMAC caller is not bound to a turn by it.) A dispatch attempt is compared
+  // only while the core numbers this turn's attempts.
+  const claimedTurnId = typeof body.originTurnId === 'string' && body.originTurnId ? body.originTurnId : undefined;
+  const claimedAttempt = typeof body.originDispatchAttempt === 'number' ? body.originDispatchAttempt : undefined;
+  const attemptHighWater = ds!.turnDispatchAttemptHighWater?.turnId === turnId
+    ? ds!.turnDispatchAttemptHighWater.dispatchAttempt
+    : undefined;
+  if ((claimedTurnId !== undefined && claimedTurnId !== turnId)
+    || (claimedAttempt !== undefined && attemptHighWater !== undefined && claimedAttempt !== attemptHighWater)) {
+    return jsonRes(res, 409, { ok: false, error: 'turn_not_live' });
+  }
+  const kind = body.responseKind ?? 'progress';
+  if (kind !== 'progress' && kind !== 'final' && kind !== 'auxiliary') {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_response_kind' });
+  }
+  if (typeof body.text !== 'string') return jsonRes(res, 400, { ok: false, error: 'invalid_text' });
+  const queued = enqueueNativeGatewaySend({ sessionId: params.sessionId, turnId, kind: kind as NativeGatewaySendKind, text: body.text });
+  if (!queued.ok) return jsonRes(res, 409, { ok: false, error: queued.error });
+  const outcome = await awaitNativeGatewaySend(params.sessionId, turnId, queued.id, NATIVE_GATEWAY_SEND_WAIT_MS);
+  const response: NativeGatewayCliSendResponse = { ok: true, id: queued.id, outcome };
+  return jsonRes(res, 200, response);
+});
+
+ipcRoute('GET', NATIVE_GATEWAY_ROUTE_PATTERNS.sends, (req, res, params) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  const values = url.searchParams.getAll('triggerId');
+  if (values.length !== 1 || url.searchParams.size !== 1 || !values[0] || values[0].length > 256) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_trigger_id' });
+  }
+  const live = liveNativeGatewaySendTurn(params.sessionId) === values[0];
+  res.setHeader('cache-control', 'no-store');
+  const body: NativeGatewaySendsResponse = {
+    ok: true,
+    sends: live ? pendingNativeGatewaySends(params.sessionId, values[0]) : [],
+  };
+  return jsonRes(res, 200, body);
+});
+
+ipcRoute('POST', NATIVE_GATEWAY_ROUTE_PATTERNS.sends, async (req, res, params) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const body = await readJsonBodyOrBadJson<Record<string, unknown>>(req, res);
+  if (body === BAD_JSON) return;
+  const outcome = body.outcome as NativeGatewaySendOutcome | undefined;
+  const valid = typeof body.triggerId === 'string' && !!body.triggerId && body.triggerId.length <= 256
+    && typeof body.id === 'string' && /^send_[0-9a-f-]{36}$/.test(body.id)
+    && !!outcome && typeof outcome === 'object'
+    && ((outcome.status === 'delivered' && (outcome.via === 'card' || outcome.via === 'message'))
+      || (outcome.status === 'rejected' && ['rate_limited', 'send_failed', 'not_allowed'].includes(outcome.reason))
+      || outcome.status === 'uncertain');
+  if (!valid) return jsonRes(res, 400, { ok: false, error: 'invalid_settlement' });
+  // Settled for the turn the gateway names: a message is only ever held under
+  // its own turn, so a wrong name finds nothing.
+  const settled = settleNativeGatewaySend(params.sessionId, body.triggerId as string, body.id as string, outcome!);
+  const response: NativeGatewaySendSettleResponse = { ok: true, settled };
+  return jsonRes(res, 200, response);
+});
+
 ipcRoute('GET', NATIVE_GATEWAY_ROUTE_PATTERNS.progress, (req, res, params) => {
   res.setHeader('cache-control', 'no-store');
   const ds = findActiveBySessionId(params.sessionId);
@@ -11614,7 +11735,7 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
       : result.errorCode === 'bot_not_in_chat' || result.errorCode === 'owner_unresolved' || result.errorCode === 'owner_mismatch'
         || result.errorCode === 'run_as_not_allowed' || result.errorCode === 'run_as_unresolved'
         ? 403
-        : result.errorCode === 'webhook_tool_credential_unavailable'
+        : result.errorCode === 'webhook_tool_credential_unavailable' || result.errorCode === 'bot_chat_membership_unverified'
           ? 503
         : result.errorCode === 'session_not_found'
           ? 404

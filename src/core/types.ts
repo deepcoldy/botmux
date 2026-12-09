@@ -1058,8 +1058,12 @@ export interface DaemonSession {
   };
   /** Latest reasoning effort reported by the live executor. */
   activeReasoningEffort?: string;
+  /** Latest runtime permission/execution mode reported by the live executor (e.g. Qoder ACP `currentModeId`). */
+  activeRuntimeMode?: string;
   /** Latest live usage observation pushed by Qoder ACP `usage_update` notifications. */
   qoderLiveUsage?: import('../services/qoder-live-notifications.js').QoderLiveUsageState;
+  /** Latest live native ACP slash-command list pushed by Qoder ACP `available_commands_update`. */
+  qoderAvailableCommands?: import('../services/qoder-live-notifications.js').QoderAvailableCommandSummary[];
   /** Native current selection, separate from the last executed turn_context. */
   nativeReasoningObservation?: import('../services/native-reasoning-observation.js').NativeReasoningObservation & { workerGeneration: number };
   /** A confirmed native-menu preference awaiting its first new turn. */

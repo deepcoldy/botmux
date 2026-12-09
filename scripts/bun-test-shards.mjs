@@ -139,6 +139,13 @@ export function selectBunTargetFiles(allRunnable, requestedFiles) {
  * batch-only failure, rather than silently treating isolated retries as green.
  */
 export const BUN_ISOLATED_FILES = new Set([
+  // Leaves module/store state behind that breaks schedule-precondition-config's
+  // runtime rootMessageId binding cases when they follow it in one Bun process
+  // (5 failures; each file is green alone). Reproduced locally with only these
+  // two files: `bun test test/workflow-gate-actor-authority.test.ts
+  // test/schedule-precondition-config.test.ts`; CI run 48132226423 shard 3
+  // batch-only failure, isolated retries passed.
+  'test/workflow-gate-actor-authority.test.ts',
   // IPC capability/HMAC aperture assertions depend on process-global auth
   // state; a sibling in the shared batch mutates it (CI run 46794515062
   // shard 1 + local repro: 200→403 and 4→0 in-batch, green in isolation).
@@ -207,6 +214,21 @@ export const BUN_ISOLATED_FILES = new Set([
   // Keep this whole-repo computation out of shared batches (the scan itself is
   // now shared between its two cases rather than repeated).
   'test/vitest-only-allowlist.test.ts',
+  // Drives the schedule store/scheduler/authority singletons through
+  // process-global `config.session.dataDir` + `setScheduleScope(APP_ID)` +
+  // `setScheduleAuthorityStore(...)`, and reopens/closes the SQLite authority
+  // mid-file against fresh temp data dirs. In CI run 48115696583 shard 1
+  // (job 147661572035) its five `runtime rootMessageId binding …` cases
+  // returned `{ ok: false, error: "not_found" }` only inside the exact
+  // 50-file batch (co-batched with workflow-gate-actor-authority and
+  // message-listener-silent, which mutate the same dataDir/scope/authority
+  // globals); the whole batch's isolated one-file-per-process retries were
+  // all green and a faithful local replay of the same ordered 50-file batch
+  // (bun 1.4.4, 590 tests) stayed green — the interaction is
+  // process-state/timing dependent and the batch runner cannot attribute it
+  // to a single sibling. Keep the file's process boundary like the other
+  // global-singleton suites; the Vitest leg already forks a worker per file.
+  'test/schedule-precondition-config.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([

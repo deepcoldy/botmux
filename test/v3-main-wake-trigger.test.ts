@@ -28,7 +28,7 @@ vi.mock('../src/bot-registry.js', async importOriginal => {
 
 const mockIsInChat = vi.fn(async () => true);
 vi.mock('../src/services/groups-store.js', () => ({
-  isInChat: (...args: any[]) => mockIsInChat(...args),
+  botInChat: (...args: any[]) => mockIsInChat(...args),
 }));
 
 vi.mock('../src/services/oncall-store.js', () => ({
