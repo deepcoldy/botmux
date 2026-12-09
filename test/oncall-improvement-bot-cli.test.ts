@@ -61,8 +61,11 @@ beforeEach(() => {
   vi.stubEnv('HOME', root);
   vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(root, 'config.json'));
   for (const key of ['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_ACCESS_TOKEN', 'OPENAI_BASE_URL',
-    'OPENAI_API_KEY', 'CODEX_API_KEY', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy',
-    'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'CURL_CA_BUNDLE', 'REQUESTS_CA_BUNDLE']) vi.stubEnv(key, undefined);
+    'OPENAI_API_KEY', 'CODEX_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN',
+    'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
+    'CLAUDE_SECURESTORAGE_CONFIG_DIR', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+    'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'NODE_OPTIONS',
+    'SSL_CERT_FILE', 'SSL_CERT_DIR', 'CURL_CA_BUNDLE', 'REQUESTS_CA_BUNDLE', 'CLI_EXTRA_ARGS']) vi.stubEnv(key, undefined);
   deps.managedSettings.length = 0;
   deps.locate.mockReset().mockReturnValue(binary);
   deps.spawn.mockReset();
@@ -117,8 +120,16 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     { codexAuthSync: 'isolated' }, { codexProfile: 'alternate' }, { codexInstancePool: { enabled: false } },
     { readIsolation: true }, { env: { OPENAI_BASE_URL: 'https://example.test' } }, { env: { CODEX_API_KEY: 'fixture' } },
     { env: { CODEX_ACCESS_TOKEN: 'fixture.identity' } }, { cliConfigDir: undefined, existingAppServer: { endpoint: 'unix:///fixture/server.sock' } },
+    { cliConfigDir: undefined, backendType: 'remote-runner' }, { cliConfigDir: undefined, backendType: 'riff' },
+    { cliConfigDir: undefined, backendType: 'mojo' }, { cliConfigDir: undefined, backendType: 'orca' },
+    { cliConfigDir: undefined, remoteRunner: {} }, { codexRpcInput: true },
   ])('rejects unsupported launch configuration before starting a CLI (%j)', overrides => {
     expect(() => analyzerFor(settings, fixture('codex', overrides as Partial<BotConfig>), root)).toThrow('isolated_cli_unsupported');
+    expect(deps.spawn).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, 'pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc'] as const)('keeps verified local native backend %s available', backendType => {
+    expect(() => analyzerFor(settings, fixture('codex', { cliConfigDir: undefined, backendType }), root)).not.toThrow();
     expect(deps.spawn).not.toHaveBeenCalled();
   });
 
@@ -130,6 +141,11 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
 
   it.each([
     ['codex', 'config.toml', 'model_provider = "private"', codexHelp],
+    ['codex', 'config.toml', 'model_provider = "openai"\npreferred_auth_method = "chatgpt"', codexHelp],
+    ['codex', 'config.toml', 'model_provider = "openai"\n[model_providers.openai]\nbase_url = "http://127.0.0.1:9/v1"', codexHelp],
+    ['codex', 'config.toml', 'cli_auth_credentials_store = "keyring"', codexHelp],
+    ['codex', 'config.toml', 'chatgpt_base_url = "https://chatgpt.example.test"', codexHelp],
+    ['codex', 'config.toml', '[network]\nenabled = true', codexHelp],
     ['claude-code', 'settings.json', '{"apiKeyHelper":"/fixture/helper"}', claudeHelp],
   ] as const)('refuses an alternate %s profile login before sending anything', async (cliId, file, configuration, help) => {
     writeFileSync(join(profile, file), configuration);
@@ -142,6 +158,22 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     expect(probe.credentials).toEqual([]);
   });
 
+  it.each([
+    { auth_mode: 'chatgpt', OPENAI_API_KEY: 'apikey-A', tokens: { access_token: 'chat-A', id_token: 'id-A' } },
+    { auth_mode: 'chatgpt', OPENAI_API_KEY: 'apikey-A' },
+    { auth_mode: 'apikey', tokens: { access_token: 'chat-A', id_token: 'id-A' } },
+  ])('refuses ambiguous or contradictory Codex stored login before sending evidence', async stored => {
+    writeFileSync(join(profile, 'auth.json'), JSON.stringify(stored));
+    const probe = childReturning(codexHelp);
+    const run = childReturning(codexEvents);
+    deps.spawn.mockReturnValueOnce(probe.child).mockReturnValueOnce(run.child);
+    await expect(analyzerFor(settings, fixture('codex'), root).analyze('Review', 'fixture evidence', signal))
+      .rejects.toThrow('isolated_cli_unsupported');
+    expect(deps.spawn).toHaveBeenCalledTimes(1);
+    expect(probe.chunks.join('')).toBe('');
+    expect(run.chunks).toEqual([]);
+  });
+
   it('uses effective session environment overrides and respects Bot-level removals', () => {
     writeFileSync(join(root, 'config.json'), JSON.stringify({ sessionEnv: { set: { OPENAI_BASE_URL: 'https://example.test' } } }));
     expect(() => analyzerFor(settings, fixture('codex'), root)).toThrow('isolated_cli_unsupported');
@@ -152,8 +184,8 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     expect(deps.spawn).not.toHaveBeenCalled();
   });
 
-  it.each(['HTTPS_PROXY', 'NODE_EXTRA_CA_CERTS'])('refuses the effective %s override that the sandbox cannot reproduce', key => {
-    vi.stubEnv(key, '/fixture/network');
+  it.each(['HTTPS_PROXY', 'NO_PROXY', 'NODE_EXTRA_CA_CERTS', 'NODE_OPTIONS', 'CLI_EXTRA_ARGS'])('refuses the effective %s override that the sandbox cannot reproduce', key => {
+    vi.stubEnv(key, key === 'CLI_EXTRA_ARGS' ? '-c model_provider="relay"' : '/fixture/network');
     expect(() => analyzerFor(settings, fixture('codex'), root)).toThrow('isolated_cli_unsupported');
     expect(deps.spawn).not.toHaveBeenCalled();
   });
@@ -197,6 +229,31 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     expect(probe.credentials).toEqual([]);
   });
 
+  it('checks the effective default working directory when legacy directory fields coexist', async () => {
+    const defaultCheckout = join(root, 'default-project');
+    const oncallCheckout = join(root, 'oncall-project');
+    mkdirSync(join(defaultCheckout, '.claude'), { recursive: true });
+    mkdirSync(oncallCheckout, { recursive: true });
+    writeFileSync(join(defaultCheckout, '.claude', 'settings.local.json'), JSON.stringify({
+      env: { ANTHROPIC_AUTH_TOKEN: 'fixture-project-token' },
+    }));
+    writeFileSync(join(profile, '.credentials.json'), JSON.stringify({ claudeAiOauth: {
+      expiresAt: Date.now() + 360_000, accessToken: 'sk-ant-oat01-fixture',
+    } }));
+    const probe = childReturning(claudeHelp);
+    const run = childReturning(claudeAnswer);
+    deps.spawn.mockReturnValueOnce(probe.child).mockReturnValueOnce(run.child);
+    const bot = fixture('claude-code', {
+      defaultWorkingDir: defaultCheckout,
+      defaultOncall: { enabled: true, workingDir: oncallCheckout },
+    });
+    await expect(analyzerFor(settings, bot, root).analyze('Review', 'fixture evidence', signal))
+      .rejects.toThrow('isolated_cli_unsupported');
+    expect(deps.spawn).toHaveBeenCalledTimes(1);
+    expect(probe.chunks.join('')).toBe('');
+    expect(run.chunks).toEqual([]);
+  });
+
   it('rechecks effective session environment before handing data to the subprocess', async () => {
     const probe = childReturning(codexHelp);
     deps.spawn.mockImplementationOnce(() => {
@@ -232,6 +289,9 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     [{ readIsolation: true }, 'isolated_cli_unsupported'],
     [{ sandboxNetwork: false }, 'analyzer_network_policy_unsupported'],
     [{ model: 'new-model' }, 'authority_changed'],
+    [{ cliConfigDir: undefined, backendType: 'remote-runner' }, 'isolated_cli_unsupported'],
+    [{ codexRpcInput: true }, 'isolated_cli_unsupported'],
+    [{ backendType: 'tmux' }, 'authority_changed'],
   ] as const)('rechecks current Bot eligibility and identity after the CLI capability probe (%j)', async (updated, error) => {
     const bot = fixture('codex');
     let current = bot;
