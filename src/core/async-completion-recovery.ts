@@ -2,14 +2,33 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { getBot } from '../bot-registry.js';
 import { coordinationModeIsPrimary } from '../services/durable-coordination-runtime.js';
+import type { DurableCoordinationStore } from '../services/durable-coordination.js';
+import { canonicalPrimarySession } from '../services/durable-session-primary.js';
 import { config } from '../config.js';
 import type { Session } from '../types.js';
+import { sessionKey, storedSessionAnchorId } from './types.js';
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
 import type { ExecutionContract } from '../services/session-contract.js';
 import { sessionContractStore } from '../services/session-contract-store.js';
 import { sessionContractPrimary } from './session-contract-primary.js';
 
 type Receipt = ReturnType<typeof asyncTriggerStore.lookup>;
+type PrimaryStore = Pick<DurableCoordinationStore, 'readSession'>;
+
+/** Refresh the canonical checkpoint for both boot reconciliation and cold IPC
+ * polls. flushPrimary commits the coordinator before mirroring the Session
+ * locally, so a primary recovery must never substitute the possibly stale
+ * local mirror (or local SQLite) for this read. */
+export async function resolveAsyncCompletionSession(
+  session: Session | undefined, owner: string, primaryStore?: PrimaryStore,
+): Promise<Session | undefined> {
+  const primary = sessionContractPrimary(owner);
+  if (!primary && !(coordinationModeIsPrimary() && !getBot(owner).config.apiOnly)) return session;
+  const store = primaryStore ?? primary?.store;
+  if (!store || session?.larkAppId !== owner) return undefined;
+  const key = sessionKey(storedSessionAnchorId(session), owner);
+  return canonicalPrimarySession(await store.readSession(key));
+}
 
 /** Poll and boot reconciliation can both be the first reader after the two
  * durable writes were interrupted. Only a unique execution can identify the
@@ -38,8 +57,12 @@ export function recoverAsyncCompletion(
     executions = sessionContractStore(config.session.dataDir, owner).executionsForTurn({ appId: owner, sessionId }, turnId);
   }
   const execution = executions.length === 1 ? executions[0] : undefined;
-  if (execution?.phase !== 'succeeded' || execution.terminal?.status !== 'succeeded'
-    || execution.output?.availability !== 'available' || execution.output.completeness !== 'final'
-    || typeof execution.output.content !== 'string' || !execution.output.content.length) return receipt;
-  return asyncTriggerStore.repairPendingCompletion(sessionId, turnId, owner, receipt.result.createdAt, execution.output.content);
+  const output = execution?.output;
+  const finalContent = execution?.phase === 'succeeded' && execution.terminal?.status === 'succeeded'
+    && output?.completeness === 'final' && typeof output.content === 'string'
+    && ((output.availability === 'available' && output.content.length > 0)
+      || (output.availability === 'empty' && output.content.length === 0))
+    ? output.content : undefined;
+  if (finalContent === undefined) return receipt;
+  return asyncTriggerStore.repairPendingCompletion(sessionId, turnId, owner, receipt.result.createdAt, finalContent);
 }

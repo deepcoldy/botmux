@@ -21,9 +21,8 @@ import { zeroPromptInjectionForBot, sessionPromptInjection } from './prompt-inje
 import { assertEntryAgentBackend, plannedOpeningBackendType } from './opening-backend.js';
 import { withLarkTurnIdempotency } from './lark-turn-idempotency.js';
 import * as sessionStore from '../services/session-store.js';
-import { canonicalPrimarySession } from '../services/durable-session-primary.js';
 import type { DurableCoordinationStore } from '../services/durable-coordination.js';
-import { recoverAsyncCompletion } from './async-completion-recovery.js';
+import { recoverAsyncCompletion, resolveAsyncCompletionSession } from './async-completion-recovery.js';
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
 import { HOST_MEMORY_ADMISSION_REJECTED, resolveAsyncTriggerState } from '../services/async-trigger-state.js';
 import * as idempotencyStore from '../services/idempotency-store.js';
@@ -61,7 +60,7 @@ import { botAutoWorktreeEnabled } from '../services/default-worktree.js';
 import { currentDeviceIsolationFreezeLease } from './device-isolation-activation.js';
 import * as messageQueue from '../services/message-queue.js';
 import type { DaemonSession } from './types.js';
-import { activeSessionKey, sessionKey, storedSessionAnchorId, larkTransportEnabled, isHttpVirtualSession } from './types.js';
+import { activeSessionKey, sessionKey, larkTransportEnabled, isHttpVirtualSession } from './types.js';
 import type { TriggerErrorCode, TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
 import { computeInputHash } from '../utils/canonical-input-hash.js';
 import { logger } from '../utils/logger.js';
@@ -646,13 +645,8 @@ export async function reconcileIdempotencyLeasesOnBoot(
   const recoverReceipt = async (record: idempotencyStore.IdempotencyRecord) => {
     const receipt = asyncTriggerStore.lookup(record.sessionId, record.triggerId);
     if (!receipt || receipt.ownerLarkAppId !== ownerLarkAppId || !asyncTriggerStore.canRecoverCompletion(receipt.result)) return receipt;
-    let session = sessionStore.getOwnedSession(record.sessionId);
-    if (primaryStore && session?.larkAppId === ownerLarkAppId) {
-      // flushPrimary commits the checkpoint to the coordinator before the
-      // local Session mirror is updated. A cold boot can see an older mirror.
-      const key = sessionKey(storedSessionAnchorId(session), ownerLarkAppId);
-      session = canonicalPrimarySession(await primaryStore.readSession(key));
-    }
+    const session = await resolveAsyncCompletionSession(
+      sessionStore.getOwnedSession(record.sessionId), ownerLarkAppId, primaryStore);
     return recoverAsyncCompletion(record.sessionId, ownerLarkAppId, receipt, () => session);
   };
   const terminalizeAttempting = async (rec: idempotencyStore.IdempotencyRecord): Promise<boolean> => {
