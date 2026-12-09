@@ -118,6 +118,7 @@ export const messages: Record<string, string> = {
   'card.grant.duration_permanent': 'Never',
   'card.grant.quota_label': 'Message quota',
   'card.grant.quota_placeholder': 'Blank means unlimited',
+  'card.grant.quota_hint': 'Enter a whole number from 1 to {max}. Leave blank for unlimited messages.',
   'card.grant.note': 'Access is revoked when either limit is reached. Grants talk access only (this chat or global); /restart, /close, terminal write and other sensitive ops remain limited to allowedUsers (bot admins).',
   'card.grant.toast_owner_only': 'Only a bot admin can do this',
   'card.grant.toast_expired': 'This request has expired',
