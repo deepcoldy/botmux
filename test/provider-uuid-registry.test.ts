@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
@@ -7,6 +7,7 @@ import {
   MemoryProviderUuidRegistry,
   PROVIDER_UUID_REGISTRY_TTL_MS,
   SqliteProviderUuidRegistry,
+  __testOnly_setProviderUuidRegistryHooks,
   buildProviderLineageKey,
   isCorruptSqliteOpenError,
   lineageKeyForRenderedContent,
@@ -185,6 +186,44 @@ describe('SqliteProviderUuidRegistry', () => {
     expect(() => SqliteProviderUuidRegistry.open(dirPath)).toThrow();
     expect(existsSync(dirPath)).toBe(true);
     expect(readdirSync(dir).some(name => name.includes('.corrupt-'))).toBe(false);
+  });
+
+  it('survives the peer-rename ENOENT window between failed open and the file-kind gate', () => {
+    // Deterministic replica of the race that killed one child in the 6-process
+    // storm on a loaded self-hosted runner (CI run 48294813953, bun shard
+    // 1/3: child exited 1 with "file is not a database" rethrown). The elected
+    // recovery peer has renamed the corrupt main file away but not yet
+    // recreated it. A pre-lock stat saw ENOENT and rethrew; the recovery must
+    // instead take the lock and recreate a healthy registry.
+    const dbPath = join(dir, 'catch-window.sqlite');
+    writeFileSync(dbPath, 'not a sqlite database '.repeat(64));
+    let hookCalls = 0;
+    __testOnly_setProviderUuidRegistryHooks({
+      afterCorruptOpenCatch: p => {
+        hookCalls += 1;
+        renameSync(p, `${p}.corrupt-peer`);
+      },
+    });
+    let store: SqliteProviderUuidRegistry | undefined;
+    try {
+      store = SqliteProviderUuidRegistry.open(dbPath);
+      store.bindOrGet({ lineageKey: 'window-lineage', providerUuid: 'bts_window_seed', ledgerId: 'L' });
+    } finally {
+      __testOnly_setProviderUuidRegistryHooks(undefined);
+      store?.close();
+    }
+    expect(hookCalls).toBe(1);
+    expect(existsSync(dbPath)).toBe(true);
+    expect(existsSync(`${dbPath}.corrupt-peer`)).toBe(true);
+
+    const reopened = SqliteProviderUuidRegistry.open(dbPath);
+    stores.push(reopened);
+    try {
+      expect(reopened.get('window-lineage')?.providerUuid).toBe('bts_window_seed');
+    } finally {
+      reopened.close();
+      stores.pop();
+    }
   });
 
   it('serializes concurrent corrupt-DB recovery across processes (P3 lock regression)', async () => {

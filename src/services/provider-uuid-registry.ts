@@ -229,6 +229,21 @@ export function isCorruptSqliteOpenError(err: unknown): boolean {
   return /file is not a database|SQLITE_NOTADB|database disk image is malformed|SQLITE_CORRUPT|database is malformed|not a database/i.test(text);
 }
 
+/**
+ * Test-only fault injection for the corruption-recovery race. Invoked from
+ * `open()`'s catch after the corruption signature is confirmed and BEFORE
+ * lock acquisition, so tests can deterministically widen the cross-process
+ * rename window instead of relying on scheduler luck (the 6-process storm
+ * only reproduces it under heavy runner load — CI run 48294813953).
+ */
+export interface ProviderUuidRegistryTestHooks {
+  afterCorruptOpenCatch?: (path: string, err: unknown) => void;
+}
+let registryTestHooks: ProviderUuidRegistryTestHooks | undefined;
+export function __testOnly_setProviderUuidRegistryHooks(hooks?: ProviderUuidRegistryTestHooks): void {
+  registryTestHooks = hooks;
+}
+
 /** SQLite-backed durable registry shared by CLI/daemon processes under one data dir. */
 export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
   private readonly stmts = new Map<string, StatementLike>();
@@ -242,39 +257,68 @@ export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
       return SqliteProviderUuidRegistry.openHealthy(path);
     } catch (err) {
       // Only quarantine a genuine corruption of an actual regular DB file.
-      // A directory path, missing path, permission/busy/IO error must be
-      // rethrown without renaming anything (Kimi 6252471190 P2-1).
-      let isRegularFile = false;
-      try { isRegularFile = existsSync(path) && statSync(path).isFile(); } catch { isRegularFile = false; }
-      if (!isCorruptSqliteOpenError(err) || !isRegularFile) {
-        throw err;
-      }
-      // Genuine corruption of a regular DB file: serialize quarantine/recreate
-      // across processes so a storm of concurrent openers cannot rename the
-      // same files or race fresh-DB creation (Kimi 6252876691 P2-1). Inside
-      // the lock, re-verify the path: another process may already have
-      // recovered a healthy registry, in which case use it directly.
+      // Permission/busy/path/IO errors must be rethrown without renaming
+      // anything (Kimi 6252471190 P2-1): an unreadable-but-healthy DB opened
+      // by another uid was once replaced by an empty DB and two processes
+      // then minted different UUIDs for the same lineage.
+      if (!isCorruptSqliteOpenError(err)) throw err;
+      registryTestHooks?.afterCorruptOpenCatch?.(path, err);
+      // Genuine corruption signature. Serialize quarantine/recreate across
+      // processes so a storm of concurrent openers cannot rename the same
+      // files or race fresh-DB creation (Kimi 6252876691 P2-1). The file-kind
+      // gate runs INSIDE the lock: a peer may have just renamed the main file
+      // away and not yet recreated it, so a pre-lock stat can observe ENOENT
+      // and wrongly rethrow, killing a concurrent opener (self-hosted CI run
+      // 48294813953, bun shard 1/3).
       const lockPath = `${path}.quarantine.lock`;
       return withFileLockSync(lockPath, () => {
+        // Inside the lock, re-verify the path first: another process may
+        // already have recovered a healthy registry, in which case use it.
         try {
           return SqliteProviderUuidRegistry.openHealthy(path);
         } catch (recheckErr) {
           if (!isCorruptSqliteOpenError(recheckErr)) throw recheckErr;
         }
-        const message = (err as Error)?.message ?? String(err);
-        logger.warn(`[provider-uuid-registry] corrupt registry (${message}); quarantining and recreating under lock`);
-        const stamp = Date.now();
-        for (const suffix of ['', '-wal', '-shm']) {
-          const file = `${path}${suffix}`;
-          if (existsSync(file)) {
-            try { renameSync(file, `${file}.corrupt-${stamp}`); } catch (renameErr) {
-              logger.warn(`[provider-uuid-registry] quarantine rename failed for ${file}: ${(renameErr as Error)?.message ?? String(renameErr)}`);
-            }
-          }
-        }
-        return SqliteProviderUuidRegistry.openHealthy(path);
+        return SqliteProviderUuidRegistry.quarantineAndRecreate(path, err);
       }, { maxWaitMs: 30_000 });
     }
+  }
+
+  /**
+   * Rename a still-corrupt regular DB aside and create a fresh registry.
+   * Called only while holding the cross-process quarantine lock after the
+   * locked re-verify still reported corruption. A directory/special file fails
+   * closed (never renamed); a missing path is recreated directly (external
+   * removal or a peer that died between rename and recreate).
+   */
+  private static quarantineAndRecreate(path: string, originalErr: unknown): SqliteProviderUuidRegistry {
+    let isRegularFile = false;
+    let missing = false;
+    try {
+      isRegularFile = statSync(path).isFile();
+    } catch (statErr) {
+      if ((statErr as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+        missing = true;
+      } else {
+        throw statErr;
+      }
+    }
+    if (!isRegularFile) {
+      if (!missing) throw originalErr;
+      return SqliteProviderUuidRegistry.openHealthy(path);
+    }
+    const message = (originalErr as Error)?.message ?? String(originalErr);
+    logger.warn(`[provider-uuid-registry] corrupt registry (${message}); quarantining and recreating under lock`);
+    const stamp = Date.now();
+    for (const suffix of ['', '-wal', '-shm']) {
+      const file = `${path}${suffix}`;
+      if (existsSync(file)) {
+        try { renameSync(file, `${file}.corrupt-${stamp}`); } catch (renameErr) {
+          logger.warn(`[provider-uuid-registry] quarantine rename failed for ${file}: ${(renameErr as Error)?.message ?? String(renameErr)}`);
+        }
+      }
+    }
+    return SqliteProviderUuidRegistry.openHealthy(path);
   }
 
   private static openHealthy(path: string): SqliteProviderUuidRegistry {
