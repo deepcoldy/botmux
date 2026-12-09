@@ -1723,12 +1723,14 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
     expect(h.antigravityFooterBackgroundTasks).toBe(0);
   });
 
-  // R9 regression (Shen Han wake-up relaying Kimi R8): the REAL repaint
-  // scenario — the second batch daemon's RUNNING lands and a NEW footer frame
-  // repaints raw 1 -> 2 (the attributable slot growth). The released hint
-  // reservation must be deducted by that raw growth instead of being
-  // indiscriminately converted to a floor that locks the turn forever.
-  it('R9: released hint slot attributed to raw 1->2 repaint does not latch floor and releases', () => {
+  // R10 regression (owner decision after Kimi R9, option ①): raw growth alone
+  // is not daemon attribution. The R9 shape — second batch daemon record lands
+  // and the footer repaints raw 1 -> 2 — is observationally identical to a new
+  // footer-only ordinary task occupying the growth slot. Under the conservative
+  // contract the released hint reservation converts in full to the monotonic
+  // floor and repeated checks keep holding; only raw-zero releases. Structural
+  // /tasks ID mapping is tracked as a separate follow-up.
+  it('R10: raw 1->2 growth alone does not release a resolved reservation; floor holds until raw-zero', () => {
     const oneTask = '>\n────────\n? for shortcuts · 1 task(s) · /tasks\n';
     const twoTasks = '>\n────────\n? for shortcuts · 2 task(s) · /tasks\n';
     let screen = oneTask;
@@ -1757,10 +1759,18 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
       { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '两个定时任务已配置。' },
     ].map(r => JSON.stringify(r) + '\n').join(''));
     screen = twoTasks;
-    expect(h.hasLiveAntigravityPendingTasks()).toBe(false);
-    // A repeated observation on the same new frame must stay released.
-    expect(h.hasLiveAntigravityPendingTasks()).toBe(false);
+    // Raw grew 1 -> 2, but that growth is not attributable to d2's footer slot
+    // (it could be an independent footer-only ordinary task). The released
+    // reservation converts in full to the floor; repeated checks stay held.
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
     expect(h.antigravityFooterTurnBaseline?.pendingExpectedDaemonSlots ?? 0).toBe(0);
+    expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
+    expect(h.antigravityFooterBackgroundTasks).toBe(1);
+
+    // Raw footer reaches zero -> the monotonic floor clears and the turn releases.
+    screen = '>\n────────\n? for shortcuts\n';
+    expect(h.hasLiveAntigravityPendingTasks()).toBe(false);
     expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor ?? 0).toBe(0);
     expect(h.antigravityFooterBackgroundTasks).toBe(0);
   });

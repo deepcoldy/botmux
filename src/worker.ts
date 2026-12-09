@@ -15427,23 +15427,17 @@ function accountedAntigravityFooterDaemons(
       const prevReservedSlots = baseline.prevExpectedDaemonSlots ?? 0;
       if (expectedDaemonLagSlots < prevReservedSlots) {
         const releasedReservedSlots = prevReservedSlots - expectedDaemonLagSlots;
-        // A released reservation is safe to drop only when a genuine footer
-        // repaint since the previous observe frame grew the raw count by the
-        // corresponding slot (the new daemon's slot actually painted). Use the
-        // saved previous-frame raw (`prevRaw`, captured before this call's
-        // overwrite of lastObservedRawForExcess); repeated calls on a static
-        // screen give growth 0 and the released slots convert to the floor.
-        const attributableRawGrowth = Math.min(
+        // Conservative contract (R10 decision after Kimi R9): raw-count growth
+        // alone is NOT evidence that a released reservation maps to a daemon's
+        // current footer slot — the identical count trajectory can be produced
+        // by an independent footer-only ordinary task. Fold the FULL released
+        // previous-frame reserved count into the monotonic floor; it clears
+        // only at raw-zero or via future structural /tasks ID reconciliation
+        // (tracked as a separate follow-up). No optimistic identity guessing.
+        baseline.untrackedOrdinaryExcessFloor = Math.max(
+          baseline.untrackedOrdinaryExcessFloor ?? 0,
           releasedReservedSlots,
-          Math.max(0, rawFooterTasks - prevRaw),
         );
-        const unconvertedReservedSlots = releasedReservedSlots - attributableRawGrowth;
-        if (unconvertedReservedSlots > 0) {
-          baseline.untrackedOrdinaryExcessFloor = Math.max(
-            baseline.untrackedOrdinaryExcessFloor ?? 0,
-            unconvertedReservedSlots,
-          );
-        }
       }
       baseline.prevExpectedDaemonSlots = expectedDaemonLagSlots;
     }
