@@ -173,6 +173,7 @@ export async function renewExpiringBytedcliIdentities(
         ...(jwts.codeJwt ?? entry.identity.codeJwt ? { codeJwt: jwts.codeJwt ?? entry.identity.codeJwt } : {}),
         ...(Object.keys(regionalCloudJwts).length ? { regionalCloudJwts } : {}),
         ...(entry.identity.regionalCloudJwtSource ? { regionalCloudJwtSource: entry.identity.regionalCloudJwtSource } : {}),
+        ...(entry.identity.platformCredentialsUrl ? { platformCredentialsUrl: entry.identity.platformCredentialsUrl } : {}),
         turnId: entry.identity.turnId,
         ...(entry.identity.openId ? { openId: entry.identity.openId } : {}),
         ...(entry.identity.meegoHome ? { meegoHome: entry.identity.meegoHome } : {}),

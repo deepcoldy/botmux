@@ -182,6 +182,46 @@ describe('rate-limit proactive notification', () => {
     expect(ds.rateLimitNotifiedKey).toBe(usageLimitStateKey(limit));
   });
 
+  it('ignores a Codex App limit without a turn identity', async () => {
+    const reply = vi.fn(async () => 'om_reply');
+    setupPool(reply);
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker, workerPort: 9999 });
+    __testOnly_setupWorkerHandlers(ds, worker);
+    const usageLimit = rateLimitState({ source: 'codex-app-terminal' });
+    worker.emit('message', { type: 'screen_update', status: 'limited', content: '', usageLimit });
+    await flush();
+    expect(ds.usageLimit).toBeUndefined();
+    expect(textReplies(reply)).toEqual([]);
+  });
+
+  it('turn-bound signed Codex App limit keeps cooldown but skips the legacy owner notice', async () => {
+    // The production frame always carries the proven turn/attempt and a Lark
+    // ledger sink. The user-facing template is delivered by that turn's
+    // final_output; the screen edge must not emit the old proactive notice a
+    // second time. This is the mutation seam for the source guard in
+    // notifyQuotaLimitEpisode (removing the codex-app-terminal skip must red).
+    const reply = vi.fn(async () => 'om_reply');
+    setupPool(reply);
+    const worker = makeFakeWorker();
+    const turnId = 'om_codex_rate_turn';
+    const ds = makeDs({ worker, workerPort: 9999, currentTurnId: turnId });
+    (ds.session as any).codexAppDispatchLedger = [
+      { dispatchId: 'dispatch-rate', turnId, state: 'prepared', content: 'check', deliverySink: 'lark' },
+    ];
+    __testOnly_setupWorkerHandlers(ds, worker);
+    const usageLimit = rateLimitState({ source: 'codex-app-terminal' });
+    worker.emit('message', {
+      type: 'screen_update', content: '', status: 'limited', turnId,
+      structuredNativeGatewayLimit: true, usageLimit,
+    });
+    await flush();
+    expect(ds.usageLimit).toMatchObject({
+      retryAtMs: usageLimit.retryAtMs, kind: 'rate', source: 'codex-app-terminal',
+    });
+    expect(textReplies(reply)).toEqual([]);
+  });
+
   it('usage 类限额通知正文区分「使用限额」', async () => {
     const sessionReply = vi.fn(async () => 'om_reply');
     setupPool(sessionReply);

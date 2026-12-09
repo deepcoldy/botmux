@@ -1,4 +1,4 @@
-/** Signed states for live-engine violations and legitimate engine recovery. */
+/** Signed states for worker compatibility and live-engine transitions. */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { appendFileSync, existsSync } from 'node:fs';
 import { createConnection } from 'node:net';
@@ -42,6 +42,7 @@ const state = (seq: number, proof: typeof proofs[number] | null = proofs[0]!, ac
   socket.write(`${encodeCodexAppSignedControlMarker(
     bootstrap.privateKey, sessionId, bootstrap.generation, challenge, seq, 'state', {
       busy: false, acceptingInput,
+      ...(mode === 'structured-rate' ? { emitsTerminalRateLimit: true } : {}),
       ...(proof ? { appServerProcess: proof } : {}),
     },
   )}\n`);
@@ -72,6 +73,10 @@ socket.on('error', () => { /* the worker closes the rejected generation */ });
 setInterval(() => {
   if (nextSent || !existsSync(process.env.FAKE_CODEX_IDENTITY_TRIGGER!)) return;
   nextSent = true;
+  if (mode === 'legacy-rate' || mode === 'structured-rate') {
+    process.stdout.write('Error: exceeded retry limit, last status: 429 Too Many Requests\n');
+    return;
+  }
   if (!recovering) {
     state(2, mode === 'dropped' ? null : proofs[mode === 'changed' ? 1 : 0]!);
     return;

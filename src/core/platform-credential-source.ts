@@ -226,6 +226,7 @@ function toIdentity(
   tool: TriggerUserAuthTool,
   grant: Pick<CredentialGrant, 'variables' | 'cloudJwtRegions' | 'cloudJwtRegionStates'>,
   now: number,
+  credentialsUrl?: string,
 ): LarkCliIdentity | BytedCliIdentity | null {
   const { variables } = grant;
   const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
@@ -253,13 +254,15 @@ function toIdentity(
       regionalCloudJwts[region] = jwt;
     }
   }
+  const regionalCloudJwtSource = grant.cloudJwtRegions || grant.cloudJwtRegionStates || regionalIssued ? 'platform' : 'platform-legacy';
   return {
     tool,
     cloudJwt,
     ...(nonEmpty(codeJwt) ? { codeJwt } : {}),
     ...(Object.keys(regionalCloudJwts).length ? { regionalCloudJwts } : {}),
     ...(grant.cloudJwtRegionStates ? { regionalCloudJwtStates: grant.cloudJwtRegionStates } : {}),
-    regionalCloudJwtSource: grant.cloudJwtRegions || grant.cloudJwtRegionStates || regionalIssued ? 'platform' : 'platform-legacy',
+    regionalCloudJwtSource,
+    ...(regionalCloudJwtSource === 'platform' && nonEmpty(credentialsUrl) ? { platformCredentialsUrl: credentialsUrl } : {}),
   };
 }
 
@@ -306,8 +309,9 @@ export async function resolvePlatformIdentity(args: ResolvePlatformIdentityArgs)
   }, { binding, ...(args.signal ? { signal: args.signal } : {}) });
   if (args.signal?.aborted) return { state: 'unavailable', detail: 'credential request cancelled' };
 
+  const pageUrl = platformCredentialsUrl({ binding }) ?? undefined;
   if (result.ok) {
-    const identity = toIdentity(args.tool, result.value, deps.now());
+    const identity = toIdentity(args.tool, result.value, deps.now(), pageUrl);
     if (!identity) {
       logger.warn(`[trigger-user-auth] platform ${args.tool} grant malformed: required variable missing`);
       return { state: 'unavailable', detail: 'malformed grant' };
@@ -315,7 +319,6 @@ export async function resolvePlatformIdentity(args: ResolvePlatformIdentityArgs)
     return { state: 'granted', identity, expiresAt: result.value.expiresAt, unionId, bindingKey: platformBindingKey(binding) };
   }
   const detail = describeCredentialGrantFailure(result);
-  const pageUrl = platformCredentialsUrl({ binding }) ?? undefined;
   switch (result.reason) {
     case 'unbound':
       return { state: 'unbound' };

@@ -112,6 +112,7 @@ import {
 import { pickCreatorForGroup } from './dashboard/operator-selector.js';
 import { buildTeamGroupCreatePayload, planGroupCreator } from './dashboard/team-group.js';
 import { jsonRes } from './dashboard/http.js';
+import { installBufferedCompression, sendStaticAsset } from './utils/http-compression.js';
 import { handleCustomizationApi } from './dashboard/customization-api.js';
 import { handleV3RunsApi } from './dashboard/v3-runs-api.js';
 import { handleWorkflowSidebar } from './dashboard/workflow-sidebar-api.js';
@@ -140,6 +141,7 @@ import {
   isApiTokenLive,
   parseApiTokenAuthSessionId,
   resolveApiTokenRequestGate,
+  resolveApiTokenRequestGateAsync,
   resolveApiTokensPath,
 } from './dashboard/api-tokens.js';
 import { BOT_PROXY_ROUTES, handleDaemonProxyRoute, handleOncallImprovementProxy, type DaemonProxyDeps } from './dashboard/daemon-proxy-routes.js';
@@ -509,6 +511,11 @@ import {
 } from './services/durable-dashboard-session.js';
 import { startDurableAuxiliaryGcRuntime } from './services/durable-auxiliary-gc.js';
 import { createDurableWebhookIdempotency } from './services/durable-webhook-idempotency.js';
+import {
+  createDurableApiTokenStore,
+  migrateLocalApiTokensIntoDurable,
+  type DurableApiTokenStore,
+} from './services/durable-api-token-store.js';
 import { readPluginRegistry } from './services/plugin-registry-store.js';
 import { pluginRuntimeDir, resolvePluginPath } from './core/plugins/paths.js';
 import { isValidPluginId, normalizePluginIdList } from './core/plugins/ids.js';
@@ -615,6 +622,7 @@ const dashboardSessions = new DashboardSessionStore({
   acceptIdentity: identity => dashboardH5SessionPolicyAllows(dashboardH5AuthConfig, identity),
 });
 let durableDashboardSessionSync: DurableDashboardSessionSync | undefined;
+let durableApiTokenStore: DurableApiTokenStore | undefined;
 const dashboardH5Auth = createDashboardH5AuthController({
   config: dashboardH5AuthConfig,
   sessions: dashboardSessions,
@@ -702,7 +710,11 @@ function terminalAuthSessionLive(authSessionId: string): boolean {
   if (dashboardSessions.isRevoked(authSessionId)) return false;
   if (revokedLegacyPlatformAuthSessions.has(authSessionId)) return false;
   const apiTokenId = parseApiTokenAuthSessionId(authSessionId);
-  if (apiTokenId) return isApiTokenLive(apiTokenId, { tokensPath: API_TOKENS_PATH });
+  if (apiTokenId) {
+    return durableApiTokenStore
+      ? durableApiTokenStore.isCachedTokenLive(apiTokenId)
+      : isApiTokenLive(apiTokenId, { tokensPath: API_TOKENS_PATH });
+  }
   if (dashboardSessions.liveAuthSession(authSessionId)) return true;
   const activeToken = currentDashboardToken();
   if (activeToken && authSessionId === legacyDashboardAuthSessionId(activeToken)) return true;
@@ -795,6 +807,10 @@ const controlCsrfTokens = new ControlCsrfTokens();
  * P1-11 作废该会话签出的 CSRF 票据）。
  */
 function endDashboardAuthSession(authSessionId: string): void {
+  const apiTokenId = parseApiTokenAuthSessionId(authSessionId);
+  if (apiTokenId) {
+    durableApiTokenStore?.markRevokedLocally(apiTokenId);
+  }
   terminalControl.releaseByAuthSession(authSessionId);
   wecom.releaseAuthSession(authSessionId);
   previewInteraction.relockAuthSession(authSessionId);
@@ -1301,6 +1317,48 @@ durableDashboardSessionSync = dashboardCoordinationRuntime?.mode === 'primary'
     })
   : undefined;
 durableDashboardSessionSync?.startPolling();
+durableApiTokenStore = dashboardCoordinationRuntime?.mode === 'primary'
+  ? createDurableApiTokenStore({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `api-token-dashboard:${replicaPoolConfig.replicaId}:${process.pid}`,
+      sourceReplicaId: replicaPoolConfig.replicaId,
+      onWarn: message => logger.warn(`[api-token-store] ${message}`),
+    })
+  : undefined;
+if (durableApiTokenStore && dashboardCoordinationRuntime) {
+  // Upgrade path for primary deployments that already issued tokens through the
+  // per-host ~/.botmux/.api-tokens.json store (the pre-PR primary wiring still
+  // used the local file). Idempotent and create-only; each replica imports its
+  // own host's file into the shared namespace. Failure is logged and does not
+  // block startup (the request gate fails closed on durable outages; the CLI
+  // runs the same migration on invocation).
+  try {
+    const migration = await migrateLocalApiTokensIntoDurable({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `api-token-migration:${replicaPoolConfig.replicaId}:${process.pid}`,
+      tokensPath: API_TOKENS_PATH,
+      onWarn: message => logger.warn(`[api-token-store] ${message}`),
+    });
+    if (migration.total > 0) {
+      logger.info(
+        `[api-token-store] local token migration: total=${migration.total} imported=${migration.imported} existing=${migration.existing} failed=${migration.failed}`,
+      );
+    }
+  } catch (error) {
+    logger.warn(`[api-token-store] local API token migration failed; durable store remains authoritative: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+durableApiTokenStore?.startPolling({
+  listActiveTokenIds: () => {
+    const ids: string[] = [];
+    for (const authSessionId of authSessionConnections.authSessionIds()) {
+      const tokenId = parseApiTokenAuthSessionId(authSessionId);
+      if (tokenId) ids.push(tokenId);
+    }
+    return ids;
+  },
+  onInactive: tokenId => endDashboardAuthSession(apiTokenAuthSessionId(tokenId)),
+});
 const terminalFrontProxy = createTerminalFrontProxy({
   resolvePort: sessionId => (
     aggregator.terminalProxyPortOf(sessionId) ?? liveV3TerminalPortForSession(v3RunsDir(), sessionId)
@@ -3286,29 +3344,27 @@ function serveStatic(
     // 注入 CSRF 票据的壳是每次请求现生成的：ETag 只反映磁盘文件，走 304 会让浏览
     // 器复用上一次（可能已随认证结束作废）的票据，所以这条路径不缓存、不 304。
     const dynamicIndex = devIndex || (isIndex && !!options.injectHtml);
-    const headers: Record<string, string> = {
-      'content-type': MIME[extname(fp)] ?? 'application/octet-stream',
-      'cache-control': dynamicIndex ? 'no-store' : immutableChunk ? 'public, max-age=31536000, immutable' : 'no-cache',
-      etag,
-    };
-    if (!dynamicIndex && req.headers['if-none-match'] === etag) {
-      res.writeHead(304, headers);
-      res.end();
-      return true;
-    }
-    res.writeHead(200, headers);
-    if (req.method === 'HEAD') {
-      res.end();
-      return true;
-    }
-    if (dynamicIndex) {
-      let html = readFileSync(fp, 'utf8');
-      if (options.injectHtml) html = options.injectHtml(html);
-      if (devIndex) html = injectDevReload(html);
-      res.end(html);
-    } else {
-      res.end(readFileSync(fp));
-    }
+    const contentType = MIME[extname(fp)] ?? 'application/octet-stream';
+    const cacheControl = dynamicIndex
+      ? 'no-store'
+      : immutableChunk ? 'public, max-age=31536000, immutable' : 'no-cache';
+    sendStaticAsset({
+      req,
+      res,
+      relPath: relToRoot,
+      baseEtag: etag,
+      contentType,
+      cacheControl,
+      size: st.size,
+      dynamic: dynamicIndex,
+      loadRaw: () => {
+        if (!dynamicIndex) return readFileSync(fp);
+        let html = readFileSync(fp, 'utf8');
+        if (options.injectHtml) html = options.injectHtml(html);
+        if (devIndex) html = injectDevReload(html);
+        return Buffer.from(html, 'utf8');
+      },
+    });
     return true;
   } catch {
     return false;
@@ -4790,6 +4846,8 @@ const companionApi = (() => {
 })();
 
 const server = createServer(async (req, res) => {
+  // 完整缓冲 JSON/文本响应的统一压缩兜底（静态资源在 sendStaticAsset 内自行处理并标记）。
+  installBufferedCompression(req, res);
   try {
     if (earlyGuardPluginProxyRequest(req, res)) return;
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
@@ -5115,21 +5173,40 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/__cli/sync-api-tokens') {
       const gate = verifyCliRequest(req, url.pathname);
       if (!gate.ok) return jsonRes(res, gate.status, gate.body);
-      for (const authSessionId of authSessionConnections.authSessionIds()) {
-        const apiTokenId = parseApiTokenAuthSessionId(authSessionId);
-        if (apiTokenId && !isApiTokenLive(apiTokenId, { tokensPath: API_TOKENS_PATH })) {
-          endDashboardAuthSession(authSessionId);
+      if (durableApiTokenStore) {
+        await durableApiTokenStore.pollNow();
+      } else {
+        for (const authSessionId of authSessionConnections.authSessionIds()) {
+          const apiTokenId = parseApiTokenAuthSessionId(authSessionId);
+          if (apiTokenId && !isApiTokenLive(apiTokenId, { tokensPath: API_TOKENS_PATH })) {
+            endDashboardAuthSession(authSessionId);
+          }
         }
       }
       return jsonRes(res, 200, { ok: true });
     }
 
-    const apiTokenGate = resolveApiTokenRequestGate({
-      method: req.method ?? 'GET',
-      pathname: url.pathname,
-      authorizationHeader: req.headers.authorization,
-      tokensPath: API_TOKENS_PATH,
-    });
+    const apiTokenGate = durableApiTokenStore
+      ? await resolveApiTokenRequestGateAsync({
+          method: req.method ?? 'GET',
+          pathname: url.pathname,
+          authorizationHeader: req.headers.authorization,
+          backend: durableApiTokenStore,
+        })
+      : resolveApiTokenRequestGate({
+          method: req.method ?? 'GET',
+          pathname: url.pathname,
+          authorizationHeader: req.headers.authorization,
+          tokensPath: API_TOKENS_PATH,
+        });
+    if (apiTokenGate.kind === 'deny503') {
+      res.writeHead(503, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+      });
+      res.end(JSON.stringify({ ok: false, error: apiTokenGate.error }));
+      return;
+    }
     if (apiTokenGate.kind === 'deny401') {
       res.writeHead(401, {
         'content-type': 'application/json; charset=utf-8',
@@ -5271,6 +5348,7 @@ const server = createServer(async (req, res) => {
     if (await handleDashboardApiTokensRoute(req, res, url, {
       legacyOwner: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
       csrfValid: () => Boolean(requestIdentity && enforceControlCsrf(req, res, requestIdentity)),
+      backend: durableApiTokenStore,
       tokensPath: API_TOKENS_PATH,
       onRevoked: async (tokenId) => {
         const authSessionId = apiTokenAuthSessionId(tokenId);
@@ -10200,6 +10278,7 @@ async function shutdown(): Promise<void> {
   replicaReadinessProbe.invalidate();
   triggerPeerRouter?.invalidate();
   durableDashboardSessionSync?.stop();
+  durableApiTokenStore?.stop();
   await auxiliaryGcRuntime?.stop();
   codexNotifierAbort.abort();
   stopAutoCleanup();

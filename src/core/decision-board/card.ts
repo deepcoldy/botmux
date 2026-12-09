@@ -12,10 +12,14 @@
 import { createHash } from 'node:crypto';
 import type { Locale } from '../../i18n/types.js';
 import { threadAppLink, type Brand } from '../../im/lark/lark-hosts.js';
+import { turnReplyCardRequestBytes } from '../../im/lark/turn-reply-card-size.js';
+import type { ThreadPositionRefresh } from '../../im/lark/thread-position-cache.js';
+import { countCardElements } from '../../im/lark/ask-card-look.js';
 import type { BoardCardRecord, DecisionBoardStore } from '../../services/decision-board-store.js';
 import {
   BOARD_STATE_LABELS,
   DECISION_CARD_MAX_OPTIONS,
+  formatBoardClock,
   stewardDecisionCardsOn,
   stewardTaskBoardCardOn,
   type BatchSource,
@@ -26,6 +30,8 @@ import {
   type StewardConfig,
 } from './model.js';
 import { decisionAskKey } from './ask-key.js';
+import { escapeNoticeMarkdown, noticeMarkdownLink } from './notice-card.js';
+import { BOARD_CARD_COLUMNS, BOARD_CARD_TIP_MAX_LENGTH, TASK_BOARD_STATES, resolveBoardCardConfig, type BoardCardConfig } from './task-board-config.js';
 
 export { decisionAskKey };
 
@@ -339,9 +345,13 @@ export interface TaskBoardCardInput {
   appId: string;
   locale: Locale;
   now: number;
-  items: Array<{ item: BoardItem; links: readonly BoardLink[] }>;
+  timeZone?: string;
+  items: Array<{ item: BoardItem; links: readonly BoardLink[]; itemUrl?: string }>;
   summaryUrl?: string;
+  stewardChatId?: string;
+  boardCard?: BoardCardConfig;
   brand?: Brand;
+  threadPosition?(threadId: string): number | undefined;
   retired?: 'collapsed' | 'disabled';
 }
 
@@ -357,8 +367,15 @@ function taskDuration(createdAt: number, now: number, locale: Locale): string {
   return `${value}${minutes >= 1440 ? '天' : minutes >= 60 ? '小时' : '分钟'}`;
 }
 
+function taskDoneButton(input: TaskBoardCardInput, item: BoardItem): Record<string, unknown> {
+  return {
+    tag: 'button', type: 'default', size: 'small', text: { tag: 'plain_text', content: input.locale === 'en' ? 'Done' : '完成' },
+    behaviors: [{ type: 'callback', value: { action: TASK_BOARD_ACTION_DONE, app: input.appId, kind: 'task_done', seq: item.seq, card: 'task_board' } }],
+  };
+}
+
 /** 任务看板内容；事项关联由调用方从 store 读取，不改变 BoardItem。 */
-export function buildTaskBoardCard(input: TaskBoardCardInput): Record<string, unknown> {
+function compactTaskBoardCard(input: TaskBoardCardInput): Record<string, unknown> {
   const en = input.locale === 'en';
   const shell = (elements: unknown[]) => ({
     schema: '2.0', config: { update_multi: true, width_mode: 'fill' },
@@ -370,28 +387,190 @@ export function buildTaskBoardCard(input: TaskBoardCardInput): Record<string, un
     : (en ? '📋 Board disabled' : '📋 看板已停用'))]);
   const active = input.items.filter(({ item }) => item.state !== 'done' && item.state !== 'closed')
     .sort((a, b) => a.item.createdAt - b.item.createdAt);
-  if (!active.length) return shell([line(en ? '📋 No unfinished tasks' : '📋 没有未完成的任务')]);
-  const all = input.summaryUrl ? ` · [${en ? 'All' : '全部'}](${input.summaryUrl})` : '';
-  const elements: unknown[] = [line(`📋 ${en ? `Unfinished ${active.length}` : `未完成 ${active.length}`}${all}`)];
-  const positions = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣'];
-  for (const [index, { item, links }] of active.slice(0, 8).entries()) {
-    const thread = links.find(link => link.kind === 'thread');
-    const [chatId, threadId] = thread?.ref.split('/') ?? [];
-    const title = md(oneLine(item.title));
-    const displayTitle = chatId && threadId ? `[${title}](${threadAppLink(chatId, threadId, input.brand)})` : title;
-    elements.push({
-      tag: 'column_set', flex_mode: 'none',
-      columns: [
-        { tag: 'column', width: 'weighted', weight: 1, elements: [line(`${positions[index]} ${displayTitle} · ${taskDuration(item.createdAt, input.now, input.locale)}`)] },
-        { tag: 'column', width: 'auto', elements: [{
-          tag: 'button', type: 'default', size: 'small', text: { tag: 'plain_text', content: en ? 'Done' : '完成' },
-          behaviors: [{ type: 'callback', value: { action: TASK_BOARD_ACTION_DONE, app: input.appId, kind: 'task_done', seq: item.seq, card: 'task_board' } }],
-        }] },
-      ],
-    });
+  const config = resolveBoardCardConfig(input.boardCard);
+  const customEmpty = !active.length && (config.headerTip || config.showStats || config.footerTip);
+  const render = (rowLimit: number, bounded = false): Record<string, unknown> => {
+    const summaryUrl = bounded ? taskUrl(input.summaryUrl) : input.summaryUrl;
+    const all = config.showAll && summaryUrl ? ` · [${en ? 'All' : '全部'}](${summaryUrl})` : '';
+    const elements: unknown[] = [line(active.length || customEmpty ? `📋 ${en ? `Unfinished ${active.length}` : `未完成 ${active.length}`}${all}`
+      : (en ? '📋 No unfinished tasks' : '📋 没有未完成的任务'))];
+    if (config.headerTip) elements.push(line(escapeNoticeMarkdown(clip(config.headerTip, BOARD_CARD_TIP_MAX_LENGTH))));
+    if (config.showStats) elements.push(line(taskStats(active, input.locale)));
+    if (customEmpty) elements.push(line(en ? 'No unfinished tasks' : '没有未完成的任务'));
+    const positions = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣'];
+    for (const [index, { item, links }] of active.slice(0, rowLimit).entries()) {
+      const thread = links.find(link => link.kind === 'thread' && /^oc_[\w-]{1,128}\/omt_[\w-]{1,128}$/.test(link.ref));
+      const [chatId, threadId] = thread?.ref.split('/') ?? [];
+      const text = bounded ? clip(oneLine(item.title), 160) : oneLine(item.title);
+      const title = md(text);
+      const latest = config.threadJumpMode === 'latest';
+      const displayTitle = chatId && threadId ? noticeMarkdownLink(text, threadAppLink(chatId, threadId, input.brand, config.threadJumpMode, latest ? input.threadPosition?.(threadId) : undefined)) : title;
+      const titleCell = taskLine(`${positions[index]} ${displayTitle} · ${taskDuration(item.createdAt, input.now, input.locale)}`);
+      if (latest && chatId && threadId) taskThreadRefs.set(titleCell, [threadId]);
+      elements.push({
+        tag: 'column_set', flex_mode: 'none',
+        columns: [
+          { tag: 'column', width: 'weighted', weight: 1, elements: [titleCell] },
+          { tag: 'column', width: 'auto', elements: [taskDoneButton(input, item)] },
+        ],
+      });
+    }
+    if (active.length > rowLimit) elements.push(line(en
+      ? `${active.length - rowLimit} more${rowLimit < 8 ? '; open the Dashboard board.' : ''}`
+      : `还有 ${active.length - rowLimit} 项${rowLimit < 8 ? '；到 Dashboard 看板查看。' : ''}`));
+    if (config.footerTip) elements.push(line(escapeNoticeMarkdown(clip(config.footerTip, BOARD_CARD_TIP_MAX_LENGTH))));
+    return shell(elements);
+  };
+  const card = render(8);
+  if (taskCardFits(card, input)) return card;
+  for (let rowLimit = 8; rowLimit >= 0; rowLimit--) {
+    const bounded = render(rowLimit, true);
+    if (taskCardFits(bounded, input)) return bounded;
   }
-  if (active.length > 8) elements.push(line(en ? `${active.length - 8} more` : `还有 ${active.length - 8} 项`));
-  return shell(elements);
+  return shell([line(en ? `Unfinished ${active.length}; open the Dashboard board.` : `未完成 ${active.length} 项；到 Dashboard 看板查看。`)]);
+}
+
+const TASK_BOARD_MAX_COMPONENTS = 180;
+const TASK_BOARD_MAX_BYTES = 28_000;
+type TaskEntry = TaskBoardCardInput['items'][number];
+const taskLine = (content: string) => ({ tag: 'markdown', content });
+const taskThreadRefs = new WeakMap<object, readonly string[]>();
+
+/** Only generated links in cells retained by the final size fit count as visible. */
+export function taskBoardThreadIds(card: Record<string, unknown>): string[] {
+  const ids = new Set<string>();
+  const visit = (value: unknown): void => {
+    if (!value || typeof value !== 'object') return;
+    for (const id of taskThreadRefs.get(value) ?? []) ids.add(id);
+    for (const child of Object.values(value)) visit(child);
+  };
+  visit(card);
+  return [...ids];
+}
+const taskShell = (elements: unknown[]): Record<string, unknown> => ({
+  schema: '2.0', config: { update_multi: true, width_mode: 'fill' }, body: { direction: 'vertical', elements },
+});
+
+function taskCardFits(card: Record<string, unknown>, input: TaskBoardCardInput): boolean {
+  if (countCardElements(card) > TASK_BOARD_MAX_COMPONENTS) return false;
+  let json = JSON.stringify(card);
+  // Reserve exact-position width so a successful lookup cannot change which topics fit.
+  if (resolveBoardCardConfig(input.boardCard).threadJumpMode === 'latest') {
+    json = json.replace(/thread_position=(?:-1|\d+)/g, `thread_position=${Number.MAX_SAFE_INTEGER}`);
+  }
+  // Count text/icon tags too, and measure callback-stamped, double-serialized HTTP content.
+  return turnReplyCardRequestBytes(json, input.stewardChatId ?? `oc_${'0'.repeat(128)}`, '0'.repeat(40)) <= TASK_BOARD_MAX_BYTES;
+}
+
+function taskUrl(url?: string): string | undefined {
+  return url && url.length <= 2_048 ? url : undefined;
+}
+
+function taskStats(items: TaskEntry[], locale: Locale): string {
+  const labels = BOARD_STATE_LABELS[locale === 'en' ? 'en' : 'zh'];
+  return TASK_BOARD_STATES.map(state => `${labels[state]} ${items.filter(({ item }) => item.state === state).length}`).join(' · ');
+}
+
+function taskPanel(title: string, elements: unknown[]): Record<string, unknown> {
+  return {
+    tag: 'collapsible_panel', expanded: false,
+    header: { title: { tag: 'plain_text', content: title }, icon: { tag: 'standard_icon', token: 'down_outlined', color: 'grey' }, icon_position: 'right', icon_expanded_angle: -180 },
+    elements,
+  };
+}
+
+function tableTaskBoardCard(input: TaskBoardCardInput, config: Required<BoardCardConfig>): Record<string, unknown> {
+  const en = input.locale === 'en';
+  const labels = BOARD_STATE_LABELS[en ? 'en' : 'zh'];
+  const active = input.items.filter(({ item }) => TASK_BOARD_STATES.some(state => state === item.state));
+  const priority = (entry: TaskEntry) => TASK_BOARD_STATES.indexOf(entry.item.state as typeof TASK_BOARD_STATES[number]);
+  const ranked = [...active].sort((a, b) => priority(a) - priority(b) || b.item.updatedAt - a.item.updatedAt || b.item.seq - a.item.seq);
+  const field = config.sort.startsWith('created') ? 'createdAt' : 'updatedAt';
+  const sign = config.sort.endsWith('Asc') ? 1 : -1;
+  const ordered = [...active].sort((a, b) => sign * (a.item[field] - b.item[field]) || a.item.seq - b.item.seq);
+  const columns = BOARD_CARD_COLUMNS.filter(column => config.columns.includes(column));
+  const topicLimits = new Map<number, number>();
+  const columnLabels = en ? { task: 'Task', status: 'Status', time: 'Time', threads: 'Topics', done: 'Done' }
+    : { task: '任务', status: '状态', time: '时间', threads: '话题', done: '完成' };
+  const columnSet = (cells: Record<string, unknown>[]) => ({ tag: 'column_set', flex_mode: 'none', columns: cells.map((cell, index) => ({
+    tag: 'column', ...(columns[index] === 'done' ? { width: 'auto' } : { width: 'weighted', weight: columns[index] === 'task' || columns[index] === 'threads' ? 3 : 2 }),
+    elements: [cell],
+  })) });
+  const row = ({ item, links, itemUrl }: TaskEntry) => columnSet(columns.map(column => {
+    switch (column) {
+      case 'task': return taskLine(`${noticeMarkdownLink(`#${item.seq}`, taskUrl(itemUrl))} ${escapeNoticeMarkdown(clip(oneLine(item.title), 160))}`);
+      case 'status': return taskLine(`<text_tag color='${{ decide: 'orange', accept: 'purple', active: 'blue', waiting: 'neutral' }[item.state as typeof TASK_BOARD_STATES[number]]}'>${labels[item.state]}</text_tag>${item.stage ? `\n${escapeNoticeMarkdown(clip(oneLine(item.stage), 80))}` : ''}`);
+      case 'time': {
+        return taskLine(`${en ? 'Updated' : '更新'} ${formatBoardClock(item.updatedAt, input.timeZone)}\n${en ? 'Elapsed' : '已进行'} ${taskDuration(item.createdAt, input.now, input.locale)}`);
+      }
+      case 'threads': {
+        const topics = links.filter((link, index) => link.kind === 'thread' && /^oc_[\w-]{1,128}\/omt_[\w-]{1,128}$/.test(link.ref)
+          && links.findIndex(other => other.kind === 'thread' && other.ref === link.ref) === index);
+        const shown = topics.slice(0, topicLimits.get(item.seq) ?? topics.length);
+        const lines = shown.map((link, index) => {
+          const [chatId, threadId] = link.ref.split('/');
+          const kind = !input.stewardChatId ? (en ? 'Topic' : '话题') : chatId === input.stewardChatId ? (en ? 'Original' : '原话题') : (en ? 'Dispatch' : '派发话题');
+          return `${kind} · ${noticeMarkdownLink(clip(oneLine(link.label ?? `${index + 1}`), 40), threadAppLink(chatId!, threadId!, input.brand, config.threadJumpMode, config.threadJumpMode === 'latest' ? input.threadPosition?.(threadId!) : undefined))}`;
+        });
+        if (shown.length < topics.length) lines.push(en ? `${topics.length - shown.length} more topics` : `还有 ${topics.length - shown.length} 个话题`);
+        const cell = taskLine(lines.join('\n') || '—');
+        if (config.threadJumpMode === 'latest') taskThreadRefs.set(cell, shown.map(link => link.ref.split('/')[1]!));
+        return cell;
+      }
+      case 'done': return taskDoneButton(input, item);
+    }
+  }));
+  const all = config.showAll && taskUrl(input.summaryUrl) ? ` · ${noticeMarkdownLink(en ? 'All' : '全部', input.summaryUrl)}` : '';
+  const more = (count: number) => en ? `${count} more` : `还有 ${count} 项`;
+  const kept = new Set<number>();
+  const render = (preview: number): Record<string, unknown> => {
+    const elements: unknown[] = [taskLine(`📋 ${en ? `Unfinished ${active.length}` : `未完成 ${active.length}`}${all}`)];
+    if (config.headerTip) elements.push(taskLine(escapeNoticeMarkdown(clip(config.headerTip, BOARD_CARD_TIP_MAX_LENGTH))));
+    if (config.showStats) elements.push(taskLine(taskStats(active, input.locale)));
+    if (!active.length) elements.push(taskLine(en ? 'No unfinished tasks' : '没有未完成的任务'));
+    else elements.push(columnSet(columns.map(column => taskLine(`**${columnLabels[column]}**`))));
+    for (const state of TASK_BOARD_STATES) {
+      const group = ordered.filter(entry => entry.item.state === state);
+      if (!group.length) continue;
+      const children: unknown[] = group.filter(entry => kept.has(entry.item.seq)).map(row);
+      const overflow = group.filter(entry => !kept.has(entry.item.seq));
+      if (overflow.length) {
+        const lines = columns.includes('task') ? overflow.slice(0, preview).map(entry => `${noticeMarkdownLink(`#${entry.item.seq}`, taskUrl(entry.itemUrl))} ${escapeNoticeMarkdown(clip(oneLine(entry.item.title), 80))}`) : [];
+        if (overflow.length > lines.length) lines.push(more(overflow.length - lines.length));
+        const folded = [taskLine(lines.join('\n'))];
+        children.push(config.collapsedStates.includes(state) ? folded[0] : taskPanel(more(overflow.length), folded));
+      }
+      if (config.collapsedStates.includes(state)) elements.push(taskPanel(`${labels[state]} · ${group.length}`, children));
+      else elements.push(taskLine(`**${labels[state]} · ${group.length}**`), ...children);
+    }
+    if (config.footerTip) elements.push(taskLine(escapeNoticeMarkdown(clip(config.footerTip, BOARD_CARD_TIP_MAX_LENGTH))));
+    return taskShell(elements);
+  };
+  // Keep newer high-priority rows interactive; older overflow remains readable in native folds.
+  let preview = 0;
+  for (const entry of ranked) {
+    kept.add(entry.item.seq);
+    if (!taskCardFits(render(preview), input)) {
+      if (countCardElements(render(preview)) <= TASK_BOARD_MAX_COMPONENTS) {
+        let limit = entry.links.filter(link => link.kind === 'thread').length;
+        while (limit && !taskCardFits(render(preview), input)) topicLimits.set(entry.item.seq, --limit);
+      }
+      if (!taskCardFits(render(preview), input)) { kept.delete(entry.item.seq); break; }
+    }
+  }
+  if (columns.includes('task') && kept.size < active.length) {
+    const maxPreview = Math.max(...TASK_BOARD_STATES.map(state => active.filter(entry => entry.item.state === state && !kept.has(entry.item.seq)).length));
+    while (preview < maxPreview && taskCardFits(render(preview + 1), input)) preview++;
+  }
+  return render(preview);
+}
+
+/** Existing compact cards keep their ordinary output; table layout is explicitly configured. */
+export function buildTaskBoardCard(input: TaskBoardCardInput): Record<string, unknown> {
+  if (input.retired) return compactTaskBoardCard(input);
+  const config = resolveBoardCardConfig(input.boardCard);
+  if (config.layout === 'table') return tableTaskBoardCard(input, config);
+  return compactTaskBoardCard(input);
 }
 
 /** 卡片内容指纹：没变就不 PATCH。 */
@@ -619,6 +798,9 @@ export class DecisionCards {
 export interface TaskBoardCardDeps extends DecisionCardDeps {
   summaryUrl(): string | undefined;
   brand(): Brand;
+  timeZone?(): string | undefined;
+  threadPosition?(threadId: string): number | undefined;
+  refreshThreadPositions?(threadIds: readonly string[]): ThreadPositionRefresh | undefined;
 }
 
 /** seq=0 is reserved for the single task board card. */
@@ -627,6 +809,7 @@ export class TaskBoardCard {
   private retry?: { attempt: number; timer: ReturnType<typeof setTimeout> };
   /** stop() 之后不再安排新的重试（关停 / 测试收尾）；已排队的显式同步仍可执行。 */
   private stopped = false;
+  private generation = 0;
 
   constructor(private readonly deps: TaskBoardCardDeps) {}
 
@@ -635,9 +818,11 @@ export class TaskBoardCard {
     const store = this.deps.store();
     const items = retired ? [] : store.listItems(app, 'all')
       .filter(item => item.state !== 'done' && item.state !== 'closed')
-      .map(item => ({ item, links: store.links(app, item.seq) }));
-    const card = buildTaskBoardCard({ appId: app, locale: this.deps.locale(), now: Date.now(), items,
-      summaryUrl: this.deps.summaryUrl(), brand: this.deps.brand(), ...(retired ? { retired } : {}) });
+      .map(item => ({ item, links: store.links(app, item.seq), itemUrl: this.deps.links(item.seq).url }));
+    const card = buildTaskBoardCard({ appId: app, locale: this.deps.locale(), now: Date.now(), timeZone: this.deps.timeZone?.(), items,
+      summaryUrl: this.deps.summaryUrl(), brand: this.deps.brand(), boardCard: this.deps.steward()?.boardCard,
+      threadPosition: this.deps.threadPosition,
+      stewardChatId: this.deps.steward()?.chatId, ...(retired ? { retired } : {}) });
     return { card, hash: decisionCardHash(card) };
   }
 
@@ -682,6 +867,56 @@ export class TaskBoardCard {
   }
 
   private async syncOnce(mode: 'refresh' | 'bottom', activity?: { lastMessageAt?: number; lastTurnAt?: number }): Promise<void> {
+    const generation = ++this.generation;
+    const app = this.deps.appId();
+    let late: ThreadPositionRefresh | undefined;
+    let planned: ReturnType<TaskBoardCard['render']> | undefined;
+    if (stewardTaskBoardCardOn(this.deps.steward())
+      && resolveBoardCardConfig(this.deps.steward()?.boardCard).threadJumpMode === 'latest'
+      && this.deps.refreshThreadPositions
+      && (this.deps.hasOwner() || this.deps.store().getCard(this.deps.appId(), 0)?.messageId)) {
+      planned = this.render();
+      const refreshing = this.deps.refreshThreadPositions(taskBoardThreadIds(planned.card));
+      if (refreshing) {
+        if (!await refreshing.wait) late = refreshing;
+        planned = undefined;
+      }
+    }
+    await this.syncCardOnce(mode, activity, planned);
+    if (!late || this.stopped || this.deps.appId() !== app) return;
+    const rec = this.deps.store().getCard(app, 0);
+    if (rec?.messageId) this.patchAfterPositions(late.settled, app, rec, generation);
+  }
+
+  private patchAfterPositions(settled: Promise<boolean>, app: string, expected: BoardCardRecord, generation: number): void {
+    void settled.then(changed => {
+      if (!changed || this.stopped) return;
+      this.chain = this.chain.then(async () => {
+        const steward = this.deps.steward();
+        const current = () => this.deps.store().getCard(app, 0);
+        const matches = (rec: BoardCardRecord | undefined) => rec?.messageId === expected.messageId
+          && rec.chatId === expected.chatId && rec.createdAt === expected.createdAt;
+        if (this.stopped || this.generation !== generation || this.deps.appId() !== app
+          || !stewardTaskBoardCardOn(steward) || steward.chatId !== expected.chatId
+          || resolveBoardCardConfig(steward.boardCard).threadJumpMode !== 'latest') return;
+        const rec = current();
+        // Lark's edit window is 14 days; a late lookup cannot replace an expired card.
+        if (!rec || !matches(rec) || Date.now() - rec.createdAt >= 14 * 24 * 60 * 60_000) return;
+        const rendered = this.render();
+        if (rendered.hash === rec.hash) return;
+        // Late lookup completion may only patch this card; failures never repost or retry.
+        await this.deps.updateCard(expected.messageId, JSON.stringify(rendered.card));
+        if (!this.stopped && this.deps.appId() === app && matches(current())) {
+          this.deps.store().putCard(app, { ...rec, hash: rendered.hash });
+        }
+      }).catch(error => {
+        this.deps.log('warn', `[decision-board] late task board position patch failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    });
+  }
+
+  private async syncCardOnce(mode: 'refresh' | 'bottom', activity?: { lastMessageAt?: number; lastTurnAt?: number }, planned?: ReturnType<TaskBoardCard['render']>): Promise<void> {
+    // Read the live store and settings after lookup: owner/config/item state may have changed.
     const store = this.deps.store();
     const app = this.deps.appId();
     const rec = store.getCard(app, 0);
@@ -694,12 +929,12 @@ export class TaskBoardCard {
     // （与 DecisionCards 的 hasOwner 口径一致）。已有卡片的原地刷新照常；
     // owner 解析出来后的下一次同步会补发或把卡移到新会话。
     const canPost = this.deps.hasOwner();
-    if (!rec || !rec.messageId) { if (canPost) await this.post(steward.chatId, rec); return; }
+    if (!rec || !rec.messageId) { if (canPost) await this.post(steward.chatId, rec, planned); return; }
     if (canPost && (rec.chatId !== steward.chatId || (mode === 'bottom' && Math.max(activity?.lastMessageAt ?? 0, activity?.lastTurnAt ?? 0) > rec.createdAt))) {
-      await this.post(steward.chatId, rec);
+      await this.post(steward.chatId, rec, planned);
       return;
     }
-    const rendered = this.render();
+    const rendered = planned ?? this.render();
     if (rendered.hash === rec.hash && mode !== 'bottom') return;
     try {
       await this.patch(rec, rendered, mode === 'bottom');
@@ -715,10 +950,10 @@ export class TaskBoardCard {
     this.deps.store().putCard(this.deps.appId(), { ...rec, hash: rendered.hash });
   }
 
-  private async post(chatId: string, previous?: BoardCardRecord): Promise<void> {
+  private async post(chatId: string, previous?: BoardCardRecord, planned?: ReturnType<TaskBoardCard['render']>): Promise<void> {
     const store = this.deps.store();
     const app = this.deps.appId();
-    const rendered = this.render();
+    const rendered = planned ?? this.render();
     let slot = previous;
     if (!slot || (!slot.messageId && slot.chatId !== chatId)) {
       store.putCard(app, { seq: 0, chatId, messageId: '', hash: '' });

@@ -83,6 +83,14 @@ import { parseExternalActorAuthorizationConfig } from './services/external-actor
 import { parseBudgetConfig } from './services/budget-tracker.js';
 import { type Brand, normalizeBrand, assertEffectiveClientAssertionCombo } from './im/lark/lark-runtime-hosts.js';
 import { assertLarkClientAssertionConfig, normalizeLarkClientAssertionConfig, larkCredentialParams, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
+import {
+  createHostedLarkClient,
+  hostedLoopbackHttpAllowed,
+  normalizeHostedPlatformUrl,
+  type HostedClientPurpose,
+  type HostedLarkTransport,
+} from './im/lark/hosted/hosted-client-factory.js';
+import { assertHostedCredentialRef } from './im/lark/hosted/hosted-credential.js';
 import type { BotSkillPolicy, SkillSelector } from './core/skills/types.js';
 import { normalizeStartupCommandList } from './core/startup-commands.js';
 import { DAEMON_COMMANDS, SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
@@ -166,6 +174,7 @@ import { normalizeSettledReplyCardProcess, normalizeSettledReplyCardProcessDelay
 import { validateCodexConfigHome } from './services/codex-config-home.js';
 import { cliConfigDirEnvKey, cliSupportsConfigDir, normalizeCliConfigDir } from './core/cli-config-dir.js';
 import { normalizeStewardConfig, type StewardConfig } from './core/decision-board/model.js';
+import { normalizeBoardCardConfig } from './core/decision-board/task-board-config.js';
 import { normalizeBotTaskRoutingConfig, type BotTaskRoutingConfig } from './core/task-routing/model.js';
 import type {
   VcMeetingConsumerAgentConfig,
@@ -1537,9 +1546,60 @@ export interface SessionGroupConfig {
   avatar?: 'auto' | 'off';
 }
 
+export type LarkTransportConfig =
+  | { mode: 'direct' }
+  | {
+      mode: 'hosted';
+      /** Selected hosted platform origin. Never inferred from a primary binding. */
+      platformUrl: string;
+      /** Optional 0600 JSON file containing hbt and runtime identity/fences. */
+      credentialRef?: string;
+      /** May instead be supplied by the credential/runtime provider. */
+      hostedBotId?: string;
+    };
+
+function parseLarkTransportConfig(raw: unknown, context: string): LarkTransportConfig | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`${context} must be an object`);
+  }
+  const input = raw as Record<string, unknown>;
+  if (input.mode !== 'direct' && input.mode !== 'hosted') {
+    throw new Error(`${context}.mode must be "direct" or "hosted"`);
+  }
+  const allowedKeys = input.mode === 'hosted'
+    ? new Set(['mode', 'platformUrl', 'credentialRef', 'hostedBotId'])
+    : new Set(['mode']);
+  for (const key of Object.keys(input)) {
+    if (!allowedKeys.has(key)) throw new Error(`${context} contains unsupported field: ${key}`);
+  }
+  if (input.mode === 'direct') return { mode: 'direct' };
+  const platformUrl = normalizeHostedPlatformUrl(input.platformUrl, {
+    allowLoopbackHttp: hostedLoopbackHttpAllowed(),
+  });
+  const credentialRef = input.credentialRef === undefined
+    ? undefined
+    : assertHostedCredentialRef(input.credentialRef);
+  if (input.hostedBotId !== undefined && (
+    typeof input.hostedBotId !== 'string'
+    || !input.hostedBotId
+    || /[\s\p{Cc}]/u.test(input.hostedBotId)
+  )) {
+    throw new Error(`${context}.hostedBotId must be a non-empty id without whitespace`);
+  }
+  return {
+    mode: 'hosted',
+    platformUrl,
+    credentialRef,
+    hostedBotId: input.hostedBotId as string | undefined,
+  };
+}
+
 export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApprovalPolicy {
   larkAppId: string;
   larkAppSecret: string;
+  /** Additive transport selection. Absent and explicit direct are identical. */
+  larkTransport?: LarkTransportConfig;
   /** Per-Bot executing-session limits, overriding config.json field by field. */
   executionConcurrency?: import('./core/execution-capacity-policy.js').ExecutionConcurrencyConfig;
   /** Keyless Lark credential provider. When configured, it takes precedence over larkAppSecret. */
@@ -3152,10 +3212,45 @@ export function vcMeetingAgentConfigActive(
   return cfg.vcMeetingAgent ?? {};
 }
 
+function createHostedLarkClientForConfig(
+  cfg: Pick<BotConfig, 'larkAppId' | 'larkTransport'>,
+  domain: string,
+  purpose: HostedClientPurpose,
+  logger: any,
+  transport: HostedLarkTransport = {},
+): LarkClient {
+  if (cfg.larkTransport?.mode !== 'hosted') throw new Error('Hosted client requested for direct bot');
+  return createHostedLarkClient({
+    appId: cfg.larkAppId,
+    platformUrl: cfg.larkTransport.platformUrl,
+    credentialRef: transport.credentialRef ?? cfg.larkTransport.credentialRef,
+    hostedBotId: transport.hostedBotId ?? cfg.larkTransport.hostedBotId,
+    credentialProvider: transport.credentialProvider,
+    generationProvider: transport.generationProvider,
+    purpose,
+    domain,
+    logger,
+    allowLoopbackHttp: transport.allowLoopbackHttp ?? hostedLoopbackHttpAllowed(),
+  });
+}
+
 function createRegisteredLarkClients(cfg: BotConfig, domain: string): { client: LarkClient | null; uploadClient: LarkClient | null } {
   // apiOnly bots have no Feishu credential or transport; constructing an SDK
   // client would reject on an empty secret and violate the zero-network contract.
   if (cfg.apiOnly === true) return { client: null, uploadClient: null };
+  if (cfg.larkTransport?.mode === 'hosted') {
+    // Registered bots have no runtime-provider injection seam in M1. Accepting
+    // a persisted row without its credential source would defer a certain
+    // startup error until the first API request. Detached clients remain able
+    // to inject an in-memory provider through createDetachedLarkClient.
+    if (!cfg.larkTransport.credentialRef) {
+      throw new Error(`Hosted bot ${cfg.larkAppId} requires larkTransport.credentialRef for registered clients`);
+    }
+    return {
+      client: createHostedLarkClientForConfig(cfg, domain, 'normal', larkLogger),
+      uploadClient: createHostedLarkClientForConfig(cfg, domain, 'upload', larkLogger),
+    };
+  }
   const { Client } = larkSdk();
   const clientParams = {
     appId: cfg.larkAppId,
@@ -3183,7 +3278,7 @@ export function registerBot(cfg: BotConfig): BotState {
   const openApiBaseUrl = assertEffectiveClientAssertionCombo(
     normalizeBrand(cfg.brand),
     cfg.openApiBaseUrl,
-    !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
+    cfg.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
   );
   const { client, uploadClient } = createRegisteredLarkClients(cfg, openApiBaseUrl);
   const state: BotState = {
@@ -3302,6 +3397,10 @@ function clientAssertionIdentity(config: Pick<BotConfig, 'clientAssertion'>): st
   return JSON.stringify(config.clientAssertion ?? null);
 }
 
+function larkTransportIdentity(config: Pick<BotConfig, 'larkTransport'>): string {
+  return JSON.stringify(config.larkTransport ?? { mode: 'direct' });
+}
+
 /** Bind the event dispatcher's live WS handle to its registered Bot. */
 export function registerLarkDomainConnection(
   larkAppId: string,
@@ -3329,7 +3428,7 @@ export function refreshBotOpenApiTransport(larkAppId: string): boolean {
   const nextDomain = assertEffectiveClientAssertionCombo(
     normalizeBrand(state.config.brand),
     state.config.openApiBaseUrl,
-    !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
+    state.config.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
   );
   const previousDomain = activeOpenApiBaseUrls.get(larkAppId) ?? nextDomain;
   if (previousDomain === nextDomain) {
@@ -3365,7 +3464,7 @@ export function reloadBotOpenApiBaseUrl(larkAppId: string, openApiBaseUrl: strin
   assertEffectiveClientAssertionCombo(
     normalizeBrand(state.config.brand),
     openApiBaseUrl,
-    !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
+    state.config.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
   );
   state.config.openApiBaseUrl = openApiBaseUrl;
   return refreshBotOpenApiTransport(larkAppId);
@@ -3375,6 +3474,7 @@ function sameHotReloadIdentity(current: BotConfig, next: BotConfig): boolean {
   return current.larkAppId === next.larkAppId
     && current.larkAppSecret === next.larkAppSecret
     && clientAssertionIdentity(current) === clientAssertionIdentity(next)
+    && larkTransportIdentity(current) === larkTransportIdentity(next)
     && normalizeBrand(current.brand) === normalizeBrand(next.brand)
     && (current.apiOnly === true) === (next.apiOnly === true);
 }
@@ -3470,12 +3570,18 @@ const detachedLarkLogger = {
   trace: (..._msg: any[]) => { /* dropped */ },
 };
 
-export function createDetachedLarkClient(cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'clientAssertion' | 'openApiBaseUrl'>): LarkClient {
+export function createDetachedLarkClient(
+  cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'clientAssertion' | 'openApiBaseUrl' | 'larkTransport'>,
+  transport?: HostedLarkTransport,
+): LarkClient {
   const domain = assertEffectiveClientAssertionCombo(
     normalizeBrand(cfg.brand),
     cfg.openApiBaseUrl,
-    !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
+    cfg.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
   );
+  if (cfg.larkTransport?.mode === 'hosted') {
+    return createHostedLarkClientForConfig(cfg, domain, 'probe', detachedLarkLogger, transport);
+  }
   const { Client } = larkSdk();
   const client = new Client({
     appId: cfg.larkAppId,
@@ -4571,12 +4677,19 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         throw new Error(`Bot config [${i}]: localIdentity larkAppId must be a local_<slug> identity, not a Feishu app id`);
       }
     }
-    const clientAssertion = assertLarkClientAssertionConfig(entry.clientAssertion, `Bot config [${i}].clientAssertion`);
+    const larkTransport = parseLarkTransportConfig(entry.larkTransport, `Bot config [${i}].larkTransport`);
+    const hostedTransport = larkTransport?.mode === 'hosted';
+    // Hosted configurations deliberately discard residual direct credentials at
+    // the trust boundary. Merely choosing a different SDK constructor is not
+    // enough: existing worker/setup/probe paths also read this config object.
+    const clientAssertion = hostedTransport
+      ? undefined
+      : assertLarkClientAssertionConfig(entry.clientAssertion, `Bot config [${i}].clientAssertion`);
     if (entry.apiOnly === true) {
       if (entry.larkAppSecret !== undefined && typeof entry.larkAppSecret !== 'string') {
         throw new Error(`Bot config [${i}]: larkAppSecret must be a string when provided (apiOnly bots may omit it)`);
       }
-    } else if (!clientAssertion && (!entry.larkAppSecret || typeof entry.larkAppSecret !== 'string')) {
+    } else if (!hostedTransport && !clientAssertion && (!entry.larkAppSecret || typeof entry.larkAppSecret !== 'string')) {
       throw new Error(`Bot config [${i}]: larkAppSecret or clientAssertion is required`);
     }
     // MOSA-managed onboarding persists the exact App/secret/owner binding so
@@ -5146,7 +5259,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // apiOnly bots may omit the secret (never used — no Feishu connection);
       // fall back to '' so downstream env plumbing stays a string. Feishu image
       // upload etc. already degrade gracefully on an empty secret.
-      larkAppSecret: entry.larkAppSecret ?? '',
+      // Hosted rows never carry a residual direct secret beyond this parser.
+      // apiOnly retains its existing empty-string compatibility shadow.
+      larkAppSecret: hostedTransport ? '' : entry.larkAppSecret ?? '',
+      larkTransport,
       clientAssertion,
       botActorOwnerBindings,
       executionConcurrency: normalizeExecutionConcurrencyConfig(entry.executionConcurrency),
@@ -5601,9 +5717,13 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       autoStartOnNewTopic: entry.autoStartOnNewTopic === true || undefined,
       chatManagerEnabled: entry.chatManagerEnabled === true || undefined,
       chatManagerSharedTopic: entry.chatManagerSharedTopic === true || undefined,
-      // 非法的 steward 配置按关处理（不阻断 bot 启动）；Dashboard / /config 写入时已校验。
+      // 无法读取的卡片选项回退经典卡片；其余 steward 配置非法时按关处理，不阻断 bot 启动。
       steward: (() => {
-        const parsed = normalizeStewardConfig(entry.steward);
+        const raw = entry.steward;
+        const boardCard = normalizeBoardCardConfig(Object.hasOwn(entry, 'stewardBoardCard') ? entry.stewardBoardCard : raw?.boardCard);
+        const parsed = normalizeStewardConfig(raw && typeof raw === 'object' && !Array.isArray(raw)
+          ? { ...raw, boardCard: boardCard.ok ? boardCard.value : undefined }
+          : raw);
         return parsed.ok ? parsed.value ?? undefined : undefined;
       })(),
       // 非法的 taskRouting 配置按关处理（不阻断 bot 启动）；写入路径已校验。
