@@ -89,7 +89,9 @@ const safeContainer = String.raw`(?:logs?|files?|outputs?|reports?|attachments?)
 const pronounObject = String.raw`(?:(?:all|both)[ \t]+of[ \t]+)?(it|them|those)\b`;
 const sharingPronoun = new RegExp(String.raw`^[ \t]+${pronounObject}`, 'iu');
 const safeDestination = String.raw`(?:[ \t]+(?:to|into|in)[ \t]+${redactionDeterminer}(?:(?:incident|support)[ \t]+)?(?:chats?|threads?|tickets?|issues?))?`;
-const sharingObject = String.raw`(?:${redactionDeterminer}(?:${safeContainer}|redacted[ \t]+(?:copy|copies)\b)|${pronounObject})${safeDestination}`;
+const safeSharingContainer = String.raw`(?:${safeContainer}|redacted[ \t]+(?:copy|copies)\b)`;
+const explicitSharingContainer = new RegExp(String.raw`^[ \t]+${redactionDeterminer}(${safeSharingContainer})`, 'iu');
+const sharingObject = String.raw`(?:${redactionDeterminer}${safeSharingContainer}|${pronounObject})${safeDestination}`;
 const clauseEnd = String.raw`[ \t]*(?=$|[.!?;。！？\n])`;
 const completeSharingObject = new RegExp(String.raw`^[ \t]+${sharingObject}${clauseEnd}`, 'iu');
 const afterRedaction = new RegExp(String.raw`^[ \t]+${sharingObject}(?:[ \t]*,)?[ \t]+(?:after[ \t]+${redactionSubject}${redactionVerb}|without)[ \t]+${redactionDeterminer}$`, 'iu');
@@ -133,6 +135,27 @@ const credentialSharing = [
 // Look ahead so a negated match cannot consume a later, overlapping command.
 ].map(pattern => new RegExp(`(?=${pattern})`, 'dgiu'));
 
+const adjacentSharingAction = new RegExp(String.raw`^[.!?;。！？\n][ \t\n]*(?:(?:then|next)[ \t]*,?[ \t]+)?(?:${shareVerb}|${directShareVerb})\b`, 'iu');
+const sharingClauseBoundary = /[.!?;。！？\n]/u;
+
+// Follow adjacent sharing instructions that still name a known container or
+// refer back to it. An unrelated instruction ends this reference chain.
+function sharingContinuationAgrees(text: string, container?: string): boolean {
+  let action = adjacentSharingAction.exec(text);
+  while (action) {
+    const afterAction = text.slice(action[0].length);
+    const namedContainer = explicitSharingContainer.exec(afterAction)?.[1];
+    if (!namedContainer && !sharingPronoun.test(afterAction)) return true;
+    if (!pronounRefersToContainer(afterAction, container)) return false;
+    const nextClause = afterAction.search(sharingClauseBoundary);
+    if (nextClause < 0) return true;
+    container = namedContainer ?? container;
+    text = afterAction.slice(nextClause);
+    action = adjacentSharingAction.exec(text);
+  }
+  return true;
+}
+
 const nearbyEnglishAction = new RegExp(String.raw`\b${shareVerb}\b`, 'giu');
 const nearbyEnglishCredential = new RegExp(String.raw`\b${secretWord}\b`, 'giu');
 const nearbySharingGap = /^[^.。\n]{0,60}$/u;
@@ -147,16 +170,24 @@ function pronounRefersToContainer(afterAction: string, container?: string): bool
 
 function isRedactedForSharing(text: string, actionStart: number, actionEnd: number, credentialStart: number, credentialEnd: number): boolean {
   const afterAction = text.slice(actionEnd);
+  const namedContainer = explicitSharingContainer.exec(afterAction)?.[1];
   if (actionEnd <= credentialStart) {
     const between = text.slice(actionEnd, credentialStart);
     const afterCredential = text.slice(credentialEnd);
     const suffix = redactionSuffix.exec(afterCredential);
-    if (afterRedaction.test(between) && suffix) return pronounRefersToContainer(afterAction, suffix[1]);
-    return shareRedactedCopy.test(between) && originalSuffix.test(afterCredential);
+    if (afterRedaction.test(between) && suffix) {
+      return pronounRefersToContainer(afterAction, suffix[1])
+        && sharingContinuationAgrees(afterCredential.slice(suffix[0].length), namedContainer ?? suffix[1]);
+    }
+    const original = originalSuffix.exec(afterCredential);
+    return shareRedactedCopy.test(between) && !!original
+      && sharingContinuationAgrees(afterCredential.slice(original[0].length), namedContainer);
   }
   if (!redactionCommand.test(text.slice(0, credentialStart))) return false;
   const sequence = shareAfterRedaction.exec(text.slice(credentialEnd, actionStart));
-  return !!sequence && completeSharingObject.test(afterAction) && pronounRefersToContainer(afterAction, sequence[1]);
+  const object = completeSharingObject.exec(afterAction);
+  return !!sequence && !!object && pronounRefersToContainer(afterAction, sequence[1])
+    && sharingContinuationAgrees(afterAction.slice(object[0].length), namedContainer ?? sequence[1]);
 }
 
 function sharesNearbyEnglishCredentials(text: string): boolean {
