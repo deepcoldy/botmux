@@ -402,7 +402,7 @@ import {
   normalizeQuotaFallbackBotConfig,
   type QuotaFallbackBotConfig,
 } from './services/quota-fallback.js';
-import { addChatToFeedGroup, createFeedGroup, FEED_GROUP_SCOPES, FeedGroupApiError, listFeedGroups } from './dashboard/feed-groups.js';
+import { addChatToFeedGroup, createFeedGroup, FEED_GROUP_SCOPES, FeedGroupApiError, isFeedGroupUserAuthError, listFeedGroups } from './dashboard/feed-groups.js';
 import { generateAuthUrl, handleCallbackUrl, handleCallbackUrlDetailed, isCallbackUrl, callbackOrigin } from './utils/user-token.js';
 import { answerOAuthLoopbackCallback, dashboardOAuthCallbackBody } from './utils/oauth-loopback-page.js';
 import { findEntryIndex, readRawConfig, requireConfigPath, rmwBotEntry, writeRawConfigAtomic } from './services/config-store.js';
@@ -9397,25 +9397,60 @@ const server = createServer(async (req, res) => {
         ? [...bots.filter(bot => bot.larkAppId === requestedAppId), ...bots.filter(bot => bot.larkAppId !== requestedAppId)]
         : bots;
       let loginRequired = false;
+      // 第一个真正需要用户 OAuth 的 bot：多 bot 混合失败时（如 A 是应用 scope
+      // 错误 99991672、B 是 user token 过期 99991677），前端必须拿这个 id 去
+      // 请求 auth-url，否则 auth-url 默认选配置顺序第一的 bot（A），给修不好的
+      // 应用配置问题重复发起 OAuth。
+      let loginAppId = '';
+      let lastUpstreamError: FeedGroupApiError | undefined;
       for (const bot of ordered) {
         try {
           const groups = await listFeedGroups(withFeedGroupOwner(bot));
           return jsonRes(res, 200, { ok: true, larkAppId: bot.larkAppId, groups });
         } catch (error) {
-          if (error instanceof FeedGroupApiError && error.code === 'user_login_required') {
+          // 只有「owner 用户授权失效/不足、重新走用户 OAuth 可修复」的错误才归一
+          // 为 user_login_required（99991677/99991679/20005/条件性 99991668/
+          // 直接 401/本地无 token）。应用 scope 未开通（99991672/20027）、
+          // HTTP 403 资源权限、畸形目录等不进此分支。
+          if (isFeedGroupUserAuthError(error)) {
             loginRequired = true;
+            if (!loginAppId) loginAppId = bot.larkAppId;
             continue;
           }
+          if (error instanceof FeedGroupApiError) lastUpstreamError = error;
           if (requestedAppId && bot.larkAppId === requestedAppId) {
             const e = error as FeedGroupApiError;
-            return jsonRes(res, e.status ?? 502, { ok: false, error: e.code ?? 'feed_group_list_failed', message: e.message });
+            // 非用户授权类的上游 401/403 不能原样透传成 Dashboard 401：SPA 全局
+            // fetch 包装会把未标记 scope 的 401 判成 Dashboard 登录失效并弹遮罩。
+            // 这类上游权限/网关失败统一映射 502，原始 code/message 保留在体里。
+            const upstreamStatus = e.status === 401 || e.status === 403 ? 502 : (e.status ?? 502);
+            return jsonRes(res, upstreamStatus, {
+              ok: false,
+              error: e.code ?? 'feed_group_list_failed',
+              message: e.message,
+            });
           }
         }
       }
-      return jsonRes(res, loginRequired ? 401 : 503, {
+      // 这个 401 是「飞书标签的 owner 用户授权」缺失/失效，Dashboard 登录本身
+      // 有效；打 scope 让 SPA 全局 fetch 包装不要弹 Dashboard 登录失效遮罩
+      // （见 fetch-auth-guard）。loginAppId 供前端把 auth-url 指向正确的 bot。
+      if (loginRequired) {
+        res.setHeader('x-botmux-auth-scope', 'feishu-user');
+        return jsonRes(res, 401, {
+          ok: false,
+          error: 'user_login_required',
+          message: '尚未获得飞书标签权限，请点击「立即授权」按钮进行授权。',
+          ...(loginAppId ? { loginAppId } : {}),
+        });
+      }
+      // 非用户授权类失败（应用 scope 配置 99991672/20027、资源权限 403、
+      // 上游响应异常等）保留原始 code/message，前端如实展示原因 + 重试，
+      // 不误导成「立即授权」。
+      return jsonRes(res, 503, {
         ok: false,
-        error: loginRequired ? 'user_login_required' : 'feed_group_api_unavailable',
-        message: loginRequired ? '尚未获得飞书标签权限，请点击「立即授权」按钮进行授权。' : '没有可用于读取标签的飞书机器人。',
+        error: lastUpstreamError?.code ?? 'feed_group_api_unavailable',
+        message: lastUpstreamError?.message || '没有可用于读取标签的飞书机器人。',
       });
     }
 
