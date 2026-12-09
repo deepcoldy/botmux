@@ -465,6 +465,7 @@ export function buildGroupJoinStatusCard(
   status: 'working' | 'completed' | 'incomplete',
   locale?: Locale,
   customBody?: string,
+  historyUrl?: string,
 ): string {
   const body = customBody || t(status === 'working' ? 'card.group_join.body_working' : 'card.group_join.body',
     undefined, locale);
@@ -477,7 +478,7 @@ export function buildGroupJoinStatusCard(
         tag: 'plain_text',
         content: body.replaceAll('{botName}', () => botName),
       },
-    }],
+    }, ...(historyUrl ? [sessionHistoryButtonRow(historyUrl, locale)] : [])],
     extraConfig: { update_multi: true },
   }));
 }
@@ -540,6 +541,13 @@ function directMultiUrl(url: string): Record<string, string> {
     pc_url: url,
     android_url: url,
     ios_url: url,
+  };
+}
+
+function sessionHistoryButtonRow(url: string, locale?: Locale) {
+  return {
+    tag: 'action',
+    actions: [urlButton(t('card.btn.open_session_workspace', undefined, locale), 'default', directMultiUrl(url))],
   };
 }
 
@@ -1440,7 +1448,7 @@ function pushStreamBody(
 export const STREAMING_CARD_PATCH_VERSION = '1';
 
 export function buildStreamingCard(
-  sessionId: string,
+  session: string | { sessionId: string; historyUrl?: string },
   rootId: string,
   terminalUrl: string,
   title: string,
@@ -1488,6 +1496,7 @@ export function buildStreamingCard(
   /** Display policy is kept separate from native usage facts. */
   footerPreferences?: ReplyFooterPreferences,
 ): string {
+  const { sessionId, historyUrl } = typeof session === 'string' ? { sessionId: session, historyUrl: undefined } : session;
   const effectiveCliId = cliId ?? 'claude-code';
   const cliName = runtimeDisplayName?.trim() || getCliDisplayName(effectiveCliId);
   const actionBase = {
@@ -1801,6 +1810,8 @@ export function buildStreamingCard(
       elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: effortScope }] });
     }
   }
+
+  if (historyUrl) elements.push(sessionHistoryButtonRow(historyUrl, locale));
 
   // ── Writable terminal link (opt-in) ─────────────────────────────────────
   // When the bot enables `writableTerminalLinkInCard`, embed the token-bearing

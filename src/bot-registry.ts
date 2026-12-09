@@ -2625,6 +2625,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * {@link disableStreamingCard} is on (no card to embed it in).
    */
   writableTerminalLinkInCard?: boolean;
+  sessionHistoryLinkInCard?: boolean;
   /**
    * Opt-in (default off): when a Codex / TRAE session sets a native goal, post
    * one goal status card in the conversation and update it in place (status,
@@ -5637,6 +5638,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         ? entry.noCardChats.filter((x: any): x is string => typeof x === 'string' && x.trim().length > 0).map((x: string) => x.trim())
         : undefined,
       writableTerminalLinkInCard: entry.writableTerminalLinkInCard === true || undefined,
+      sessionHistoryLinkInCard: entry.sessionHistoryLinkInCard === true || undefined,
       goalStatusCard: entry.goalStatusCard === true || undefined,
       followUpReply: entry.followUpReply === true || undefined,
       foldBackgroundUpdates: entry.foldBackgroundUpdates === true || undefined,

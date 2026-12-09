@@ -150,6 +150,7 @@ import { handleSessionEnvRoute } from './dashboard/session-env-api.js';
 import { handleNativeSlashCommandsProxy } from './dashboard/native-slash-commands-proxy.js';
 import { handleConnectorApi } from './dashboard/connector-api.js';
 import { decisionBoardAccess, decisionBoardEntryRedirect, handleDecisionBoardApi } from './dashboard/decision-board-api.js';
+import { sessionHistoryRedirect } from './core/session-history-route.js';
 import { handleTaskRoutingApi } from './dashboard/task-routing-api.js';
 import { oneShotTitleAllowed } from './services/session-group-title.js';
 import { handleAgentProfilesApi } from './dashboard/agent-profiles-api.js';
@@ -5297,8 +5298,12 @@ const server = createServer(async (req, res) => {
         h5: dashboardH5AuthConfig,
       })
       : null;
-    if (boardEntry) {
-      res.writeHead(302, { location: boardEntry, 'cache-control': 'no-store' });
+    const historyEntry = req.method === 'GET' || req.method === 'HEAD'
+      ? sessionHistoryRedirect(url.pathname)
+      : undefined;
+    const dashboardEntry = boardEntry ?? historyEntry;
+    if (dashboardEntry) {
+      res.writeHead(302, { location: dashboardEntry, 'cache-control': 'no-store' });
       res.end();
       return;
     }

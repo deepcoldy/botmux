@@ -4,6 +4,7 @@ import { buildGroupJoinStatusCard } from '../im/lark/card-builder.js';
 import { replyMessage, sendMessage, updateMessage } from '../im/lark/client.js';
 import { logger } from '../utils/logger.js';
 import { privateReplyEnabled } from './private-reply.js';
+import { sessionHistoryLinkFor } from './session-history-link.js';
 import type { DaemonSession } from './types.js';
 
 export function isGroupJoinStatusTurn(
@@ -17,7 +18,7 @@ function renderStatus(ds: DaemonSession, status: Parameters<typeof buildGroupJoi
   const locale = localeForBot(ds.larkAppId);
   const bot = getBot(ds.larkAppId);
   const name = effectiveBotDisplayName(bot, t('card.group_join.assistant', undefined, locale));
-  return buildGroupJoinStatusCard(name, status, locale, bot.config.groupJoinStatusCardBody);
+  return buildGroupJoinStatusCard(name, status, locale, bot.config.groupJoinStatusCardBody, sessionHistoryLinkFor(ds));
 }
 
 export function publishGroupJoinStatus(ds: DaemonSession, turnId: string | undefined): void {

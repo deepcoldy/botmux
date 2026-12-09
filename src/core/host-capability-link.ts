@@ -30,7 +30,7 @@ export interface HostLinkScope {
 const ID = '[A-Za-z0-9][A-Za-z0-9._-]{0,127}';
 const CAPABILITY = /^[A-Za-z0-9_-]{20,512}$/;
 const TERMINAL_PATH = new RegExp(`^/s/${ID}$`);
-const DASHBOARD_PATH = new RegExp(`^/(?:workbench|plugin-result-access/[A-Za-z0-9_-]{20,256}|board/[A-Za-z0-9_-]{1,64}/\\d{1,9}|workflow/[A-Za-z0-9_-]{1,64}/${ID})$`);
+const DASHBOARD_PATH = new RegExp(`^/(?:workbench|session-history/${ID}|plugin-result-access/[A-Za-z0-9_-]{20,256}|board/[A-Za-z0-9_-]{1,64}/\\d{1,9}|workflow/[A-Za-z0-9_-]{1,64}/${ID})$`);
 const DASHBOARD_ROUTE = new RegExp(`^#/(?:(?:v3|workflows)/${ID}|sessions\\?session=${ID}|agent-workbench(?:-dock)?(?:\\?botmuxWorkbenchShell=immersive)?)$`);
 export const ONCALL_SIDEBAR_PATH_PREFIX = '/oncall/sidebar/';
 const DRAFT_ID = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';

@@ -303,6 +303,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
       || (typeof j?.codexBrowser === 'object' && j.codexBrowser?.enabled === true),
     codexBrowserAutoApproveOrigins: j?.codexBrowserAutoApproveOrigins === true,
     writableTerminalLinkInCard: j?.writableTerminalLinkInCard === true,
+    sessionHistoryLinkInCard: j?.sessionHistoryLinkInCard === true,
     goalStatusCard: j?.goalStatusCard === true,
     followUpReply: j?.followUpReply === true,
     foldBackgroundUpdates: j?.foldBackgroundUpdates === true,
