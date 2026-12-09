@@ -8,6 +8,7 @@ import {
   BridgeTurnQueue,
   BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
   BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS,
+  BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS,
   BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
   isHeldInCliQueue,
   isHeldPendingMark,
@@ -55,9 +56,10 @@ describe('worker fingerprint fallback and queue hold events', () => {
     const scope: Record<string, unknown> = {
       bridgeJsonlDir: '/nowhere', bridgeJsonlPath: '/nowhere/own.jsonl', bridgeQueue: queue,
       bridgeFingerprintScanLastMs: new Map<string, number>(),
-      bridgeFingerprintFullMtimeScanDone: new Set<string>(),
+      bridgeFingerprintLastFullScanMs: new Map<string, number>(),
       BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
       BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS,
       BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
       isHeldPendingMark, bridgeKnownSessionIds: new Set<string>(),
       decideFingerprintSwitch: () => { scans += 1; return { action: 'no-match' }; },
@@ -101,9 +103,10 @@ describe('worker fingerprint fallback and queue hold events', () => {
     const scope: Record<string, unknown> = {
       bridgeJsonlDir: '/proj', bridgeJsonlPath: '/proj/own.jsonl', bridgeQueue: queue,
       bridgeFingerprintScanLastMs: new Map<string, number>(),
-      bridgeFingerprintFullMtimeScanDone: new Set<string>(),
+      bridgeFingerprintLastFullScanMs: new Map<string, number>(),
       BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
       BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS,
       BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
       isHeldPendingMark, bridgeKnownSessionIds: new Set<string>(),
       // Drive both finders the way the real policy does so we can inspect the
@@ -129,19 +132,20 @@ describe('worker fingerprint fallback and queue hold events', () => {
     }
   });
 
-  it('runs exactly one mtime-unbounded completeness scan per turn after the flush window', () => {
+  it('alternates cheap mtime-bounded scans with periodic unbounded completeness sweeps', () => {
     vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
-    const markTimeMs = Date.now() - BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS - 1_000;
+    const markTimeMs = Date.now();
     const queue = new BridgeTurnQueue();
-    queue.mark('turn-full-scan', makeFingerprint(TEXT), markTimeMs, normaliseForFingerprint(TEXT));
+    queue.mark('turn-cadence', makeFingerprint(TEXT), markTimeMs, normaliseForFingerprint(TEXT));
     const substringOpts: Array<Record<string, unknown>> = [];
-    const fullScanDone = new Set<string>();
+    const lastFull = new Map<string, number>();
     const scope: Record<string, unknown> = {
       bridgeJsonlDir: '/proj', bridgeJsonlPath: '/proj/own.jsonl', bridgeQueue: queue,
       bridgeFingerprintScanLastMs: new Map<string, number>(),
-      bridgeFingerprintFullMtimeScanDone: fullScanDone,
+      bridgeFingerprintLastFullScanMs: lastFull,
       BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
       BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS,
       BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
       isHeldPendingMark, bridgeKnownSessionIds: new Set<string>(),
       decideFingerprintSwitch: (input: { findSubstring: (a: (p: string) => boolean) => unknown }) => {
@@ -155,19 +159,116 @@ describe('worker fingerprint fallback and queue hold events', () => {
       bridgeApplyFingerprintSwitch: () => {}, log: () => {},
     };
     const scan = loadWorkerFunction<() => boolean>('maybeSwitchBridgeJsonl', scope);
-    scan();
-    expect(fullScanDone.has('turn-full-scan')).toBe(true);
-    expect(substringOpts[0].minMtimeMs).toBeUndefined();
-    expect(typeof substringOpts[0].minEventTimestampMs).toBe('number');
-    // Past the rate-limit gap, the next scan is cheap again and the turn is
-    // not re-run without the mtime floor.
+    const bounded = (o: Record<string, unknown>) => typeof o.minMtimeMs === 'number';
+    scan(); // age 0 -> bounded
     vi.advanceTimersByTime(BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS + 1_000);
+    scan(); // age 11s -> still before first-full age -> bounded
+    vi.advanceTimersByTime(20_000); // age ~31s -> first unbounded sweep
     scan();
-    expect(substringOpts).toHaveLength(2);
-    expect(substringOpts[1].minMtimeMs).toBe(substringOpts[1].minEventTimestampMs);
-    const unbounded = substringOpts.filter(o => o.minMtimeMs === undefined);
-    expect(unbounded).toHaveLength(1);
+    vi.advanceTimersByTime(BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS + 1_000); // 11s after full
+    scan(); // within full interval -> bounded again
+    vi.advanceTimersByTime(BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS + 1_000); // past interval
+    scan(); // periodic unbounded sweep
+    expect(substringOpts).toHaveLength(5);
+    expect(substringOpts.map(o => o.minMtimeMs === undefined)).toEqual([false, false, true, false, true]);
+    expect(lastFull.has('turn-cadence')).toBe(true);
+    // Every bounded scan still carries the event floor.
+    for (const o of substringOpts) expect(typeof o.minEventTimestampMs).toBe('number');
   });
+
+  it('keeps sweeping for a late-written cross-clock event after the first full scan found nothing', () => {
+    // R2 P2-1: the first full sweep can precede the event write. A later event
+    // with a large server-clock lag must still be recovered by a periodic full
+    // sweep rather than being permanently hidden by the mtime floor.
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const now = Date.now();
+    const markTimeMs = now;
+    const lateText = 'late event charlie delta cross clock 4927';
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-p2-1-'));
+    tempDirs.push(dir);
+    const target = join(dir, '11111111-2222-3333-4444-555555555555.jsonl');
+    const own = join(dir, 'own.jsonl');
+    writeFileSync(own, '');
+    const queue = new BridgeTurnQueue();
+    queue.mark('t-late', makeFingerprint(lateText), markTimeMs, normaliseForFingerprint(lateText));
+    let appliedPath: string | undefined;
+    const scope: Record<string, unknown> = {
+      bridgeJsonlDir: dir, bridgeJsonlPath: own, bridgeQueue: queue,
+      bridgeFingerprintScanLastMs: new Map<string, number>(),
+      bridgeFingerprintLastFullScanMs: new Map<string, number>(),
+      BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS,
+      BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      isHeldPendingMark, bridgeKnownSessionIds: new Set<string>(),
+      bridgeCliProvenSessionIds: new Set<string>(),
+      decideFingerprintSwitch, findJsonlContainingFingerprint, findJsonlsContainingExactContent,
+      bridgeApplyFingerprintSwitch: (p: string) => { appliedPath = p; }, log: () => {},
+    };
+    const scan = loadWorkerFunction<() => boolean>('maybeSwitchBridgeJsonl', scope);
+    // First full sweep at age 30s: no event on disk yet.
+    vi.advanceTimersByTime(BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS + 1_000);
+    expect(scan()).toBe(false);
+    // Event lands at ~31s with a 37s server lag -> mtime T-6s < floor T-5s.
+    writeFileSync(target, JSON.stringify({
+      type: 'user', timestamp: new Date(markTimeMs + 31_000).toISOString(),
+      message: { role: 'user', content: lateText },
+    }) + '\n');
+    utimesSync(target, new Date(markTimeMs - 6_000), new Date(markTimeMs - 6_000));
+    // Bounded ticks miss it (advance past rate gap but not full interval).
+    vi.advanceTimersByTime(BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS + 1_000);
+    expect(scan()).toBe(false);
+    expect(appliedPath).toBeUndefined();
+    // Next periodic full sweep recovers it.
+    vi.advanceTimersByTime(BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS);
+    expect(scan()).toBe(true);
+    expect(appliedPath).toBe(target);
+  });
+
+  it('verifies a bounded unknown-sid exact switch against the full directory to preserve abstention', () => {
+    // R2 P2-2: two unknown-sid transcripts hold the same text; the mtime floor
+    // hides the lagging one on a young scan, so the bounded decision would
+    // wrongly switch to the visible sibling. A full re-scan before applying
+    // must see both and abstain.
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const now = Date.now();
+    const text = 'ambiguous shared phrase alpha bravo 4927';
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-p2-2-'));
+    tempDirs.push(dir);
+    const lagging = join(dir, '11111111-2222-3333-4444-555555555555.jsonl');
+    const fresh = join(dir, '66666666-7777-8888-9999-aaaaaaaaaaaa.jsonl');
+    for (const p of [lagging, fresh]) {
+      writeFileSync(p, JSON.stringify({
+        type: 'user', timestamp: new Date(now + 1_000).toISOString(),
+        message: { role: 'user', content: text },
+      }) + '\n');
+    }
+    utimesSync(lagging, new Date(now - 9_000), new Date(now - 9_000));
+    utimesSync(fresh, new Date(now + 1_000), new Date(now + 1_000));
+    const own = join(dir, 'own.jsonl'); writeFileSync(own, '');
+    const queue = new BridgeTurnQueue();
+    queue.mark('t-amb', makeFingerprint(text), now, normaliseForFingerprint(text));
+    let appliedPath: string | undefined;
+    const logs: string[] = [];
+    const scope: Record<string, unknown> = {
+      bridgeJsonlDir: dir, bridgeJsonlPath: own, bridgeQueue: queue,
+      bridgeFingerprintScanLastMs: new Map<string, number>(),
+      bridgeFingerprintLastFullScanMs: new Map<string, number>(),
+      BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS,
+      BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      isHeldPendingMark, bridgeKnownSessionIds: new Set<string>(),
+      bridgeCliProvenSessionIds: new Set<string>(),
+      decideFingerprintSwitch, findJsonlContainingFingerprint, findJsonlsContainingExactContent,
+      bridgeApplyFingerprintSwitch: (p: string) => { appliedPath = p; },
+      log: (m: string) => logs.push(m),
+    };
+    expect(loadWorkerFunction<() => boolean>('maybeSwitchBridgeJsonl', scope)()).toBe(false);
+    expect(appliedPath).toBeUndefined();
+    expect(logs.some(m => m.includes('ABSTAINED'))).toBe(true);
+  });
+
 
   it('recovers a fresh event whose file mtime lags the event clock on a cross-clock filesystem', () => {
     // P2 regression: NFS/SSHFS may assign mtime from a server clock behind the
@@ -204,9 +305,10 @@ describe('worker fingerprint fallback and queue hold events', () => {
       bridgeJsonlPath: own,
       bridgeQueue: queue,
       bridgeFingerprintScanLastMs: new Map<string, number>(),
-      bridgeFingerprintFullMtimeScanDone: new Set<string>(),
+      bridgeFingerprintLastFullScanMs: new Map<string, number>(),
       BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
       BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS,
       BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
       isHeldPendingMark,
       bridgeKnownSessionIds: new Set<string>(),
