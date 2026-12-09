@@ -454,7 +454,7 @@ export function decideHardTimeoutAction(supportsTypeAhead: boolean): 'flush' | '
  * stay in sync with `CURSOR_PLACEHOLDER` in `adapters/cli/cursor.ts`.
  */
 const CURSOR_FIRST_WRITE_COMPOSER_ROW = new RegExp(
-  String.raw`^[ \t]*(?:→[ \t]+(?:Plan, search, build anything|Add a follow-up(?: — /plan to review and build)?)|>[ \t]+(?:Plan, search, build anything|Add a follow-up(?: — /plan to review and build)?))`,
+  String.raw`^[ \t]*(?:→[ \t]+(?:Plan, search, build anything|Add a follow-up(?: — /plan to review and build)?)|>[ \t]+(?:Plan, search, build anything|Add a follow-up(?: — /plan to review and build)?)(?:[ \t]{2,}ctrl\+c to stop)?[ \t]*\r?$)`,
   'm',
 );
 

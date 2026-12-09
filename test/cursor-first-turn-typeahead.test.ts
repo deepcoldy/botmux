@@ -345,7 +345,7 @@ describe('Cursor argv-baked first turn type-ahead delivery', () => {
   });
 });
 
-// Independent adversarial probes for review P2s (Kimi R1/R2, re-derived here).
+// Edge-case regressions for the argv first-write composer gate.
 describe('argv first-turn type-ahead adversarial regressions', () => {
   const MINIMAL_QUOTED_WITHIN_TAIL = [
     'Cursor Agent',
@@ -368,6 +368,28 @@ describe('argv first-turn type-ahead adversarial regressions', () => {
     expect(delivered).toEqual([]);
     expect(pendingMessages).toHaveLength(1);
     expect(scope.firstWriteLivenessConfirmed).toBe(false);
+  });
+
+  it('does not treat an Agent Local placeholder-prefix draft as an empty composer', () => {
+    const localDraft = [
+      '  > Add a follow-up before noon',
+      '  Loading…',
+    ].join('\n');
+    const { scope, pendingMessages, delivered } = makeHarness({ screen: localDraft });
+
+    expect(scope.sendToPty('落在本地草稿旁的追问', 'om_local_draft', {})).toBe(true);
+    expect(delivered).toEqual([]);
+    expect(pendingMessages).toHaveLength(1);
+  });
+
+  it('still admits the exact Agent Local composer row and its busy stop-hint row', () => {
+    const exact = makeHarness({ screen: '  > Add a follow-up' });
+    expect(exact.scope.sendToPty('精确 Local 占位', 'om_local_exact', {})).toBe(true);
+    expect(exact.delivered).toEqual(['精确 Local 占位']);
+
+    const busy = makeHarness({ screen: '  > Add a follow-up                ctrl+c to stop' });
+    expect(busy.scope.sendToPty('Local busy 行', 'om_local_busy', {})).toBe(true);
+    expect(busy.delivered).toEqual(['Local busy 行']);
   });
 
   it('P2-1: a later follow-up still delivers after the composer hides once the spawn proved it', () => {

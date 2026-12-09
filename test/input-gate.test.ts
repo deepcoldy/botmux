@@ -516,6 +516,11 @@ describe('argv-baked opening turn type-ahead gates', () => {
     ].join('\n');
     expect(matchesFirstWritePrompt(cursorReady, quotedWithinTail, 'cursor')).toBe(false);
     expect(matchesFirstWritePrompt(cursorReady, `  → Add a follow-up${' '.repeat(40)}ctrl+c to stop`, 'cursor')).toBe(true);
+    // Agent Local `>` keeps the full-row constraint: a placeholder prefix with
+    // extra draft text is a pending draft, not the empty composer.
+    expect(matchesFirstWritePrompt(cursorReady, '  > Add a follow-up before noon', 'cursor')).toBe(false);
+    expect(matchesFirstWritePrompt(cursorReady, '  > Add a follow-up', 'cursor')).toBe(true);
+    expect(matchesFirstWritePrompt(cursorReady, '  > Add a follow-up                ctrl+c to stop', 'cursor')).toBe(true);
     expect(decideFirstWriteLiveness({
       readyPattern: cursorReady,
       viewport: quotedAboveLoading,
