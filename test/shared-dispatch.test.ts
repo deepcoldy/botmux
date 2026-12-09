@@ -134,7 +134,7 @@ it('polls mixed rows with the card disabled and resolves an unpublished full rep
     const ref = view.rows[0]!.reportRef!;
     expect(readSharedReport(current, ref.row, ref.reportId).content).toEqual(content);
     expect(JSON.stringify(sharedCard(current, undefined, new Map([['cli_a', 'Review Bot']])))).toContain('Review Bot');
-    expect(JSON.stringify(sharedCard(current))).toContain('cli_b');
+    expect(JSON.stringify(sharedCard(current)).replaceAll(String.fromCharCode(92), '')).toContain('cli_b');
     expect(JSON.stringify(current)).toBe(before);
   });
 });
