@@ -71,6 +71,28 @@ describe('async trigger strict persistence under real disk failure', () => {
     rmSync(tempDir, { recursive: true, force: true });
   });
 
+  it('retries a failed repair and preserves an intervening interrupt', () => {
+    const createdAt = store.lookupStrict(SID, TRIGGER)!.result.createdAt;
+    const repair = () => store.repairPendingCompletion(SID, TRIGGER, OWNER, createdAt, 'final');
+    induceDiskFailure();
+    expect(repair).toThrow();
+    restoreDisk();
+    expect(store.lookupStrict(SID, TRIGGER)?.result.status).toBe('pending');
+    store.recordInterruptedStrict(SID, TRIGGER, createdAt + 1, OWNER);
+    expect(repair()?.result.status).toBe('interrupted');
+    expect(store.lookupStrict(SID, TRIGGER)?.result.interruptedAt).toBe(createdAt + 1);
+  });
+
+  it('rechecks the owner, receipt generation and steer group before repairing', () => {
+    const createdAt = store.lookupStrict(SID, TRIGGER)!.result.createdAt;
+    expect(store.repairPendingCompletion(SID, TRIGGER, 'other', createdAt, 'wrong')).toBeUndefined();
+    expect(store.repairPendingCompletion(SID, TRIGGER, OWNER, createdAt - 1, 'old')?.result.status).toBe('pending');
+    store.recordSteerParked(SID, TRIGGER, 'successor', createdAt + 1, OWNER);
+    expect(store.repairPendingCompletion(SID, TRIGGER, OWNER, createdAt, 'old')?.result).toMatchObject({
+      status: 'pending', steerParkedBy: 'successor',
+    });
+  });
+
   it('best-effort recordCompleted swallows the write failure and leaves durable pending', () => {
     induceDiskFailure();
     // The trap that motivated recordCompletedStrict: no throw, no signal.
