@@ -537,6 +537,7 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
       botOpenId,
       larkAppId,
       noTransport,
+      attentionSendSupported,
       triggerUserAuth,
       larkToolAppId,
       replyDelivery,
@@ -619,6 +620,7 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
           botOpenId,
           larkAppId,
           noTransport,
+          attentionSendSupported,
           triggerUserAuth,
           larkToolAppId,
           // v3 workflow nodes settle via `botmux send`, so keep send wording even

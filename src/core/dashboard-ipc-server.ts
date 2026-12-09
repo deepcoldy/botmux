@@ -428,6 +428,7 @@ import { deliverAuthLink, authLinkCard, AuthLinkWriteCancelledError, type AuthLi
 import { outOfRangeEscalation } from './auth-link-escalation.js';
 import { requestBytedcliActorAuthorization } from './bytedcli-actor-authorization.js';
 import { AUTH_PROVIDERS, PROVIDER_LABEL, deliverProviderLink, meegoLoginCommand, platformAuthLink, requestProviderAuth, type AuthProvider, type ProviderAuthResult } from './provider-auth-request.js';
+import { meegoAuthorizationContinuation } from './meego-authorization-continuation.js';
 import { sharedLoginConsented, sharedLoginDeclined } from '../services/shared-login-consent.js';
 import { sharedLoginConsentCard } from '../im/lark/shared-login-consent-card.js';
 import { extractLarkBusinessCode } from '../im/lark/lark-errors.js';
@@ -609,7 +610,7 @@ import {
 import { getAskSnapshot, listPendingAsks, submitAskFromDesktop } from './ask-broker.js';
 import { isHookPermissionAsk, PERMISSION_ALLOW_ALWAYS_KEY, permissionAnswerAllowsAlways } from './ask-hook/types.js';
 import { setBotAutoApprovePermissionRequests } from '../services/permission-auto-approve-store.js';
-import { getGlobalMessageListenerConfig, getGroupMessageListenerMode, getMessageListenerConfig, messageListenerConfigFromUpdate, sanitizeMessageListenerUpdate, saveCustomGroupMessageListener, updateGlobalMessageListenerConfig, updateGroupMessageListenerMode, updateMessageListenerConfig, validateMessageListenerUpdate } from '../services/message-listener-store.js';
+import { getGlobalMessageListenerConfig, getGroupMessageListenerMode, getMessageListenerConfig, hasUntrustedPrecheckField, messageListenerConfigFromUpdate, sanitizeMessageListenerUpdate, saveCustomGroupMessageListener, updateGlobalMessageListenerConfig, updateGroupMessageListenerMode, updateMessageListenerConfig, validateMessageListenerUpdate } from '../services/message-listener-store.js';
 import { getCommandTriggerConfig, setCommandTriggerChatEnabled, updateCommandTriggerConfig } from '../services/command-trigger-store.js';
 import { reservedCommandKind } from '../services/command-trigger.js';
 import { resolvePassthroughCommands } from './command-handler.js';
@@ -6651,12 +6652,26 @@ async function handleProviderAuthRequest(
         && (source === 'local' || !platformAuthorizeUrl());
     } catch { return false; }
   } : undefined;
+  // The continuation is admitted as the turn principal, so only their own
+  // authorization resumes the turn. A promoted botActorOwner turn is excluded:
+  // its recorded turn caller is the source bot, which the continuation core
+  // cannot resolve as a human caller (no_human_caller); #4822 keeps the
+  // authorize-then-manual-retry semantics for that identity shape.
+  const autoContinue = provider === 'meego' && openId === callerOpenId && !botActorOwner;
+  // Freeze the human-activity baseline and the request window BEFORE the async
+  // login/delivery await: a steer arriving inside it must supersede the wait,
+  // and a completion event firing before registration must be reconciled.
+  const humanAtBaseline = ds.lastHumanMessageAt;
+  const authRequestStartedAt = Date.now();
+  // The verified botActorOwner promotion and the credential route must stay
+  // current across the async auth request; a stale authority fails closed.
   const providerAuthorizationStillCurrent = () => botActorOwnerExecutionStillCurrent()
     && localBytecloudPolicyCurrent?.() !== false;
   const supersededMeegoRequest = () => ({ state: 'unavailable' as const, detail: 'authorization context changed' });
   const result = await requestProviderAuth({
     provider: provider as AuthProvider, openId, locale: loc, chatId: ds.chatId,
     ...(tenant ? { tenant: tenant as MeegoTenant } : {}),
+    autoContinue,
   }, {
     requestMeegoLogin: async (person, meegoTenant) => {
       // Cancellation before the provider call avoids creating a fresh private
@@ -6695,7 +6710,32 @@ async function handleProviderAuthRequest(
       ? 'the ByteCloud credential route changed; retry under the current policy'
       : 'the current owner or turn changed; retry under the current policy');
   }
-  return jsonRes(res, 200, { ok: true, provider, ...result });
+  // The auto-continue instruction is composed into the RESPONSE object only;
+  // `result` may be a shared in-flight outcome object from the provider dedup
+  // layer, so mutating `result.message` would bleed the text into concurrent
+  // requests (including a non-arming BOTMUX_AS caller).
+  let autoContinueMessage: string | undefined;
+  if (autoContinue && (result.status === 'delivered' || result.status === 'pending')) {
+    const armed = meegoAuthorizationContinuation.register(ds, {
+      openId,
+      tenant: tenant as MeegoTenant | undefined,
+      turnId: origin.turnId,
+      humanAt: humanAtBaseline,
+      since: authRequestStartedAt,
+      channel: result.continuationChannel === 'shared-consent-click' ? 'shared-consent-click' : 'meego-login-event',
+    });
+    // If a newer human input landed during the request window the wait is not
+    // armed; do not tell the agent the turn continues by itself.
+    if (armed) {
+      autoContinueMessage = `${result.message}\n${t('provider_auth.meego_auto_continue', undefined, loc)}`;
+    }
+  }
+  return jsonRes(res, 200, {
+    ok: true,
+    provider,
+    ...result,
+    ...(autoContinueMessage ? { message: autoContinueMessage } : {}),
+  });
 }
 
 type PublishedIdentity = ((tool: TriggerUserAuthTool) => string | undefined) | undefined;
@@ -12838,6 +12878,7 @@ ipcRoute('PUT', '/api/message-listeners/:chatId', requireBoundBot(async (req, re
   if (!isValidRoleChatId(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
   const body = await readJsonBodyOrBadJson<unknown>(req, res);
   if (body === BAD_JSON) return;
+  if (hasUntrustedPrecheckField(body)) return jsonRes(res, 403, { ok: false, error: 'precheck_local_config_only' });
   const update = sanitizeMessageListenerUpdate(body);
   if (!update) return jsonRes(res, 400, { ok: false, error: 'invalid_listener' });
   const validation = validateMessageListenerUpdate(update);
@@ -12882,6 +12923,7 @@ async function readMessageListenerPreviewRequest(req: IncomingMessage): Promise<
   let body: unknown;
   try { body = await readJsonBody(req); } catch { return { ok: false, status: 400, error: 'bad_json' }; }
   const raw = body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : {};
+  if (hasUntrustedPrecheckField(raw)) return { ok: false, status: 403, error: 'precheck_local_config_only' };
   const listener = sanitizeMessageListenerUpdate(raw.listener ?? raw);
   if (!listener) return { ok: false, status: 400, error: 'invalid_listener' };
   const validation = validateMessageListenerUpdate(listener);
@@ -13364,6 +13406,7 @@ ipcRoute('GET', '/api/global-message-listener', requireBoundBot(async (_req, res
 ipcRoute('PUT', '/api/global-message-listener', requireBoundBot(async (req, res) => {
   const body = await readJsonBodyOrBadJson<unknown>(req, res);
   if (body === BAD_JSON) return;
+  if (hasUntrustedPrecheckField(body)) return jsonRes(res, 403, { ok: false, error: 'precheck_local_config_only' });
   const update = sanitizeMessageListenerUpdate(body);
   if (!update) return jsonRes(res, 400, { ok: false, error: 'invalid_listener' });
   const validation = validateMessageListenerUpdate(update);
@@ -13395,6 +13438,7 @@ ipcRoute('PUT', '/api/group-message-listeners/:chatId', requireBoundBot(async (r
     return jsonRes(res, result.ok ? 200 : 500, result.ok ? { ok: true, mode: result.mode } : { ok: false, error: result.reason });
   }
   if (body?.mode !== 'custom') return jsonRes(res, 400, { ok: false, error: 'invalid_listener_mode' });
+  if (hasUntrustedPrecheckField(body)) return jsonRes(res, 403, { ok: false, error: 'precheck_local_config_only' });
   const update = sanitizeMessageListenerUpdate(body.listener);
   if (!update) return jsonRes(res, 400, { ok: false, error: 'invalid_listener' });
   const validation = validateMessageListenerUpdate(update);

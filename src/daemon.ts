@@ -12,8 +12,10 @@ import { advancePendingStreamingCardTurn } from './core/streaming-card-post-slot
 import { resolveNativeScheduledControlActor } from './core/scheduled-control-actor.js';
 import { admitDelegatedSlashTurn, queuedOpeningHasTail, sessionDelegatedSlashCommands } from './core/remote-runner-slash.js';
 import { resolveSandboxMode, sandboxWithholdsBotSecret } from './adapters/cli/sandbox-mode.js';
-import { renderCrossChatReplyHint, renderInboundMessageLocation, type InboundMessageLocation } from './core/reply-message.js';
+import { buildInboundMessageLocation, renderCrossChatReplyHint, renderInboundMessageLocation, type InboundMessageLocation } from './core/reply-message.js';
+import { larkThreadReply } from './im/lark/thread-placement.js';
 import {
+  crossChatFollowCandidateRoots,
   resolveCrossChatFollowedThread,
   type CrossChatCandidateSession,
   type CrossChatFollowedThreadMatch,
@@ -1094,6 +1096,7 @@ import { resolveBotCodexRpcInput } from './services/codex-rpc-input-policy.js';
 import type { PersistentBackendTarget } from './adapters/backend/types.js';
 import { handleCardAction, resolveCardOperatorUnionId, runAutoWorktreeCommit } from './im/lark/card-handler.js';
 import { createPluginCardActionGateway } from './core/plugins/card-actions/gateway.js';
+import { getCardActionProvenanceStore, stageCardResponseRebind } from './core/plugins/card-action-provenance.js';
 import { createInputCaptureStore } from './core/plugins/input-capture/store.js';
 import { createInputCaptureRuntime, setInputCaptureRuntime, stopInputCaptureRuntimes } from './core/plugins/input-capture/runtime.js';
 import { deliverCapturedInput } from './core/plugins/input-capture/gateway.js';
@@ -4811,6 +4814,25 @@ async function resolveGroupChatNameForNativeTitle(
     if (timer) clearTimeout(timer);
   }
 }
+/**
+ * The group's name for an oncall chat whose sessions are traced: the trace
+ * directory is named after it, so it should not depend on whether the native
+ * title lookup above happened to run. Bounded like that lookup.
+ */
+async function resolveGroupChatNameForOncallTrace(
+  larkAppId: string, chatId: string, chatType: 'group' | 'p2p' | undefined,
+): Promise<string | undefined> {
+  if (chatType !== 'group' || !chatId || !getBot(larkAppId).config.defaultOncall?.traceDir
+    || !findOncallChat(larkAppId, chatId)) return undefined;
+  let timer: number | undefined;
+  const timeout = new Promise<undefined>(resolve => { timer = setTimeout(resolve, NATIVE_TITLE_CHAT_NAME_TIMEOUT_MS); });
+  try {
+    return await Promise.race([getChatNameAndMode(larkAppId, chatId).then(info => info.name ?? undefined, () => undefined), timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 // Cache last /repo scan results per chat for /repo <number> fallback.
 // Bounded: this is a transient picker cache keyed by chatId (unbounded over a
 // long-lived daemon's chat set), so cap it instead of retaining one
@@ -8641,7 +8663,24 @@ async function executePluginSlashCommand(input: {
     canOperate: () => canOperateBotSender(larkAppId, chatId, input.senderOpenId, input.teamTrustUnionId, input.teamTrustAppId),
     onAdmitted: () => markIngressAdmitted(input.ctx),
     execute: pluginCommandGateway.execute,
-    reply: (content, msgType) => deps.sessionReply(anchor, content, msgType, larkAppId),
+    reply: async (content, msgType) => {
+      const replyResult = await deps.sessionReply(anchor, content, msgType, larkAppId);
+      // Record card-sender provenance for plugin command reply cards so the
+      // legacy action.name channel can be bound back to this plugin at click.
+      if (msgType === 'interactive' && typeof decision.pluginId === 'string') {
+        const messageId = typeof replyResult === 'string' ? replyResult.trim() : '';
+        if (messageId.startsWith('om_')) {
+          try {
+            getCardActionProvenanceStore().record({
+              messageId, larkAppId, pluginId: decision.pluginId, source: 'plugin-command',
+            });
+          } catch (err) {
+            logger.warn(`[card-provenance] plugin-command record failed: ${(err as Error)?.message ?? String(err)}`);
+          }
+        }
+      }
+      return replyResult;
+    },
     text: key => tr(key, { cmd: decision.cmd }, locale),
   });
 }
@@ -9740,6 +9779,7 @@ const cardDeps: CardHandlerDeps = {
 // Plugin routing is resolved from the persistent registry and current Bot
 // bindings for every callback. A service restart or Lark reconnect therefore
 // requires no process-local handler registration and no second WS connection.
+const cardActionProvenanceStore = getCardActionProvenanceStore();
 const cardActionPluginGateway = createPluginCardActionGateway({
   resolvePluginIds: (larkAppId) => resolveEffectivePluginIds(
     getBot(larkAppId).config,
@@ -9749,6 +9789,12 @@ const cardActionPluginGateway = createPluginCardActionGateway({
   // Identity comes only from the SDK-verified envelope operator and the
   // callback context's chat; card values never feed this decision.
   resolvePrivileges: resolvePluginCardPrivileges,
+  // Bind legacy action.name routing to the plugin that sent the card message.
+  readProvenance: messageId => cardActionProvenanceStore.get(messageId),
+  recordProvenance: input => cardActionProvenanceStore.record(input),
+  // Two-phase cross-plugin rebind: stage at HTTP-ack time; the event
+  // dispatcher commits after the real Lark card update succeeds.
+  stageResponseRebind: input => stageCardResponseRebind(input),
 });
 
 const LEGACY_WORKFLOW_API_RETIRED = {
@@ -30867,7 +30913,9 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     forwardSeedContent = resolvedSeed.content;
     forwardSeedResources = resolvedSeed.resources;
   }
-  await resolveNonsupportMessage(data, larkAppId);
+  if (ctx.precheckCardResolved !== 'resolved') {
+    await resolveNonsupportMessage(data, larkAppId);
+  }
   const { parsed, resources } = parseEventMessage(data, numberer);
   const followupMentions = parsed.mentions;
 
@@ -31359,6 +31407,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     parsed.content,
     parsed.mentions,
   );
+  const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, chatId, chatType);
   const newTopicSender = await resolveSender(larkAppId, senderOpenId, parsed.senderType, { messageId });
 
   refreshCliVersion(botCfg);
@@ -31528,7 +31577,8 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   const now = Date.now();
   setDirectChatDisplayNameFromSender(session, chatType, newTopicSender);
   const groupChatName = await groupChatNamePromise;
-  if (groupChatName) session.chatDisplayName = groupChatName;
+  const displayName = groupChatName ?? await traceChatNamePromise;
+  if (displayName) session.chatDisplayName = displayName;
   session.larkAppId = larkAppId;
   // Foreign-bot senders own nothing (see isForeignBotSender above); owner stays
   // undefined so footers don't --mention-back the bot. creator/quoteTarget keep
@@ -32767,6 +32817,9 @@ async function handleBotAdded(
 
     const session = sessionStore.createSession(chatId, anchor, title, chatType, undefined, { freezeCreator: true });
     if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
+    // The join already fetched the group's name; keep it (trace directory, Dashboard rows).
+    const joinedChatName = chatType === 'group' ? chatContext.name?.trim() : undefined;
+    if (joinedChatName) session.chatDisplayName = joinedChatName;
     const now = Date.now();
     session.larkAppId = larkAppId;
     session.ownerOpenId = humanOperatorOpenId;
@@ -33833,11 +33886,13 @@ async function handleThreadReplyAdmittedInner(
         followedRootMessageId: ctx.crossChatThreadFollowUp.followedRootMessageId,
       }
     : undefined;
-  const buildTurnMessageLocation = (targetDs: DaemonSession): InboundMessageLocation => ({
+  const inboundThreadReply = larkThreadReply({ root_id: parsed.rootId, thread_id: parsed.threadId, parent_id: parsed.parentId });
+  const buildTurnMessageLocation = (targetDs: DaemonSession): InboundMessageLocation => buildInboundMessageLocation({
     messageId: parsed.messageId,
-    ...(crossChatOrigin
-      ? { rootMessageId: crossChatOrigin.followedRootMessageId, crossChatOrigin }
-      : (targetDs.scope === 'thread' || parsed.threadId ? { rootMessageId: parsed.rootId || parsed.messageId } : {})),
+    threadReply: inboundThreadReply,
+    opensTopic: !!parsed.threadId && !parsed.rootId,
+    sessionTopicRootId: targetDs.scope === 'thread' ? (targetDs.session.rootMessageId || parsed.messageId) : undefined,
+    crossChatOrigin,
   });
 
   // `let` (not const): the v3 grill gate below may replace this with a
@@ -35216,6 +35271,7 @@ async function handleThreadReplyAdmittedInner(
       parsed.content,
       parsed.mentions,
     );
+    const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, autoCreateChatId, autoCreateChatType);
     logger.info(`No active session for ${scope}-scope ${anchor}, auto-creating new session...`);
     refreshCliVersion(botCfg);
     const senderOId = data.sender?.sender_id?.open_id;
@@ -35282,7 +35338,8 @@ async function handleThreadReplyAdmittedInner(
       getBot(larkAppId).config.dispatchLaunchPolicy,
     );
     const groupChatName = await groupChatNamePromise;
-    if (groupChatName) session.chatDisplayName = groupChatName;
+    const displayName = groupChatName ?? await traceChatNamePromise;
+    if (displayName) session.chatDisplayName = displayName;
     session.nativeSessionTitle = buildBotmuxLarkNativeSessionTitle(
       threadTurnTitleText,
       parsed.mentions,
@@ -41065,7 +41122,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         ctx.larkAppId,
       ))?.session,
       resolveReplyThreadAlias: (rootId, chatId, appId) => findChatReplyAlias(rootId, chatId, appId),
-      resolveCrossChatFollowedThread: (rootIds, chatId, appId) => findCrossChatFollowedThread(rootIds, chatId, appId),
+      resolveCrossChatFollowedThread: (topicReply, chatId, appId) => findCrossChatFollowedThread(
+        crossChatFollowCandidateRoots(topicReply), chatId, appId,
+      ),
       chatSessionAnsweredRootAtTopLevel: (rootId, chatId, appId) => {
         for (const ds of activeSessions.values()) {
           if (ds.larkAppId !== appId || ds.scope !== 'chat' || ds.chatId !== chatId) continue;

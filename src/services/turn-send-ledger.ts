@@ -3,8 +3,16 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, un
 import { basename, dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { FileLockTimeoutError, withFileLock, withFileLockSync } from '../utils/file-lock.js';
+import { logger } from '../utils/logger.js';
 import { PROVIDER_TTL_MS } from '../workflows/shared/provider-reconciler.js';
 import { buildBridgeSendMarkerContent } from './bridge-fallback-gate.js';
+import {
+  buildProviderLineageKey,
+  lineageKeyForRenderedContent,
+  SqliteProviderUuidRegistry,
+  type ProviderUuidRegistryStore,
+} from './provider-uuid-registry.js';
+import type { TurnRequestIdentityInput } from '../core/turn-request-identity.js';
 import type {
   BridgeReplyMarkerSnapshot,
   RecordBridgeReplyMarkerInput,
@@ -77,6 +85,11 @@ export interface TurnSendLedgerResult {
   messageId: string;
   replayed: boolean;
   sentAtMs?: number;
+  /** True when the replay matched a pre-identity-extension fingerprint
+   *  (`legacyRenderedContent`) rather than the current request identity. Such
+   *  records predate the plugin-attribution identity dimension and carry no
+   *  provenance binding; callers must not claim a new owner from the retry. */
+  matchedLegacy?: boolean;
 }
 
 export interface NonIdempotentStepEffects {
@@ -137,9 +150,44 @@ function normalizeSentAtMs(value: number | undefined): number | undefined {
 
 export class TurnSendLedger {
   readonly directory: string;
+  private readonly dataDir: string;
+  private readonly injectedRegistry?: ProviderUuidRegistryStore;
+  private lazyRegistry?: ProviderUuidRegistryStore;
 
-  constructor(dataDir: string) {
+  constructor(
+    dataDir: string,
+    options: { providerUuidRegistry?: ProviderUuidRegistryStore } = {},
+  ) {
+    this.dataDir = dataDir;
     this.directory = join(dataDir, 'turn-send-ledger');
+    this.injectedRegistry = options.providerUuidRegistry;
+  }
+
+  /**
+   * Durable provider-UUID lineage registry (Option B). Production ledgers
+   * lazily open the SQLite file next to the ledger root so every CLI/daemon
+   * process sharing the data dir shares lineage bindings; tests inject an
+   * in-memory registry.
+   */
+  private providerUuidRegistry(): ProviderUuidRegistryStore {
+    if (this.injectedRegistry) return this.injectedRegistry;
+    if (!this.lazyRegistry) {
+      this.lazyRegistry = SqliteProviderUuidRegistry.open(join(this.dataDir, 'provider-uuid-registry.sqlite'));
+    }
+    return this.lazyRegistry;
+  }
+
+  /**
+   * Release the lazily-opened registry connection. Injected registries are
+   * owned by the caller (tests); the per-ledger SQLite handle is closed here
+   * so long-lived daemon paths that construct a fresh ledger per delivery do
+   * not leak WAL/SHM fds. One-shot CLI processes rely on process exit.
+   */
+  close(): void {
+    if (this.lazyRegistry) {
+      try { this.lazyRegistry.close?.(); } catch { /* best effort */ }
+      this.lazyRegistry = undefined;
+    }
   }
 
   id(key: TurnSendLedgerKey): string {
@@ -487,18 +535,34 @@ export class TurnSendLedger {
    * call external providers (TTS/uploads/lookups). `execute` repeats the same
    * decision under the publication lock, so this is an early fail-closed gate,
    * not the concurrency authority.
+   *
+   * `legacyRenderedContent` is an alternative identity serialization whose
+   * fingerprint older ledger finals may carry (e.g. before the
+   * `pluginCardActionId` identity dimension was added). A final matching only
+   * the legacy fingerprint is returned as a replay with `matchedLegacy: true`
+   * so callers can avoid writing a fresh ownership binding for a record that
+   * predates provenance. The legacy bridge is read-only reuse: it never mints
+   * a new final or weakens the current-identity collision check for new records.
    */
   async replayOrThrow(
     key: TurnSendLedgerKey,
     kind: TurnSendKind,
     renderedContent: string,
+    legacyRenderedContent?: string,
   ): Promise<TurnSendLedgerResult | undefined> {
     this.ensureSessionDirectory(key);
     return withFileLock(this.recordPath(key), async () => {
       const record = this.read(key);
       const final = record?.final;
+      const requestFingerprint = this.fingerprint(renderedContent);
+      const legacyFingerprint = legacyRenderedContent !== undefined
+        ? this.fingerprint(legacyRenderedContent)
+        : undefined;
+      const fingerprintMatchesRequest = (stored: string): boolean =>
+        stored === requestFingerprint
+        || (legacyFingerprint !== undefined && stored === legacyFingerprint);
       if (!final && record?.publication && kind !== 'auxiliary') {
-        if (kind === 'progress' || record.publication.fingerprint !== this.fingerprint(renderedContent)) {
+        if (kind === 'progress' || !fingerprintMatchesRequest(record.publication.fingerprint)) {
           throw new Error('本轮 final 投递结果未知，不能发布另一份正文或 progress；请先核对 turn-send-ledger');
         }
         this.assertPublicationRetry(record.publication);
@@ -507,13 +571,18 @@ export class TurnSendLedger {
       if (kind === 'progress') {
         throw new Error('本轮 final 已完成，不能再发送 progress；如需补充消息，请使用 --response-kind auxiliary');
       }
-      if (final.fingerprint !== this.fingerprint(renderedContent)) {
+      const currentMatch = final.fingerprint === requestFingerprint;
+      const legacyMatch = !currentMatch
+        && legacyFingerprint !== undefined
+        && final.fingerprint === legacyFingerprint;
+      if (!currentMatch && !legacyMatch) {
         throw new Error('本轮 final 已投递，但本次请求的目标、提及或附件与已投递请求不同；如需补充消息，请使用 --response-kind auxiliary');
       }
       return {
         messageId: final.messageId,
         replayed: true,
         ...(final.sentAtMs !== undefined && final.sentAtMsDerived !== true ? { sentAtMs: final.sentAtMs } : {}),
+        ...(legacyMatch ? { matchedLegacy: true as const } : {}),
       };
     }, { maxWaitMs: 60_000 });
   }
@@ -523,7 +592,7 @@ export class TurnSendLedger {
     kind: TurnSendKind,
     renderedContent: string,
     dispatch: (providerUuid?: string) => Promise<string>,
-    options: { fenced?: boolean; providerUuid?: string; reuseExistingFinal?: boolean; sentAtMs?: number; marker?: TurnSendLedgerMarkerSource; beforeDispatch?: () => void; noSideEffect?: (error: unknown) => boolean; resolveSettledAbsorbedTurnIds?: () => string[] | undefined; absorbedSettlementIneligible?: boolean } = {},
+    options: { fenced?: boolean; providerUuid?: string; reuseExistingFinal?: boolean; sentAtMs?: number; marker?: TurnSendLedgerMarkerSource; beforeDispatch?: () => void; noSideEffect?: (error: unknown) => boolean; resolveSettledAbsorbedTurnIds?: () => string[] | undefined; absorbedSettlementIneligible?: boolean; legacyRenderedContent?: string; identityInput?: TurnRequestIdentityInput } = {},
   ): Promise<TurnSendLedgerResult> {
     this.ensureSessionDirectory(key);
     return withFileLock(this.recordPath(key), async () => {
@@ -545,28 +614,132 @@ export class TurnSendLedger {
         if (kind === 'progress') {
           throw new Error('本轮 final 已完成，不能再发送 progress；如需补充消息，请使用 --response-kind auxiliary');
         }
-        if (!options.reuseExistingFinal && record.final.fingerprint !== this.fingerprint(renderedContent)) {
+        const requestFingerprint = this.fingerprint(renderedContent);
+        const currentMatch = record.final.fingerprint === requestFingerprint;
+        const legacyFingerprint = options.legacyRenderedContent !== undefined
+          ? this.fingerprint(options.legacyRenderedContent)
+          : undefined;
+        const legacyMatch = !currentMatch
+          && legacyFingerprint !== undefined
+          && record.final.fingerprint === legacyFingerprint;
+        if (!options.reuseExistingFinal && !currentMatch && !legacyMatch) {
           throw new Error('本轮 final 已投递，但本次请求的目标、提及或附件与已投递请求不同；如需补充消息，请使用 --response-kind auxiliary');
         }
         return {
           messageId: record.final.messageId,
           replayed: true,
           ...(record.final.sentAtMs !== undefined && record.final.sentAtMsDerived !== true ? { sentAtMs: record.final.sentAtMs } : {}),
+          ...(legacyMatch ? { matchedLegacy: true as const } : {}),
         };
       }
 
       const fingerprint = this.fingerprint(renderedContent);
+      const legacyFingerprint = options.legacyRenderedContent !== undefined
+        ? this.fingerprint(options.legacyRenderedContent)
+        : undefined;
       const publication = record.publication;
+      // True when the recovery is grounded in a pre-identity-schema-v2
+      // publication fingerprint (upgrade-era in-flight send retried with the
+      // new identity). The recovered message is the OLD delivery; callers must
+      // not claim its provenance from the retry's plugin argument.
+      let legacyGrounding = false;
       if (publication && kind !== 'auxiliary') {
-        if (kind !== 'final' || publication.fingerprint !== fingerprint) {
+        const publicationMatchesCurrent = publication.fingerprint === fingerprint;
+        const publicationMatchesLegacy = !publicationMatchesCurrent
+          && legacyFingerprint !== undefined
+          && publication.fingerprint === legacyFingerprint;
+        if (kind !== 'final' || (!publicationMatchesCurrent && !publicationMatchesLegacy)) {
           throw new Error('本轮 final 投递结果未知，不能发布另一份正文或 progress；请先核对 turn-send-ledger');
         }
+        if (publicationMatchesLegacy) legacyGrounding = true;
+        // The persisted publication.providerUuid is reused below, so an
+        // upgrade-era in-flight send retried with the new identity shape keeps
+        // its idempotency key instead of minting a second provider effect.
         this.assertPublicationRetry(publication);
       }
-      const providerUuid = kind === 'final'
-        ? publication?.providerUuid ?? options.providerUuid ??
-          `bts_${createHash('sha256').update(`${this.id(key)}:${fingerprint}`).digest('hex').slice(0, 32)}`
-        : undefined;
+      // Provider idempotency UUID resolution for finals.
+      //
+      // Precedence: a live in-record publication UUID (upgrade recovery of an
+      // in-flight send) > an explicit caller UUID (worker bridge / handoff
+      // transports) > the durable version-independent lineage registry (Option
+      // B, PR #4872 R22 / Kimi review 6251740721) > the deterministic
+      // current-fingerprint derivation.
+      //
+      // The deterministic candidate is derived from the CURRENT fingerprint,
+      // which includes the plugin attribution dimension, so two different
+      // plugin requests in the same turn get distinct Feishu keys even when
+      // their stripped v1 legacy bases coincide (R19 providerUuidCollision).
+      // The lineage registry persists the UUID under a key that ignores the
+      // identity schema `version` tag but keeps every semantic field (incl.
+      // pluginCardActionId); `bindOrGet` is atomic first-writer-wins and runs
+      // BEFORE dispatch, so concurrent retries converge on one UUID.
+      //
+      // The registry is a cross-record recovery enhancement, NOT a new send
+      // fence: a registry fault must never veto an authoritative publication/
+      // explicit UUID, and the fresh-mint path falls back to the deterministic
+      // derivation (pre-R22 behavior).
+      let providerUuid: string | undefined;
+      if (kind === 'final') {
+        const ledgerId = this.id(key);
+        const deterministicUuid = `bts_${createHash('sha256').update(`${ledgerId}:${fingerprint}`).digest('hex').slice(0, 32)}`;
+        const lineageKey = options.identityInput
+          ? buildProviderLineageKey({ ledgerId, identity: options.identityInput })
+          : lineageKeyForRenderedContent(ledgerId, renderedContent);
+        const lineageMeta = {
+          lineageKey,
+          ledgerId,
+          currentFingerprint: fingerprint,
+          ...(legacyFingerprint !== undefined ? { legacyFingerprint } : {}),
+        };
+        let registry: ProviderUuidRegistryStore | undefined;
+        try {
+          registry = this.providerUuidRegistry();
+        } catch (err) {
+          logger.warn(`[turn-send-ledger] provider UUID registry unavailable: ${(err as Error)?.message ?? String(err)}`);
+        }
+        const associateLineage = (uuid: string): void => {
+          if (!registry) return;
+          try {
+            registry.bindOrGet({ ...lineageMeta, providerUuid: uuid });
+          } catch (err) {
+            logger.warn(`[turn-send-ledger] lineage bind failed: ${(err as Error)?.message ?? String(err)}`);
+          }
+        };
+        if (publication?.providerUuid) {
+          providerUuid = publication.providerUuid;
+          associateLineage(providerUuid);
+        } else if (options.providerUuid) {
+          providerUuid = options.providerUuid;
+          associateLineage(providerUuid);
+        } else if (registry) {
+          try {
+            // The lineage key is derived from the STRUCTURED identity input
+            // whenever the caller supplies it (the production cli always
+            // does, via executeTurnPrimary): that key is version-tag-free but
+            // retains the pluginCardActionId dimension, so it correlates a
+            // v1<->v2 serialization drift of the SAME logical request while
+            // keeping plugin A/B lineages distinct.
+            //
+            // We deliberately do NOT auto-recover through a legacy key derived
+            // from a plugin-stripped v1 STRING when no structured input is
+            // present: that serialization is lossy (v1 of plugin-A, plugin-B
+            // and a plain request are byte-identical), so first-writer reuse
+            // on that key reopens the R19 A/B collision in a mixed
+            // v1-primary -> other-plugin-v2-retry interleaving (independent
+            // adversarial S3/S4, review of R24). String-only callers/tests
+            // keep the deterministic current-fingerprint derivation; stored
+            // v1 ledger RECORDS are still accepted by the legacy fingerprint
+            // bridge above.
+            const binding = registry.bindOrGet({ ...lineageMeta, providerUuid: deterministicUuid });
+            providerUuid = binding.providerUuid;
+          } catch (err) {
+            logger.warn(`[turn-send-ledger] lineage resolution failed, using deterministic UUID: ${(err as Error)?.message ?? String(err)}`);
+            providerUuid = deterministicUuid;
+          }
+        } else {
+          providerUuid = deterministicUuid;
+        }
+      }
       options.beforeDispatch?.();
       if (kind === 'final' && (publication || options.fenced || this.handoffFenced(key))) {
         if (!providerUuid || !/^[A-Za-z0-9_-]{1,50}$/.test(providerUuid)) throw new Error('Invalid final provider UUID');
@@ -592,8 +765,18 @@ export class TurnSendLedger {
       if (kind === 'final') {
         const settledAbsorbedTurnIds = options.resolveSettledAbsorbedTurnIds?.();
         const marker = typeof options.marker === 'function' ? options.marker() : options.marker;
+        // A recovery grounded in a legacy (pre-identity-schema-v2) publication
+        // delivers the OLD card and must stay anchored to the legacy fingerprint:
+        // if the new final stored the current v2 fingerprint, a second identical
+        // retry would match "current" and lose matchedLegacy, letting the retry
+        // plugin claim the old card's provenance (R16 second-replay takeover).
+        // Anchoring to the legacy fp makes every later replay take the legacy
+        // branch and keep suppressing the owner write.
+        const finalFingerprint = legacyGrounding && legacyFingerprint !== undefined
+          ? legacyFingerprint
+          : this.fingerprint(renderedContent);
         record.final = {
-          fingerprint: this.fingerprint(renderedContent),
+          fingerprint: finalFingerprint,
           messageId,
           deliveredAtMs: Date.now(),
           ...(normalizedSentAtMs !== undefined ? { sentAtMs: normalizedSentAtMs } : {}),
@@ -617,6 +800,7 @@ export class TurnSendLedger {
         ...(options.sentAtMs !== undefined && normalizedSentAtMs !== undefined
           ? { sentAtMs: normalizedSentAtMs }
           : {}),
+        ...(legacyGrounding ? { matchedLegacy: true as const } : {}),
       };
     }, { maxWaitMs: 60_000 });
   }
@@ -642,7 +826,7 @@ export class TurnSendLedger {
     stepCount: number,
     dispatchStep: (index: number, effects: NonIdempotentStepEffects) => Promise<void>,
     messageId: string,
-    options: { sentAtMs?: number; marker?: TurnSendLedgerMarkerSource } = {},
+    options: { sentAtMs?: number; marker?: TurnSendLedgerMarkerSource; legacyRenderedContent?: string } = {},
   ): Promise<TurnSendLedgerResult> {
     if (kind !== 'final') throw new Error('分块投递只允许 final 回复；请使用 --response-kind final');
     if (!Number.isSafeInteger(stepCount) || stepCount <= 0) throw new Error('Non-idempotent delivery sequence must contain at least one step');
@@ -652,8 +836,14 @@ export class TurnSendLedger {
       const record = this.read(key) ?? { ...key, version: 1 as const };
       if (!record.final && record.publication) throw new Error('本轮已有结果未知的 final 投递，请先核对 turn-send-ledger');
       const fingerprint = this.fingerprint(renderedContent);
+      const legacyFingerprint = options.legacyRenderedContent !== undefined
+        ? this.fingerprint(options.legacyRenderedContent)
+        : undefined;
+      const fingerprintMatches = (stored: string): boolean =>
+        stored === fingerprint
+        || (legacyFingerprint !== undefined && stored === legacyFingerprint);
       if (record.final) {
-        if (record.final.fingerprint !== fingerprint) {
+        if (!fingerprintMatches(record.final.fingerprint)) {
           throw new Error('本轮 final 已投递，但本次请求的目标、提及或附件与已投递请求不同；如需补充消息，请使用 --response-kind auxiliary');
         }
         return {
@@ -670,7 +860,7 @@ export class TurnSendLedger {
         completedSteps: 0,
         sentAtMs: Date.now(),
       };
-      if (sequence.fingerprint !== fingerprint
+      if (!fingerprintMatches(sequence.fingerprint)
         || sequence.target !== messageId
         || sequence.stepCount !== stepCount) {
         throw new Error('本轮已开始另一组文档评论分块；请勿更换正文、目标或分块方式。先运行 botmux turn-send-ledger inspect 查看状态');

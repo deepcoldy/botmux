@@ -8,6 +8,7 @@ import {
 import { withActiveSessionKeyLock } from './active-session-key-lock.js';
 export { withActiveSessionKeyLock };
 import { preflightRequesterAuth } from './requester-auth-preflight.js';
+import { acquireFailureDispatcherMention, recordFailureDispatcherMention, releaseFailureDispatcherMention } from './failure-notice-dispatcher-mention.js';
 import { rememberCredentialRevision } from './credential-recovery.js';
 import { resolveExecutionConcurrencyPolicy } from './execution-capacity-policy.js';
 import { executionCapacitySubjectDriver, executionCapacitySubjectDrivers, executionCapacityDriverReceiver } from './execution-capacity-drivers.js';
@@ -41016,7 +41017,7 @@ async function deliverFinalOutputWithOutputControl(
       // The ledger preserves any earlier uncertain publication as FinalPublicationUnknownError.
       if (error instanceof MessageWithdrawnError) return undefined;
       throw error;
-    });
+    }).finally(() => ledger.close());
   if (!publication) return { status: 'suppressed', owner: 'rejected:message_withdrawn' };
   return receipt ?? { status: 'delivered', messageId: publication.messageId,
     ...(internalBridgeFinal ? { owner: REUSED_IM_FINAL_RECEIPT } : {}) };
@@ -42198,7 +42199,8 @@ function deliverFinalOutput(
         { fenced: true, providerUuid: transport.providerUuid, reuseExistingFinal: true, beforeDispatch: handoff.control.beforeEffect,
           noSideEffect: error => error instanceof LocalAddressOutboundError || isLarkContentAuditError(error)
             || [LARK_CODE_CARD_CONTENT_REJECTED, LARK_CODE_MESSAGE_CONTENT_TOO_LONG].includes(larkErrorCode(error) ?? -1) },
-      ).then(result => { handoff.suppressed = result.replayed; return result.messageId; });
+      ).then(result => { handoff.suppressed = result.replayed; return result.messageId; })
+        .finally(() => ledger.close());
     }
     let frozen: { content: string; msgType: string } | undefined;
     if (outputControl?.record.sink.kind === 'im' && replyCardModeFor(ds, msg.turnId) === 'legacy') {
@@ -42549,8 +42551,49 @@ function deliverFinalOutput(
       const failureMentionOpenId = msg.turnFailed === true && !managedReceiver && !recipientOpenId
         ? failureNoticeFallbackMentionOpenId(ds)
         : undefined;
-      const automaticAssistantText = failureMentionOpenId
-        ? `<at id=${failureMentionOpenId}></at> ${renderedAssistantText}`
+      // 请求方确证是 Bot（派活方）时，失败通知再 @ 它一次，让它当场重派或换人；
+      // 同一会话对同一 Bot 30 分钟只 @ 一次，防两个失败的 Bot 互相唤醒（见模块注释）。
+      const failureRequesterIsBot = msg.turnFailed === true && !managedReceiver
+        && effectiveRequesterEvidence === 'bot' && effectiveRequesterOpenId !== undefined;
+      const failureDispatcherOpenId = failureRequesterIsBot
+        ? await acquireFailureDispatcherMention({
+            turnFailed: msg.turnFailed === true,
+            managedReceiver: Boolean(managedReceiver),
+            reportInsteadOfAt,
+            // 只在确有 Bot 请求方的失败轮读签名绑定文件，避免每个回合多一次磁盘读。
+            dispatchReportBound: topicReportsToDispatcher(ds),
+            requesterOpenId: effectiveRequesterOpenId,
+            requesterEvidence: effectiveRequesterEvidence,
+            selfBotOpenId: getBot(ds.larkAppId).botOpenId,
+            sessionId: ds.session.sessionId,
+            turnId: msg.turnId,
+          }, Date.now)
+        : undefined;
+      if (failureDispatcherOpenId) {
+        // ownership 覆盖整段有界重试；最终未发出必须释放，让等待中的其他 turn 重新判定。
+        // 成功路径会在拿到 message_id 时先 record，下面的 release 因而成为幂等兜底。
+        const completed = onComplete;
+        onComplete = (...args) => {
+          releaseFailureDispatcherMention(ds.session.sessionId, failureDispatcherOpenId, msg.turnId);
+          completed?.(...args);
+        };
+      }
+      if (failureRequesterIsBot && !ownsOpenSession()) {
+        // 无论本轮最终是否携带 @，等待后都必须重验会话/worker ownership。
+        onComplete?.(false);
+        return;
+      }
+      // 管理员名单里恰好配了这个派活 Bot、名册还没学到它时，管理员回退不能绕过上面的冷却再 @ 它。
+      const adminFallbackOpenId = failureRequesterIsBot && failureMentionOpenId === effectiveRequesterOpenId
+        ? undefined
+        : failureMentionOpenId;
+      const failureMentionPrefix = [failureDispatcherOpenId, adminFallbackOpenId]
+        .filter((id): id is string => Boolean(id))
+        .filter((id, index, ids) => ids.indexOf(id) === index)
+        .map(id => `<at id=${id}></at> `)
+        .join('');
+      const automaticAssistantText = failureMentionPrefix
+        ? `${failureMentionPrefix}${renderedAssistantText}`
         : zeroPromptAddressed?.text ?? renderedAssistantText;
       const deliveredAssistantText = runnerBotRecipientOpenId
         ? `<at id=${runnerBotRecipientOpenId}></at>${automaticAssistantText ? ` ${automaticAssistantText}` : ''}`
@@ -42914,6 +42957,10 @@ function deliverFinalOutput(
       const messageId = durableDelivery?.messageId ?? unifiedReply?.messageId ?? await (managedReceiver
         ? sendFinal(providerOutput.content)
         : replyWithImageFallback(providerOutput.content, providerOutput.msgType, sendFinal, imageFallback));
+      if (messageId && failureDispatcherOpenId) {
+        // 卡片确实发出才开始冷却：发送前被拦或投递失败不占名额，下一轮失败仍会唤醒派活方。
+        recordFailureDispatcherMention(ds.session.sessionId, failureDispatcherOpenId, msg.turnId, Date.now());
+      }
       let zeroPromptBodyWakeOnActualCard = zeroPromptBodyWakeDelivered;
       if (zeroPromptBodyWakeDelivered && legacyFinalTransportContent !== undefined
         && zeroPromptBodyInitiator

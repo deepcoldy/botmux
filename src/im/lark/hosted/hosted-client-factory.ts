@@ -1,0 +1,135 @@
+/** Construct a real Lark SDK Client whose only network destination is the hosted proxy. */
+import type { Client as LarkClient, Logger } from '@larksuiteoapi/node-sdk';
+import { createLarkUploadHttpPool } from '../../../utils/lark-http-pool.js';
+import { larkSdk } from '../lark-sdk.js';
+import { normalizeOpenApiBaseUrl } from '../open-api-base-url.js';
+import {
+  createHostedAxiosAdapter,
+  createHostedHttpInstance,
+  HOSTED_SYNTHETIC_ASSERTION,
+  HOSTED_SYNTHETIC_OAUTH_BASE,
+  type AdapterRequestRecord,
+  type TokenTermination,
+} from './hosted-axios-adapter.js';
+import {
+  createHostedFileCredentialProvider,
+  type HostedCredentialProvider,
+  type HostedGenerationProvider,
+} from './hosted-credential.js';
+
+export { HOSTED_SYNTHETIC_ASSERTION, HOSTED_SYNTHETIC_OAUTH_BASE } from './hosted-axios-adapter.js';
+
+export type HostedClientPurpose = 'normal' | 'upload' | 'probe';
+
+export interface CreateHostedLarkClientOptions {
+  appId: string;
+  platformUrl: string;
+  /** Absolute path to an exactly-0600 JSON credential file. */
+  credentialRef?: string;
+  hostedBotId?: string;
+  /** Explicit provider takes precedence over credentialRef (memory enrollment). */
+  credentialProvider?: HostedCredentialProvider;
+  /** Explicit runtime fence takes precedence over file generation/incarnation. */
+  generationProvider?: HostedGenerationProvider;
+  purpose: HostedClientPurpose;
+  /** Effective OpenAPI origin; the proxy still owns the actual upstream choice. */
+  domain?: string;
+  logger?: Logger;
+  timeoutMs?: number;
+  allowLoopbackHttp?: boolean;
+  onRecord?: (record: AdapterRequestRecord) => void;
+  tokenTerminations?: TokenTermination[];
+}
+
+/** Optional detached-client injection; direct callers do not construct this. */
+export type HostedLarkTransport = Partial<Pick<
+  CreateHostedLarkClientOptions,
+  'credentialRef' | 'hostedBotId' | 'credentialProvider' | 'generationProvider' | 'allowLoopbackHttp'
+>>;
+
+export function hostedLoopbackHttpAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.NODE_ENV === 'test' && env.BOTMUX_HOSTED_ALLOW_LOOPBACK_HTTP === '1';
+}
+
+/** Reuse the strict OpenAPI origin grammar, with a second explicit HTTP gate. */
+export function normalizeHostedPlatformUrl(
+  raw: unknown,
+  options: { allowLoopbackHttp?: boolean } = {},
+): string {
+  const origin = normalizeOpenApiBaseUrl(raw);
+  if (new URL(origin).protocol === 'http:' && options.allowLoopbackHttp !== true) {
+    throw new Error('Hosted platformUrl allows loopback HTTP only in explicit test environments');
+  }
+  return origin;
+}
+
+function missingCredentialProvider(): never {
+  throw new Error('Hosted credentialRef or in-memory credentialProvider is required');
+}
+
+/**
+ * The SDK 1.73 constructor requires appSecret or clientAssertionProvider. This
+ * provider is a local, deterministic placeholder only: it performs no I/O and
+ * its value is accepted solely by the adapter's exact synthetic-origin token
+ * guard. No fake appSecret is written to config or passed to the SDK.
+ */
+const syntheticHostedAssertionProvider = {
+  retrieveToken: async (_aud: string) => ({ value: HOSTED_SYNTHETIC_ASSERTION }),
+};
+
+// The SDK's built-in logger expands AxiosError.config, which would include the
+// hosted Authorization header. Registry callers provide their established
+// redacting logger; standalone/default factory use must fail safe instead.
+const silentHostedLogger: Logger = {
+  error: (..._msg: any[]) => {},
+  warn: (..._msg: any[]) => {},
+  info: (..._msg: any[]) => {},
+  debug: (..._msg: any[]) => {},
+  trace: (..._msg: any[]) => {},
+};
+
+export function createHostedLarkClient(options: CreateHostedLarkClientOptions): LarkClient {
+  const platformUrl = normalizeHostedPlatformUrl(options.platformUrl, {
+    allowLoopbackHttp: options.allowLoopbackHttp,
+  });
+  const credentialProvider = options.credentialProvider
+    ?? (options.credentialRef
+      ? createHostedFileCredentialProvider(options.credentialRef)
+      : missingCredentialProvider);
+  const adapter = createHostedAxiosAdapter({
+    platformUrl,
+    appId: options.appId,
+    hostedBotId: options.hostedBotId,
+    credentialProvider,
+    generationProvider: options.generationProvider,
+    onRecord: options.onRecord,
+    tokenTerminations: options.tokenTerminations,
+  });
+  const upload = options.purpose === 'upload';
+  const timeoutMs = options.timeoutMs ?? (upload ? 120_000 : 15_000);
+  let httpInstance: any;
+  if (upload) {
+    const pool = createLarkUploadHttpPool(larkSdk(), { timeoutMs });
+    // Hosted must not degrade to the direct shared SDK instance if the
+    // interceptor/pool seam changes; fail closed instead.
+    if (!pool) throw new Error('Hosted upload HTTP pool is unavailable');
+    pool.instance.defaults.adapter = adapter;
+    pool.instance.defaults.maxRedirects = 0;
+    httpInstance = pool.instance;
+  } else {
+    httpInstance = createHostedHttpInstance(adapter, { timeoutMs });
+  }
+  const { Client, DefaultCache, Domain, LoggerLevel } = larkSdk();
+  return new Client({
+    appId: options.appId,
+    clientAssertionProvider: syntheticHostedAssertionProvider,
+    httpInstance,
+    oauthBaseUrl: HOSTED_SYNTHETIC_OAUTH_BASE,
+    // Per-client cache prevents appId-only SDK cache keys from crossing bots,
+    // platforms, purposes or credential generations.
+    cache: new DefaultCache(),
+    domain: options.domain ?? Domain.Feishu,
+    logger: options.logger ?? silentHostedLogger,
+    loggerLevel: LoggerLevel.error,
+  });
+}

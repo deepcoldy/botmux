@@ -47,7 +47,7 @@ import type { ExecutionActivity } from './execution-activity.js';
 import { supportsSessionPrivateGuidance } from '../utils/duty-turn.js';
 import { isActiveTurnSilentSchedule } from './silent-schedule-turns.js';
 import { listPendingAsks } from './ask-broker.js';
-import { isHookPermissionAsk } from './ask-hook/types.js';
+import { isPermissionApprovalAsk } from './ask-hook/types.js';
 import { hasReportedCliInputBacklog } from './cli-input-backlog.js';
 
 export interface SessionRow extends SessionMessagePreview {
@@ -603,7 +603,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     ...queuedActivationRowFields(ds.session),
     tuiPromptActive: !!ds.tuiPromptCardId || ds.stuckWarningNonce !== undefined,
     permissionPromptActive: listPendingAsks().some(ask =>
-      ask.larkAppId === ds.larkAppId && ask.sessionId === ds.session.sessionId && isHookPermissionAsk(ask)),
+      ask.larkAppId === ds.larkAppId && ask.sessionId === ds.session.sessionId && isPermissionApprovalAsk(ask)),
     agentAttention: ds.agentAttention
       ? {
           kind: ds.agentAttention.kind,

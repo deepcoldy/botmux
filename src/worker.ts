@@ -34404,13 +34404,39 @@ function onPtyData(data: string, isLiveStream = true): void {
         handlePiSubmitReadyMarker(part.event);
         continue;
       }
-      if (spawnArgvNeedsWorkingSeed && !spawnArgvTurnStartEvidenceSeen && part.event.state === 'working') {
+      const rawEvent = part.event;
+      const activeBackend = backend;
+      const normalized = cliAdapter?.normalizeProgramStatusEvent
+        ? cliAdapter.normalizeProgramStatusEvent(rawEvent, {
+            getCurrentScreen: activeBackend && backendScreenEvidenceIsAuthoritativeForMutation()
+              ? () => captureBackendScreen(activeBackend)
+              : undefined,
+          })
+        : rawEvent;
+      if (!normalized) continue;
+      if ('action' in normalized) {
+        if (normalized.action === 'clear-root') {
+          const wasAuthoritative = idleDetector?.programStatusActive() ?? false;
+          idleDetector?.clearRootProgramStatus(normalized.app ? { app: normalized.app } : undefined);
+          if (wasAuthoritative && !idleDetector?.programStatusActive()) {
+            log(`[program-status] normalized non-modal ${rawEvent.state} (${rawEvent.msg ?? rawEvent.kind ?? 'unknown'}) to clear-root; handing idle back to screen/transcript`);
+          } else if (wasAuthoritative) {
+            log(`[program-status] cleared non-modal root ${rawEvent.state} (${rawEvent.msg ?? rawEvent.kind ?? 'unknown'}); keeping authority for active child record(s)`);
+          }
+        }
+        continue;
+      }
+      const statusEvent = normalized;
+      if (spawnArgvNeedsWorkingSeed && !spawnArgvTurnStartEvidenceSeen && statusEvent.state === 'working') {
         spawnArgvTurnStartEvidenceSeen = true;
         spawnArgvTurnStartBusyScanTail = '';
       }
       const wasPromptReady = isPromptReady;
       const wasAuthoritative = idleDetector?.programStatusActive() ?? false;
-      idleDetector?.observeProgramStatus(part.event);
+      idleDetector?.observeProgramStatus(statusEvent);
+      if (wasAuthoritative && !idleDetector?.programStatusActive() && statusEvent.state === 'clear' && rawEvent.state !== 'clear') {
+        log(`[program-status] normalized non-modal ${rawEvent.state} (${rawEvent.msg ?? rawEvent.kind ?? 'unknown'}) to clear; handing idle back to screen/transcript`);
+      }
       // Only latch after IdleDetector has validated the event (filtering out
       // child subtask ids, programStatusFollowsInputCycle, submitAwaitsBusy,
       // startupIdleUntrusted, and deferred previousClaudeDone). The latch only
@@ -34418,8 +34444,8 @@ function onPtyData(data: string, isLiveStream = true): void {
       // composer after this edge is ambiguous (command ran vs write dropped)
       // and must never trigger a full re-send (see decideStartupCommandHoldAction).
       if (
-        part.event.id === undefined
-        && (part.event.state === 'idle' || part.event.state === 'done')
+        statusEvent.id === undefined
+        && (statusEvent.state === 'idle' || statusEvent.state === 'done')
         && idleDetector?.programStatusActive() === true
         && idleDetector?.isIdleNow() === true
         && !idleDetector?.programStatusHeldBusy()
@@ -34436,7 +34462,7 @@ function onPtyData(data: string, isLiveStream = true): void {
       }
       if (lastInitConfig?.cliId === 'traex' && !lastInitConfig.adoptMode) {
         const nativeContinuation = traexNativeContinuation.observeProgramStatus({
-          state: part.event.state,
+          state: statusEvent.state,
           wasPromptReady,
           programStatusHeldWorking: idleDetector?.programStatusHeldWorking() === true,
           hasBotmuxTurnOwner: !!activeTurnAuthority.snapshot() || queuedTypeAheadTurns.length > 0,
@@ -34448,17 +34474,17 @@ function onPtyData(data: string, isLiveStream = true): void {
           queueMicrotask(() => { void flushPending(); });
         }
       }
-      if (part.event.state === 'working') noteAntigravityWorkingOwner();
-      if (part.event.state === 'working' || part.event.state === 'blocked') {
+      if (statusEvent.state === 'working') noteAntigravityWorkingOwner();
+      if (statusEvent.state === 'working' || statusEvent.state === 'blocked') {
         holdStructuredStartLeasesWhileProgramStatusBusy();
       }
-      if (part.event.state === 'working' && cliAdapter?.stuckPageFamily === 'kimi') {
+      if (statusEvent.state === 'working' && cliAdapter?.stuckPageFamily === 'kimi') {
         kimiCacheExpiry?.programStatusWorking();
       }
       if (!wasAuthoritative && idleDetector?.programStatusActive()) {
         // The probe log above only proves a probe was seen and answered; an
         // accepted status report is the evidence the CLI took the handshake.
-        log(`[program-status] status received (state=${part.event.state}); authority engaged`);
+        log(`[program-status] status received (state=${statusEvent.state}); authority engaged`);
       }
       // TRAE reports its question page as it draws it: look at the screen
       // once the renderer has the page.
