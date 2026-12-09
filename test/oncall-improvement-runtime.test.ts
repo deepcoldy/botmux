@@ -781,6 +781,21 @@ it.skipIf(process.platform !== 'linux')('rechecks the running Bot CLI before han
   }
 });
 
+it('notifies the owner for a scheduled current-Bot CLI failure with an isolated recovery cause', async () => {
+  const f = fixture();
+  try {
+    f.bot.oncallSelfImprovement = { ...f.config, analyzer: { kind: 'bot-cli', scope: 'current-bot' } };
+    await f.runtime.check();
+    f.failAnalysis(new Error('isolated_cli_login_required'));
+    await scheduledRun(f, 0);
+    expect(f.store.read().run).toMatchObject({ state: 'failed', error: 'isolated_cli_login_required' });
+    await vi.waitFor(() => expect(f.failureNotices).toEqual([`${owner}:isolated_cli_login_required`]));
+    expect(f.manualFailureNotices).toEqual([]);
+  } finally {
+    f.dispose();
+  }
+});
+
 it('uses consecutive scheduled cutoffs even when a weekly run starts late', async () => {
   const f = fixture();
   try {

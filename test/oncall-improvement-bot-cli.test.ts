@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -48,7 +48,7 @@ let binary: string;
 const signal = new AbortController().signal;
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'oncall-native-cli-'));
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'oncall-native-cli-')));
   profile = join(root, 'own-profile');
   binary = join(root, 'native-cli');
   mkdirSync(profile);

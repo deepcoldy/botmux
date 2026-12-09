@@ -511,7 +511,11 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
             state.run.state = valid(epoch, owner) ? 'failed' : 'superseded';
             state.run.error = failure;
             if (state.run.state !== 'failed' || manual) return { value: undefined };
-            if (settings.analyzer.kind !== 'isolated-cli' || !failure.startsWith('isolated_cli_')) {
+            // bot-cli runs the same native isolated analyzer and emits the same
+            // isolated_cli_* recovery causes (e.g. an expired native login).
+            const nativeIsolatedAnalyzer = settings.analyzer.kind === 'isolated-cli'
+              || settings.analyzer.kind === 'bot-cli';
+            if (!nativeIsolatedAnalyzer || !failure.startsWith('isolated_cli_')) {
               delete state.failureNotice;
               return { value: undefined };
             }
