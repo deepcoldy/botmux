@@ -596,6 +596,94 @@ describe('plugin card action gateway', () => {
     expect(provenance.get('om_null_elements')?.pluginId).toBe('plugin-a');
   });
 
+  it('rebinds on a validated Card 2.0 template replacement card (type=template + template_id)', async () => {
+    // Kimi R21-addendum 6251917980 P2-2: the dispatcher has a real update
+    // path for `{type:'template', template_id, template_variable}` cards
+    // (delayedUpdateCardFromRaw routes type==='template' off the legacy
+    // Card 1.0 recipient handling), but the R21 renderable predicate only
+    // looked at elements arrays and skipped the rebind, leaving name-only
+    // clicks on the template's controls routed to the old owner A.
+    const a = makeRecord('plugin-a', { actions: ['a.old'] });
+    const b = makeRecord('plugin-b', { actions: ['shared.next', 'b.tpl.confirm'] });
+    const provenance = new MemoryCardActionProvenanceStore();
+    provenance.record({ messageId: 'om_template_card', larkAppId: 'cli_a', pluginId: 'plugin-a', source: 'cli-send' });
+    const recordProvenance = vi.fn((input: any) => provenance.record(input));
+
+    const templateCard = {
+      type: 'template',
+      template_id: 'tpl_confirm_demo',
+      template_variable: { order_id: 'o-1', confirmed: true },
+    };
+    const request = vi.fn(async () => new Response(JSON.stringify({
+      schemaVersion: 1, ack: { card: templateCard },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    const fallback = vi.fn(async () => ({ fallback: true }));
+    const gateway = createPluginCardActionGateway({
+      resolvePluginIds: () => ['plugin-a', 'plugin-b'],
+      readRegistry: () => registryOf(a, b),
+      readServiceState: pluginId => onlineState(pluginId, pluginId === 'plugin-b' ? 43211 : 43210),
+      readToken: () => 'secret',
+      request,
+      fallback,
+      readProvenance: messageId => provenance.get(messageId),
+      recordProvenance,
+    });
+
+    const ack = await gateway.dispatch(
+      { action: { value: { action: 'shared.next' } }, open_message_id: 'om_template_card' } as any,
+      'cli_a',
+    );
+    expect(ack).toMatchObject({ card: { type: 'raw' } });
+    expect(recordProvenance).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: 'om_template_card', pluginId: 'plugin-b', source: 'plugin-card-response', rebind: true,
+    }));
+    expect(provenance.get('om_template_card')).toMatchObject({ pluginId: 'plugin-b' });
+
+    // A name-only event on the rendered template's control now reaches B.
+    request.mockClear();
+    await gateway.dispatch(
+      { action: { tag: 'button', name: 'b.tpl.confirm' }, open_message_id: 'om_template_card' } as any,
+      'cli_a',
+    );
+    expect(fallback).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledOnce();
+    expect(String(request.mock.calls[0]![0])).toBe('http://127.0.0.1:43211/botmux/card-actions/v1');
+    expect(JSON.parse(String(request.mock.calls[0]![1].body)).actionName).toBe('b.tpl.confirm');
+  });
+
+  it('does not rebind on a template-shaped ack without a template_id', async () => {
+    // A `{type:'template'}` marker with no usable template id is not a
+    // renderable replacement; committing ownership would move routing while
+    // no template card can be updated.
+    const a = makeRecord('plugin-a', { actions: ['a.old'] });
+    const b = makeRecord('plugin-b', { actions: ['shared.next'] });
+    const provenance = new MemoryCardActionProvenanceStore();
+    provenance.record({ messageId: 'om_template_bad', larkAppId: 'cli_a', pluginId: 'plugin-a', source: 'cli-send' });
+    const recordProvenance = vi.fn((input: any) => provenance.record(input));
+    const request = vi.fn(async () => new Response(JSON.stringify({
+      schemaVersion: 1,
+      ack: { card: { type: 'template', template_variable: {} } },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    const gateway = createPluginCardActionGateway({
+      resolvePluginIds: () => ['plugin-a', 'plugin-b'],
+      readRegistry: () => registryOf(a, b),
+      readServiceState: pluginId => onlineState(pluginId, pluginId === 'plugin-b' ? 43211 : 43210),
+      readToken: () => 'secret',
+      request,
+      fallback: vi.fn(async () => ({ fallback: true })),
+      readProvenance: messageId => provenance.get(messageId),
+      recordProvenance,
+    });
+
+    const ack = await gateway.dispatch(
+      { action: { value: { action: 'shared.next' } }, open_message_id: 'om_template_bad' } as any,
+      'cli_a',
+    );
+    expect(ack).toMatchObject({ card: { type: 'raw' } });
+    expect(recordProvenance).not.toHaveBeenCalled();
+    expect(provenance.get('om_template_bad')?.pluginId).toBe('plugin-a');
+  });
+
   it('does not route form-control name events through the action.name fallback', async () => {
     // Runtime half of the form-control name boundary: input/select/date-picker events carry the control
     // tag and a field `name`; that name is a form field key, not a selector.

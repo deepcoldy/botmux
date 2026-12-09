@@ -345,8 +345,38 @@ export interface RecordUnifiedReplyCardProvenanceInput {
    * must not establish or move ownership (Kimi R20-addendum 6251478789 P2-1).
    */
   contentPublished?: boolean;
+  /**
+   * Recovery evidence from the DURABLE reply-store record: this process did
+   * not invoke send/patch (the store hit its `finalDelivered` early-return),
+   * but the persisted record proves the same reply key's final card was
+   * already created/patched (e.g. the previous process crashed after the
+   * reply-store commit but before the ledger final / provenance write).
+   * A recovery write establishes the missing binding with FIRST-OWNER
+   * IMMUTABLE semantics and never rebinds (Kimi R21-addendum 6251917980
+   * P2-1, crashRecoveryOwner=null).
+   */
+  persistedDelivery?: boolean;
   /** Inject a store (tests); defaults to the process singleton. */
   store?: CardActionProvenanceStore;
+}
+
+/**
+ * Structural guard for the `TurnReplyCardStore.update` early-return result in
+ * the `finalDelivered` crash-recovery shape: `{ messageId, delivered, card,
+ * record }` where the persisted record marks the final delivered and retains
+ * the delivered card body. This is the durable same-request delivery evidence
+ * used to recover a provenance binding when the retry process made no
+ * create/PATCH transport call.
+ */
+export function hasPersistedFinalDeliveryEvidence(delivered: unknown): boolean {
+  if (!delivered || typeof delivered !== 'object') return false;
+  const result = delivered as Record<string, unknown>;
+  if (typeof result.messageId !== 'string' || !result.messageId.startsWith('om_')) return false;
+  const record = result.record;
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
+  const r = record as Record<string, unknown>;
+  if (r.finalDelivered !== true) return false;
+  return typeof r.finalCard === 'string' || typeof r.lastCard === 'string';
 }
 
 /**
@@ -364,19 +394,28 @@ export function recordUnifiedReplyCardProvenance(
   const pluginId = input.pluginId?.trim() ?? '';
   if (!pluginId || !messageId.startsWith('om_')) return undefined;
   if (input.legacyBridge === true) return undefined;
-  // Explicit transport evidence is mandatory: only a delivery whose reply-store
-  // actually invoked the Lark create/PATCH callback publishes card content and
-  // may establish or move ownership. A missing/false flag covers progress saves
-  // and the `finalDelivered` idempotent early-return (Kimi R20-addendum P2-1).
-  if (input.contentPublished !== true) return undefined;
+  // A write needs real publication evidence of ONE of two kinds:
+  //  (a) contentPublished: this process's reply-store transport callback
+  //      actually invoked Lark create/PATCH (normal delivery / final rebind);
+  //  (b) persistedDelivery: the process made no transport call but the
+  //      durable reply-store record proves the same final card was already
+  //      delivered (crash after the reply-store commit, before the ledger
+  //      final/provenance write; the finalDelivered early-return retry).
+  // A missing/false flag covers progress saves and bare idempotent replays.
+  const transportPublished = input.contentPublished === true;
+  const persistedRecovery = input.persistedDelivery === true;
+  if (!transportPublished && !persistedRecovery) return undefined;
   const store = input.store ?? getCardActionProvenanceStore();
   return store.record({
     messageId,
     larkAppId: input.larkAppId ?? '',
     pluginId,
     source: 'cli-send',
-    // Only an actual (non-replayed) final delivery replaces the turn card
-    // content and may rebind; progress keeps first-owner immutability.
-    rebind: input.responseKind === 'final' && input.deliveryReplayed !== true,
+    // Only an actual (non-replayed) transport final replaces the turn card
+    // content and may rebind; progress and crash-recovery writes keep
+    // first-owner immutability.
+    rebind: transportPublished
+      && input.responseKind === 'final'
+      && input.deliveryReplayed !== true,
   });
 }

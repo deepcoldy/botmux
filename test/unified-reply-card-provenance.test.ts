@@ -13,6 +13,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   MemoryCardActionProvenanceStore,
+  hasPersistedFinalDeliveryEvidence,
   recordUnifiedReplyCardProvenance,
 } from '../src/core/plugins/card-action-provenance.js';
 import { createPluginCardActionGateway } from '../src/core/plugins/card-actions/gateway.js';
@@ -158,5 +159,82 @@ describe('recordUnifiedReplyCardProvenance (unified reply-card final rebind)', (
     });
     expect(plain).toBeUndefined();
     expect(store.get(MESSAGE)).toBeUndefined();
+  });
+
+  it('recovers ownership from durable reply-store evidence after a crash (no transport in retry)', () => {
+    // Kimi R21-addendum 6251917980 P2-1 (crashRecoveryOwner=null): the first
+    // process delivered the card and persisted finalDelivered but died before
+    // the provenance write; the retry hits the store early-return with no
+    // send/patch callback. persistedDelivery lets the seam establish the
+    // missing binding from the durable evidence.
+    const store = new MemoryCardActionProvenanceStore();
+    const recovered = recordUnifiedReplyCardProvenance({
+      messageId: MESSAGE, pluginId: 'plugin-a', larkAppId: APP, responseKind: 'final',
+      persistedDelivery: true, store,
+    });
+    expect(recovered).toMatchObject({ conflict: false, record: { pluginId: 'plugin-a', source: 'cli-send' } });
+    expect(store.get(MESSAGE)).toMatchObject({ pluginId: 'plugin-a' });
+
+    // The recovered binding actually routes name-only clicks to A.
+    const { gateway, requests, fallback } = makeGateway(store);
+    return gateway.dispatch(
+      { action: { tag: 'select_static', name: 'demo.pick' }, open_message_id: MESSAGE } as any,
+      APP,
+    ).then(() => {
+      expect(fallback).not.toHaveBeenCalled();
+      expect(requests).toHaveLength(1);
+      expect(requests[0]!.url).toBe('http://127.0.0.1:43210/cb');
+    });
+  });
+
+  it('keeps first-owner immutability for persisted recovery and never rebinds', () => {
+    const store = new MemoryCardActionProvenanceStore();
+    // B already owns the message (e.g. an authoritative transport rebind).
+    recordUnifiedReplyCardProvenance({
+      messageId: MESSAGE, pluginId: 'plugin-b', larkAppId: APP, responseKind: 'final',
+      contentPublished: true, store,
+    });
+    // A's crash-recovery retry presents persisted evidence but no transport;
+    // it must not steal the binding.
+    const recovery = recordUnifiedReplyCardProvenance({
+      messageId: MESSAGE, pluginId: 'plugin-a', larkAppId: APP, responseKind: 'final',
+      persistedDelivery: true, store,
+    });
+    expect(recovery?.conflict).toBe(true);
+    expect(store.get(MESSAGE)?.pluginId).toBe('plugin-b');
+
+    // persistedDelivery alone with responseKind progress also stays immutable.
+    const progressRecovery = recordUnifiedReplyCardProvenance({
+      messageId: MESSAGE, pluginId: 'plugin-a', larkAppId: APP, responseKind: 'progress',
+      persistedDelivery: true, store,
+    });
+    expect(progressRecovery?.conflict).toBe(true);
+    expect(store.get(MESSAGE)?.pluginId).toBe('plugin-b');
+  });
+
+  it('recognizes the TurnReplyCardStore finalDelivered early-return evidence shape', () => {
+    const earlyReturnWithFinalCard = {
+      messageId: 'om_crash_recovery',
+      delivered: true,
+      card: '{"schema":"2.0"}',
+      record: { finalDelivered: true, messageId: 'om_crash_recovery', finalCard: '{"schema":"2.0"}' },
+    };
+    expect(hasPersistedFinalDeliveryEvidence(earlyReturnWithFinalCard)).toBe(true);
+    const earlyReturnWithLastCard = {
+      messageId: 'om_crash_recovery_2',
+      delivered: true,
+      card: '{"elements":[]}',
+      record: { finalDelivered: true, lastCard: '{"elements":[]}' },
+    };
+    expect(hasPersistedFinalDeliveryEvidence(earlyReturnWithLastCard)).toBe(true);
+
+    // Negative controls: no durable final flag, no card body, bad message id,
+    // or a transport result whose record has not reached finalDelivered.
+    expect(hasPersistedFinalDeliveryEvidence({ messageId: 'om_x', record: { finalDelivered: false, finalCard: '{}' } })).toBe(false);
+    expect(hasPersistedFinalDeliveryEvidence({ messageId: 'om_x', record: { finalDelivered: true } })).toBe(false);
+    expect(hasPersistedFinalDeliveryEvidence({ messageId: 'not-an-om', record: { finalDelivered: true, finalCard: '{}' } })).toBe(false);
+    expect(hasPersistedFinalDeliveryEvidence({ messageId: 'om_x' })).toBe(false);
+    expect(hasPersistedFinalDeliveryEvidence(undefined)).toBe(false);
+    expect(hasPersistedFinalDeliveryEvidence(null)).toBe(false);
   });
 });

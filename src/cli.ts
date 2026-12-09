@@ -278,7 +278,10 @@ import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
 import { buildTurnRequestIdentity, buildLegacyTurnRequestIdentity, type TurnRequestIdentityInput } from './core/turn-request-identity.js';
-import { recordUnifiedReplyCardProvenance } from './core/plugins/card-action-provenance.js';
+import {
+  recordUnifiedReplyCardProvenance,
+  hasPersistedFinalDeliveryEvidence,
+} from './core/plugins/card-action-provenance.js';
 import { buildTurnReplyCard, replyCardPresentation } from './im/lark/turn-reply-card.js';
 import { readRenderableSessionTaskProgress } from './core/task-progress-display.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
@@ -17936,12 +17939,21 @@ async function cmdSend(
         // The unified reply-card lifecycle (create OR PATCH of the turn card)
         // delivers through replyStore.update's send/patch callbacks and bypasses
         // dispatchPrimary's provenance write. Record the card-sender binding via
-        // the tested seam ONLY for a final delivery that actually created/patched
-        // card content (the transport flag): progress text saves and the
-        // finalDelivered idempotent early-return publish nothing new and must
-        // not write/rebind ownership. A real final PATCH rebinds to the new
-        // content plugin; ledger replays skip. Best-effort: never fail delivery.
-        if (effectiveResponseKind === 'final' && unifiedContentPublished) {
+        // the tested seam for a final delivery with REAL publication evidence:
+        //  - unifiedContentPublished: this process invoked the Lark create/PATCH
+        //    transport (a real final replacement may rebind to the new content
+        //    plugin; ledger replays skip);
+        //  - persistedFinalDelivery: no transport fired here because the
+        //    reply-store hit its durable finalDelivered early-return — the
+        //    previous process already committed the delivered card (crash after
+        //    the reply-store write, before the ledger final/provenance). Recover
+        //    the missing binding with first-owner-immutable semantics.
+        // Progress text saves and bare idempotent early-returns publish nothing
+        // new and must not write/rebind. Best-effort: never fail delivery.
+        const persistedFinalDelivery = !unifiedContentPublished
+          && effectiveResponseKind === 'final'
+          && hasPersistedFinalDeliveryEvidence(delivered);
+        if (effectiveResponseKind === 'final' && (unifiedContentPublished || persistedFinalDelivery)) {
           try {
             recordUnifiedReplyCardProvenance({
               messageId,
@@ -17951,6 +17963,7 @@ async function cmdSend(
               legacyBridge: replyDelivery.matchedLegacy === true,
               deliveryReplayed: replyDelivery.replayed === true,
               contentPublished: unifiedContentPublished,
+              persistedDelivery: persistedFinalDelivery,
             });
           } catch { /* absence fails closed at click */ }
         }

@@ -349,9 +349,25 @@ const hasRenderableElements = (value: unknown): boolean =>
   Array.isArray(value) && value.some(item => isCardRecord(item) && typeof item.tag === 'string');
 const hasRenderableI18nElements = (value: unknown): boolean =>
   isCardRecord(value) && Object.values(value).some(localeElements => hasRenderableElements(localeElements));
+/**
+ * Card 2.0 template replacement cards carry `{ type: 'template', template_id,
+ * template_variable? }` at the card root. The event dispatcher's update path
+ * (`delayedUpdateCardFromRaw`) explicitly routes `type === 'template'` cards
+ * through the token/message update instead of the legacy Card 1.0 recipient
+ * handling, so a well-formed template ack is a real visible replacement and
+ * must move provenance like an elements card (Kimi R21-addendum review
+ * 6251917980). The template id is the wire identifier; Lark validates the
+ * template at render/PATCH time (the update failure is logged by the
+ * dispatcher), matching the ack-time rebind semantics of element-shape checks.
+ */
+const hasRenderableTemplate = (data: Record<string, unknown>): boolean =>
+  data.type === 'template'
+  && typeof data.template_id === 'string'
+  && data.template_id.trim().length > 0;
 const isRenderableCardData = (data: unknown): boolean => {
   if (!isCardRecord(data)) return false;
   if (hasRenderableElements(data.elements) || hasRenderableI18nElements(data.i18n_elements)) return true;
+  if (hasRenderableTemplate(data)) return true;
   const body = data.body;
   if (isCardRecord(body)
       && (hasRenderableElements(body.elements) || hasRenderableI18nElements(body.i18n_elements))) {
