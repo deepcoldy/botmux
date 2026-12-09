@@ -105,7 +105,9 @@ export function identityRefusalLines(
     || reason === 'codebase_grant_authorization_required')
     ? options?.authorizeUrl : undefined;
   const next = authorizeUrl
-    ? guidance.next.replace('平台凭据页', `平台凭据页（${authorizeUrl}）`)
+    // Function replacer: a URL path may contain `$&`/`$'` etc., which a string
+    // replacement would interpret as substitution patterns.
+    ? guidance.next.replace('平台凭据页', () => `平台凭据页（${authorizeUrl}）`)
     : guidance.next;
   return [
     `botmux: ${code} [reason=${reason}]`,

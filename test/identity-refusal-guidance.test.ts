@@ -23,6 +23,20 @@ describe('identityRefusalLines', () => {
     expect(codebaseLines[2]).toContain(`平台凭据页（${url}）`);
   });
 
+  it('renders dollar-pattern characters in the URL literally', () => {
+    // String replacement treats `$&`/`$'` as substitution patterns; a URL path
+    // containing them must survive unchanged.
+    const weirdUrl = 'https://platform.example.test/cred$&';
+    const lines = identityRefusalLines(
+      'bytedcli',
+      'current_execution_unverified',
+      'bytecloud_region_authorization_required',
+      { authorizeUrl: weirdUrl },
+    );
+    expect(lines[2]).toContain(`平台凭据页（${weirdUrl}）`);
+    expect(lines[2]).not.toContain('平台凭据页平台凭据页');
+  });
+
   it('keeps the original wording when no authorizeUrl is provided or for unrelated reasons', () => {
     const withoutUrl = identityRefusalLines(
       'bytedcli',
