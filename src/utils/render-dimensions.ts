@@ -75,3 +75,22 @@ export function resolveRenderDimensions(cfg: RenderDimensionConfig): RenderDimen
   }
   return { cols: DEFAULT_RENDER_COLS, rows: DEFAULT_RENDER_ROWS };
 }
+
+/**
+ * Select the grid a re-spawned owned PTY should start at. An in-worker CLI
+ * restart builds a fresh PtyBackend; without inheriting the last web resize
+ * the replacement PTY comes back at the 160x50 spawn default while the
+ * long-lived renderer and read-only follower pins still advertise the browser
+ * grid, reintroducing the wrap/stack mismatch. Returns null when there is no
+ * usable saved grid so callers fall back to the default spawn dimensions.
+ *
+ * Identity is intentionally NOT checked here: the saved record may point at
+ * the previous backend instance. Callers re-bind the record to the new backend
+ * after spawn.
+ */
+export function resolveInheritedSpawnGrid(saved: RenderDimensions | null | undefined): RenderDimensions | null {
+  if (!saved) return null;
+  const { cols, rows } = saved;
+  if (!Number.isSafeInteger(cols) || !Number.isSafeInteger(rows) || cols < 1 || rows < 1) return null;
+  return { cols, rows };
+}

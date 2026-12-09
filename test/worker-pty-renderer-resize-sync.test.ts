@@ -6,6 +6,8 @@ import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { TerminalRenderer } from '../src/utils/terminal-renderer.js';
+import { headlessRendererFollowsWebResize } from '../src/adapters/backend/types.js';
+import { resolveInheritedSpawnGrid } from '../src/utils/render-dimensions.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
@@ -244,4 +246,175 @@ setInterval(() => {}, 1_000);
     child.send({ type: 'close' } satisfies DaemonToWorker);
     await childExit;
   }, 30_000);
+});
+
+describe('headless renderer grid follows authoritative local resize only', () => {
+  const observeBackend = {
+    captureViewport: () => '',
+    getPaneSize: () => ({ cols: 160, rows: 50 }),
+    captureCurrentScreen: () => '',
+  };
+
+  it('syncs for a local PTY backend', () => {
+    expect(headlessRendererFollowsWebResize('pty', {})).toBe(true);
+  });
+
+  it('does not sync for observe backends (tmux pipe / hc) that render transient snapshots', () => {
+    expect(headlessRendererFollowsWebResize('tmux', observeBackend)).toBe(false);
+    expect(headlessRendererFollowsWebResize('hc', observeBackend)).toBe(false);
+  });
+
+  it('does not sync for Remote Runner even though it lacks captureViewport', () => {
+    // RemoteRunner exposes getPaneSize/captureCurrentScreen but not
+    // captureViewport, so the observe duck-type alone would admit it. Its
+    // resize is capability-gated/async and the provider grid is authoritative.
+    const remoteRunner = {
+      getPaneSize: () => ({ cols: 160, rows: 50 }),
+      captureCurrentScreen: () => '',
+    };
+    expect(headlessRendererFollowsWebResize('remote-runner', remoteRunner)).toBe(false);
+  });
+});
+
+describe('inherited spawn grid after PTY restart', () => {
+  it('passes a usable saved grid through unchanged', () => {
+    expect(resolveInheritedSpawnGrid({ cols: 100, rows: 30 })).toEqual({ cols: 100, rows: 30 });
+  });
+
+  it.each([null, undefined, { cols: 0, rows: 30 }, { cols: 100, rows: -2 }, { cols: 1.5, rows: 30 }, { cols: Number.NaN, rows: 30 }])
+  ('falls back to defaults for %p', saved => {
+    expect(resolveInheritedSpawnGrid(saved as { cols: number; rows: number } | null | undefined)).toBeNull();
+  });
+});
+
+describe('PTY grid survives an in-worker CLI restart', () => {
+  it('replacement PTY spawns at the last writable web grid and read-only pins match', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-pty-restart-grid-'));
+    tempDirs.push(root);
+    const dataDir = join(root, 'session');
+    mkdirSync(dataDir, { recursive: true });
+    const fakeCli = join(root, 'fake-cursor-restart');
+    writeFileSync(fakeCli, `#!/usr/bin/env node
+process.stdin.setRawMode?.(true);
+process.stdin.resume();
+function report(tag) {
+  const cols = process.stdout.columns || 160;
+  const rows = process.stdout.rows || 50;
+  const pad = (s) => s.padEnd(cols, ' ');
+  // Cursor-ready-shaped frame so the adapter clears awaitingFirstPrompt quickly.
+  const frame = [
+    pad('  [i] Running  12.1k tokens'),
+    pad('  import fs from node:fs'),
+    pad('  > Add a follow-up'),
+  ];
+  process.stdout.write(frame.join('\\r\\n') + '\\r\\n');
+  process.stdout.write('GRIDMARK ' + tag + ' pid=' + process.pid + ' cols=' + cols + ' rows=' + rows + '\\r\\n');
+}
+report('boot');
+process.stdout.on('resize', () => report('resize'));
+setInterval(() => {}, 1_000);
+`);
+    chmodSync(fakeCli, 0o755);
+
+    const sessionId = randomUUID();
+    const logs: string[] = [];
+    const child = spawnTsScript(resolve('src/worker.ts'), [], {
+      cwd: resolve('.'),
+      env: {
+        ...process.env,
+        HOME: root,
+        SESSION_DATA_DIR: dataDir,
+        BOTMUX_SESSION_ID: sessionId,
+        BOTMUX_TEST_SCREEN_UPDATE_INTERVAL_MS: '100',
+        LARK_APP_ID: 'app_pty_restart_grid',
+        LARK_APP_SECRET: 'secret',
+      },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    children.push(child);
+    child.stdout?.on('data', chunk => logs.push(String(chunk)));
+    child.stderr?.on('data', chunk => logs.push(String(chunk)));
+
+    const readyPromise = new Promise<Extract<WorkerToDaemon, { type: 'ready' }>>((resolveReady, rejectReady) => {
+      const timer = setTimeout(() => rejectReady(new Error(`worker ready timeout\n${logs.join('')}`)), 15_000);
+      child.on('message', raw => {
+        const message = raw as WorkerToDaemon;
+        if (message.type === 'ready') {
+          clearTimeout(timer);
+          resolveReady(message);
+        } else if (message.type === 'error') {
+          clearTimeout(timer);
+          rejectReady(new Error(`worker error: ${message.message}\n${logs.join('')}`));
+        }
+      });
+    });
+
+    child.send({
+      type: 'init',
+      sessionId,
+      chatId: 'oc_pty_restart_grid',
+      rootMessageId: 'om_pty_restart_grid',
+      workingDir: dataDir,
+      cliId: 'cursor',
+      cliPathOverride: fakeCli,
+      backendType: 'pty',
+      prompt: 'test restart grid',
+      larkAppId: 'app_pty_restart_grid',
+      larkAppSecret: 'secret',
+    } satisfies DaemonToWorker);
+
+    const ready = await readyPromise;
+
+    // Raw PTY bytes are relayed to every web socket independent of the
+    // first-prompt screen-update gate, so observe GRIDMARK through frames.
+    const writeFrames: string[] = [];
+    const writeSocket = await openSocket(
+      `ws://127.0.0.1:${ready.port}/?token=${encodeURIComponent(ready.token)}`,
+      writeFrames,
+    );
+    const framesText = () => writeFrames.join('');
+
+    // Wait for the baseline boot at the spawn default before resizing, so the
+    // resize cannot race the child's first grid read. The line arrives via the
+    // connection seed or live relay.
+    await waitFor(
+      () => /GRIDMARK boot pid=\d+ cols=160 rows=50/.test(framesText()),
+      `baseline 160x50 boot missing: ${framesText().slice(-800)}`,
+      15_000,
+    );
+    const oldPid = framesText().match(/GRIDMARK boot pid=(\d+) cols=160 rows=50/)?.[1];
+    expect(oldPid).toBeTruthy();
+
+    // Writable resize to a non-default grid.
+    writeSocket.send(JSON.stringify({ type: 'resize', cols: 100, rows: 30 }));
+    await waitFor(
+      () => new RegExp(`GRIDMARK resize pid=${oldPid} cols=100 rows=30`).test(framesText()),
+      `writable resize not observed: ${framesText().slice(-800)} logs=${logs.join('').slice(-1200)}`,
+    );
+
+    // Trigger an in-worker CLI restart: a fresh PtyBackend is spawned.
+    child.send({ type: 'restart', reason: 'operator' } satisfies DaemonToWorker);
+    await waitFor(
+      () => new RegExp(`GRIDMARK boot pid=(?!${oldPid}\\b)\\d+ cols=100 rows=30`).test(framesText()),
+      `replacement PTY did not inherit 100x30; frames tail:\n${framesText().slice(-1000)}`,
+      20_000,
+    );
+
+    // A new read-only viewer must be pinned to the inherited grid, not 160x50.
+    const readFrames: string[] = [];
+    const readSocket = await openSocket(
+      `ws://127.0.0.1:${ready.port}/?viewToken=${encodeURIComponent(ready.viewToken!)}`,
+      readFrames,
+    );
+    await waitFor(
+      () => readFrames.join('').includes('\x1b]1989;100;30\x07'),
+      `read-only pin after restart missing 100x30: ${JSON.stringify(readFrames)}`,
+    );
+
+    writeSocket.close();
+    readSocket.close();
+    const childExit = new Promise<void>(resolveExit => child.once('exit', () => resolveExit()));
+    child.send({ type: 'close' } satisfies DaemonToWorker);
+    await childExit;
+  }, 45_000);
 });
