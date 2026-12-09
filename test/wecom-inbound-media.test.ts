@@ -573,4 +573,24 @@ describe('企微入站媒体：复审回归（符号链接、/stop 归属、文�
     const sent = JSON.stringify([...transport.reply.mock.calls, ...transport.send.mock.calls]);
     expect(sent).toContain('过期被清理');
   });
+
+  it('P2-3：下载期间 Dashboard suspend 提交锁，建任务前复核命中则不派发并提示恢复', async () => {
+    const f = pendingDownloadBridge(() => ({ allowedUsers: ['alice'], disableStreamingCard: true }), ['alice']);
+    const media: WecomInboundMessage = {
+      messageId: 'susp-img', userId: 'alice', conversationId: 'alice', chatType: 'single', text: '',
+      attachments: [{ type: 'image', url: 'https://w/img', aesKey }], replyContext: { requestId: 'req-susp-img' },
+    };
+    // An existing session the pre-download check is evaluated against.
+    f.bridge.state.routes[f.bridge.routeForMessage(media)] = 's1';
+    const mediaP = f.bridge.receive(media);
+    await vi.waitFor(() => expect(f.download).toHaveBeenCalledTimes(1));
+    // controlSession commits the lock synchronously before its lane action runs.
+    f.bridge.state.sessionLocks = { s1: 'pending' };
+    const tickP = f.bridge.tick();
+    f.release();
+    await Promise.all([mediaP, tickP]);
+    expect(f.trigger).not.toHaveBeenCalled();
+    expect(f.replyTo('susp-img').join(' ')).toContain('暂停');
+    expect(messageDirs(f.mediaDir, 'susp-img')).toEqual([]);
+  });
 });

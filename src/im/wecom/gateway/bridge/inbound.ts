@@ -734,6 +734,15 @@ async function admitTask(
     this.stopCancelledAdmissions.add(admission.stopKey);
     return;
   }
+  // Session control (suspend / management confirm) can commit its lock while the
+  // media downloads or the repository is scanned; the pre-download check in
+  // receive() ran before that. Re-check the captured session before creating
+  // the task, otherwise a suspended session still gets a trigger.
+  if (sessionId && this.state.sessionLocks?.[sessionId]) {
+    if (attachments?.length) discardWecomAttachments(attachments);
+    await saveThenReply.call(this, ctx, '会话已暂停或管理操作尚未确认，请先在Dashboard恢复或检查会话。');
+    return;
+  }
   if ('refusal' in repository) {
     if (attachments?.length) discardWecomAttachments(attachments);
     await saveThenReply.call(this, ctx, repository.refusal);
