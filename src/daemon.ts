@@ -689,6 +689,7 @@ import {
   getDaemonSessionUsageSnapshot,
   sessionSupportsIdleAutoCompact,
   sessionAcceptsDirectCommand,
+  scheduleActiveRuntimePatch,
   postTurnStartingCard,
   reconcileBotStreamingCardPins,
   reconcileRestoredStreamingCardPins,
@@ -728,7 +729,8 @@ import {
   rawInputFenceFor,
 } from './core/worker-pool.js';
 import { notePromptCacheKeepaliveTurnStarted, runPromptCacheKeepaliveSweep, statuslineContextTokens } from './core/prompt-cache-keepalive.js';
-import { invalidateIdleAutoCompactRetryForTurn, isLocalCliCommand, noteIdleAutoCompactTurnStarted, runIdleAutoCompactSweep, type IdleAutoCompactNotice, type IdleAutoCompactRefusalReason } from './core/idle-auto-compact.js';
+import { IDLE_AUTO_COMPACT_DEFAULT_MINUTES, idleAutoCompactNoticeAllowed, invalidateIdleAutoCompactRetryForTurn, isLocalCliCommand, followIdleAutoCompactDefault, noteIdleAutoCompactTurnStarted, runIdleAutoCompactSweep, type IdleAutoCompactNotice, type IdleAutoCompactRefusalReason } from './core/idle-auto-compact.js';
+import { resolveIdleAutoCompactPolicy, type IdleAutoCompactConfig, type ResolvedIdleAutoCompactPolicy } from './services/idle-auto-compact-policy.js';
 import { ensureServerThenReapOrphanTmuxServers, orphanTmuxReaperEnabled, reaperCandidateSocketNames } from './core/orphan-tmux-reaper.js';
 import { runPeriodicOrphanSessionSweep, loadRichProcsLinux, enumerateThreadLockHolders, enumerateOrphanPanes, readProcEnviron } from './core/orphan-session-reaper.js';
 import { listeningServersOnPath, probeTmuxOwner, tmuxSocketPath, procIsBotmuxListener } from './core/tmux-server-guard.js';
@@ -7972,10 +7974,62 @@ function idleAutoCompactNoticeText(ds: DaemonSession, notice: IdleAutoCompactNot
     : tr('idle_compact.notice.compacted_unknown', { minutes: notice.idleMinutes }, loc);
 }
 
+/** The bot / global `idleAutoCompact` layers, read live. */
+function idleAutoCompactPolicy(
+  ds: DaemonSession,
+  globalLayer = readGlobalConfig().idleAutoCompact,
+): ResolvedIdleAutoCompactPolicy {
+  return resolveIdleAutoCompactPolicy(globalLayer, getBot(ds.larkAppId).config.idleAutoCompact);
+}
+
+/** One session's step of the default (see followIdleAutoCompactDefault). */
+function syncIdleAutoCompactDefaultFor(ds: DaemonSession, globalLayer: IdleAutoCompactConfig | undefined): void {
+  try {
+    if (ds.session.idleAutoCompact && ds.session.idleAutoCompact.fromDefault !== true) return;
+    if (followIdleAutoCompactDefault(ds.session, {
+      supported: sessionSupportsIdleAutoCompact(ds),
+      started: ds.initConfig !== undefined,
+      policy: () => idleAutoCompactPolicy(ds, globalLayer),
+    })) {
+      sessionStore.updateSession(ds.session);
+      // The live card's toggle shows the new state without waiting for the next patch.
+      try { scheduleActiveRuntimePatch(ds); } catch { /* card refresh is cosmetic */ }
+      const now = ds.session.idleAutoCompact;
+      const state = now?.enabled
+        ? `on (${now.minutes !== undefined ? `${now.minutes}m` : `${IDLE_AUTO_COMPACT_DEFAULT_MINUTES}m, built-in`})`
+        : 'off';
+      logger.info(`[idle-compact] ${tag(ds)} follows the idleAutoCompact default: ${state}`);
+    }
+  } catch (error) {
+    logger.warn(`[idle-compact] ${tag(ds)} default sync failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/** Apply the bot / global `/idlecompact` default to every supported session
+ *  that has no setting of its own. Runs at the top of the 60s idle sweep,
+ *  before the idle reclaims, so a default-on session is handled exactly like one
+ *  turned on by hand. Only a session whose worker was started is turned on:
+ *  a cold one restored after a daemon restart has no launch config yet, and
+ *  support (Codex RPC input) cannot be judged from the row alone. A session
+ *  that follows the default and turns out unsupported is switched off again,
+ *  so nothing it cannot use keeps holding its reclaim. */
+function syncIdleAutoCompactDefaults(): void {
+  let globalLayer: IdleAutoCompactConfig | undefined;
+  try {
+    globalLayer = readGlobalConfig().idleAutoCompact;
+  } catch (error) {
+    logger.warn(`[idle-compact] default sync skipped: ${error instanceof Error ? error.message : String(error)}`);
+    return;
+  }
+  for (const ds of activeSessions.values()) syncIdleAutoCompactDefaultFor(ds, globalLayer);
+}
+
 /** Per-session opt-in idle auto-compact (core/idle-auto-compact.ts), run from
  *  the 60s idle sweep. The compact itself goes through the same passthrough
  *  path as the card 「🗜️ 压缩」 button, gated like the threshold auto-compact. */
 function runIdleAutoCompact(): void {
+  let notifyGlobalLayer: IdleAutoCompactConfig | undefined;
+  try { notifyGlobalLayer = readGlobalConfig().idleAutoCompact; } catch { /* unreadable: bot layer or the default */ }
   runIdleAutoCompactSweep(activeSessions.values(), {
     supported: sessionSupportsIdleAutoCompact,
     // The sweep gates on these in the same synchronous tick it sends in, and
@@ -7999,6 +8053,12 @@ function runIdleAutoCompact(): void {
       return delivered;
     },
     notify: (ds, notice) => {
+      let mode: ResolvedIdleAutoCompactPolicy['notify'] = 'all';
+      try { mode = idleAutoCompactPolicy(ds, notifyGlobalLayer).notify; } catch { /* unreadable config: keep the default */ }
+      if (!idleAutoCompactNoticeAllowed(notice.kind, mode)) {
+        logger.info(`[idle-compact] ${tag(ds)} ${notice.kind} notice not posted (notify=${mode})`);
+        return;
+      }
       void sessionReply(sessionAnchorId(ds), idleAutoCompactNoticeText(ds, notice), 'text', ds.larkAppId)
         .catch(err => logger.warn(`[${tag(ds)}] idle auto-compact notice failed: ${err instanceof Error ? err.message : String(err)}`));
     },
@@ -39456,6 +39516,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     onExternalAuthorizationRequested: async (ds, turnId) => {
       await externalAuthorizationCoordinator?.requestTurnAuthorization(ds, turnId);
     },
+    // A session the idleAutoCompact default covers shows it from its first
+    // card on, not only after the next 60s sweep.
+    onSessionWorkerReady: (ds) => {
+      let globalLayer: IdleAutoCompactConfig | undefined;
+      try { globalLayer = readGlobalConfig().idleAutoCompact; } catch { return; }
+      syncIdleAutoCompactDefaultFor(ds, globalLayer);
+    },
     closeSession(ds: DaemonSession): Promise<boolean> {
       // Route through the dashboard-aware helper so session.exited / session.update
       // events fire for withdrawn-message / crash / adopt-exit teardown paths too,
@@ -42114,6 +42181,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   }, REMOTE_ELAPSED_SWEEP_MS);
   remoteElapsedTimer.unref?.();
   const idleWorkerSweepTimer = setInterval(() => {
+    // Before the idle reclaims: a session the idleAutoCompact default turns on
+    // is treated like one turned on by hand (the strict reclaims hold for it;
+    // idleSuspendMinutes and maxLiveWorkers do not wait for the compact).
+    syncIdleAutoCompactDefaults();
     // Dashboard config edits need no restart; the timer also backstops any
     // missed lifecycle edge. Normal new/resumed sessions enforce immediately.
     enforceLiveSessionCap('periodic');
