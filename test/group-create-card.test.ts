@@ -58,6 +58,7 @@ vi.mock('../src/im/lark/event-dispatcher.js', () => ({
 
 import {
   GROUP_CREATE_DIR_ACTION,
+  GROUP_CREATE_MODE_ACTION,
   GROUP_CREATE_SUBMIT_ACTION,
   buildGroupCreateCard,
   buildGroupCreatedCard,
@@ -213,7 +214,10 @@ describe('group-create-card form lifecycle & rendering', () => {
     const dropdown = card.elements[1].actions[0];
     expect(dropdown.tag).toBe('select_static');
     expect(dropdown.initial_option).toBe('/work/a');
-    const formEl = card.elements[2];
+    const mode = card.elements[2].actions[0];
+    expect(mode.initial_option).toBe('group');
+    expect(mode.options.map((option: { value: string }) => option.value)).toEqual(['group', 'topic']);
+    const formEl = card.elements[3];
     expect(formEl.tag).toBe('form');
     expect(formEl.elements[0].default_value).toBe('发布群');
     expect(formEl.elements[1].default_value).toBeUndefined(); // matched dropdown option
@@ -270,6 +274,13 @@ describe('card-handler group_create callbacks', () => {
     }, deps, 'app-1');
     expect(picked.toast.type).toBe('success');
 
+    const pickedMode = await handleCardAction({
+      operator: { open_id: 'ou_owner' },
+      action: { value: { action: GROUP_CREATE_MODE_ACTION, form: form.id }, option: 'topic' },
+      context: { open_message_id: 'om_form_card' },
+    }, deps, 'app-1');
+    expect(pickedMode.toast.type).toBe('success');
+
     // Owner submits with blank name (auto-title allowed) and branch.
     mockedCreateSlashGroup.mockResolvedValueOnce({
       ok: true,
@@ -297,9 +308,75 @@ describe('card-handler group_create callbacks', () => {
       creatorAppId: 'app-1',
       senderOpenId: 'ou_owner',
       larkAppIdsForGroup: ['app-1', 'app-2'],
+      chatMode: 'topic',
       groupArgs: expect.objectContaining({ name: '', workingDir: repoDir, branch: 'feat/card', avatar: 'name' }),
     }));
     expect(deps.sessionReply).toHaveBeenCalledWith('om_root', expect.stringContaining('https://feishu.cn/oc_created'), 'interactive', 'app-1');
+  });
+
+  it('rejects a forged group mode without mutating the form, accepts group, and leaves chatMode unset until chosen', async () => {
+    const form = openGroupCreateForm({
+      creatorAppId: 'app-1',
+      senderOpenId: 'ou_owner',
+      larkAppIdsForGroup: ['app-1'],
+      groupArgs: { name: '', body: '' },
+      appIdToName: {},
+      rootId: 'om_root',
+      sourceChatId: 'oc_source',
+      sourceChatType: 'group',
+      sourceCommand: '/g',
+    });
+    const deps = makeDeps();
+
+    // A tampered / malformed option must be refused and must not persist.
+    for (const badOption of ['secret', 'TOPIC', '', undefined]) {
+      const badPick = await handleCardAction({
+        operator: { open_id: 'ou_owner' },
+        action: { value: { action: GROUP_CREATE_MODE_ACTION, form: form.id }, option: badOption },
+        context: { open_message_id: 'om_form_card' },
+      }, deps, 'app-1');
+      expect(badPick.toast.type).toBe('error');
+    }
+    let opened = getGroupCreateForm(form.id, 'ou_owner');
+    expect(opened.ok).toBe(true);
+    if (opened.ok) expect(opened.form.chatMode).toBeUndefined();
+
+    // The explicit regular-group choice is valid and persisted.
+    const groupPick = await handleCardAction({
+      operator: { open_id: 'ou_owner' },
+      action: { value: { action: GROUP_CREATE_MODE_ACTION, form: form.id }, option: 'group' },
+      context: { open_message_id: 'om_form_card' },
+    }, deps, 'app-1');
+    expect(groupPick.toast.type).toBe('success');
+    opened = getGroupCreateForm(form.id, 'ou_owner');
+    expect(opened.ok).toBe(true);
+    if (opened.ok) expect(opened.form.chatMode).toBe('group');
+
+    // A card the user never touched still submits chatMode undefined, so the
+    // service omits chat_mode and Feishu keeps its regular-group default.
+    const untouched = openGroupCreateForm({
+      creatorAppId: 'app-1',
+      senderOpenId: 'ou_owner',
+      larkAppIdsForGroup: ['app-1'],
+      groupArgs: { name: '', body: '' },
+      appIdToName: {},
+      rootId: 'om_root',
+      sourceChatId: 'oc_source',
+      sourceChatType: 'group',
+      sourceCommand: '/g',
+    });
+    mockedCreateSlashGroup.mockResolvedValueOnce({ ok: true, name: 'G', link: 'https://feishu.cn/oc_g', hints: [] });
+    const submitted = await handleCardAction({
+      operator: { open_id: 'ou_owner' },
+      action: {
+        value: { action: GROUP_CREATE_SUBMIT_ACTION, form: untouched.id },
+        form_value: { group_name: '未选类型', group_dir: '', group_branch: '' },
+      },
+      context: { open_message_id: 'om_form_card' },
+    }, deps, 'app-1');
+    expect(typeof submitted.afterAck).toBe('function');
+    await submitted.afterAck!();
+    expect(mockedCreateSlashGroup.mock.calls.at(-1)?.[0].chatMode).toBeUndefined();
   });
 
   it('rejects branch without directory or invalid branch name without consuming the form', async () => {

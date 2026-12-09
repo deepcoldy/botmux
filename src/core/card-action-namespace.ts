@@ -37,6 +37,8 @@ const BOTMUX_CARD_ACTION_PREFIXES = [
   'feedback_',
   'get_',
   'grant_',
+  // /g 建群卡片的 dir/mode/submit：会建群、拉机器人、转 owner，必须整族留给内置。
+  'group_create_',
   'issue_',
   'open_',
   'overload_',

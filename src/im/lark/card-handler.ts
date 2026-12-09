@@ -162,12 +162,14 @@ import { withCodexAppContext } from '../../utils/codex-app-context.js';
 import { configWriteFailureText, createSlashGroup, handleCommand, resolveBotDisabledPassthroughCommands, slashGroupReceiptText } from '../../core/command-handler.js';
 import {
   GROUP_CREATE_DIR_ACTION,
+  GROUP_CREATE_MODE_ACTION,
   GROUP_CREATE_SUBMIT_ACTION,
   buildGroupCreatedCard,
   claimGroupCreateForm,
   getGroupCreateForm,
   releaseGroupCreateForm,
   selectGroupCreateDir,
+  selectGroupCreateMode,
 } from '../../core/group-create-card.js';
 import {
   DISMISS_CLEANUP_WT_ACTION,
@@ -2839,8 +2841,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     return;
   }
 
-  // ─── /g 建群卡片：下拉选目录（记录在表单内存态） / 提交建群 ──────────────
-  if (larkAppId && (value?.action === GROUP_CREATE_DIR_ACTION || value?.action === GROUP_CREATE_SUBMIT_ACTION)) {
+  // ─── /g 建群卡片：下拉选目录和群类型（记录在表单内存态） / 提交建群 ──────────────
+  if (larkAppId && (value?.action === GROUP_CREATE_DIR_ACTION || value?.action === GROUP_CREATE_MODE_ACTION || value?.action === GROUP_CREATE_SUBMIT_ACTION)) {
     const loc = localeForBot(larkAppId);
     const opened = getGroupCreateForm(value.form, operatorOpenId);
     if (!opened.ok) {
@@ -2871,6 +2873,14 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (!dir.ok) return { toast: { type: 'error', content: dir.error } };
       selectGroupCreateDir(form, dir.resolvedPath);
       return { toast: { type: 'success', content: t('card.group_create.dir_selected', { dir: dir.resolvedPath }, loc) } };
+    }
+    if (value.action === GROUP_CREATE_MODE_ACTION) {
+      const mode = action?.option;
+      if (mode !== 'group' && mode !== 'topic') {
+        return { toast: { type: 'error', content: t('card.group_create.mode_invalid', undefined, loc) } };
+      }
+      selectGroupCreateMode(form, mode);
+      return { toast: { type: 'success', content: t(`card.group_create.mode_${mode}`, undefined, loc) } };
     }
     const fv: Record<string, unknown> = (action as any)?.form_value ?? {};
     const name = String(fv.group_name ?? '').trim();
@@ -2922,6 +2932,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           larkAppIdsForGroup: form.larkAppIdsForGroup,
           appIdToName: new Map(Object.entries(form.appIdToName)),
           loc,
+          chatMode: form.chatMode,
           logTag: 'group-create-card',
         });
         // A v1 form card cannot be patched into another card, so the result goes

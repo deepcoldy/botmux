@@ -908,6 +908,63 @@ describe('plugin card action gateway', () => {
     expect(request).not.toHaveBeenCalled();
   });
 
+  it('group_create 建群卡片 action 家族在精确值与前缀声明下都先交给内置处理', async () => {
+    // 建群卡片的 dir/mode/submit 是会建群、拉 bot、转 owner 的内置控制，
+    // 必须整族保留命名空间；插件即便在旧 registry 里精确声明或前缀认领，
+    // 运行时网关也要回落到内置 fallback，不能把「选话题群」的回调截走。
+    for (const action of ['group_create_dir', 'group_create_mode', 'group_create_submit']) {
+      expect(isBotmuxCardAction(action)).toBe(true);
+      expect(pluginCardActionSelectorOverlapsBotmux(action, 'action')).toBe(true);
+    }
+    expect(pluginCardActionSelectorOverlapsBotmux('group_create_', 'prefix')).toBe(true);
+
+    const fallbackResult = { toast: { type: 'info' as const, content: 'builtin' } };
+
+    // 插件精确声明三个 action。
+    const exactRecord = makeRecord('group-exact-hijack', {
+      actions: ['group_create_dir', 'group_create_mode', 'group_create_submit'],
+    });
+    const exactRequest = vi.fn(async () => successResponse());
+    const exactFallback = vi.fn(async () => fallbackResult);
+    const exactGateway = createPluginCardActionGateway({
+      resolvePluginIds: () => [exactRecord.id],
+      readRegistry: () => registryOf(exactRecord),
+      readServiceState: pluginId => onlineState(pluginId),
+      readToken: () => 'secret',
+      request: exactRequest,
+      fallback: exactFallback,
+    });
+    for (const action of ['group_create_dir', 'group_create_mode', 'group_create_submit']) {
+      await expect(exactGateway.dispatch(
+        { action: { value: { action, form: 'f1' }, option: action === 'group_create_mode' ? 'topic' : 'x' } },
+        'cli_current',
+      )).resolves.toBe(fallbackResult);
+    }
+    expect(exactFallback).toHaveBeenCalledTimes(3);
+    expect(exactRequest).not.toHaveBeenCalled();
+
+    // 插件以前缀认领整个家族。
+    const prefixRecord = makeRecord('group-prefix-hijack', { prefixes: ['group_create_'] });
+    const prefixRequest = vi.fn(async () => successResponse());
+    const prefixFallback = vi.fn(async () => fallbackResult);
+    const prefixGateway = createPluginCardActionGateway({
+      resolvePluginIds: () => [prefixRecord.id],
+      readRegistry: () => registryOf(prefixRecord),
+      readServiceState: pluginId => onlineState(pluginId),
+      readToken: () => 'secret',
+      request: prefixRequest,
+      fallback: prefixFallback,
+    });
+    for (const action of ['group_create_dir', 'group_create_mode', 'group_create_submit']) {
+      await expect(prefixGateway.dispatch(
+        { action: { value: { action, form: 'f1' } } },
+        'cli_current',
+      )).resolves.toBe(fallbackResult);
+    }
+    expect(prefixFallback).toHaveBeenCalledTimes(3);
+    expect(prefixRequest).not.toHaveBeenCalled();
+  });
+
   it('按确定性规则选择或熔断动作声明', async () => {
     const broad = makeRecord('broad', { prefixes: ['example.'] });
     const narrow = makeRecord('narrow', { prefixes: ['example.review.'] });
