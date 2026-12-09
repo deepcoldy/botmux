@@ -73,12 +73,19 @@ export interface SessionCliConfigDirInput {
   cliInstanceBinding?: unknown;
 }
 
+function bindingCodexHome(binding: unknown): string | undefined {
+  if (!binding || typeof binding !== 'object') return undefined;
+  const codexHome = (binding as { codexHome?: unknown }).codexHome;
+  return typeof codexHome === 'string' && codexHome ? codexHome : undefined;
+}
+
 /**
  * Resolve the effective config/profile directory for daemon-side auxiliary
  * entries that build commands or discover files outside the worker spawn path
  * (local terminal opener, `/list-slash-command` discovery).
  *
  * Precedence mirrors the worker launch/freeze semantics in worker-pool: a
+ * Codex instance binding's frozen home is the account authority, then a
  * per-session launch snapshot's own dir (or its explicit null) is the
  * authority for `/cli`/Entry-Agent choices; the explicitly frozen session dir
  * and frozen Codex profile home follow; a session that already froze its
@@ -90,6 +97,11 @@ export interface SessionCliConfigDirInput {
 export function resolveSessionCliConfigDir(input: SessionCliConfigDirInput): string | undefined {
   if (!cliSupportsConfigDir(input.cliId)) return undefined;
   if (input.adoptedFrom) return undefined;
+
+  // A Codex instance binding is the durable account routing for the session.
+  // It outranks both the session's frozen directory and the ambient host home.
+  const boundCodexHome = input.cliId === 'codex' ? bindingCodexHome(input.cliInstanceBinding) : undefined;
+  if (boundCodexHome) return boundCodexHome;
 
   // A per-session launch snapshot is the frozen authority for its CLI choice.
   if (input.cliLaunchSnapshot) {

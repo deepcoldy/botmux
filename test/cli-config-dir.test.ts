@@ -161,9 +161,28 @@ describe('resolveSessionCliConfigDir (daemon auxiliary entries)', () => {
     })).toBe('/session-home');
   });
 
-  it('never inherits the Bot dir for instance bindings or adopted sessions', () => {
+  it('prefers the bound Codex home over frozen/profile/Bot directories', () => {
     expect(resolveSessionCliConfigDir({
-      cliId: 'codex', botCliConfigDir: '/bot-a', cliInstanceBinding: { codexHome: '/pool' },
+      cliId: 'codex',
+      agentFrozen: true,
+      sessionCliConfigDir: '/frozen-a',
+      codexProfileHome: '/profile-a',
+      botCliConfigDir: '/bot-a',
+      cliInstanceBinding: { codexHome: "/pool home' with quote" },
+    })).toBe("/pool home' with quote");
+  });
+
+  it('does not use a non-Codex binding as a config directory', () => {
+    expect(resolveSessionCliConfigDir({
+      cliId: 'claude-code',
+      sessionCliConfigDir: '/frozen-a',
+      cliInstanceBinding: { codexHome: '/pool' },
+    })).toBe('/frozen-a');
+  });
+
+  it('does not inherit the Bot dir for instance bindings without a usable home', () => {
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex', botCliConfigDir: '/bot-a', cliInstanceBinding: {},
     })).toBeUndefined();
     expect(resolveSessionCliConfigDir({
       cliId: 'codex', sessionCliConfigDir: '/frozen', botCliConfigDir: '/bot-a', adoptedFrom: { pid: 1 },
