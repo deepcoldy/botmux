@@ -10,6 +10,10 @@ import { CLI_MODEL_CHOICES } from '../src/adapters/cli/model-choices.js';
 const DYNAMIC_CHOICE_IDS = new Set(['zcode']);
 
 describe('CLI model metadata', () => {
+  it('offers M4 through the MiniMax CLI adapter', () => {
+    expect(createCliAdapterSync('minimax').modelChoices).toContain('minimax/MiniMax-M4');
+  });
+
   it.each(ALL_CLI_IDS.filter(id => !DYNAMIC_CHOICE_IDS.has(id)))(
     '%s exposes the same model choices in its adapter and catalog',
     (id) => {
