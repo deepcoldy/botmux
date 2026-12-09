@@ -935,7 +935,9 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     ...(defaultHomeNorm ? [defaultHomeNorm === '/' ? '/data' : `${defaultHomeNorm}/data`] : []),
   ].filter((p): p is string => p !== null))];
   const hostOnlyRoots = [...new Set([
-    ...hostOnlyDataDirs.flatMap(dir => [`${dir}/link-refs`, `${dir}/session-turns`, `${dir}/bytedcli-strict`]),
+    ...hostOnlyDataDirs.flatMap(dir => [
+      `${dir}/link-refs`, `${dir}/session-turns`, `${dir}/bytedcli-strict`, `${dir}/lark-document-delivery-v1`,
+    ]),
     ...(ctx.hostOnlyDenyPaths ?? []),
     ...(ctx.protectedDenyPaths ?? []),
     ...strictInstallMasks,

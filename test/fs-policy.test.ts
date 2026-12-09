@@ -179,6 +179,33 @@ describe('buildFsPolicy', () => {
     expect(accessForPath(p.rules, `${sessionDataDir}/turn-send-ledger/s`).access).toBe('readWrite');
   });
 
+  it.each(['darwin', 'linux'] as const)('keeps document delivery provenance inaccessible under every deeper grant on %s', platform => {
+    const homeDir = platform === 'darwin' ? '/Users/u' : '/home/u';
+    const sessionDataDir = `${homeDir}/custom-data`;
+    const defaultBotmuxHome = `${homeDir}/.botmux`;
+    const roots = [sessionDataDir, `${defaultBotmuxHome}/data`].map(dir => `${dir}/lark-document-delivery-v1`);
+    const p = buildFsPolicy(ctx({
+      platform, homeDir, workingDir: homeDir, sessionDataDir, defaultBotmuxHome,
+      botmuxHome: defaultBotmuxHome,
+      userPaths: { readWrite: [homeDir, ...roots.map(root => `${root}/nested`)] },
+      authPaths: roots.map(root => `${root}/nested/auth`),
+      mandatoryReadOnlyPaths: roots.map(root => `${root}/nested/record.json`),
+    }));
+    for (const root of roots) {
+      for (const path of [root, `${root}/request.json`, `${root}/nested/auth/token`, `${root}/nested/record.json`]) {
+        expect(accessForPath(p.rules, path).access).toBe('deny');
+      }
+    }
+    expect(accessForPath(p.rules, `${homeDir}/normal-project/report.xml`).access).toBe('readWrite');
+  });
+
+  it('rejects using the document delivery journal as the sandbox working directory', () => {
+    let failure: unknown;
+    try { buildFsPolicy(ctx({ workingDir: '/Users/u/.botmux/data/lark-document-delivery-v1' })); }
+    catch (error) { failure = error; }
+    expect(failure).toMatchObject({ kind: 'working-dir-is-host-only' });
+  });
+
   it('keeps daemon host-only roots denied even under broad or nested allows', () => {
     const root = '/Users/u/.botmux/data/schedule-preconditions';
     const externalServiceCredential = '/Users/u/.service/credential.json';

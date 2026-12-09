@@ -7,6 +7,13 @@ import { botDefaultsPayload, botSummaryPayload, brandMapByAppId, mergeBotOncallF
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../src/core/session-owner-reminder-config.js';
 
 describe('dashboard bot payload helpers', () => {
+  it('keeps saved document delivery choices in online and offline rows, defaulting missing or malformed values off', () => {
+    for (const [saved, expected] of [[true, true], [false, false], [undefined, false], ['true', false], [null, false]]) {
+      const raw = { larkBotDocumentDelivery: saved };
+      expect(botDefaultsPayload({ larkAppId: 'app' }, raw).larkBotDocumentDelivery).toBe(expected);
+      expect(botDefaultsPayload({ larkAppId: 'app' }, sparseOverridesFromRawBotConfig(raw)).larkBotDocumentDelivery).toBe(expected);
+    }
+  });
   it('preserves silent worktree notices in online and offline settings, with notices enabled by default', () => {
     for (const raw of [{}, { defaultWorkingDirAutoWorktreeNotify: true }, { defaultWorkingDirAutoWorktreeNotify: false }]) {
       const expected = raw.defaultWorkingDirAutoWorktreeNotify !== false;

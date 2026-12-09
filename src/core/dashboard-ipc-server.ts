@@ -265,7 +265,7 @@ import {
   CURRENT_EXECUTION_IDENTITY_SCHEMA,
 } from '../cli/current-execution.js';
 import { isBytedcliIdentityRegion, isBytedcliOverseasRegion } from '../platform/bytedcli-grant-regions.js';
-import { GRANT_WAIT_CAP_MS, PROVIDER_AUTH_REQUEST_ROUTE_BUDGET_MS } from '../platform/credential-grant-budget.js';
+import { GRANT_WAIT_CAP_MS, PROVIDER_AUTH_REQUEST_ROUTE_BUDGET_MS, GRANT_ROUTE_CLIENT_TIMEOUT_MS } from '../platform/credential-grant-budget.js';
 import { resolveDaemonCurrentExecution } from './current-execution.js';
 import { configuredCliExecutionMode, sessionCliExecutionInfo } from './cli-execution-mode.js';
 import { getDashboardAdminOpenIds, effectiveBotDisplayName } from '../bot-registry.js';
@@ -835,6 +835,15 @@ import {
 } from './detached-scheduled-identity.js';
 import { noteSenderUnionId } from './platform-credential-source.js';
 import { larkToolBindingPath, readLarkToolBinding } from './lark-tool-binding.js';
+import { larkBotDocumentDeliveryEnabled } from './lark-document-delivery-policy.js';
+import { LarkDocumentDeliveryStore, documentDigest, nativeDocument, type LarkDocumentRequest } from './lark-document-delivery-store.js';
+import { parseScheduledTurnId, assertScheduledAuthorityCurrent } from './scheduled-turn-provenance.js';
+import { scheduledTaskRunAs } from './schedule-run-as.js';
+import { LARK_DOCUMENT_ROUTE_TIMEOUT_MS, LarkDocumentDeadline } from './lark-document-budget.js';
+import { deliverLarkDocument, finalizeLarkDocumentDelivery, executeTrackedLarkDocument } from './lark-document-delivery.js';
+import { resolveLarkDocumentRecipient } from './lark-document-recipient.js';
+import { executeHostLarkDocument, transferLarkDocumentOwner, verifyLarkDocumentOwner } from './lark-document-executor.js';
+import { larkDocumentId, validateLarkDocumentRequest, LARK_DOCUMENT_REQUEST_LIMIT } from './lark-document-command.js';
 import { sessionAuthRequests } from './session-auth-requests.js';
 import { chooseTurnSpeaker, governedSpeakers } from './turn-speakers.js';
 import { resolveUserToken } from '../utils/user-token.js';
@@ -5818,7 +5827,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   let body: Record<string, unknown>;
   let rawBody: Buffer;
   try {
-    const parsed = await readBoundedJsonBodyWithRaw<Record<string, unknown>>(req, 4096, 1000);
+    const parsed = await readBoundedJsonBodyWithRaw<Record<string, unknown>>(req, LARK_DOCUMENT_REQUEST_LIMIT + 1024, 5000);
     body = parsed.body;
     rawBody = parsed.raw;
   }
@@ -5885,17 +5894,172 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     || !boundLarkToolRequest(req, params.sessionId, targetLarkAppId, botConfig)) {
     return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
   }
-  if (!body || Object.keys(body).some(key => !['mode', 'as', 'policyOnly', 'machineCredential'].includes(key)) || !['bot', 'user'].includes(String(body.mode))
+  if (!body || Object.keys(body).some(key => !['mode', 'as', 'policyOnly', 'machineCredential', 'documentRequest', 'documentId'].includes(key)) || !['bot', 'user'].includes(String(body.mode))
     || body.policyOnly !== undefined && typeof body.policyOnly !== 'boolean'
     || body.machineCredential !== undefined && (body.machineCredential !== true || body.mode !== 'user' || body.policyOnly === true)
-    || (body.as !== undefined && (body.mode !== 'user' || typeof body.as !== 'string'))) {
+    || (body.as !== undefined && (body.mode !== 'user' || typeof body.as !== 'string'))
+    || body.documentId !== undefined && (typeof body.documentId !== 'string' || !larkDocumentId(body.documentId))
+    || body.documentRequest !== undefined && (body.policyOnly === true || body.machineCredential === true || body.as !== undefined)
+    || body.documentRequest === undefined && rawBody.length > 4096) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_lark_tool_request' });
   }
   res.setHeader('cache-control', 'no-store');
   let bot: ReturnType<typeof getBot>['config'];
   try { bot = getBot(targetLarkAppId!).config; }
   catch { return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' }); }
-  if (body.policyOnly === true) return jsonRes(res, 200, { ok: true, policyOnly: true });
+  // Document delivery is a separate, attested host operation. No caller argv,
+  // target person or post-create object id is accepted as creation evidence.
+  const documentPolicyEnabled = larkBotDocumentDeliveryEnabled(bot);
+  const documentExecutionInput = documentPolicyEnabled && ds && peer?.ok
+    ? { sessionId: params.sessionId, peer: peer.peer, findSession: findActiveBySessionId, allowScheduledToolActor: true }
+    : undefined;
+  const documentExecution = documentExecutionInput ? attestCurrentExecutionLoopbackPeer(documentExecutionInput) : null;
+  const documentTurn = ds?.managedTurnOrigin?.identityTurnId ?? documentExecution?.turnId ?? detachedScheduled?.scheduledTurnId;
+  const documentOrigin = ds?.managedTurnOrigin;
+  const documentDelegated = documentPolicyEnabled && documentTurn ? currentLarkToolDelegation(config.session.dataDir, params.sessionId, documentTurn) : undefined;
+  const delegatedSnapshot = JSON.stringify(documentDelegated ? { targetOpenId: documentDelegated.targetOpenId,
+    tools: documentDelegated.tools, denialReason: documentDelegated.denialReason } : null);
+  const documentPrincipal = documentExecution?.callerOpenId;
+  const documentBotPrincipal = principalIsBot({ trustedCaller: documentOrigin?.trustedCaller, principalOpenId: documentPrincipal });
+  const documentPerson = documentDelegated?.targetOpenId ?? (documentBotPrincipal ? undefined : documentPrincipal)
+    ?? (detachedScheduled?.runIdentity.ok ? detachedScheduled.runIdentity.openId : undefined);
+  const documentCallerSnapshot = JSON.stringify(documentOrigin?.trustedCaller ?? null);
+  const documentTaskId = documentPolicyEnabled ? parseScheduledTurnId(documentExecution?.turnId ?? documentTurn ?? '')
+    ?? (documentOrigin?.trustedCaller?.source === 'schedule_creator' ? documentOrigin.trustedCaller.taskId : undefined) : undefined;
+  let documentSchedule: ReturnType<typeof scheduler.getScheduleAuthorityRecord>;
+  try { documentSchedule = documentTaskId ? scheduler.getScheduleAuthorityRecord(documentTaskId, bot.larkAppId) : undefined; } catch { /* fails closed below */ }
+  const documentSchedulePerson = documentTaskId ? scheduledTaskPersonOf(documentSchedule) : undefined;
+  const documentCurrent = (): boolean => {
+    try {
+      const liveBot = getBot(targetLarkAppId!).config;
+      if (documentTaskId) {
+        if (!documentSchedule || documentSchedulePerson === 'unknown' || documentSchedulePerson === 'person' && !documentPerson) return false;
+        const candidate = scheduledTaskRunAs(documentSchedule.task, bot.larkAppId);
+        if (candidate?.larkAppId === bot.larkAppId && candidate.openId && candidate.openId !== documentPerson) return false;
+        assertScheduledAuthorityCurrent(documentSchedule, scheduler.getScheduleAuthorityRecord(documentTaskId, bot.larkAppId), {
+          turnId: documentExecution?.turnId ?? documentTurn, allowCompleted: true,
+        });
+      }
+      if (documentOrigin?.trustedCaller?.senderType === 'user' && !documentPerson) return false;
+      const liveDelegated = documentTurn ? currentLarkToolDelegation(config.session.dataDir, params.sessionId, documentTurn) : undefined;
+      return larkBotDocumentDeliveryEnabled(liveBot) && liveBot.apiOnly !== true && liveBot.assistantMode !== true
+        && ds?.session.sandboxWithholdBotSecret !== true && detachedScheduled?.session.sandboxWithholdBotSecret !== true
+        && !!documentTurn && process.platform === 'linux'
+        && boundLarkToolRequest(req, params.sessionId, targetLarkAppId, liveBot)
+        && (ds ? findActiveBySessionId(params.sessionId) === ds && ds.session.status === 'active'
+          && ds.larkAppId === targetLarkAppId && ds.chatId === targetChatId
+          && ds.session.chatId === targetSessionChatId && ds.managedTurnOrigin === documentOrigin
+          && (ds.managedTurnOrigin?.identityTurnId ?? ds.managedTurnOrigin?.turnId) === documentTurn
+          && !!documentExecution && !!documentExecutionInput && currentTurnPeerAttestationStable(documentExecution, documentExecutionInput)
+          && (validHeadlessSession || !sessionTransportDisabled(ds))
+          : !!backgroundInput && !!detachedScheduled && backgroundContextStillValid(backgroundInput, detachedScheduled)
+            && !sessionTransportDisabled(detachedScheduled))
+        && documentOrigin?.provenanceIncomplete !== true
+        && JSON.stringify(ds?.managedTurnOrigin?.trustedCaller ?? null) === documentCallerSnapshot
+        && (!liveDelegated || !liveDelegated.denialReason && !!liveDelegated.targetOpenId && liveDelegated.tools.includes('lark-cli'))
+        && JSON.stringify(liveDelegated ? { targetOpenId: liveDelegated.targetOpenId,
+          tools: liveDelegated.tools, denialReason: liveDelegated.denialReason } : null) === delegatedSnapshot;
+    } catch { return false; }
+  };
+  const documentDelivery = documentCurrent();
+  let documentStore: LarkDocumentDeliveryStore | undefined;
+  const trackedDocument = body.documentId && documentDelivery
+    ? (documentStore = new LarkDocumentDeliveryStore(config.session.dataDir)).findObject(bot.larkAppId, params.sessionId, larkDocumentId(body.documentId)!)
+    : undefined;
+  const documentDeadline = documentDelivery && (body.documentRequest !== undefined || body.documentId !== undefined)
+    ? new LarkDocumentDeadline(body.documentRequest !== undefined ? LARK_DOCUMENT_ROUTE_TIMEOUT_MS : GRANT_ROUTE_CLIENT_TIMEOUT_MS - 1000)
+    : undefined;
+  if (documentDeadline) {
+    const onClose = () => { if (!res.writableEnded) documentDeadline.abort(); };
+    const cleanup = () => { documentDeadline.dispose(); res.removeListener('close', onClose); res.removeListener('finish', cleanup); };
+    res.once('close', onClose); res.once('close', cleanup); res.once('finish', cleanup);
+  }
+  const documentRequestCurrent = () => !documentDeadline?.signal.aborted && documentCurrent();
+  // One predicate governs policy selection, host document calls and Bot grants
+  // for registered resources. A different requester retains their native user path.
+  const matchesDocumentRecipient = async (record: NonNullable<typeof trackedDocument>): Promise<boolean> => {
+    if (record.kind !== 'creation' || !documentRequestCurrent()) return false;
+    if (documentPerson && documentPerson !== record.recipient.openId) return false;
+    try {
+      const recipient = await documentDeadline!.wait(() => resolveLarkDocumentRecipient({ appId: bot.larkAppId,
+        brand: normalizeBrand(bot.brand), personOpenId: documentPerson, signal: documentDeadline!.signal }));
+      return documentRequestCurrent() && recipient.openId === record.recipient.openId;
+    } catch { return false; }
+  };
+  if (body.policyOnly === true) {
+    const recipientMatches = trackedDocument ? await matchesDocumentRecipient(trackedDocument) : false;
+    const active = documentRequestCurrent();
+    return jsonRes(res, 200, { ok: true, policyOnly: true, documentDelivery: active, documentDeliveryRequired: larkBotDocumentDeliveryEnabled(bot),
+      ...(active ? { documentDeliveryTurn: documentTurn } : {}),
+      ...(body.documentId ? { documentIdentity: active && recipientMatches ? 'bot' : 'user' } : {}) });
+  }
+  if (body.documentRequest !== undefined) {
+    if (!documentDelivery) return jsonRes(res, 403, { ok: false, error: 'document_delivery_unavailable' });
+    const raw = body.documentRequest as LarkDocumentRequest;
+    let request: LarkDocumentRequest;
+    try {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(k => !['command', 'options', 'file'].includes(k))) throw new Error('invalid_request');
+      request = { ...raw, options: Object.fromEntries(Object.entries(raw.options).sort(([a], [b]) => a.localeCompare(b))),
+        requestId: documentDigest([documentTurn, raw.command, Object.fromEntries(Object.entries(raw.options).sort(([a], [b]) => a.localeCompare(b))), raw.file]) };
+      validateLarkDocumentRequest(request);
+    } catch { return jsonRes(res, 400, { ok: false, error: 'invalid_lark_document_request' }); }
+    documentStore ??= new LarkDocumentDeliveryStore(config.session.dataDir);
+    const deadline = documentDeadline!, controller = deadline.controller;
+    const current = documentRequestCurrent;
+    try {
+      const token = await deadline.wait(() => getBotClient(bot.larkAppId).tokenManager.getTenantAccessToken());
+      if (!current() || typeof token !== 'string' || !token) throw new Error('document_delivery_policy_changed');
+      const execute = (value: LarkDocumentRequest) => {
+        if (!current()) throw new Error('document_delivery_policy_changed');
+        return deadline.wait(() => executeHostLarkDocument(value, { appId: bot.larkAppId, brand: normalizeBrand(bot.brand), token, signal: controller.signal }));
+      };
+      let result: Record<string, unknown>;
+      if (request.options['dry-run'] === true || request.options['dry-run'] === 'true') {
+        result = await execute(request);
+      } else if (request.command === 'docs +create') {
+        result = await deliverLarkDocument(request, { appId: bot.larkAppId, sessionId: params.sessionId, identityTurnId: documentTurn!, isCurrent: current, signal: deadline.signal }, documentStore, {
+          resolveRecipient: () => deadline.wait(() => resolveLarkDocumentRecipient({ appId: bot.larkAppId, brand: normalizeBrand(bot.brand), personOpenId: documentPerson, signal: controller.signal })),
+          execute,
+          verifyOwner: (id, recipient) => deadline.wait(() => verifyLarkDocumentOwner(getBotClient(bot.larkAppId), id, recipient, deadline.signal)),
+          transfer: (id, recipient) => deadline.wait(() => transferLarkDocumentOwner(getBotClient(bot.larkAppId), id, recipient, deadline.signal)),
+        });
+      } else {
+        const target = larkDocumentId(request.options.doc ?? request.options['doc-id'] ?? request.options['parent-node']);
+        const record = target ? documentStore.findObject(bot.larkAppId, params.sessionId, target) : undefined;
+        if (!record?.documentId) throw new Error('document_delivery_untracked_document');
+        // A later session can edit the original app-scoped artifact as its
+        // original verified recipient. Other actors need the ordinary native path.
+        if (!await matchesDocumentRecipient(record)) throw new Error('document_delivery_recipient_mismatch');
+        const normalizedTarget = { ...request, options: { ...request.options,
+          ...(request.options.doc !== undefined ? { doc: record.documentId } : {}),
+          ...(request.options['doc-id'] !== undefined ? { 'doc-id': record.documentId } : {}) } };
+        const operationContext = { appId: bot.larkAppId, sessionId: params.sessionId, identityTurnId: documentTurn!, isCurrent: current, signal: deadline.signal };
+        const finalized = await finalizeLarkDocumentDelivery(record, operationContext, documentStore, {
+          verifyOwner: (id, recipient) => deadline.wait(() => verifyLarkDocumentOwner(getBotClient(bot.larkAppId), id, recipient, deadline.signal)),
+          transfer: (id, recipient) => deadline.wait(() => transferLarkDocumentOwner(getBotClient(bot.larkAppId), id, recipient, deadline.signal)),
+        });
+        if ((finalized.document_delivery as { status?: string }).status !== 'verified') return jsonRes(res, 200, { ok: true, result: finalized });
+        if (request.command === 'docs +media-upload' && !record.resources.includes(String(request.options['parent-node']))) throw new Error('document_delivery_untracked_parent_node');
+        result = await executeTrackedLarkDocument(normalizedTarget, operationContext, documentStore, record, execute);
+        result = { ...result, document_delivery: { ...(finalized.document_delivery as object),
+          ...(result.document_delivery as object | undefined) } };
+        const returnedId = nativeDocument(result)?.document_id;
+        if (returnedId !== undefined && returnedId !== record.documentId) throw new Error('document_delivery_document_id_mismatch');
+        if (!current()) result = { ...result, document_delivery: { status: deadline.expired ? 'timed_out' : 'policy_changed', document_id: record.documentId } };
+      }
+      return jsonRes(res, 200, { ok: true, result });
+    } catch (error) {
+      const failure = deadline.expired ? 'document_delivery_timed_out'
+        : ['EACCES', 'EROFS', 'ENOSPC', 'EIO', 'ENOENT'].includes(String((error as NodeJS.ErrnoException)?.code)) ? 'document_delivery_journal_unavailable'
+        : error instanceof Error ? error.message : 'document_delivery_failed';
+      return jsonRes(res, 409, { ok: false, error: failure });
+    } finally { deadline.dispose(); }
+  }
+  // A classified resource lookup can only mint Bot identity for a host-owned
+  // artifact while the same exact execution and delivery policy remain valid.
+  if (body.documentId !== undefined && body.mode === 'bot') {
+    if (!trackedDocument || !await matchesDocumentRecipient(trackedDocument)) return jsonRes(res, documentDeadline?.expired ? 409 : 403, { ok: false, error: documentDeadline?.expired ? 'document_delivery_timed_out' : 'document_delivery_recipient_mismatch' });
+  }
   // Per-person auth is on but lark-user is not among its capabilities: the machine's own lark-cli login serves `--as user`.
   if (body.mode === 'user' && larkUserNative(bot.triggerUserAuth)) {
     if (body.as !== undefined) return jsonRes(res, 403, { ok: false, error: AS_UNAVAILABLE_NATIVE });
@@ -5953,7 +6117,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       } catch { return jsonRes(res, 409, { ok: false, error: 'lark_tool_machine_policy_changed' }); }
       return jsonRes(res, 200, { ok: true, ...identity, mode: 'user', issuer: 'machine', credentialType: 'user_access_token' });
     }
-    return jsonRes(res, 200, { ok: true, appId: bot.larkAppId, mode: 'user', native: true });
+    return jsonRes(res, 200, { ok: true, appId: bot.larkAppId, mode: 'user', native: true, ...(larkBotDocumentDeliveryEnabled(bot) ? { documentDelivery: documentCurrent(), documentDeliveryRequired: true } : {}) });
   }
   if (body.machineCredential === true) return jsonRes(res, 409, { ok: false, error: 'lark_tool_machine_policy_changed' });
   if (body.mode === 'user' && validHeadlessSession) {
@@ -5975,9 +6139,11 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     try {
       // The app-bound SDK caches TATs and refreshes them before expiry. Resolve
       // on every invocation, rather than freezing a token for the session.
-      token = await getBotClient(bot.larkAppId).tokenManager.getTenantAccessToken();
+      token = documentDeadline
+        ? await documentDeadline.wait(() => getBotClient(bot.larkAppId).tokenManager.getTenantAccessToken())
+        : await getBotClient(bot.larkAppId).tokenManager.getTenantAccessToken();
     } catch {
-      return jsonRes(res, 502, { ok: false, error: 'lark_tool_bot_token_unavailable' });
+      return jsonRes(res, documentDeadline?.expired ? 409 : 502, { ok: false, error: documentDeadline?.expired ? 'document_delivery_timed_out' : 'lark_tool_bot_token_unavailable' });
     }
     if (typeof token !== 'string' || !token) {
       return jsonRes(res, 502, { ok: false, error: 'lark_tool_bot_token_unavailable' });
@@ -6003,8 +6169,10 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     if (!stillValidSession || !boundLarkToolRequest(req, params.sessionId, bot.larkAppId)) {
       return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
     }
+    if (body.documentId !== undefined && (!trackedDocument || !await matchesDocumentRecipient(trackedDocument))) return jsonRes(res, documentDeadline?.expired ? 409 : 403, { ok: false, error: documentDeadline?.expired ? 'document_delivery_timed_out' : 'document_delivery_recipient_mismatch' });
     return jsonRes(res, 200, {
       ok: true, appId: bot.larkAppId, mode: 'bot', credentialType: 'tenant_access_token', credential: token,
+      ...(larkBotDocumentDeliveryEnabled(bot) ? { documentDelivery: documentCurrent(), documentDeliveryRequired: true } : {}),
     });
   }
   const executionInput = (ds && peer?.ok)
@@ -16792,6 +16960,15 @@ botConfigPutRoute<{ enabled?: unknown; larkToolBinding?: unknown }>('/api/bot-la
     return fieldOk(on ? true : false);
   },
   respond: value => ({ ok: true, larkToolBinding: value !== false }),
+});
+
+// PUT /api/bot-lark-bot-document-delivery — 保存选择；运行时另按混合模式资格判断。
+botConfigPutRoute<{ enabled?: unknown }>('/api/bot-lark-bot-document-delivery', 'larkBotDocumentDelivery', {
+  normalize: body => {
+    if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.enabled !== 'boolean') return fieldInvalid('no_valid_fields');
+    return fieldOk(body.enabled);
+  },
+  respond: value => ({ ok: true, enabled: value === true, larkBotDocumentDelivery: value === true }),
 });
 
 // PUT /api/bot-lark-user-owner-fallback — 没有发起人时 lark-cli --as user 用主人的飞书身份（默认开）。

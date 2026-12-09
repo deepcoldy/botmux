@@ -2880,6 +2880,34 @@ describe('bot-config store', () => {
     expect(store2.getConfigCardData('app_default')?.customPassthroughCommands).toBeNull();
   });
 
+  it('persists the document delivery opt-in without erasing it when identity mode changes, and unsets to off', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('larkBotDocumentDelivery')!;
+    expect(spec).toBeDefined();
+    expect(store.getConfigCardData('app_default')?.booleans.find(b => b.key === 'larkBotDocumentDelivery')?.on).toBe(false);
+    expect(store.coerceConfigValue(spec, 'not-boolean')).toMatchObject({ ok: false });
+    expect(readConfig()).not.toHaveProperty('larkBotDocumentDelivery');
+    expect(await store.applyConfigField('app_default', spec, true)).toMatchObject({ ok: true });
+    expect(readConfig().larkBotDocumentDelivery).toBe(true);
+    expect(registry.getBot('app_default').config.larkBotDocumentDelivery).toBe(true);
+    for (const policy of [
+      { enabled: true, capabilities: ['bytecloud'], bytecloudExecution: 'read-machine-write-actor' },
+      { enabled: false, capabilities: ['bytecloud'], bytecloudExecution: 'read-machine-write-actor' },
+      { enabled: true, capabilities: ['lark-user', 'bytecloud'], bytecloudExecution: 'trigger-user' },
+    ]) {
+      const authSpec = store.findConfigField('triggerUserAuth')!;
+      const parsed = store.coerceConfigValue(authSpec, JSON.stringify(policy));
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok) expect(await store.applyConfigField('app_default', authSpec, parsed.value)).toMatchObject({ ok: true });
+      expect(readConfig().larkBotDocumentDelivery).toBe(true);
+      expect(registry.getBot('app_default').config.larkBotDocumentDelivery).toBe(true);
+    }
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
+    expect(readConfig()).not.toHaveProperty('larkBotDocumentDelivery');
+    expect(registry.getBot('app_default').config.larkBotDocumentDelivery).toBeUndefined();
+    expect(store.getConfigCardData('app_default')?.booleans.find(b => b.key === 'larkBotDocumentDelivery')?.on).toBe(false);
+  });
+
   it('larkUserOwnerFallback is default on: only off is stored, it applies at once, and the /botconfig card shows the live state', async () => {
     const { registry, store } = await loaded();
     const spec = store.findConfigField('larkUserOwnerFallback')!;
