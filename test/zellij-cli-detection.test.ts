@@ -17,6 +17,16 @@ describe('cliIdFromCommArgv', () => {
     expect(cliIdFromCommArgv('node', ['node', '/home/u/.local/bin/claude'])).toBe('claude-code');
     expect(cliIdFromCommArgv('node', ['node', '/home/u/.local/bin/cursor-agent'])).toBe('cursor');
     expect(cliIdFromCommArgv('node', ['node', '/home/u/.local/bin/agy-real'])).toBe('antigravity');
+    expect(cliIdFromCommArgv('node', ['node', '--max-old-space-size=4096', '/home/u/.local/bin/agy-real'])).toBe('antigravity');
+    expect(cliIdFromCommArgv('node', ['node', '/home/u/.local/bin/agy-real'], 'codex')).toBeUndefined();
+    // agy-real 仅允许出现在受限可执行槽位，绝不能因无关脚本的普通参数误入 /adopt
+    expect(cliIdFromCommArgv('node', ['node', '/srv/unrelated.js', 'agy-real'], 'antigravity')).toBeUndefined();
+    expect(cliIdFromCommArgv('node', ['node', '/srv/unrelated.js', '/tmp/agy-real'], 'antigravity')).toBeUndefined();
+    expect(cliIdFromCommArgv('node', ['node', '/srv/unrelated.js', 'agy-real'])).toBeUndefined();
+    expect(cliIdFromCommArgv('node', ['node', '/srv/unrelated.js', '.agy-real'], 'antigravity')).toBeUndefined();
+    // MainThread 下的 Cursor 原生进程携带 agy-real 业务参数时，仍须保持识别为 cursor
+    expect(cliIdFromCommArgv('MainThread', ['/opt/cursor-agent', 'agy-real'], 'cursor')).toBe('cursor');
+    expect(cliIdFromCommArgv('MainThread', ['/opt/cursor-agent', 'agy-real'])).toBe('cursor');
   });
 
   it('detects Agent Local by native comm and by constrained MainThread executable argv', () => {

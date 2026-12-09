@@ -333,6 +333,18 @@ function hasCursorAgentLocalExecutableArgv(comm: string, argv: string[]): boolea
   return processExecutableArgvSlots(comm, argv).some(isCursorAgentLocalExecutable);
 }
 
+/** `agy-real` 仅从原生 comm 或受限可执行 argv 槽位识别，绝不从无关脚本的普通程序参数误判。 */
+function isAntigravityRealExecutable(arg: string): boolean {
+  const base = executableBasename(arg);
+  return (base.startsWith('.') ? base.slice(1) : base) === 'agy-real';
+}
+
+function hasAntigravityRealExecutableArgv(comm: string, argv: string[]): boolean {
+  // MainThread 是 Linux 上 Cursor 原生进程的线程名，不是脚本解释器，不在此处按脚本槽位抢判 agy-real。
+  if (comm === 'MainThread') return false;
+  return processExecutableArgvSlots(comm, argv).some(isAntigravityRealExecutable);
+}
+
 export function cliIdForComm(
   comm: string,
   filterCliId?: CliId,
@@ -511,12 +523,16 @@ export function cliIdFromCommArgv(
     // MainThread and interpreter names are shared with unrelated programs.
     // Agent Local therefore requires an explicit Cursor filter AND a
     // constrained executable argv slot; never accept its name from a later
-    // program argument. Other long-standing launcher identities are unchanged.
+    // program argument. `agy-real` follows the same constrained-slot boundary
+    // so `node unrelated.js agy-real` never enters `/adopt`. Other
+    // long-standing launcher identities are unchanged.
     if (filterCliId === 'cursor' && hasCursorAgentLocalExecutableArgv(comm, argv)) {
       detected = 'cursor';
+    } else if (hasAntigravityRealExecutableArgv(comm, argv)) {
+      detected = 'antigravity';
     } else {
       for (const arg of argv) {
-        if (arg.startsWith('-') || isCursorAgentLocalExecutable(arg)) continue;
+        if (arg.startsWith('-') || isCursorAgentLocalExecutable(arg) || isAntigravityRealExecutable(arg)) continue;
         const id = cliIdForComm(basename(arg), filterCliId);
         if (id) { detected = id; break; }
       }
