@@ -53,6 +53,8 @@ describe('local address presentation policy', () => {
 
   it.each([
     uncPath('服务器', '共享', 'secret.txt'),
+    uncPath('服务器', 'c'),
+    uncPath('服务器', '我'),
     String.raw`\\a\b\c.txt`,
     String.raw`\\a\share\f.txt`,
     String.raw`\\S\c$`,
