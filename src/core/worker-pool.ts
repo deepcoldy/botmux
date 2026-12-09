@@ -37653,26 +37653,39 @@ function setupWorkerHandlers(
         if (noteIdleAutoCompactTurnEnded(ds, msg.turnId, msg.status)) {
           try { sessionStore.updateSession(ds.session); } catch { /* next status edge re-saves */ }
         }
-        // Defense in depth: the worker sends a token-matched revoke before the
-        // terminal IPC, but an older/mixed worker must still lose authority at
-        // this exact terminal edge. Tuple-match prevents a late turn N event
-        // from clearing a capability already rotated for turn N+1. Skip ONLY
-        // when a completed turn explicitly retained authority for its own
-        // finite background tasks (`authorityHeldForBackground: true`); a
-        // subsequent `managed_turn_origin_revoked` (or new origin / exit) then
-        // clears `ds.managedTurnOrigin` and runs GC.
+        // Defense in depth: on the explicit-terminal path the worker sends a
+        // token-matched revoke just after the terminal IPC, while an older/mixed
+        // worker may omit it. The exact terminal edge must therefore retire live
+        // authority on its own. Tuple-match prevents a late turn N event from
+        // clearing a capability already rotated for turn N+1. Skip ONLY when a
+        // completed turn explicitly retained authority for its own finite
+        // background tasks (`authorityHeldForBackground: true`); a subsequent
+        // `managed_turn_origin_revoked` (or new origin / exit) then clears the
+        // turn-bearing origin and runs GC.
         const retainOriginForBackground = msg.status === 'completed'
           && msg.authorityHeldForBackground === true;
+        const terminalOrigin = ds.managedTurnOrigin;
         if (!retainOriginForBackground
-          && ds.managedTurnOrigin?.turnId === msg.turnId
-          && ds.managedTurnOrigin.dispatchAttempt === msg.dispatchAttempt) {
-          ds.managedTurnOrigin = ds.managedTurnOrigin.policyCapability
+          && terminalOrigin?.turnId === msg.turnId
+          && terminalOrigin.dispatchAttempt === msg.dispatchAttempt) {
+          // The worker's matching revoke follows this terminal. Remember the
+          // token retired here so that expected second revoke is idempotent,
+          // and so a delayed publication cannot reinstall it afterwards.
+          const gen = ds.workerGeneration ?? 0;
+          if (!ds.revokedManagedOriginCapabilities || ds.revokedManagedOriginCapabilities.workerGeneration !== gen) {
+            ds.revokedManagedOriginCapabilities = { workerGeneration: gen, tokens: new Set() };
+          }
+          ds.revokedManagedOriginCapabilities.tokens.add(terminalOrigin.capability);
+          if (ds.revokedManagedOriginCapabilities.tokens.size > 256) {
+            ds.revokedManagedOriginCapabilities.tokens.delete(ds.revokedManagedOriginCapabilities.tokens.values().next().value!);
+          }
+          ds.managedTurnOrigin = terminalOrigin.policyCapability
             ? {
                 capability: randomBytes(32).toString('hex'),
-                ...(ds.managedTurnOrigin.originChannelId
-                  ? { originChannelId: ds.managedTurnOrigin.originChannelId }
+                ...(terminalOrigin.originChannelId
+                  ? { originChannelId: terminalOrigin.originChannelId }
                   : {}),
-                policyCapability: ds.managedTurnOrigin.policyCapability,
+                policyCapability: terminalOrigin.policyCapability,
               }
             : undefined;
         }
@@ -39226,8 +39239,11 @@ function setupWorkerHandlers(
         // Record revoked capability tombstone for this worker generation so an
         // in-flight managed_turn_origin resuming after flushPrimary() cannot
         // reinstall an already-revoked capability.
+        let liveCapabilityAlreadyRevoked = false;
         if (typeof msg.capability === 'string' && msg.capability) {
           const gen = ds.workerGeneration ?? 0;
+          liveCapabilityAlreadyRevoked = ds.revokedManagedOriginCapabilities?.workerGeneration === gen
+            && ds.revokedManagedOriginCapabilities.tokens.has(msg.capability);
           if (!ds.revokedManagedOriginCapabilities || ds.revokedManagedOriginCapabilities.workerGeneration !== gen) {
             ds.revokedManagedOriginCapabilities = { workerGeneration: gen, tokens: new Set() };
           }
@@ -39266,7 +39282,16 @@ function setupWorkerHandlers(
           || (msg.capability !== undefined && origin.capability === msg.capability);
         const revokePolicy = msg.policyCapability !== undefined
           && origin.policyCapability === msg.policyCapability;
-        if (msg.capability !== undefined && !revokeLive) {
+        const policyOnlyResidue = origin.policyCapability !== undefined
+          && Object.keys(origin).every(key => key === 'capability'
+            || key === 'policyCapability' || key === 'originChannelId');
+        // turn_terminal has already retired this exact live token and left only
+        // the anonymous session-policy residue. The worker's subsequent revoke
+        // is the expected second edge, not a stale-token attack. Never apply
+        // this exemption to a turn-bearing origin: an old token still fails
+        // closed and cannot clear a rotated/successor turn.
+        const expectedRetiredLiveRevoke = liveCapabilityAlreadyRevoked && !revokeLive && policyOnlyResidue;
+        if (msg.capability !== undefined && !revokeLive && !expectedRetiredLiveRevoke) {
           logger.warn(`[${t}] Ignored stale live capability in managed turn origin revoke`);
         }
         if (msg.policyCapability !== undefined && !revokePolicy) {

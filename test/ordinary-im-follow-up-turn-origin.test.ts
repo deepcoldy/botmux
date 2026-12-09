@@ -133,21 +133,31 @@ function startScenario() {
     return scope.run(current, work, message.sessionCommand?.execution, message.sessionCommand?.operationId);
   };
   let capabilitySequence = 0;
+  const publishOrigin = async (turnId: string, trustedCaller: unknown) => {
+    const capability = `capability-${++capabilitySequence}`;
+    await toDaemon({ type: 'managed_turn_origin', sessionId: SESSION, capability, policyCapability: 'policy-capability',
+      trustedCaller: trustedCaller ?? null, identityTurnId: turnId, turnId });
+    return capability;
+  };
   // flushPending: enter the written turn, publish its authority and, unless the
   // input was already committed to the queue, commit it.
   const writeTurn = (turnId: string, trustedCaller: unknown, commit = true) => scope.run(binding, async () => {
     scope.enterTurn(turnId);
-    const capability = `capability-${++capabilitySequence}`;
-    await toDaemon({ type: 'managed_turn_origin', sessionId: SESSION, capability, policyCapability: 'policy-capability',
-      trustedCaller: trustedCaller ?? null, identityTurnId: turnId, turnId });
+    const capability = await publishOrigin(turnId, trustedCaller);
     await toDaemon({ type: 'turn_execution_started', turnId });
     if (commit) await toDaemon({ type: 'turn_input_committed', turnId });
     return capability;
   });
+  const republishTurn = (turnId: string, trustedCaller: unknown) => scope.run(binding, async () => {
+    scope.enterTurn(turnId);
+    return publishOrigin(turnId, trustedCaller);
+  });
   const finishTurn = (turnId: string, capability: string) => scope.run(binding, async () => {
     scope.enterTurn(turnId);
-    await toDaemon({ type: 'managed_turn_origin_revoked', sessionId: SESSION, capability, turnId });
+    // Production emitTurnTerminal publishes terminal acceptance before it
+    // releases authority and sends the exact-capability revoke.
     await toDaemon({ type: 'turn_terminal', sessionId: SESSION, turnId, status: 'completed' });
+    await toDaemon({ type: 'managed_turn_origin_revoked', sessionId: SESSION, capability, turnId });
   });
   const boot = async () => {
     await scope.run(binding, () => toDaemon({ type: 'ready', port: 0, token: 'token' }));
@@ -172,7 +182,7 @@ function startScenario() {
     ws.acknowledgeTurnInputCommitted(FOLLOW_UP);
     await drain();
   });
-  return { ds, worker, controller, scope, binding, toWorker, ws, drain, post, toDaemon, receive, writeTurn, finishTurn, boot, relayRebind, deliverFollowUp, queueFollowUp };
+  return { ds, worker, controller, scope, binding, toWorker, ws, drain, post, toDaemon, receive, writeTurn, republishTurn, finishTurn, boot, relayRebind, deliverFollowUp, queueFollowUp };
 }
 
 async function runToFollowUp() {
@@ -206,6 +216,39 @@ describe('ordinary IM follow-up turn origin', () => {
     // The worker's commit ACK for the follow-up settles the tracked delivery.
     expect(workerPool.hasPendingOrdinaryImDelivery(s.ds)).toBe(false);
   });
+
+  it.each([false, true])(
+    'treats the worker revoke after terminal as idempotent (same-turn republication=%s)',
+    async republished => {
+      const { s } = await runToFollowUp();
+      const firstCapability = s.ds.managedTurnOrigin!.capability;
+      let currentCapability = firstCapability;
+      const warn = vi.spyOn(logger, 'warn');
+      const staleWarnings = () => warn.mock.calls.map(([line]) => String(line))
+        .filter(line => line.includes('Ignored stale live capability in managed turn origin revoke'));
+
+      if (republished) {
+        currentCapability = await s.republishTurn(FOLLOW_UP, caller('ou_follow_up_sender'));
+        await s.scope.run(s.binding, () => s.toDaemon({
+          type: 'managed_turn_origin_revoked', sessionId: SESSION, capability: firstCapability, turnId: FOLLOW_UP,
+        }));
+        // A tombstoned old token is still hostile while a real turn is live:
+        // it must warn and leave the replacement capability untouched.
+        expect(s.ds.managedTurnOrigin).toMatchObject({ turnId: FOLLOW_UP, capability: currentCapability });
+        expect(staleWarnings()).toHaveLength(1);
+      }
+
+      warn.mockClear();
+      await s.finishTurn(FOLLOW_UP, currentCapability);
+
+      expect(staleWarnings()).toEqual([]);
+      expect(s.ds.managedTurnOrigin).toEqual({
+        capability: expect.any(String), policyCapability: 'policy-capability',
+      });
+      expect(s.ds.managedTurnOrigin!.capability).not.toBe(currentCapability);
+      expect(s.ds.revokedManagedOriginCapabilities?.tokens.has(currentCapability)).toBe(true);
+    },
+  );
 
   it.skipIf(process.platform !== 'linux')('serves the follow-up sender to actor current and the lark-tool user route', async () => {
     const { s } = await runToFollowUp();
