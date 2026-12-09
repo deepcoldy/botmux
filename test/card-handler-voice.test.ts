@@ -246,6 +246,38 @@ describe('card-handler voice_summary', () => {
     expect(ds.session.turnReplyContexts[scheduledVoice]?.target).toEqual({ mode: 'plain', chatId: 'oc_1' });
   });
 
+  it('legacy chat-scope Codex App session without lastCliInputTurnId keeps the current reply thread', async () => {
+    // Restored old sessions predate lastCliInputTurnId but still carry an exact
+    // currentReplyTarget turn. The voice turn must inherit that destination,
+    // otherwise the explicit voice turn id resolves to chat top level.
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-cardvoice-legacy-'));
+    const cfg = join(dir, 'bots.json');
+    writeFileSync(cfg, JSON.stringify([{
+      larkAppId: 'h1', larkAppSecret: 's', cliId: 'codex-app', codexAppCleanInput: true,
+    }], null, 2));
+    process.env.BOTS_CONFIG = cfg;
+    const { types, handler } = await fresh();
+    const send = vi.fn();
+    const ds = fakeSession(send);
+    ds.scope = 'chat';
+    ds.session.cliId = 'codex-app';
+    ds.lastCliInputTurnId = undefined;
+    ds.currentReplyTarget = { mode: 'thread', rootMessageId: 'om_A', turnId: 'om_A' };
+    ds.session.currentReplyTarget = { mode: 'thread', rootMessageId: 'om_A', turnId: 'om_A' };
+    ds.session.turnReplyContexts = { om_A: { target: { mode: 'thread', rootMessageId: 'om_A' } } };
+    ds.session.replyTargets = { om_A: { rootMessageId: 'om_A', updatedAt: new Date().toISOString() } };
+    deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+
+    const res = await handler.handleCardAction(voiceAction('om_card_legacy_codex'), deps, 'h1');
+
+    expect(res?.toast?.type).toBe('success');
+    const turnId = send.mock.calls[0][0].turnId;
+    expect(turnId).toEqual(expect.any(String));
+    expect(ds.session.turnReplyContexts[turnId]?.target).toEqual({ mode: 'thread', rootMessageId: 'om_A' });
+    const ledger = ds.session.codexAppDispatchLedger ?? [];
+    expect(ledger.at(-1)?.replyTarget).toEqual({ mode: 'thread', rootMessageId: 'om_A' });
+  });
+
   it('removes the voice turn\'s routing again when the worker refuses it', async () => {
     const { types, handler } = await fresh();
     const send = vi.fn(() => { throw new Error('worker exited'); });

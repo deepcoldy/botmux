@@ -3933,7 +3933,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // substitute: a scheduled fire does not move it, so it can still name
       // an older thread than the reply being summarised.
       const voiceTurnId = `voice-${randomUUID()}`;
-      const rollbackReplyRouting = inheritTurnReplyRouting(ds, ds.lastCliInputTurnId, voiceTurnId);
+      // Restored sessions from before lastCliInputTurnId existed lack the
+      // source turn but keep currentReplyTarget on the exact turn the card
+      // belongs to; fall back only when the newer field is absent. When it is
+      // present it stays authoritative: the single slot can be stale after a
+      // scheduled fire, which must not beat the reply being summarised.
+      const voiceRoutingSourceTurnId = ds.lastCliInputTurnId ?? ds.currentReplyTarget?.turnId;
+      const rollbackReplyRouting = inheritTurnReplyRouting(ds, voiceRoutingSourceTurnId, voiceTurnId);
       // `botmux send --voice` reads the turn's destination from the session
       // file: save it before the worker can act on the turn, and admit nothing
       // when that save fails.
