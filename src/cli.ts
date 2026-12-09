@@ -3409,9 +3409,9 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
           console.log(`\n${t('setup.credentials.validating')}`);
           const { validateCredentials } = await import('./setup/verify-permissions.js');
           const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited), {
-        openApiBaseUrl: edited.openApiBaseUrl,
-        larkTransport: edited.larkTransport,
-      });
+            openApiBaseUrl: edited.openApiBaseUrl,
+            larkTransport: edited.larkTransport,
+          });
           if (!v.ok) {
             rl.close();
             console.log(`\n${t('setup.credentials.invalid', { error: v.error, message: v.message })}`);
