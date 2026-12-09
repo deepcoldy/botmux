@@ -41838,9 +41838,19 @@ function deliverFinalOutput(
   frozenScheduledTurnId?: string,
   frozenCrossChatOrigin?: import('../types.js').FrozenSessionReplyContext['crossChatOrigin'] | null,
 ): void {
-  const scheduledTurnAuthority = attempt === 0
-    ? (ds.managedTurnOrigin?.turnId === msg.turnId ? msg.turnId : undefined)
-    : frozenScheduledTurnId;
+  const scheduledTurn = msg.turnId.startsWith('schedule:') || msg.turnId.startsWith('scheduled-')
+    ? msg.turnId
+    : undefined;
+  // Only a scheduled turn may mint the host-only durable claim that remains
+  // valid after turn_terminal revokes its live origin. An ordinary om_* turn
+  // also has a managed origin while it runs; treating that as scheduled both
+  // bypasses its normal IM/zero-prompt addressing and freezes the wrong kind
+  // of authority across retries.
+  const scheduledTurnAuthority = scheduledTurn === undefined
+    ? undefined
+    : attempt === 0
+      ? (ds.managedTurnOrigin?.turnId === scheduledTurn ? scheduledTurn : undefined)
+      : (frozenScheduledTurnId === scheduledTurn ? scheduledTurn : undefined);
   if (!isStillOwned()) {
     onComplete?.(false);
     return;
@@ -41931,8 +41941,7 @@ function deliverFinalOutput(
   };
   let renderSnapshot = frozenRenderSnapshot;
   const managedReceiver = !!ds.session.vcMeetingReceiver;
-  const scheduledOutput = scheduledTurnAuthority !== undefined || msg.turnId.startsWith('schedule:')
-    || msg.turnId.startsWith('scheduled-');
+  const scheduledOutput = scheduledTurnAuthority !== undefined || scheduledTurn !== undefined;
   const zeroPromptReply = !managedReceiver && !scheduledOutput && (!msg.kind || msg.kind === 'bridge')
     && sessionPromptInjection(ds) === 'none';
   if (msg.terminalLocal) {
