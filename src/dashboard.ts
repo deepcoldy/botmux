@@ -162,6 +162,7 @@ import {
 } from './dashboard/public-redact.js';
 import { attachSessionTaskStatus, includesSessionTaskStatus } from './dashboard/session-task-status-include.js';
 import { handleWebhookRoute } from './dashboard/webhook-routes.js';
+import { handleHostedLarkRoute } from './dashboard/hosted-lark-route.js';
 import { handleUsageAnalyticsApi } from './dashboard/usage-analytics-api.js';
 import { handleSubstituteRoutesApi } from './dashboard/substitute-routes-api.js';
 import { createUsageAnalytics } from './services/usage-analytics.js';
@@ -4941,6 +4942,14 @@ const server = createServer(async (req, res) => {
     if (terminalFrontProxy.handleHttp(req, res, url)) return;
 
     if (await pluginWebhookRoutes.handle(req, res, url)) {
+      return;
+    }
+
+    if (await handleHostedLarkRoute(req, res, url, {
+      getDaemon: appId => registry.getByAppId(appId),
+      getBotConfig: appId => loadBotConfigs().find(bot => bot.larkAppId === appId),
+      proxyToDaemon,
+    })) {
       return;
     }
 

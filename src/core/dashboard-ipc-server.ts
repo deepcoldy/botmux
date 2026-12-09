@@ -780,6 +780,14 @@ import {
 import { projectRememberedSessionUsage } from './dashboard-usage-patch.js';
 import { attachSessionTaskStatus, includesSessionTaskStatus } from '../dashboard/session-task-status-include.js';
 import { getBotBrand, getBot, getBotClient, getBotOpenId, getOwnerOpenId, getLoadedConfigProvenance, loadBotConfigs, findOncallChat, listOncallChats, effectiveDefaultWorkingDir, readBotSkillPolicy, getBotTuiSlashAllow, reloadBotOpenApiBaseUrl, updateBotNativeSubagentRuntime, MAX_TURN_TIMEOUT_MS, normalizeDshProfile, LarkTransportDisabledError, type BotConfig, type NativeSubagentRuntimeConfigState, type UsageDisplayMode, type MessageListenerConfig } from '../bot-registry.js';
+import {
+  HOSTED_LARK_CARD_EVENT_TYPE,
+  HOSTED_LARK_DELIVERY_IPC_PATH,
+  HostedLarkDeliveryError,
+  hostedCardResponse,
+  parseHostedLarkEnvelope,
+} from '../im/lark/hosted/hosted-delivery.js';
+import { deliverHostedLarkEnvelope } from '../im/lark/transport/hosted-connection.js';
 import { generateAuthUrl, tryHandleCallbackUrl, getFeedGroupAuthStatus, isUsableOpenId, listAuthorizedUsers, FEED_GROUP_OAUTH_SCOPES, requestUserAuthorization, type UserAuthorizationPollResult } from '../utils/user-token.js';
 import { describeMissingUserScopes, type AppVersionReviewLookup } from '../utils/lark-app-version.js';
 import { queryTriggerUserAuthStatus } from '../services/trigger-user-auth-status.js';
@@ -2720,6 +2728,65 @@ function composeDashboardSessionRows(
 // endpoints below which proxy calls into groups-store on this bot's behalf.
 let cachedLarkAppId = '';
 export function setLarkAppId(id: string): void { cachedLarkAppId = id; }
+
+const HOSTED_LARK_BODY_LIMIT = 17 << 20;
+
+async function readHostedLarkBody(req: IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const bytes = Buffer.from(chunk);
+    total += bytes.length;
+    if (total > HOSTED_LARK_BODY_LIMIT) throw new HostedLarkDeliveryError('hosted_delivery_body_too_large');
+    chunks.push(bytes);
+  }
+  return Buffer.concat(chunks);
+}
+
+ipcRoute('POST', HOSTED_LARK_DELIVERY_IPC_PATH, async (req, res) => {
+  // Keep the explicit marker as a second boundary for lightweight/dev servers.
+  // This route is deliberately absent from routeHasNarrowUntrustedAuth.
+  if (!isTrustedHostIpcRequest(req)) {
+    return jsonRes(res, 403, { error: 'trusted_host_required' });
+  }
+  if (!cachedLarkAppId) {
+    return jsonRes(res, 503, { status: 'retry', error: 'hosted_ingress_not_ready', retryAfterMs: 500 });
+  }
+  let hosted = false;
+  try {
+    hosted = getBot(cachedLarkAppId).config.larkTransport?.mode === 'hosted';
+  } catch { /* an unknown target is a binding conflict, not an event acceptance */ }
+  if (!hosted) return jsonRes(res, 409, { status: 'conflict', error: 'hosted_binding_changed' });
+
+  let body: Buffer;
+  try {
+    body = await readHostedLarkBody(req);
+  } catch {
+    return jsonRes(res, 413, { error: 'hosted_delivery_body_too_large' });
+  }
+  let parsed: ReturnType<typeof parseHostedLarkEnvelope>;
+  try {
+    parsed = parseHostedLarkEnvelope(body);
+  } catch (error) {
+    if (error instanceof HostedLarkDeliveryError) {
+      return jsonRes(res, error.statusCode, { error: error.code });
+    }
+    throw error;
+  }
+  if (parsed.envelope.appId !== cachedLarkAppId) {
+    return jsonRes(res, 409, { status: 'conflict', error: 'hosted_event_app_mismatch' });
+  }
+  const result = await deliverHostedLarkEnvelope(cachedLarkAppId, parsed);
+  if (result.status === 'conflict') return jsonRes(res, 409, result);
+  if (result.status === 'retry') return jsonRes(res, 503, result);
+  if (parsed.envelope.eventType === HOSTED_LARK_CARD_EVENT_TYPE) {
+    return jsonRes(res, 200, {
+      status: 'accepted',
+      response: hostedCardResponse(result.response),
+    });
+  }
+  return jsonRes(res, 200, { status: result.status });
+});
 
 export type CardClickTurnPostResult =
   | { ok: true; messageId: string; exp: number }
