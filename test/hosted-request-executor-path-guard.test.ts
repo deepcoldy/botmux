@@ -1,6 +1,9 @@
 import './helpers/require-fenced-data-dir.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createLarkRequestExecutor } from '../src/im/lark/hosted/request-executor.js';
+import {
+  createLarkRequestExecutor,
+  credentialPreparationError,
+} from '../src/im/lark/hosted/request-executor.js';
 
 function jsonResponse(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -42,6 +45,32 @@ describe('lark request executor path boundary (direct mode)', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('rejects dot-segment normalization that escapes /open-apis (Kimi P3)', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ code: 0, tenant_access_token: 'tok', expire: 7200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const executor = createLarkRequestExecutor({ appId: 'cli_x', appSecret: 'secret', brand: 'feishu' });
+
+    // The raw prefix passes, but new URL() resolves this to /oauth/v3/token —
+    // outside the declared namespace — while the Bearer token would be attached.
+    await expect(executor.requestJson({ path: '/open-apis/../oauth/v3/token' })).rejects.toThrow(/only \/open-apis/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects backslashes and encoded path separators', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ code: 0, tenant_access_token: 'tok', expire: 7200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const executor = createLarkRequestExecutor({ appId: 'cli_x', appSecret: 'secret', brand: 'feishu' });
+
+    for (const path of [
+      '/open-apis/a\\..\\oauth/v3/token',
+      '/open-apis/a%2fb',
+      '/open-apis/a%5cb',
+    ]) {
+      await expect(executor.requestJson({ path })).rejects.toThrow();
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('accepts a valid /open-apis path and sends it to the fixed OpenAPI origin', async () => {
     const urls: string[] = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
@@ -62,5 +91,21 @@ describe('lark request executor path boundary (direct mode)', () => {
     expect(result).toEqual({ code: 0, data: { ok: true } });
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(urls[1]).toBe('https://open.feishu.cn/open-apis/some/thing?a=1');
+  });
+});
+
+describe('credentialPreparationError (dashboard scope wording, Kimi P3)', () => {
+  it('labels a code:0 token-less envelope as unavailable for every direct source', () => {
+    expect(credentialPreparationError({ ok: false, code: 0 })).toBe('tenant_access_token unavailable');
+    expect(credentialPreparationError({ ok: false, code: 0, msg: '' })).toBe('tenant_access_token unavailable');
+  });
+
+  it('keeps non-zero platform codes as invalid credentials', () => {
+    expect(credentialPreparationError({ ok: false, code: 99991663, msg: 'invalid app_secret' }))
+      .toBe('invalid_credentials: code=99991663 msg=invalid app_secret');
+  });
+
+  it('returns undefined for a successful preparation', () => {
+    expect(credentialPreparationError({ ok: true })).toBeUndefined();
   });
 });

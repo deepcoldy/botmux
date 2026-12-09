@@ -484,6 +484,7 @@ import { normalizeBrand } from './im/lark/lark-runtime-hosts.js';
 import {
   classifyLarkRequestError,
   createLarkRequestExecutor,
+  credentialPreparationError,
   larkRequestIdentityFromBot,
 } from './im/lark/hosted/request-executor.js';
 import { buildResourceMonitorDaemonSeeds, createResourceMonitorService, handleResourceMonitorApi, toResourceMonitorSessionSeed } from './dashboard/resource-monitor-service.js';
@@ -2109,10 +2110,7 @@ async function fetchGrantedScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'lark
   try {
     const prepared = await executor.prepare({ signal: ac.signal, timeoutMs: 10_000 });
     if (!prepared.ok) {
-      if (bot.clientAssertion && prepared.code === 0) {
-        return { ok: false, error: 'tenant_access_token unavailable' };
-      }
-      return { ok: false, error: `invalid_credentials: code=${prepared.code ?? '?'} msg=${prepared.msg ?? ''}` };
+      return { ok: false, error: credentialPreparationError(prepared) ?? 'tenant_access_token unavailable' };
     }
     const infoData = await executor.requestJson<any>({
       path: `/open-apis/application/v6/applications/${encodeURIComponent(bot.larkAppId)}`,

@@ -109,6 +109,31 @@ describe('fleet credential preflight', () => {
     );
   });
 
+  it('classifies malformed hosted transport as deterministic config errors, not network warnings (P2)', async () => {
+    const validate = vi.fn(async () => ({ ok: true as const }));
+    const warn = vi.fn();
+    const invalid = await findInvalidFleetCredentials([
+      {
+        larkAppId: 'cli_relative_ref',
+        larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.com', credentialRef: 'relative.json' },
+      },
+      {
+        larkAppId: 'cli_bad_platform',
+        larkTransport: { mode: 'hosted', platformUrl: 'not-a-url' },
+      },
+    ], {
+      validate,
+      brandOf: () => 'feishu',
+      warn,
+    });
+    expect(invalid).toHaveLength(2);
+    expect(invalid[0]?.reason).toContain('absolute file path');
+    expect(invalid[1]?.reason).toContain('OpenAPI base URL');
+    // Deterministic format errors must not be probed as network failures.
+    expect(validate).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it('keyless assertion bots still pass appId/structure gates; malformed keyless entries fail closed', async () => {
     const validate = vi.fn(async () => ({ ok: true as const }));
     const invalid = await findInvalidFleetCredentials([

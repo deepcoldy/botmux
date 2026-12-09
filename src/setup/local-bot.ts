@@ -4,6 +4,7 @@ import type { CliLaunchMode } from '../core/cli-launch-mode.js';
 import { normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } from '../im/lark/client-assertion.js';
 import { CLIENT_ASSERTION_CUSTOM_BASE_UNSUPPORTED_MESSAGE, isUnsupportedClientAssertionBaseCombo } from '../im/lark/open-api-base-url.js';
 import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
+import { parseLarkTransportConfig } from '../im/lark/hosted/transport-config.js';
 import type { BotConfig } from '../bot-registry.js';
 
 /**
@@ -166,7 +167,19 @@ export async function findInvalidFleetCredentials(
       invalid.push({ appId: rawAppId.trim(), reason: 'larkAppId 包含首尾空白字符' });
       continue;
     }
-    const hostedTransport = bot.larkTransport?.mode === 'hosted';
+    // Run the same strict transport parser as the daemon and write validator.
+    // Deterministic malformations (missing platformUrl, relative credentialRef,
+    // unknown keys) are config errors here, not transient network warnings.
+    let parsedTransport: ReturnType<typeof parseLarkTransportConfig> | undefined;
+    if (bot.larkTransport !== undefined) {
+      try {
+        parsedTransport = parseLarkTransportConfig(bot.larkTransport, `Bot ${rawAppId.trim()}.larkTransport`);
+      } catch (error) {
+        invalid.push({ appId: rawAppId.trim(), reason: error instanceof Error ? error.message : String(error) });
+        continue;
+      }
+    }
+    const hostedTransport = parsedTransport?.mode === 'hosted';
     // Hosted rows deliberately ignore residual direct credentials.
     if (!hostedTransport) {
       // A present but unparseable clientAssertion fails the preflight here rather
@@ -192,7 +205,7 @@ export async function findInvalidFleetCredentials(
       }
     }
     if (bot.apiOnly === true || (!hostedTransport && botSkipsFeishuCredentialCheck(bot))) continue;
-    if (hostedTransport && bot.larkTransport?.mode === 'hosted' && !bot.larkTransport.credentialRef) {
+    if (hostedTransport && parsedTransport?.mode === 'hosted' && !parsedTransport.credentialRef) {
       invalid.push({ appId: rawAppId.trim(), reason: 'larkTransport.credentialRef 缺失' });
       continue;
     }

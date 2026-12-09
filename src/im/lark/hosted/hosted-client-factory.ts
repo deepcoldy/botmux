@@ -3,7 +3,6 @@ import type { Client as LarkClient, Logger } from '@larksuiteoapi/node-sdk';
 import { createLarkUploadHttpPool } from '../../../utils/lark-http-pool.js';
 import { larkCredentialParams, type LarkClientAssertionConfig } from '../client-assertion.js';
 import { larkSdk } from '../lark-sdk.js';
-import { normalizeOpenApiBaseUrl } from '../open-api-base-url.js';
 import {
   createHostedAxiosAdapter,
   createHostedHttpInstance,
@@ -17,8 +16,12 @@ import {
   type HostedCredentialProvider,
   type HostedGenerationProvider,
 } from './hosted-credential.js';
+import { normalizeHostedPlatformUrl } from './transport-config.js';
 
 export { HOSTED_SYNTHETIC_ASSERTION, HOSTED_SYNTHETIC_OAUTH_BASE } from './hosted-axios-adapter.js';
+// Canonical transport parser/validator lives in transport-config.ts so the
+// write validator and fleet preflight share it; re-export for existing callers.
+export { hostedLoopbackHttpAllowed, normalizeHostedPlatformUrl } from './transport-config.js';
 
 export type HostedClientPurpose = 'normal' | 'upload' | 'probe';
 
@@ -47,22 +50,6 @@ export type HostedLarkTransport = Partial<Pick<
   CreateHostedLarkClientOptions,
   'credentialRef' | 'hostedBotId' | 'credentialProvider' | 'generationProvider' | 'allowLoopbackHttp'
 >>;
-
-export function hostedLoopbackHttpAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env.NODE_ENV === 'test' && env.BOTMUX_HOSTED_ALLOW_LOOPBACK_HTTP === '1';
-}
-
-/** Reuse the strict OpenAPI origin grammar, with a second explicit HTTP gate. */
-export function normalizeHostedPlatformUrl(
-  raw: unknown,
-  options: { allowLoopbackHttp?: boolean } = {},
-): string {
-  const origin = normalizeOpenApiBaseUrl(raw);
-  if (new URL(origin).protocol === 'http:' && options.allowLoopbackHttp !== true) {
-    throw new Error('Hosted platformUrl allows loopback HTTP only in explicit test environments');
-  }
-  return origin;
-}
 
 function missingCredentialProvider(): never {
   throw new Error('Hosted credentialRef or in-memory credentialProvider is required');

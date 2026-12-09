@@ -126,6 +126,51 @@ describe('hosted larkTransport config schema', () => {
     }
   });
 
+  it('write validator reaches the same strict transport verdict as the parser (P2)', () => {
+    // Kimi R1 probe: a hosted row missing platformUrl passed write validation
+    // but parseBotConfigsFromText threw. The two entry points must agree.
+    expect(validateBotConfigEntries([entry({
+      larkAppId: 'cli_review',
+      larkTransport: { mode: 'hosted' },
+    })])).toMatchObject({ ok: false });
+    // A valid platformUrl with no credentialRef still parses: ref is optional at
+    // this layer (a runtime provider may supply it); fleet/registered-client
+    // checks enforce it for persisted bots.
+    expect(validateBotConfigEntries([entry({
+      larkAppSecret: undefined,
+      larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.com' },
+    })])).toEqual({ ok: true, count: 1 });
+    expect(validateBotConfigEntries([entry({
+      larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.com', credentialRef: 'relative.json' },
+    })])).toMatchObject({ ok: false });
+    for (const larkTransport of [
+      { mode: 'other' },
+      { mode: 'direct', platformUrl: 'https://platform.example.com' },
+      { mode: 'hosted', platformUrl: 'http://platform.example.com' },
+      { mode: 'hosted', platformUrl: 'https://platform.example.com/path' },
+      { mode: 'hosted', platformUrl: 'https://platform.example.com', hostedBotId: 'bad id' },
+    ]) {
+      expect(validateBotConfigEntries([entry({ larkTransport })]).ok).toBe(false);
+    }
+    // A fully valid hosted row passes write validation even without a secret.
+    expect(validateBotConfigEntries([entry({
+      larkAppSecret: undefined,
+      larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.com', credentialRef: '/private/h.json' },
+    })])).toEqual({ ok: true, count: 1 });
+  });
+
+  it('ignores a residual malformed clientAssertion only for a valid hosted row (P3)', () => {
+    // The daemon parser discards residual direct assertion on hosted rows; the
+    // write validator must not reverse that verdict.
+    expect(validateBotConfigEntries([entry({
+      larkAppSecret: undefined,
+      clientAssertion: {} as never,
+      larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.com' },
+    })])).toEqual({ ok: true, count: 1 });
+    // Direct rows still reject a malformed assertion.
+    expect(validateBotConfigEntries([entry({ clientAssertion: {} as never })])).toMatchObject({ ok: false });
+  });
+
   it('allows loopback HTTP only with both test mode and the explicit opt-in', () => {
     const transport = { mode: 'hosted', platformUrl: 'http://127.0.0.1:32123' };
     expect(parseOne(entry({ larkTransport: transport })).larkTransport).toEqual(transport);

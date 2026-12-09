@@ -88,6 +88,17 @@ export function classifyLarkRequestError(error: unknown): LarkRequestErrorClassi
   return { category: 'transport' };
 }
 
+/**
+ * Map a failed `prepare()` result to the historical dashboard scope-check
+ * wording. A `code: 0` envelope with no usable token is a malformed/empty
+ * success (not a wrong secret) for BOTH app-secret and clientAssertion sources.
+ */
+export function credentialPreparationError(prepared: LarkRequestPreparation): string | undefined {
+  if (prepared.ok) return undefined;
+  if (prepared.code === 0) return 'tenant_access_token unavailable';
+  return `invalid_credentials: code=${prepared.code ?? '?'} msg=${prepared.msg ?? ''}`;
+}
+
 function effectiveSignal(options: { signal?: AbortSignal; timeoutMs?: number }): AbortSignal | undefined {
   const timeout = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
     ? AbortSignal.timeout(Math.max(1, Math.floor(options.timeoutMs)))
@@ -100,6 +111,33 @@ function directTokenUnavailable(body: any): Error {
   const error = new Error(`tenant_access_token unavailable (code=${String(body?.code ?? '?')})`) as Error & { code?: string };
   error.code = 'LARK_TENANT_CREDENTIAL_UNAVAILABLE';
   return error;
+}
+
+const OPENAPI_PATH_PREFIX = '/open-apis/';
+
+/**
+ * Validate the declared /open-apis/ boundary the same way the hosted adapter
+ * does: reject backslashes/encoded separators and verify the URL-normalized
+ * pathname still lies under /open-apis/. The raw prefix alone is bypassable by
+ * dot-segments such as `/open-apis/../oauth/v3/token`, which `new URL` resolves
+ * outside the namespace while the Bearer token is still attached.
+ */
+function assertSafeOpenApiPath(path: string): void {
+  if (!path.startsWith(OPENAPI_PATH_PREFIX)) {
+    throw new Error('Lark request executor accepts only /open-apis/ paths');
+  }
+  if (path.includes('\\') || /%2f|%5c/i.test(path)) {
+    throw new Error('Lark request executor rejects ambiguous path separators');
+  }
+  let normalizedPathname: string;
+  try {
+    normalizedPathname = new URL(path, 'https://open.feishu.cn').pathname;
+  } catch {
+    throw new Error('Lark request executor received a malformed path');
+  }
+  if (!normalizedPathname.startsWith(OPENAPI_PATH_PREFIX)) {
+    throw new Error('Lark request executor accepts only /open-apis/ paths');
+  }
 }
 
 async function readDirectJson(response: Response): Promise<any> {
@@ -195,9 +233,7 @@ export function createLarkRequestExecutor(
   };
 
   const requestJson = async <T>(request: LarkJsonRequest): Promise<T> => {
-    if (!request.path.startsWith('/open-apis/')) {
-      throw new Error('Lark request executor accepts only /open-apis/ paths');
-    }
+    assertSafeOpenApiPath(request.path);
     const method = request.method ?? 'GET';
     if (hosted) {
       return withClient(async current => await (current as any).request({
@@ -215,6 +251,9 @@ export function createLarkRequestExecutor(
     if (!credential.token) throw directTokenUnavailable(credential.body);
     const openApi = larkHosts(normalizeBrand(identity.brand), identity.openApiBaseUrl).openApi;
     const url = new URL(request.path, openApi);
+    if (url.origin !== new URL(openApi).origin || !url.pathname.startsWith(OPENAPI_PATH_PREFIX)) {
+      throw new Error('Lark request executor accepts only /open-apis/ paths');
+    }
     for (const [key, value] of Object.entries(request.params ?? {})) {
       if (value === undefined) continue;
       if (Array.isArray(value)) {
