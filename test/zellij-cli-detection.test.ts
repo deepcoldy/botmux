@@ -7,6 +7,8 @@ describe('cliIdFromCommArgv', () => {
     expect(cliIdFromCommArgv('claude', ['claude'])).toBe('claude-code');
     expect(cliIdFromCommArgv('cursor-agent', ['cursor-agent'])).toBe('cursor');
     expect(cliIdFromCommArgv('mimo', ['mimo'])).toBe('mimocode');
+    expect(cliIdFromCommArgv('agy-real', ['/home/u/.local/bin/agy-real'])).toBe('antigravity');
+    expect(cliIdFromCommArgv('agy-real', ['/home/u/.local/bin/agy-real'], 'codex')).toBeUndefined();
   });
 
   it('detects a node-wrapped CLI by argv (fnm shim: comm is "node")', () => {
@@ -14,6 +16,7 @@ describe('cliIdFromCommArgv', () => {
     expect(cliIdFromCommArgv('node', ['node', '/run/user/0/fnm_multishells/x/bin/codex'])).toBe('codex');
     expect(cliIdFromCommArgv('node', ['node', '/home/u/.local/bin/claude'])).toBe('claude-code');
     expect(cliIdFromCommArgv('node', ['node', '/home/u/.local/bin/cursor-agent'])).toBe('cursor');
+    expect(cliIdFromCommArgv('node', ['node', '/home/u/.local/bin/agy-real'])).toBe('antigravity');
   });
 
   it('detects Agent Local by native comm and by constrained MainThread executable argv', () => {

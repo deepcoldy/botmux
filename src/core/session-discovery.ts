@@ -125,6 +125,9 @@ const CLI_COMM_MAP: Record<string, CliId> = {
   reasonix: 'reasonix',
   'reasonix.js': 'reasonix',
   agy: 'antigravity',
+  // 部分环境的 `~/.local/bin/agy` 是启动 wrapper 脚本，最终 exec 真实二进制
+  // `agy-real`；补齐映射以便沙箱叶进程证明（attestSandboxedCliLeaf）与 `/adopt` 发现。
+  'agy-real': 'antigravity',
   antigravity: 'antigravity',
 };
 
