@@ -8,6 +8,7 @@ import {
 import { withActiveSessionKeyLock } from './active-session-key-lock.js';
 export { withActiveSessionKeyLock };
 import { preflightRequesterAuth } from './requester-auth-preflight.js';
+import { decideFailureDispatcherMention, recordFailureDispatcherMention } from './failure-notice-dispatcher-mention.js';
 import { rememberCredentialRevision } from './credential-recovery.js';
 import { resolveExecutionConcurrencyPolicy } from './execution-capacity-policy.js';
 import { executionCapacitySubjectDriver, executionCapacitySubjectDrivers, executionCapacityDriverReceiver } from './execution-capacity-drivers.js';
@@ -42520,8 +42521,34 @@ function deliverFinalOutput(
       const failureMentionOpenId = msg.turnFailed === true && !managedReceiver && !recipientOpenId
         ? failureNoticeFallbackMentionOpenId(ds)
         : undefined;
-      const automaticAssistantText = failureMentionOpenId
-        ? `<at id=${failureMentionOpenId}></at> ${renderedAssistantText}`
+      // 请求方确证是 Bot（派活方）时，失败通知再 @ 它一次，让它当场重派或换人；
+      // 同一会话对同一 Bot 30 分钟只 @ 一次，防两个失败的 Bot 互相唤醒（见模块注释）。
+      const failureRequesterIsBot = msg.turnFailed === true && !managedReceiver
+        && effectiveRequesterEvidence === 'bot' && effectiveRequesterOpenId !== undefined;
+      const failureDispatcherOpenId = decideFailureDispatcherMention({
+        turnFailed: msg.turnFailed === true,
+        managedReceiver: Boolean(managedReceiver),
+        reportInsteadOfAt,
+        // 只在确有 Bot 请求方的失败轮读签名绑定文件，避免每个回合多一次磁盘读。
+        dispatchReportBound: failureRequesterIsBot && topicReportsToDispatcher(ds),
+        requesterOpenId: effectiveRequesterOpenId,
+        requesterEvidence: effectiveRequesterEvidence,
+        selfBotOpenId: getBot(ds.larkAppId).botOpenId,
+        sessionId: ds.session.sessionId,
+        turnId: msg.turnId,
+        nowMs: Date.now(),
+      });
+      // 管理员名单里恰好配了这个派活 Bot、名册还没学到它时，管理员回退不能绕过上面的冷却再 @ 它。
+      const adminFallbackOpenId = failureRequesterIsBot && failureMentionOpenId === effectiveRequesterOpenId
+        ? undefined
+        : failureMentionOpenId;
+      const failureMentionPrefix = [failureDispatcherOpenId, adminFallbackOpenId]
+        .filter((id): id is string => Boolean(id))
+        .filter((id, index, ids) => ids.indexOf(id) === index)
+        .map(id => `<at id=${id}></at> `)
+        .join('');
+      const automaticAssistantText = failureMentionPrefix
+        ? `${failureMentionPrefix}${renderedAssistantText}`
         : zeroPromptAddressed?.text ?? renderedAssistantText;
       const deliveredAssistantText = runnerBotRecipientOpenId
         ? `<at id=${runnerBotRecipientOpenId}></at>${automaticAssistantText ? ` ${automaticAssistantText}` : ''}`
@@ -42885,6 +42912,10 @@ function deliverFinalOutput(
       const messageId = durableDelivery?.messageId ?? unifiedReply?.messageId ?? await (managedReceiver
         ? sendFinal(providerOutput.content)
         : replyWithImageFallback(providerOutput.content, providerOutput.msgType, sendFinal, imageFallback));
+      if (messageId && failureDispatcherOpenId) {
+        // 卡片确实发出才开始冷却：发送前被拦或投递失败不占名额，下一轮失败仍会唤醒派活方。
+        recordFailureDispatcherMention(ds.session.sessionId, failureDispatcherOpenId, msg.turnId, Date.now());
+      }
       let zeroPromptBodyWakeOnActualCard = zeroPromptBodyWakeDelivered;
       if (zeroPromptBodyWakeDelivered && legacyFinalTransportContent !== undefined
         && zeroPromptBodyInitiator

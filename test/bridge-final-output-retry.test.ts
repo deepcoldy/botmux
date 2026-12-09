@@ -1727,6 +1727,139 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(sent).toContain('<at id=ou_session_owner></at>');
   });
 
+  describe('failure notice wakes the dispatching bot', () => {
+    // A bot @-dispatched this turn. When it fails, the dispatcher only wakes on
+    // an @, so the failure card must address it (rate-limited per session).
+    const failedTurn = (turnId: string) => ({
+      ...finalOutputMsg(), turnId, lastUuid: `uuid-${turnId}`, content: '⚠️ 模型网关故障', turnFailed: true,
+    });
+    const seedRequester = (ds: DaemonSession, turnId: string, openId: string, isBot: boolean) => {
+      ds.session.replyTargets = { ...(ds.session.replyTargets ?? {}), [turnId]: {
+        updatedAt: new Date().toISOString(), rootMessageId: 'om_root', senderOpenId: openId,
+        participants: [{ openId, isBot }],
+      } };
+    };
+    const mentions = (card: unknown) => [...String(card).matchAll(/<at id=(ou_\w+)><\/at>/g)].map(m => m[1]);
+
+    beforeEach(async () => {
+      const { resetFailureDispatcherMentionsForTest } = await import('../src/core/failure-notice-dispatcher-mention.js');
+      resetFailureDispatcherMentionsForTest();
+      vi.mocked(getOwnerOpenId).mockReturnValue('ou_admin_human');
+    });
+
+    it('@mentions the dispatching bot alongside the admin', async () => {
+      const sessionReply = vi.fn(async () => 'om_failed_notice');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      seedRequester(ds, 'om_dispatch_1', 'ou_dispatcher_bot', true);
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, failedTurn('om_dispatch_1'), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(sessionReply).toHaveBeenCalledOnce();
+      const card = String(sessionReply.mock.calls[0][1]);
+      expect(mentions(card)).toEqual(expect.arrayContaining(['ou_dispatcher_bot', 'ou_admin_human']));
+      expectBodyOnlyMention(card, 'ou_dispatcher_bot');
+    });
+
+    it('does not @mention a human requester as a dispatcher', async () => {
+      const sessionReply = vi.fn(async () => 'om_failed_notice');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      seedRequester(ds, 'om_human_1', 'ou_human_requester', false);
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, failedTurn('om_human_1'), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(mentions(sessionReply.mock.calls[0][1])).not.toContain('ou_admin_human');
+      expect(mentions(sessionReply.mock.calls[0][1]).filter(id => id === 'ou_human_requester')).toHaveLength(1);
+    });
+
+    it('never @mentions the dispatcher on a successful final', async () => {
+      const sessionReply = vi.fn(async () => 'om_ok');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      seedRequester(ds, 'om_dispatch_ok', 'ou_dispatcher_bot', true);
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, { ...finalOutputMsg(), turnId: 'om_dispatch_ok', lastUuid: 'uuid-ok' }, 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(mentions(sessionReply.mock.calls[0][1])).not.toContain('ou_dispatcher_bot');
+    });
+
+    it('@mentions the same dispatcher at most once per 30 minutes in one session', async () => {
+      const sessionReply = vi.fn(async () => 'om_failed_notice');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      for (const turnId of ['om_dispatch_a', 'om_dispatch_b']) {
+        seedRequester(ds, turnId, 'ou_dispatcher_bot', true);
+        deliver(ds, failedTurn(turnId), 'tag', 0);
+        await vi.advanceTimersByTimeAsync(10);
+      }
+      await vi.advanceTimersByTimeAsync(30 * 60_000);
+      seedRequester(ds, 'om_dispatch_c', 'ou_dispatcher_bot', true);
+      deliver(ds, failedTurn('om_dispatch_c'), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+
+      const perCard = sessionReply.mock.calls.map(call => mentions(call[1]).includes('ou_dispatcher_bot'));
+      expect(perCard).toEqual([true, false, true]);
+      // The admin is still told about every failure.
+      expect(sessionReply.mock.calls.every(call => mentions(call[1]).includes('ou_admin_human'))).toBe(true);
+    });
+
+    it('a failure card that never got a message id does not consume the cooldown', async () => {
+      // Turn a's card is rejected on every attempt; turn b inside the same
+      // 30-minute window must still wake the dispatcher.
+      const sessionReply = vi.fn(async (...args: unknown[]) => {
+        if (args[4] === 'om_dispatch_lost') throw new Error('lark 500');
+        return 'om_failed_notice';
+      });
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      seedRequester(ds, 'om_dispatch_lost', 'ou_dispatcher_bot', true);
+      deliver(ds, failedTurn('om_dispatch_lost'), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      const lostCalls = sessionReply.mock.calls.length;
+      expect(lostCalls).toBeGreaterThan(0);
+
+      seedRequester(ds, 'om_dispatch_next', 'ou_dispatcher_bot', true);
+      deliver(ds, failedTurn('om_dispatch_next'), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+      const next = sessionReply.mock.calls.slice(lostCalls).find(call => call[4] === 'om_dispatch_next');
+      expect(next).toBeDefined();
+      expect(mentions(next![1])).toContain('ou_dispatcher_bot');
+    });
+
+    it('does not @mention the dispatcher inside a signed dispatch-report topic', async () => {
+      vi.stubEnv('BOTMUX_CORE_ONLY', '1');
+      const { createDispatchReportBinding, loadOrCreateDispatchReportBindingSecret } = await import('../src/core/dispatch-report-binding.js');
+      const reportBinding = createDispatchReportBinding(loadOrCreateDispatchReportBindingSecret(config.session.dataDir), {
+        dispatchRoot: 'om_root', targetLarkAppId: 'cli_orchestrator', targetSessionId: 'session-orchestrator',
+        targetChatId: 'oc_orchestrator', targetScope: 'chat', sourceName: 'review', issuedAt: new Date().toISOString(),
+      });
+      writeFileSync(join(config.session.dataDir, 'orchestrate-dispatch.json'), JSON.stringify({ om_root: { reportBinding } }));
+      try {
+        const sessionReply = vi.fn(async () => 'om_failed_notice');
+        initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+        const ds = makeDs();
+        ds.adoptedFrom = undefined;
+        seedRequester(ds, 'om_dispatch_bound', 'ou_dispatcher_bot', true);
+        const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+        deliver(ds, failedTurn('om_dispatch_bound'), 'tag', 0);
+        await vi.advanceTimersByTimeAsync(10);
+        expect(sessionReply).toHaveBeenCalledOnce();
+        expect(mentions(sessionReply.mock.calls[0][1])).not.toContain('ou_dispatcher_bot');
+        expect(mentions(sessionReply.mock.calls[0][1])).toContain('ou_admin_human');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+  });
+
   it('ordinary (non-failed) final_output never adds the admin fallback mention', async () => {
     vi.mocked(getOwnerOpenId).mockReturnValue('ou_admin_human');
     const sessionReply = vi.fn(async () => 'om_ok_answer');
