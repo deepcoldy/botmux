@@ -33,7 +33,7 @@ import { AskDispatchError, nativeGatewayExecutionEndedResult } from './ask-types
 import type { NativeGatewayAnswerAction } from './native-gateway-contract.js';
 import { supportsAskCustomInput, parseAskCustomFields } from './ask-custom-input.js';
 import { askChoiceProblem, splitAskTexts } from './ask-choice.js';
-import { isHookPermissionAsk, PERMISSION_ALLOW_ALWAYS_KEY } from './ask-hook/types.js';
+import { isHookPermissionAsk, isPermissionApprovalAsk, PERMISSION_ALLOW_ALWAYS_KEY } from './ask-hook/types.js';
 import { allowsTaskOwnerAnswer, type AskOwnerBinding } from './ask-owner-answer.js';
 
 /** Origins for which restart-resume + durable handoff are enabled. Only a
@@ -120,20 +120,20 @@ let dispatcher: AskCardDispatcher | null = null;
 /** The row predicate and the event payload deliberately use the same pending-set
  *  derivation. Never toggle the boolean per ask: two permission cards can overlap
  *  on one session, so settling one must not clear the other's needs-you signal. */
-function hasPendingHookPermissionAsk(larkAppId: string, sessionId: string): boolean {
+function hasPendingPermissionApprovalAsk(larkAppId: string, sessionId: string): boolean {
   return listPendingAsks().some(ask =>
-    ask.larkAppId === larkAppId && ask.sessionId === sessionId && isHookPermissionAsk(ask));
+    ask.larkAppId === larkAppId && ask.sessionId === sessionId && isPermissionApprovalAsk(ask));
 }
 
 /** Publish only at a permission ask's actual pending-state edges. The bus catches
  *  subscriber failures, so dashboard delivery cannot interrupt broker settlement. */
 function publishPermissionPromptActive(ask: InternalPending): void {
-  if (!isHookPermissionAsk(ask)) return;
+  if (!isPermissionApprovalAsk(ask)) return;
   dashboardEventBus.publish({
     type: 'session.update',
     body: {
       sessionId: ask.sessionId,
-      patch: { permissionPromptActive: hasPendingHookPermissionAsk(ask.larkAppId, ask.sessionId) },
+      patch: { permissionPromptActive: hasPendingPermissionApprovalAsk(ask.larkAppId, ask.sessionId) },
     },
   });
 }

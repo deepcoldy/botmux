@@ -127,6 +127,20 @@ export function claimMessageOnce(larkAppId: string, messageId: string, now = Dat
   return true;
 }
 
+/**
+ * Release a previously persisted delivery claim after a pre-admission failure
+ * that is explicitly retryable (for example a precheck reply failure followed
+ * by a non-admitting handler return). Without this, history polling would keep
+ * treating the message as handled even though it was never marked triggered.
+ */
+export function releaseMessageClaim(larkAppId: string, messageId: string): void {
+  if (!messageId) return;
+  const cache = load(larkAppId);
+  if (!cache.map.has(messageId)) return;
+  cache.map.delete(messageId);
+  persist(larkAppId, cache.map);
+}
+
 // Lark message IDs start with om_. Screening keys record its own state
 // separately from the receive callback's delivery claim.
 function listenerPreflightKey(state: 'pending' | 'rejected', messageId: string): string {

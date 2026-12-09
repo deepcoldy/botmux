@@ -91,7 +91,14 @@ interface PeerScanJob {
   needle: string;
   /** Start time read at the moment the fd was seen (undefined: unreadable). */
   holders: Array<{ pid: number; procStart: string | undefined }>;
-  resolve: (holders: PeerScanJob['holders'] | undefined) => void;
+  resolve: (result: PeerScanBatchResult) => void;
+}
+
+interface PeerScanBatchResult {
+  outcome: PeerScanOutcome;
+  holders: PeerScanJob['holders'];
+  /** 扫描 `/proc/<pid>/fd` 时因 EACCES/EPERM 无法读取的进程数（典型如 setuid-root bwrap）。 */
+  fdAccessDenied: number;
 }
 
 interface PeerScanQueue { jobs: PeerScanJob[]; running: boolean }
@@ -104,11 +111,15 @@ const yieldToEventLoop = (): Promise<void> => new Promise(resolve => setImmediat
 
 type PeerScanOutcome = 'completed' | 'budget_exceeded' | 'scan_failed';
 
-async function runPeerScanPass(procRoot: string, jobs: PeerScanJob[], tuning: PeerScanTuning): Promise<PeerScanOutcome> {
+async function runPeerScanPass(
+  procRoot: string,
+  jobs: PeerScanJob[],
+  tuning: PeerScanTuning,
+): Promise<{ outcome: PeerScanOutcome; fdAccessDenied: number }> {
   const sliceMs = tuning.sliceMs ?? PEER_SCAN_SLICE_MS;
   const budgetMs = tuning.budgetMs ?? PEER_SCAN_BUDGET_MS;
   let entries: string[];
-  try { entries = readdirSync(procRoot); } catch { return 'scan_failed'; }
+  try { entries = readdirSync(procRoot); } catch { return { outcome: 'scan_failed', fdAccessDenied: 0 }; }
   const byNeedle = new Map<string, PeerScanJob[]>();
   for (const job of jobs) {
     const list = byNeedle.get(job.needle);
@@ -117,6 +128,7 @@ async function runPeerScanPass(procRoot: string, jobs: PeerScanJob[], tuning: Pe
   const started = Date.now();
   let sliceStart = started;
   let sinceCheck = 0;
+  let fdAccessDenied = 0;
   /** Yield once the current slice is used up; false when the budget is gone.
    *  Checked per fd as well as per process: one process can hold tens of
    *  thousands of fds (seen: 73k), a few hundred ms on its own. */
@@ -131,19 +143,32 @@ async function runPeerScanPass(procRoot: string, jobs: PeerScanJob[], tuning: Pe
     return true;
   };
   for (const entry of entries) {
-    if (!await keepGoing()) return 'budget_exceeded';
+    if (!await keepGoing()) return { outcome: 'budget_exceeded', fdAccessDenied };
     if (!/^\d+$/.test(entry)) continue;
     const pid = Number(entry);
     // One listing per process is a single syscall batch (~50ms for the 73k-fd
     // outlier above); Bun's Dir.readSync buffers the whole listing too, so a
     // streamed read would not split it further.
     let fds: string[];
-    try { fds = readdirSync(join(procRoot, entry, 'fd')); } catch { continue; }
+    try {
+      fds = readdirSync(join(procRoot, entry, 'fd'));
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'EACCES' || code === 'EPERM') fdAccessDenied += 1;
+      continue;
+    }
     let matched: Set<string> | undefined;
+    let sawFdReadDenied = false;
     for (const fd of fds) {
-      if (!await keepGoing()) return 'budget_exceeded';
+      if (!await keepGoing()) return { outcome: 'budget_exceeded', fdAccessDenied: fdAccessDenied + (sawFdReadDenied ? 1 : 0) };
       let link: string;
-      try { link = readlinkSync(join(procRoot, entry, 'fd', fd)); } catch { continue; /* raced away */ }
+      try {
+        link = readlinkSync(join(procRoot, entry, 'fd', fd));
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'EACCES' || code === 'EPERM') sawFdReadDenied = true;
+        continue; /* raced away or denied */
+      }
       if (!byNeedle.has(link) || matched?.has(link)) continue;
       (matched ??= new Set()).add(link);
       // Pin the identity now: the scan spans many event-loop turns, and a pid
@@ -151,15 +176,16 @@ async function runPeerScanPass(procRoot: string, jobs: PeerScanJob[], tuning: Pe
       const procStart = readProcStart(pid, procRoot);
       for (const job of byNeedle.get(link)!) job.holders.push({ pid, procStart });
     }
+    if (sawFdReadDenied) fdAccessDenied += 1;
   }
-  return 'completed';
+  return { outcome: 'completed', fdAccessDenied };
 }
 
-function scanSocketHolders(procRoot: string, inode: string, tuning: PeerScanTuning): Promise<PeerScanJob['holders'] | undefined> {
+function scanSocketHolders(procRoot: string, inode: string, tuning: PeerScanTuning): Promise<PeerScanBatchResult> {
   let queue = peerScanQueues.get(procRoot);
   if (!queue) { queue = { jobs: [], running: false }; peerScanQueues.set(procRoot, queue); }
   const q = queue;
-  const done = new Promise<PeerScanJob['holders'] | undefined>(resolve => {
+  const done = new Promise<PeerScanBatchResult>(resolve => {
     q.jobs.push({ needle: `socket:[${inode}]`, holders: [], resolve });
   });
   if (!q.running) {
@@ -171,17 +197,28 @@ function scanSocketHolders(procRoot: string, inode: string, tuning: PeerScanTuni
         // scanTuning, so it only differs via the internal test seam.
         while (q.jobs.length > 0) {
           const jobs = q.jobs.splice(0);
-          let outcome: PeerScanOutcome = 'scan_failed';
-          try { outcome = await runPeerScanPass(procRoot, jobs, tuning); } catch { outcome = 'scan_failed'; }
+          let passResult: { outcome: PeerScanOutcome; fdAccessDenied: number } = {
+            outcome: 'scan_failed',
+            fdAccessDenied: 0,
+          };
+          try { passResult = await runPeerScanPass(procRoot, jobs, tuning); } catch {
+            passResult = { outcome: 'scan_failed', fdAccessDenied: 0 };
+          }
           // One log line per batch, with a distinct reason: a procfs read error
           // is not a timeout, and N coalesced jobs must not log N identical lines.
-          if (outcome !== 'completed') {
+          if (passResult.outcome !== 'completed') {
             const budget = tuning.budgetMs ?? PEER_SCAN_BUDGET_MS;
-            logger.warn(outcome === 'budget_exceeded'
+            logger.warn(passResult.outcome === 'budget_exceeded'
               ? `[current-actor] socket owner scan exceeded ${budget}ms; refusing ${jobs.length} request(s)`
               : `[current-actor] socket owner scan failed while reading procfs; refusing ${jobs.length} request(s)`);
           }
-          for (const job of jobs) job.resolve(outcome === 'completed' ? job.holders : undefined);
+          for (const job of jobs) {
+            job.resolve({
+              outcome: passResult.outcome,
+              holders: passResult.outcome === 'completed' ? job.holders : [],
+              fdAccessDenied: passResult.fdAccessDenied,
+            });
+          }
         }
       } finally {
         q.running = false;
@@ -192,9 +229,14 @@ function scanSocketHolders(procRoot: string, inode: string, tuning: PeerScanTuni
   return done;
 }
 
+interface DarwinQueuedPeerScanOutcome {
+  resolution: LoopbackPeerResolution;
+  detail?: string;
+}
+
 interface DarwinQueuedPeerScanJob {
   target: DarwinPeerScanBatchTarget;
-  resolve: (result: LoopbackPeerResolution) => void;
+  resolve: (result: DarwinQueuedPeerScanOutcome) => void;
 }
 
 const darwinPeerScanQueue: { jobs: DarwinQueuedPeerScanJob[]; running: boolean } = {
@@ -202,12 +244,13 @@ const darwinPeerScanQueue: { jobs: DarwinQueuedPeerScanJob[]; running: boolean }
   running: false,
 };
 
-function scanDarwinSocketPeer(
+async function scanDarwinSocketPeer(
   clientPort: number,
   serverPort: number,
   tuning: PeerScanTuning,
+  onRefusal?: (detail: string) => void,
 ): Promise<LoopbackPeerResolution> {
-  const done = new Promise<LoopbackPeerResolution>((resolve) => {
+  const done = new Promise<DarwinQueuedPeerScanOutcome>((resolve) => {
     darwinPeerScanQueue.jobs.push({
       target: {
         clientPort,
@@ -245,8 +288,20 @@ function scanDarwinSocketPeer(
               : `[current-actor] socket owner scan failed while reading darwin libproc; refusing ${jobs.length} request(s)`);
           }
           for (const job of jobs) {
-            if (outcome !== 'completed' || job.target.pcbs.size !== 1) {
-              job.resolve({ ok: false, reason: 'peer_unresolved' });
+            if (outcome !== 'completed') {
+              job.resolve({
+                resolution: { ok: false, reason: 'peer_unresolved' },
+                detail: outcome === 'budget_exceeded' ? 'scan_budget_exceeded' : 'darwin_libproc_scan_failed',
+              });
+              continue;
+            }
+            if (job.target.pcbs.size !== 1) {
+              job.resolve({
+                resolution: { ok: false, reason: 'peer_unresolved' },
+                detail: job.target.pcbs.size === 0
+                  ? 'socket_pcb_not_found'
+                  : `ambiguous_socket_pcbs(${job.target.pcbs.size})`,
+              });
               continue;
             }
             const holders = [...job.target.holdersByPid.values()];
@@ -256,10 +311,17 @@ function scanDarwinSocketPeer(
             // `PROC_FP_SHARED`), since XNU hides exact `fg_count` and cross-UID
             // holders return `EPERM`.
             if (holders.length !== 1 || !holder?.procStart || holder.shared || holder.fdCount !== 1) {
-              job.resolve({ ok: false, reason: 'peer_unresolved' });
+              job.resolve({
+                resolution: { ok: false, reason: 'peer_unresolved' },
+                detail: holders.length === 0 ? 'no_socket_holder'
+                  : holders.length > 1 ? `multiple_socket_holders(${holders.length})`
+                  : !holder?.procStart ? `holder_proc_start_unreadable(pid=${holder.pid})`
+                  : holder.shared ? `shared_socket_fileglob(pid=${holder.pid})`
+                  : `duplicate_socket_fds(pid=${holder.pid},count=${holder.fdCount})`,
+              });
               continue;
             }
-            job.resolve({ ok: true, peer: { pid: holder.pid, procStart: holder.procStart } });
+            job.resolve({ resolution: { ok: true, peer: { pid: holder.pid, procStart: holder.procStart } } });
           }
         }
       } finally {
@@ -267,7 +329,9 @@ function scanDarwinSocketPeer(
       }
     })();
   }
-  return done;
+  const settled = await done;
+  if (!settled.resolution.ok) onRefusal?.(settled.detail ?? settled.resolution.reason);
+  return settled.resolution;
 }
 
 /** Resolve the process that owns the client half of one live loopback TCP request. */
@@ -276,10 +340,19 @@ export async function resolveLoopbackPeerProcesses(input: {
   remotePort?: number;
   localPort?: number;
   procRoot?: string;
+  /** 仅用于服务端诊断日志，报告解析失败的具体原因，不改变返回值契约。 */
+  onRefusal?: (detail: string) => void;
   /** @internal test seam */
   scanTuning?: PeerScanTuning;
 }): Promise<LoopbackPeerResolution> {
   const procRoot = input.procRoot ?? '/proc';
+  const refuse = (
+    reason: Extract<LoopbackPeerResolution, { ok: false }>['reason'],
+    detail?: string,
+  ): LoopbackPeerResolution => {
+    input.onRefusal?.(detail ?? reason);
+    return { ok: false, reason };
+  };
   // First ring: the peer address must be local (default loopback set, plus
   // BOTMUX_LOOPBACK_PEERS for hosts whose kernel reports a same-machine peer
   // as a LAN IP). This is NOT the trust boundary by itself: a remote peer can
@@ -287,24 +360,48 @@ export async function resolveLoopbackPeerProcesses(input: {
   // socket table, so the socket → fd → process lineage resolution below still
   // pins the peer to a local process. Relaxing the address ring only stops a
   // local peer with a non-standard reported address from failing before that.
-  if (!isLoopbackPeer(input.remoteAddress)) return { ok: false, reason: 'not_loopback' };
+  if (!isLoopbackPeer(input.remoteAddress)) return refuse('not_loopback');
   if (!supportsKernelProcessInspection(procRoot)) {
-    return { ok: false, reason: 'platform_unsupported' };
+    return refuse('platform_unsupported');
   }
   if (!Number.isSafeInteger(input.remotePort) || !input.remotePort
     || !Number.isSafeInteger(input.localPort) || !input.localPort) {
-    return { ok: false, reason: 'socket_unavailable' };
+    return refuse('socket_unavailable');
   }
   if (usesDarwinLibproc(procRoot)) {
-    return scanDarwinSocketPeer(input.remotePort, input.localPort, input.scanTuning ?? {});
+    return scanDarwinSocketPeer(input.remotePort, input.localPort, input.scanTuning ?? {}, input.onRefusal);
   }
   const inodes = peerSocketInodes(procRoot, input.remotePort, input.localPort);
-  if (!inodes || inodes.size !== 1) return { ok: false, reason: 'peer_unresolved' };
+  if (!inodes) return refuse('peer_unresolved', 'proc_net_tcp_unreadable');
+  if (inodes.size !== 1) {
+    return refuse(
+      'peer_unresolved',
+      inodes.size === 0 ? 'socket_inode_not_found' : `ambiguous_socket_inodes(${inodes.size})`,
+    );
+  }
   const inode = [...inodes][0];
-  const holders = await scanSocketHolders(procRoot, inode, input.scanTuning ?? {});
-  if (!holders) return { ok: false, reason: 'peer_unresolved' };
+  const scan = await scanSocketHolders(procRoot, inode, input.scanTuning ?? {});
+  if (scan.outcome !== 'completed') {
+    return refuse(
+      'peer_unresolved',
+      scan.outcome === 'budget_exceeded' ? 'scan_budget_exceeded' : 'proc_scan_failed',
+    );
+  }
   // Exactly one holder, whose start time can be read: anything else is ambiguous.
-  const [holder] = holders;
-  if (holders.length !== 1 || !holder?.procStart) return { ok: false, reason: 'peer_unresolved' };
+  const [holder] = scan.holders;
+  if (scan.holders.length === 0) {
+    return refuse(
+      'peer_unresolved',
+      scan.fdAccessDenied > 0
+        ? `no_socket_holder(fd_eacces=${scan.fdAccessDenied})`
+        : 'no_socket_holder',
+    );
+  }
+  if (scan.holders.length !== 1) {
+    return refuse('peer_unresolved', `multiple_socket_holders(${scan.holders.length})`);
+  }
+  if (!holder?.procStart) {
+    return refuse('peer_unresolved', `holder_proc_start_unreadable(pid=${holder.pid})`);
+  }
   return { ok: true, peer: { pid: holder.pid, procStart: holder.procStart } };
 }

@@ -5,7 +5,7 @@
  *
  * Run:  npx vitest run --project unit test/current-actor-peer-scan.test.ts
  */
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -189,5 +189,89 @@ describe('socket owner scan', () => {
     // acceptable; a few extra fds from earlier cases must not move the band.
     expect(totalYields).toBeGreaterThan(singlePassYields * 1.5);
     expect(totalYields).toBeLessThan(singlePassYields * 3);
+  });
+
+  it('reports specific peer_unresolved diagnostics via onRefusal without changing the return contract', async () => {
+    // 1. 找不到对应 socket inode
+    const missingDetails: string[] = [];
+    expect(await resolveLoopbackPeerProcesses({
+      remoteAddress: '127.0.0.1', remotePort: 59_999, localPort: SERVER_PORT, procRoot,
+      onRefusal: detail => missingDetails.push(detail),
+    })).toEqual({ ok: false, reason: 'peer_unresolved' });
+    expect(missingDetails).toEqual(['socket_inode_not_found']);
+
+    // 2. 多进程共享同一 socket（自建独立连接，不依赖前序用例）
+    connection(50_099, 9_000_099);
+    holdSocket(1_012, 121, 9_000_099);
+    holdSocket(1_392, 121, 9_000_099);
+    const multiDetails: string[] = [];
+    expect(await resolveLoopbackPeerProcesses({
+      remoteAddress: '127.0.0.1', remotePort: 50_099, localPort: SERVER_PORT, procRoot,
+      onRefusal: detail => multiDetails.push(detail),
+    })).toEqual({ ok: false, reason: 'peer_unresolved' });
+    expect(multiDetails).toEqual(['multiple_socket_holders(2)']);
+
+    // 3. 扫描超时
+    const budgetDetails: string[] = [];
+    expect(await resolveLoopbackPeerProcesses({
+      remoteAddress: '127.0.0.1', remotePort: 50_001, localPort: SERVER_PORT, procRoot,
+      scanTuning: { sliceMs: 0, budgetMs: 0 },
+      onRefusal: detail => budgetDetails.push(detail),
+    })).toEqual({ ok: false, reason: 'peer_unresolved' });
+    expect(budgetDetails).toEqual(['scan_budget_exceeded']);
+
+    // 4. 0 holder 且存在不可读的 /proc/<pid>/fd（模拟 setuid-root bwrap EACCES）
+    const isolatedProc = mkdtempSync(join(tmpdir(), 'peer-scan-eacces-'));
+    const blockedFdDir = join(isolatedProc, '2001', 'fd');
+    try {
+      mkdirSync(join(isolatedProc, 'net'), { recursive: true });
+      writeFileSync(join(isolatedProc, 'net', 'tcp6'), '');
+      writeFileSync(join(isolatedProc, 'net', 'tcp'), [
+        'sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode',
+        `0: 0100007F:${hex(51_001)} 0100007F:${hex(SERVER_PORT)} 01 00000000:00000000 00:00000000 00000000 1000 0 9900001`,
+      ].join('\n'));
+      mkdirSync(blockedFdDir, { recursive: true });
+      writeFileSync(join(isolatedProc, '2001', 'stat'), procStat(2001, 1, '20010'));
+      symlinkSync('socket:[9900001]', join(blockedFdDir, '3'));
+
+      // 先测试普通 0 holder（无权限拒绝）
+      writeFileSync(join(isolatedProc, 'net', 'tcp'), [
+        'sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode',
+        `0: 0100007F:${hex(51_002)} 0100007F:${hex(SERVER_PORT)} 01 00000000:00000000 00:00000000 00000000 1000 0 9900002`,
+      ].join('\n'));
+      const noHolderDetails: string[] = [];
+      expect(await resolveLoopbackPeerProcesses({
+        remoteAddress: '127.0.0.1', remotePort: 51_002, localPort: SERVER_PORT, procRoot: isolatedProc,
+        onRefusal: detail => noHolderDetails.push(detail),
+      })).toEqual({ ok: false, reason: 'peer_unresolved' });
+      expect(noHolderDetails).toEqual(['no_socket_holder']);
+
+      // 再测试 EACCES（root 用户 chmod 000 仍可读，因此仅在非 root 下断言 fd_eacces=1）
+      if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+        writeFileSync(join(isolatedProc, 'net', 'tcp'), [
+          'sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode',
+          `0: 0100007F:${hex(51_001)} 0100007F:${hex(SERVER_PORT)} 01 00000000:00000000 00:00000000 00000000 1000 0 9900001`,
+        ].join('\n'));
+        chmodSync(blockedFdDir, 0o000);
+        const eaccesDetails: string[] = [];
+        expect(await resolveLoopbackPeerProcesses({
+          remoteAddress: '127.0.0.1', remotePort: 51_001, localPort: SERVER_PORT, procRoot: isolatedProc,
+          onRefusal: detail => eaccesDetails.push(detail),
+        })).toEqual({ ok: false, reason: 'peer_unresolved' });
+        expect(eaccesDetails).toEqual(['no_socket_holder(fd_eacces=1)']);
+
+        // 目录可读（0444 缺 x 位）时 readdirSync 成功但 readlinkSync 报 EACCES，也应按 PID 计入 fd_eacces=1
+        chmodSync(blockedFdDir, 0o444);
+        const readlinkDeniedDetails: string[] = [];
+        expect(await resolveLoopbackPeerProcesses({
+          remoteAddress: '127.0.0.1', remotePort: 51_001, localPort: SERVER_PORT, procRoot: isolatedProc,
+          onRefusal: detail => readlinkDeniedDetails.push(detail),
+        })).toEqual({ ok: false, reason: 'peer_unresolved' });
+        expect(readlinkDeniedDetails).toEqual(['no_socket_holder(fd_eacces=1)']);
+      }
+    } finally {
+      try { chmodSync(blockedFdDir, 0o755); } catch { /* ignore */ }
+      rmSync(isolatedProc, { recursive: true, force: true });
+    }
   });
 });

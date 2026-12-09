@@ -31,6 +31,14 @@ vi.mock('../src/im/lark/client.js', () => ({
 
 const settle = async () => { for (let i = 0; i < 50; i++) await Promise.resolve(); };
 
+// These cases drive many real card/store scenarios through source-sliced
+// worker-pool closures. The harness now caches the worker-pool.ts parse, but
+// on the oversubscribed self-hosted CI pool the old 10s/15s per-case caps
+// still fired (one case crossed 10006ms while neighbours ran 6.7–9.7s). Use
+// the repo's common 30s slow-test budget; assertions and behaviour are
+// unchanged and a genuinely hung case still fails at this cap.
+const SLOW_POOL_TEST_TIMEOUT_MS = 30_000;
+
 describe('unified replies with an independent native CoT channel', () => {
   let dir: string;
   let bot: ReturnType<typeof getBot>;
@@ -483,7 +491,7 @@ describe('unified replies with an independent native CoT channel', () => {
     expect(new TurnReplyCardStore(dir).read(key)).toMatchObject({
       messageId: 'om_answer', phase: 'completed', displayRetired: true, externalFinal: true,
     });
-  }, 10_000);
+  }, SLOW_POOL_TEST_TIMEOUT_MS);
 
   it('does not flush buffered activity into a new card for a silent never-shown display', async () => {
     const key = { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_turn' };
@@ -596,7 +604,7 @@ describe('unified replies with an independent native CoT channel', () => {
     expect(retired.pendingCreate).toBeUndefined();
     expect(retired.pendingPatch).toBeUndefined();
     expect(retired.publishPending).toBeUndefined();
-  }, 10_000);
+  }, SLOW_POOL_TEST_TIMEOUT_MS);
 
   it('does not touch runtime or persistent display state when retirement does not own the turn', async () => {
     ds.replyCardRunningTurnId = 'om_turn';
@@ -771,7 +779,7 @@ describe('unified replies with an independent native CoT channel', () => {
     });
     expect(retired).toMatchObject({ phase: 'ambiguous', progress: ['Transcript unavailable'] });
     expect(retired?.pendingPatch).toBeUndefined();
-  }, 10_000);
+  }, SLOW_POOL_TEST_TIMEOUT_MS);
 
   it('uses the stable-UUID text outbox after a definitive human card withdrawal', async () => {
     await updateTurnReplyCard(ds, 'om_turn', { kind: 'start' }, send);
@@ -805,7 +813,7 @@ describe('unified replies with an independent native CoT channel', () => {
       larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_turn',
     })?.withdrawn).toBe(true);
     expect(send).toHaveBeenCalledOnce();
-  }, 15_000);
+  }, SLOW_POOL_TEST_TIMEOUT_MS);
 
   it('does not classify a withdrawn card as text-safe after ownership is lost', async () => {
     await updateTurnReplyCard(ds, 'om_turn', { kind: 'start' }, send);
@@ -833,7 +841,7 @@ describe('unified replies with an independent native CoT channel', () => {
     expect(new TurnReplyCardStore(dir).read({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_turn' }))
       .toMatchObject({ phase: 'ambiguous', progress: ['Transcript unavailable'] });
     expect(send).toHaveBeenCalledTimes(1);
-  }, 10_000);
+  }, SLOW_POOL_TEST_TIMEOUT_MS);
 
   it('leaves the notice fallback available when isolation is enabled during a tool PATCH', async () => {
     bot.config.cotEnabled = true;

@@ -1,4 +1,4 @@
-import { bridgeCodexUserInput, type CodexUserInputContext } from './codex-user-input.js';
+import { bridgeCodexUserInput, CodexAskAnswerInvalidError, type CodexUserInputContext } from './codex-user-input.js';
 
 export interface AtomcodeOptionChoice {
   value: string;
@@ -485,22 +485,28 @@ export async function bridgeAtomcodePermission(
   const question = formatAtomcodePermissionPrompt(params);
   let result;
   try {
-    result = await ask(context, {
-      questions: [{ id: 'permission', question, options: labels.map(label => ({ label })) }],
+    result = await ask({ ...context, permission: true }, {
+      questions: [{ id: 'permission', question, allowCustom: false, options: labels.map(label => ({ label })) }],
     }, signal);
   } catch (error) {
-    if (!signal.aborted && isAskCancellationError(error)) {
+    if (!signal.aborted && (isAskCancellationError(error) || error instanceof CodexAskAnswerInvalidError)) {
       return { outcome: { outcome: 'cancelled' } };
     }
     throw error;
   }
   signal.throwIfAborted();
 
-  const answer = result.answers.permission?.answers[0];
-  if (syntheticCancelLabel && answer === syntheticCancelLabel) {
+  const answers = result.answers.permission?.answers;
+  if (!Array.isArray(answers) || answers.length !== 1) {
+    return { outcome: { outcome: 'cancelled' } };
+  }
+  const answer = answers[0];
+  if (typeof answer !== 'string' || (syntheticCancelLabel && answer === syntheticCancelLabel)) {
     return { outcome: { outcome: 'cancelled' } };
   }
   const selected = options.find(o => o.label === answer);
-  if (!selected) throw new Error('atomcode ACP 权限请求没有有效答案');
+  if (!selected) {
+    return { outcome: { outcome: 'cancelled' } };
+  }
   return { outcome: { outcome: 'selected', optionId: selected.id } };
 }

@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, appendFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, appendFileSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PtyHandle } from '../src/adapters/cli/types.js';
@@ -317,9 +317,48 @@ if (onLinux) {
 }
 afterEach(() => { sleeper?.kill('SIGKILL'); sleeper = undefined; });
 afterAll(() => rmSync(sleeperDir, { recursive: true, force: true }));
-function liveAgyPid(): number {
-  sleeper = spawn(fakeAgy, ['30'], { stdio: 'ignore' });
-  return sleeper.pid!;
+
+/**
+ * The pid exists right after fork, but /proc/<pid>/exe still points at the
+ * test runner until the child finishes execve(fakeAgy). The adapter's live
+ * binary proof reads that symlink (inode identity), so returning the pid
+ * immediately raced the first proof read on a loaded CI host: the proof saw
+ * the runner executable, answered false, and the adapter fell back to the
+ * line-by-line path (test at the :362 assertion). Wait for the spawn event
+ * and for the exe inode to actually switch to fakeAgy before handing the pid
+ * to the adapter. Fail loudly instead of silently reintroducing the race.
+ */
+const LIVE_EXE_READY_TIMEOUT_MS = 5_000;
+
+function liveExeMatchesFakeAgy(pid: number): boolean {
+  try {
+    const live = statSync(`/proc/${pid}/exe`, { bigint: true });
+    const disk = statSync(fakeAgy, { bigint: true });
+    return live.dev === disk.dev && live.ino === disk.ino;
+  } catch {
+    return false; // ENOENT/ESRCH while exec is still in flight: keep polling
+  }
+}
+
+async function liveAgyPid(): Promise<number> {
+  const child = spawn(fakeAgy, ['30'], { stdio: 'ignore' });
+  sleeper = child;
+  const pid = child.pid!;
+  if (!onLinux) return pid;
+  await new Promise<void>((resolve, reject) => {
+    child.once('spawn', () => resolve());
+    child.once('error', reject);
+  });
+  const deadline = Date.now() + LIVE_EXE_READY_TIMEOUT_MS;
+  while (!liveExeMatchesFakeAgy(pid)) {
+    if (Date.now() >= deadline) {
+      let link = '<unreadable>';
+      try { link = readlinkSync(`/proc/${pid}/exe`); } catch { /* keep diagnostic */ }
+      throw new Error(`timed out waiting for /proc/${pid}/exe to become ${fakeAgy} (last link: ${link})`);
+    }
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  return pid;
 }
 
 describe('bracketed paste on a reattached pane without a persisted launch version', () => {
@@ -333,7 +372,7 @@ describe('bracketed paste on a reattached pane without a persisted launch versio
   }
 
   it.skipIf(!onLinux)('pastes when the live executable is proven to be the on-disk binary', async () => {
-    const { pty, ops } = tmuxLikePty({ cliPid: liveAgyPid() });
+    const { pty, ops } = tmuxLikePty({ cliPid: await liveAgyPid() });
     await reattached('1.5.12').writeInput(pty, longInput);
     expect(ops[0]).toEqual(['paste', longInput]);
   });
@@ -347,7 +386,7 @@ describe('bracketed paste on a reattached pane without a persisted launch versio
   });
 
   it.skipIf(!onLinux)('never pastes into a pre-1.5.4 binary, even a proven one', async () => {
-    const { pty, ops } = tmuxLikePty({ cliPid: liveAgyPid() });
+    const { pty, ops } = tmuxLikePty({ cliPid: await liveAgyPid() });
     await reattached('1.5.3').writeInput(pty, 'a\nb');
     expect(ops.some(op => op[0] === 'paste')).toBe(false);
   });
@@ -357,7 +396,7 @@ describe('bracketed paste on a reattached pane without a persisted launch versio
     const first = tmuxLikePty();
     await adapter.writeInput(first.pty, 'a\nb');
     expect(first.ops.some(op => op[0] === 'paste')).toBe(false);
-    const second = tmuxLikePty({ cliPid: liveAgyPid() });
+    const second = tmuxLikePty({ cliPid: await liveAgyPid() });
     await adapter.writeInput(second.pty, 'c\nd');
     expect(second.ops[0]).toEqual(['paste', 'c\nd']);
   });

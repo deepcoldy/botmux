@@ -331,6 +331,11 @@ describe('cleanPromptText: strips internal prompt metadata', () => {
     expect(out).toBe('继续');
   });
 
+  it('removes the configured botmux response-style block from bare transcript prompts', () => {
+    const out = cleanPromptText('继续\n\n<botmux_response_style>Lead with the result.</botmux_response_style>');
+    expect(out).toBe('继续');
+  });
+
   it('placeholder with alt suffix is removed like the bare form', () => {
     const out = cleanPromptText('看这个\n[图片 1: 报警前30分钟今(红)昨(蓝)同比] 其余\n[文件 2: spec.pdf] x\n正文');
     expect(out).not.toContain('图片 1');

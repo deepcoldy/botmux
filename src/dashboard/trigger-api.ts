@@ -128,7 +128,8 @@ export async function dispatchTriggerRequest(
     };
   }
 
-  const hostFields = body.runAs !== undefined || body.options?.workingDir !== undefined;
+  const hasEnv = body.options?.env !== undefined;
+  const hostFields = body.runAs !== undefined || body.options?.workingDir !== undefined || hasEnv;
   const ownerUnion = body.actorUnionId !== undefined;
   let daemonPath = '/api/trigger';
   if (webhookUser) daemonPath = '/api/trigger/webhook-user';
@@ -154,7 +155,7 @@ export async function dispatchTriggerRequest(
       ok: false,
       triggerId: newTriggerId(),
       errorCode: 'daemon_offline',
-      error: error?.message ?? 'target daemon is unavailable',
+      error: hasEnv ? 'target daemon is unavailable' : error?.message ?? 'target daemon is unavailable',
     }), { status: 502, headers: { 'content-type': 'application/json' } });
   }
   const text = await upstream.text();
@@ -238,7 +239,7 @@ export async function handleDashboardTriggerApi(
   if (!allowOwnerActor && (hasTriggerIdentityClaim(raw) || hasTriggerHostOption(raw))) {
     return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed', error: 'actor, runAs, and options.workingDir require the local Dashboard administrator token or trigger:host scope' });
   }
-  const valid = validateTriggerRequest(raw);
+  const valid = validateTriggerRequest(raw, false, allowOwnerActor);
   if (!valid.ok) return jsonRes(res, valid.status, valid.body);
 
   const body = valid.request;

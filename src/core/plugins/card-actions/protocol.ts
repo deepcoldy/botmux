@@ -59,11 +59,40 @@ export const pluginCardActionEventId = (data: CardActionData): string | undefine
     ?? optionalNonEmptyString(data.event?.event_id);
 };
 
+/**
+ * Resolve the explicit plugin action selector from a card action event:
+ * `action.value.action`. `normalizeCardActionData` also populates `action.value`
+ * from a Card 2.0 `behaviors` callback, so the modern Card 2.0 channel is
+ * covered here. This is the trusted selector channel used without provenance
+ * binding.
+ */
 export const pluginCardActionName = (data: CardActionData): string | undefined => {
   const valueAction = data.action?.value?.action;
-  if (typeof valueAction === 'string' && valueAction.trim()) return valueAction.trim();
+  return typeof valueAction === 'string' && valueAction.trim() ? valueAction.trim() : undefined;
+};
+
+/**
+ * Resolve the legacy component `name` selector (`action.name`, #1203). A
+ * component's `name` is also a schema-required identifier (Card 2.0 requires
+ * every form button, including reset, to carry a globally unique name), so the
+ * gateway may only route a name-only event through this channel when card-sender
+ * provenance binds the message to the plugin that sent the card.
+ */
+export const pluginCardActionLegacyName = (data: CardActionData): string | undefined => {
   const name = data.action?.name;
   return typeof name === 'string' && name.trim() ? name.trim() : undefined;
+};
+
+/** The Feishu message id of the card the click came from (provenance key).
+ *  Field priority matches `cardActionMessageId` in event-dispatcher:
+ *  `context.open_message_id ?? open_message_id ?? message_id`. The flat
+ *  `card.action.trigger` payload can carry only the third tier (`message_id`);
+ *  omitting it would strand provenanced legacy name events on the fallback. */
+export const pluginCardActionMessageId = (data: CardActionData): string | undefined => {
+  for (const candidate of [data.context?.open_message_id, data.open_message_id, data.message_id]) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+  }
+  return undefined;
 };
 
 export const buildPluginCardActionRequest = (
@@ -75,7 +104,8 @@ export const buildPluginCardActionRequest = (
   const operator = { ...(data.operator ?? {}) };
   const context = { ...(data.context ?? {}) };
   const messageId = optionalNonEmptyString(context.open_message_id)
-    ?? optionalNonEmptyString(data.open_message_id);
+    ?? optionalNonEmptyString(data.open_message_id)
+    ?? optionalNonEmptyString(data.message_id);
   if (messageId && !optionalNonEmptyString(context.open_message_id)) {
     context.open_message_id = messageId;
   }
