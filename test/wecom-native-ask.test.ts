@@ -10,6 +10,7 @@ import { nativeGatewayAskDecision, nativeGatewayAskSnapshots, type NativeGateway
 import { dispatchWecomAsks, wecomAskCardEvent, wecomAskText, buildWecomAskCard, type NativeAskState, type NativeAskCore } from '../src/im/wecom/gateway/native-ask.js';
 import type { WecomCardEvent, WecomInboundMessage, WecomTemplateCard } from '../src/im/wecom/protocol/types.js';
 import type { WecomBridgePolicy } from '../src/im/wecom/gateway/bridge/types.js';
+import { wecomPlatformTakes } from './helpers/wecom-card.js';
 const origin:NativeGatewayAskOrigin={sessionId:'session',turnId:'turn',workerGeneration:3,dispatchAttempt:2};
 // A private chat: the ask card goes back to the conversation the turn came from.
 const message:WecomInboundMessage={messageId:'m',userId:'alice',conversationId:'alice',chatType:'single',text:'question',attachments:[],replyContext:{requestId:'m'}};
@@ -21,12 +22,12 @@ const offersChoices=(card:WecomTemplateCard)=>!!card.checkbox||(card.button_list
 beforeEach(()=>{vi.useFakeTimers();_resetForTest();setCardDispatcher(createNativeGatewayAskDispatcher());});
 afterEach(()=>{_resetForTest();vi.useRealTimers();});
 function setup(){
- const state:NativeAskState={},cards:Array<[string,WecomTemplateCard]>=[],updates:WecomTemplateCard[]=[];
+ const state:NativeAskState={},cards:Array<[string,WecomTemplateCard]>=[],updates:WecomTemplateCard[]=[],forEveryone:boolean[]=[];
  const core:NativeAskCore={asks:async()=>nativeGatewayAskSnapshots(origin,'local_bot','http:test'),answerAsk:async(_sid,body)=>({outcome:nativeGatewayAskDecision(body,origin,'local_bot','http:test')})};
  const sendCard=async(recipient:string,card:WecomTemplateCard)=>{cards.push([recipient,card]);};
  const dispatch=()=>dispatchWecomAsks({state,core,sessionId:'session',triggerId:'turn',message,sendCard,save(){},allowed:()=>true});
- const click=(key:string,extra:Partial<WecomCardEvent>={})=>wecomAskCardEvent({state,core,event:event(cards[0][1].task_id,key,extra),save(){},allowed:user=>user==='alice',update:async card=>{updates.push(card);}});
- return {state,core,cards,updates,dispatch,click};
+ const click=(key:string,extra:Partial<WecomCardEvent>={})=>wecomAskCardEvent({state,core,event:event(cards[0][1].task_id,key,extra),save(){},allowed:user=>user==='alice',update:async(card,options)=>{updates.push(card);forEveryone.push(options?.everyone===true);}});
+ return {state,core,cards,updates,forEveryone,dispatch,click};
 }
 describe('real Ask broker through native gateway dispatcher',()=>{
  it('delivers to the private chat it came from, commits broker receipt, toggles multiple questions and resolves the actual waiting caller',async()=>{
@@ -50,7 +51,8 @@ describe('real Ask broker through native gateway dispatcher',()=>{
  });
  it('supports explicit askId text fallback without fake principals or a separate gateway broker',async()=>{
   const result=register({questions:[{prompt:'Explain',options:[],multiSelect:false,inputMode:'text'}]});const f=setup();await f.dispatch();
-  expect(f.cards[0][1].card_type).toBe('text_notice');const ask=listPendingAsks()[0];
+  // A form is answered by text: the card offers nothing to click, and is still one the platform takes.
+  expect(offersChoices(f.cards[0][1])).toBe(false);expect(wecomPlatformTakes(f.cards[0][1])).toBe(true);const ask=listPendingAsks()[0];
   expect(await wecomAskText({state:f.state,core:f.core,message:{...message,conversationId:'alice',chatType:'single',text:`/ask ${ask.askId} use the safer option`},allowed:()=>true,reply:async()=>{}})).toBe(true);
   expect(await result).toMatchObject({kind:'answered',by:'alice',comment:'use the safer option'});
  });
@@ -69,7 +71,8 @@ describe('real Ask broker through native gateway dispatcher',()=>{
  });
  it('requires explicit empty confirmation',async()=>{
   const result=register({questions:[questions[0]]});const f=setup();await f.dispatch();
-  await f.click('ask:vote');expect(f.updates.at(-1)?.button_list?.some(b=>b.key==='ask:confirm')).toBe(true);await f.click('ask:confirm');
+  await f.click('ask:vote');expect(listPendingAsks()).toHaveLength(1);
+  const confirm=f.updates.at(-1)!.button_list!.find(button=>button.style===1)!;await f.click(confirm.key);
   expect(await result).toMatchObject({kind:'answered',answers:[[]]});
  });
  // Mutation: changing the fixed page size turns this red.
@@ -142,6 +145,121 @@ describe('an ask of one choice question is a vote card', () => {
   const result=register({questions:[questions[1]]});const f=setup();await f.dispatch();
   await f.click('ask:vote',vote(['o9','x','o1']));
   expect(await result).toMatchObject({kind:'answered',answers:[['test']]});
+ });
+});
+
+// A vote is one whole answer: what the card ticked, submitted at once.
+// Mutation: submitting it as toggles of the shared draft plus a submit, taking
+// the first of several single choices, matching any question key, taking an
+// empty single choice as the default, or showing the card's guess instead of
+// the answer submitted turns these red.
+describe('a vote card submits its whole answer at once', () => {
+ const group:WecomInboundMessage={...message,conversationId:'g',chatType:'group'};
+ function fixture(){
+  const state:NativeAskState={},cards:WecomTemplateCard[]=[];
+  const updates:Array<{card:WecomTemplateCard;everyone:boolean;user:string;afterMs:number}>=[];
+  let latencyMs=0;
+  const wait=()=>latencyMs?new Promise(resolve=>setTimeout(resolve,latencyMs)):Promise.resolve();
+  const core:NativeAskCore={
+   asks:async()=>{await wait();return nativeGatewayAskSnapshots(origin,'local_bot','http:test');},
+   answerAsk:async(_sid,body)=>{await wait();return {outcome:nativeGatewayAskDecision(body,origin,'local_bot','http:test')};},
+  };
+  const dispatch=()=>dispatchWecomAsks({state,core,sessionId:'session',triggerId:'turn',message:group,sendCard:async(_to,card)=>{cards.push(card);},save(){},allowed:()=>true});
+  const click=(user:string,key:string,options:{ids?:string[];questionKey?:string;messageId?:string}={})=>{
+   const e=event(cards[0].task_id,key,{userId:user,conversationId:'g',chatType:'group',messageId:options.messageId??`${user}-${key}-${updates.length}`,
+    ...(options.ids?{selectedItems:[{questionKey:options.questionKey??'q0',optionIds:options.ids}]}:{})});
+   return wecomAskCardEvent({state,core,event:e,save(){},allowed:()=>true,update:async(card,o)=>{updates.push({card,everyone:o?.everyone===true,user,afterMs:Date.now()-e.receivedAt});}});
+  };
+  return {state,core,cards,updates,dispatch,click,latency:(ms:number)=>{latencyMs=ms;}};
+ }
+ const text=(card:WecomTemplateCard)=>JSON.stringify(card);
+ it('two people submitting together: one whole answer reaches the CLI, and the card shows that answer',async()=>{
+  for(const [question,alice,bob] of [[questions[0],['o0'],['o1']],[questions[1],['o0'],['o1']]] as const){
+   _resetForTest();setCardDispatcher(createNativeGatewayAskDispatcher());
+   const result=register({questions:[question]});const f=fixture();await f.dispatch();f.latency(40);
+   const both=Promise.all([f.click('alice','ask:vote',{ids:[...alice]}),f.click('bob','ask:vote',{ids:[...bob]})]);
+   await vi.advanceTimersByTimeAsync(1000);await both;
+   const answer=await result as {answers:string[][];by:string};
+   const chosen=(answer.by==='alice'?alice:bob).map(id=>question.options[Number(id.slice(1))]!.key);
+   expect(answer.answers,question.prompt).toEqual([chosen]);
+   const label=(key:string)=>question.options.find(option=>option.key===key)!.label;
+   const other=question.options.find(option=>!chosen.includes(option.key))!.label;
+   // Everyone sees the answer given; the other person sees that same answer.
+   expect(f.updates.filter(update=>update.everyone)).toHaveLength(1);
+   for(const update of f.updates){
+    expect(offersChoices(update.card)).toBe(false);
+    expect(text(update.card)).toContain(label(chosen[0]!));
+    expect(text(update.card)).not.toContain(other);
+   }
+  }
+ });
+ it('a double click submits the answer once; the repeat shows it again',async()=>{
+  const result=register({questions:[questions[0]]});const f=fixture();await f.dispatch();f.latency(40);
+  const both=Promise.all([f.click('alice','ask:vote',{ids:['o0'],messageId:'first'}),f.click('alice','ask:vote',{ids:['o0'],messageId:'second'})]);
+  await vi.advanceTimersByTimeAsync(1000);await both;
+  expect(await result).toMatchObject({kind:'answered',answers:[['linux']]});
+  expect(f.updates).toHaveLength(2);
+  for(const update of f.updates){expect(offersChoices(update.card)).toBe(false);expect(text(update.card)).toContain('Linux');}
+ });
+ it('updates the card within the platform\u2019s five-second window, even with twenty options ticked',async()=>{
+  const options=Array.from({length:20},(_,i)=>({key:`k${i}`,label:`Option ${i}`}));
+  const result=register({questions:[{prompt:'Pick all',multiSelect:true,options}]});const f=fixture();await f.dispatch();f.latency(250);
+  const clicked=f.click('alice','ask:vote',{ids:options.map((_,i)=>`o${i}`)});
+  await vi.advanceTimersByTimeAsync(10_000);await clicked;
+  expect(await result).toMatchObject({kind:'answered',answers:[options.map(option=>option.key)]});
+  expect(f.updates).toHaveLength(1);
+  expect(f.updates[0]!.afterMs).toBeLessThan(5000);
+ });
+ it('a single choice that is not exactly one option of its question is not taken: the ask stays open, and only the clicker gets the card back',async()=>{
+  register({questions:[{...questions[1],defaultSelectedKeys:['build']}]});const f=fixture();await f.dispatch();
+  const tries=[{ids:[]},{ids:['o7']},{ids:['o0','o1']},{ids:['o1'],questionKey:'q1'}];
+  for(const [i,attempt] of tries.entries()){
+   await f.click('alice','ask:vote',{...attempt,messageId:`try-${i}`});
+   expect(listPendingAsks(),JSON.stringify(attempt)).toHaveLength(1);
+   expect(listPendingAsks()[0]!.selections,JSON.stringify(attempt)).toEqual([['build']]);
+   expect(offersChoices(f.updates.at(-1)!.card),JSON.stringify(attempt)).toBe(true);
+   expect(f.updates.at(-1)!.everyone,JSON.stringify(attempt)).toBe(false);
+  }
+ });
+ it('unticking a pre-ticked option and confirming answers with nothing, and the card shows nothing chosen',async()=>{
+  const result=register({questions:[{...questions[0],defaultSelectedKeys:['linux']}]});const f=fixture();await f.dispatch();
+  expect(f.cards[0]!.checkbox?.option_list.map(option=>!!option.is_checked)).toEqual([true,false]);
+  await f.click('alice','ask:vote',{ids:[]});
+  expect(listPendingAsks()).toHaveLength(1);
+  const confirm=f.updates.at(-1)!.card.button_list!.find(button=>button.style===1)!;
+  await f.click('alice',confirm.key);
+  expect(await result).toMatchObject({kind:'answered',answers:[[]]});
+  expect(text(f.updates.at(-1)!.card)).not.toContain('Linux');
+  expect(f.updates.at(-1)!.everyone).toBe(true);
+ });
+ it('an answer the core does not take leaves the ask open, and only the clicker\u2019s card changes',async()=>{
+  // Two questions: a button card. The single choice of question 2 is left empty.
+  const result=register();const f=fixture();await f.dispatch();
+  await f.click('alice','ask:toggle:0:0');await f.click('alice','ask:submit');
+  expect(listPendingAsks()).toHaveLength(1);
+  expect(offersChoices(f.updates.at(-1)!.card)).toBe(true);
+  expect(f.updates.map(update=>update.everyone)).toEqual([false,false]);
+  await f.click('alice','ask:toggle:1:1');await f.click('alice','ask:submit',{messageId:'submit-again'});
+  expect(await result).toMatchObject({kind:'answered',answers:[['linux'],['test']]});
+  expect(f.updates.at(-1)!.everyone).toBe(true);
+ });
+ it('after a text answer, a click on the card learns the ask is answered and changes nothing',async()=>{
+  const result=register({questions:[questions[1]]});const f=fixture();await f.dispatch();const ask=listPendingAsks()[0]!;
+  await wecomAskText({state:f.state,core:f.core,message:{...group,text:`/ask ${ask.askId} build it`},allowed:()=>true,reply:async()=>{}});
+  await f.click('bob','ask:vote',{ids:['o1']});
+  expect(await result).toMatchObject({kind:'answered',comment:'build it'});
+  expect(offersChoices(f.updates.at(-1)!.card)).toBe(false);
+  expect(f.updates.at(-1)!.everyone).toBe(false);
+ });
+ it('more than twenty options, or an input question, keeps the button card',async()=>{
+  const many=Array.from({length:21},(_,i)=>({key:`k${i}`,label:`Option ${i}`}));
+  register({questions:[{prompt:'Many',multiSelect:false,options:many}]});
+  register({requestId:'form',questions:[{prompt:'Count',input:{type:'number',min:1,max:3},options:[{key:'a',label:'A'}],multiSelect:false}]});
+  for(const snapshot of await fixture().core.asks('session','turn')){
+   const card=buildWecomAskCard(snapshot);
+   expect(card.checkbox,snapshot.ask.questions[0]!.prompt).toBeUndefined();
+   expect(card.card_type).toBe('button_interaction');
+  }
  });
 });
 

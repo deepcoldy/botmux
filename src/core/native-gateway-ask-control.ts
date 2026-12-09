@@ -35,7 +35,14 @@ export function sameNativeGatewayAskOrigin(a: NativeGatewayAskOrigin, b: NativeG
     && a.dispatchAttempt === b.dispatchAttempt;
 }
 
-const NATIVE_GATEWAY_ANSWER_ACTIONS: ReadonlyArray<NativeGatewayAnswerAction> = ['toggle', 'submit', 'text'];
+const NATIVE_GATEWAY_ANSWER_ACTIONS: ReadonlyArray<NativeGatewayAnswerAction> = ['toggle', 'submit', 'choose', 'text'];
+
+/** `selections` of a callback when it is a list of lists of option keys. */
+function callbackSelections(value: unknown): string[][] | undefined {
+  return Array.isArray(value) && value.every(keys => Array.isArray(keys) && keys.every(key => typeof key === 'string'))
+    ? value as string[][]
+    : undefined;
+}
 
 function isNativeGatewayAnswerAction(value: unknown): value is NativeGatewayAnswerAction {
   return NATIVE_GATEWAY_ANSWER_ACTIONS.includes(value as NativeGatewayAnswerAction);
@@ -92,6 +99,7 @@ export function nativeGatewayAskDecision(
     questionIndex: typeof body.questionIndex === 'number' ? body.questionIndex : undefined,
     key: typeof body.key === 'string' ? body.key : undefined,
     text: typeof body.text === 'string' ? body.text : undefined,
+    selections: callbackSelections(body.selections),
     confirmEmpty: body.confirmEmpty === true,
   });
 }

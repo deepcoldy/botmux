@@ -7,6 +7,17 @@ export type { WecomInboundMessage, WecomMessage, WecomInboundEvent } from './typ
 
 interface Frame { cmd?: string; headers?: {req_id?: string}; body?: Record<string, unknown>; errcode?: number; errmsg?: string }
 interface Job {frame: Frame; resolve: () => void; reject: (error: Error) => void; timer?: ReturnType<typeof setTimeout>}
+/**
+ * The text of a request the platform refused — `WeCom request rejected
+ * (<errcode>): <errmsg>`, the platform's own words and no secrets — or
+ * undefined for any other error, whose message may hold addresses or keys.
+ */
+export function wecomRequestRefusal(error: unknown): string | undefined {
+  return error instanceof Error && /^WeCom request rejected \(-?\d+\)/.test(error.message)
+    ? error.message.slice(0, 200)
+    : undefined;
+}
+
 export type WecomTerminalReason = 'replaced' | 'authentication_failed' | 'reconnect_exhausted';
 export interface WecomTransportOptions {
   botId: string; secret: string;

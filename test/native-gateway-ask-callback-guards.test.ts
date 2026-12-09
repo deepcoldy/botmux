@@ -200,9 +200,12 @@ describe('a repeated answer', () => {
     await click('ask:submit', 'e2');
     await click('ask:submit', 'e3');
     await expect(result).resolves.toMatchObject({ kind: 'answered', by: 'alice' });
-    // One update shows the answer (no choices left); the repeat leaves it.
-    const answers = updates.filter(update => !update.checkbox && !(update.button_list ?? []).some(button => button.key.startsWith('ask:')));
-    expect(answers).toHaveLength(1);
-    expect(updates.at(-1)).toBe(answers[0]);
+    // After the submit, every update shows the answer (no choices left): the repeat shows it again.
+    const [, ...afterSubmit] = updates;
+    expect(afterSubmit).toHaveLength(2);
+    for (const update of afterSubmit) {
+      expect(!!update.checkbox || (update.button_list ?? []).some(button => button.key.startsWith('ask:'))).toBe(false);
+    }
+    expect(afterSubmit[1]).toEqual(afterSubmit[0]);
   });
 });

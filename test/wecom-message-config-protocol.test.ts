@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type WebSocket from 'ws';
-import { WecomTransport } from '../src/im/wecom/protocol/transport.js';
+import { WecomTransport, wecomRequestRefusal } from '../src/im/wecom/protocol/transport.js';
 import { normalizeWecomCardEvent } from '../src/im/wecom/protocol/messages.js';
 import { validateWecomMessageConfig } from '../src/im/wecom/config/message-config.js';
 import { parseWecomConfig } from '../src/im/wecom/config/config.js';
@@ -49,6 +49,26 @@ describe('WeCom message protocol follows the official SDK wire format', () => {
     expect(normalizeWecomCardEvent(tableSpelling, 'req', 'bot')?.selectedItems).toEqual([{ questionKey: 'q0', optionIds: ['o0'] }]);
     // A button click carries no selection.
     expect(normalizeWecomCardEvent(nativeEvent, 'req', 'bot')?.selectedItems).toBeUndefined();
+  });
+  // Mutation: reading only lists, or the selection only next to the nested task id, turns this red.
+  it('reads a selection of one item or one option given as a single value, wherever the click carries it', () => {
+    const click = (selection: unknown, flat = false) => ({ ...nativeEvent, event: flat
+      ? { eventtype: 'template_card_event', task_id: 'ask_task', event_key: 'ask:vote', template_card_event: { selected_items: selection } }
+      : { eventtype: 'template_card_event', template_card_event: { task_id: 'ask_task', event_key: 'ask:vote', selected_items: selection } } });
+    const one = { question_key: 'q0', option_ids: { option_id: 'o2' } };
+    for (const [selection, flat] of [[{ selected_item: one }, false], [{ selected_item: [one] }, false], [{ selected_item: one }, true]] as const) {
+      expect(normalizeWecomCardEvent(click(selection, flat), 'req', 'bot')?.selectedItems, JSON.stringify({ selection, flat }))
+        .toEqual([{ questionKey: 'q0', optionIds: ['o2'] }]);
+    }
+  });
+  // Mutation: logging any error's message, or none, turns this red.
+  it('names a request the platform refused, and nothing of any other error', async () => {
+    const { transport, socket } = await setup();
+    const refused = transport.sendCard('g', card).catch((error: unknown) => error);
+    socket.receive({ headers: socket.sent.at(-1).headers, errcode: 40008, errmsg: 'invalid message type' });
+    expect(wecomRequestRefusal(await refused)).toBe('WeCom request rejected (40008): invalid message type');
+    expect(wecomRequestRefusal(new Error('connect ECONNREFUSED 10.0.0.7:443 secret=abc'))).toBeUndefined();
+    expect(wecomRequestRefusal('WeCom request rejected (1): not an error')).toBeUndefined();
   });
   it('sends stream plus template, proactive template and user-scoped callback update with ACK sequencing', async () => {
     const { transport, socket } = await setup();

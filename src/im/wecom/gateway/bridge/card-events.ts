@@ -116,9 +116,8 @@ function answerAskCard(this: WecomBridge, event: WecomCardEvent): Promise<boolea
       && !t.revoked
       && !t.stopRequested
       && this.taskAllowed(t)),
-    // An ask is answered once for the whole chat: every member sees the card's new state.
-    update: async (card) => {
-      await this.updateCard(event, card, { everyone: true });
+    update: async (card, options) => {
+      await this.updateCard(event, card, options);
     },
   });
 }

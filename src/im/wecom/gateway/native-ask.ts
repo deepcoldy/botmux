@@ -17,6 +17,8 @@ interface AskReceipt {
   chatType: 'single' | 'group';
   status: 'sending' | 'sent' | 'uncertain';
   eventIds: Record<string, true>;
+  /** The answer a click on this card got accepted, so a later click on it shows that answer again. */
+  answer?: string[][];
 }
 
 export interface NativeAskState {
@@ -28,9 +30,12 @@ const WECOM_ASK_OPTIONS_PER_PAGE = 4;
 
 /** The most options one vote card lists (the platform's limit). */
 const WECOM_VOTE_MAX_OPTIONS = 20;
-/** The vote card's question key and the event key of its submit button. */
+/** The vote card's question key, the event key of its submit button and of the button confirming an empty answer. */
 const WECOM_VOTE_QUESTION_KEY = 'q0';
 const WECOM_VOTE_SUBMIT_KEY = 'ask:vote';
+const WECOM_VOTE_CONFIRM_EMPTY_KEY = 'ask:vote:empty';
+/** The key of a button that does nothing (a card the platform only takes with a button). */
+const WECOM_INERT_BUTTON_KEY = 'notice:ok';
 
 /** The vote card's option id for option `index`, and back. */
 const voteOptionId = (index: number) => `o${index}`;
@@ -88,7 +93,7 @@ async function answerOrStale(
  * side by side and fold any longer label. Undefined for any other ask, which
  * keeps the button card.
  */
-function wecomVoteCard(snapshot: NativeGatewayAskSnapshot, taskId: string): WecomTemplateCard | undefined {
+function wecomVoteCard(snapshot: NativeGatewayAskSnapshot, taskId: string, hint?: string): WecomTemplateCard | undefined {
   const ask = snapshot.ask;
   const question = ask.questions[0];
   if (ask.questions.length !== 1 || !question || question.input
@@ -101,7 +106,7 @@ function wecomVoteCard(snapshot: NativeGatewayAskSnapshot, taskId: string): Weco
     task_id: taskId,
     main_title: {
       title: question.prompt.length > 120 ? `${question.prompt.slice(0, 119)}…` : question.prompt,
-      desc: question.multiSelect ? '可多选，选好后点「提交」' : '选好后点「提交」',
+      desc: hint ?? (question.multiSelect ? '可多选，选好后点「提交」' : '选好后点「提交」'),
     },
     checkbox: {
       question_key: WECOM_VOTE_QUESTION_KEY,
@@ -116,14 +121,33 @@ function wecomVoteCard(snapshot: NativeGatewayAskSnapshot, taskId: string): Weco
   };
 }
 
+/** The card a vote shows when nothing was chosen: confirm the empty answer, or go back to the choices. */
+function voteEmptyConfirmCard(taskId: string, prompt: string): WecomTemplateCard {
+  return {
+    card_type: 'button_interaction',
+    task_id: taskId,
+    main_title: { title: '确认提交空答案？', desc: '一个选项都没选' },
+    sub_title_text: prompt.slice(0, 2000),
+    button_list: [
+      { text: '重新选择', key: 'ask:page:0' },
+      { text: '确认提交空答案', key: WECOM_VOTE_CONFIRM_EMPTY_KEY, style: 1 },
+    ],
+  };
+}
+
+/**
+ * The card of an ask. `hint` replaces the card's subtitle line: what was
+ * wrong with the last answer.
+ */
 export function buildWecomAskCard(
   snapshot: NativeGatewayAskSnapshot,
   page = 0,
   confirmEmpty = false,
+  hint?: string,
 ): WecomTemplateCard {
   const ask = snapshot.ask;
   const taskId = `ask_${createHash('sha256').update(JSON.stringify([ask.askId, ask.nonce, snapshot.origin])).digest('hex').slice(0, 48)}`;
-  const vote = confirmEmpty ? undefined : wecomVoteCard(snapshot, taskId);
+  const vote = confirmEmpty ? undefined : wecomVoteCard(snapshot, taskId, hint);
   if (vote) {
     return vote;
   }
@@ -149,11 +173,15 @@ export function buildWecomAskCard(
       key: confirmEmpty ? 'ask:confirm' : 'ask:submit',
       style: 1,
     });
+  } else {
+    // A form is answered by text. The card still needs a button: a notice
+    // card without a link is refused by the platform.
+    buttons.push({ text: '知道了', key: WECOM_INERT_BUTTON_KEY });
   }
   return {
-    card_type: buttons.length ? 'button_interaction' : 'text_notice',
+    card_type: 'button_interaction',
     task_id: taskId,
-    main_title: { title: '请回答 CLI 提问', desc: `${page + 1}/${pages}` },
+    main_title: { title: '请回答 CLI 提问', desc: hint ?? `${page + 1}/${pages}` },
     sub_title_text: ask.questions
       .map((q, i) => `${i + 1}. ${q.prompt}${q.multiSelect ? '（可多选）' : ''}`)
       .join('\n')
@@ -164,7 +192,7 @@ export function buildWecomAskCard(
           q.input ? (q.input.type === 'number' ? '数字' : '文字') : (q.multiSelect ? [] : q.options[0]?.key ?? ''),
         ])))}（选项及输入均按原问题校验）`
         : `\n文字回答：/ask ${ask.askId} 你的答案`),
-    ...(buttons.length ? { button_list: buttons } : {}),
+    button_list: buttons,
     card_action: { type: 0 },
   };
 }
@@ -228,8 +256,12 @@ export async function dispatchWecomAsks(ctx: {
  * A button on an ask card. Who clicked, in which chat, and whether this
  * callback is new are checked first; any of those failing stays silent. Past
  * them, an ask that can no longer be answered — its task ended as far as the
- * gateway knows (`current` false), or the core definitely refused the answer
- * as stale — turns the card into a notice without buttons.
+ * gateway knows (`current` false), or the core no longer has it open — turns
+ * the card into a notice without choices, for the whole chat.
+ *
+ * An answer is submitted whole (`choose`): what the vote card ticked, or what
+ * the button card showed. Only that answer and the notice that the ask ended
+ * are shown to the whole chat; every other update goes to the clicker alone.
  */
 export async function wecomAskCardEvent(ctx: {
   state: NativeAskState;
@@ -238,7 +270,8 @@ export async function wecomAskCardEvent(ctx: {
   event: WecomCardEvent;
   save(): void;
   allowed(user: string): boolean;
-  update(card: WecomTemplateCard): Promise<void>;
+  /** Replace the clicked card for the clicker, or with `everyone` for the whole chat. */
+  update(card: WecomTemplateCard, options?: { everyone?: boolean }): Promise<void>;
 }): Promise<boolean> {
   if (!ctx.event.taskId.startsWith('ask_')) {
     return false;
@@ -265,14 +298,14 @@ export async function wecomAskCardEvent(ctx: {
   row.eventIds[event.messageId] = true;
   ctx.save();
   if (ctx.current?.(snapshot.origin) === false) {
-    await ctx.update(staleAskCard(event.taskId));
+    await ctx.update(staleAskCard(event.taskId), { everyone: true });
     return true;
   }
   if (parts[1] === 'page') {
     await ctx.update(buildWecomAskCard(snapshot, Number(parts[2]) || 0));
     return true;
   }
-  const answer = (body: Pick<NativeGatewayAskCallback, 'action' | 'questionIndex' | 'key' | 'confirmEmpty'>) =>
+  const answer = (body: Pick<NativeGatewayAskCallback, 'action' | 'questionIndex' | 'key' | 'selections' | 'confirmEmpty'>) =>
     answerOrStale(ctx.core, snapshot.origin.sessionId, {
       origin: snapshot.origin,
       askId: ask.askId,
@@ -280,99 +313,105 @@ export async function wecomAskCardEvent(ctx: {
       by: event.userId,
       ...body,
     });
-  if (event.eventKey === WECOM_VOTE_SUBMIT_KEY) {
-    const vote = await submitVote(ctx, row, answer);
-    return settleAskClick(ctx, row, vote.result, vote.selections);
+  if (event.eventKey === WECOM_VOTE_SUBMIT_KEY || event.eventKey === WECOM_VOTE_CONFIRM_EMPTY_KEY) {
+    const question = ask.questions[0];
+    if (ask.questions.length !== 1 || !question) {
+      return true;
+    }
+    const confirmEmpty = event.eventKey === WECOM_VOTE_CONFIRM_EMPTY_KEY;
+    const selections = confirmEmpty ? [[]] : votedSelections(event, question);
+    return settleAskClick(ctx, row, await answer({ action: 'choose', selections, confirmEmpty }), selections, question.prompt);
   }
-  const questionIndex = Number(parts[2]);
-  const optionIndex = Number(parts[3]);
-  const option = ask.questions[questionIndex]?.options[optionIndex];
-  if (!['toggle', 'submit', 'confirm'].includes(parts[1]) || parts[1] === 'toggle' && !option) {
-    return true;
+  if (parts[1] === 'toggle') {
+    const questionIndex = Number(parts[2]);
+    const option = ask.questions[questionIndex]?.options[Number(parts[3])];
+    return option ? settleAskClick(ctx, row, await answer({ action: 'toggle', questionIndex, key: option.key })) : true;
   }
-  return settleAskClick(ctx, row, await answer({
-    action: parts[1] === 'toggle' ? 'toggle' : 'submit',
-    ...(option ? { questionIndex, key: option.key } : {}),
-    confirmEmpty: parts[1] === 'confirm',
-  }));
+  if (parts[1] === 'submit' || parts[1] === 'confirm') {
+    const selections = ask.questions.map((_, index) => [...(ask.selections?.[index] ?? [])]);
+    return settleAskClick(ctx, row, await answer({ action: 'choose', selections, confirmEmpty: parts[1] === 'confirm' }), selections);
+  }
+  return true;
+}
+
+/**
+ * What a vote card ticked for its question, as the ask's whole answer: the
+ * options the card carried (ids it never had are dropped). Whether it is a
+ * valid answer (a single choice is exactly one option) is the core's to say.
+ */
+function votedSelections(
+  event: WecomCardEvent,
+  question: NativeGatewayAskSnapshot['ask']['questions'][number],
+): string[][] {
+  const ids = (event.selectedItems ?? [])
+    .filter(item => item.questionKey === WECOM_VOTE_QUESTION_KEY)
+    .flatMap(item => item.optionIds);
+  const keys = [...new Set(ids
+    .map(id => question.options[voteOptionIndex(id) ?? -1]?.key)
+    .filter((key): key is string => !!key))];
+  return [keys];
 }
 
 type AskAnswer = { outcome: string } | 'stale';
 
 /**
- * A vote card's submit: bring the ask's selection to the options the card
- * carried (a toggle per difference from the selection the core holds now),
- * then submit. Stops at the first answer that is not a toggle.
- */
-async function submitVote(
-  ctx: Parameters<typeof wecomAskCardEvent>[0],
-  row: AskReceipt,
-  answer: (body: Pick<NativeGatewayAskCallback, 'action' | 'questionIndex' | 'key' | 'confirmEmpty'>) => Promise<AskAnswer>,
-): Promise<{ result: AskAnswer; selections: string[][] }> {
-  const { snapshot } = row;
-  const question = snapshot.ask.questions[0];
-  if (snapshot.ask.questions.length !== 1 || !question) {
-    return { result: { outcome: 'invalid' }, selections: [] };
-  }
-  const chosen = (ctx.event.selectedItems?.find(item => item.questionKey === WECOM_VOTE_QUESTION_KEY)?.optionIds ?? [])
-    .map(id => question.options[voteOptionIndex(id) ?? -1]?.key)
-    .filter((key): key is string => !!key);
-  const wanted = new Set(question.multiSelect ? chosen : chosen.slice(0, 1));
-  const latest = (await ctx.core.asks(snapshot.origin.sessionId, snapshot.origin.turnId))
-    .find(item => item.ask.askId === snapshot.ask.askId);
-  const held = new Set(latest?.ask.selections?.[0] ?? snapshot.ask.selections?.[0] ?? []);
-  // A single choice replaces the selection; a multiple choice flips one option.
-  const toggles = question.multiSelect
-    ? question.options.map(option => option.key).filter(key => wanted.has(key) !== held.has(key))
-    : [...wanted].filter(key => !held.has(key) || held.size !== 1);
-  for (const key of toggles) {
-    const result = await answer({ action: 'toggle', questionIndex: 0, key });
-    if (result === 'stale' || result.outcome !== 'toggled') {
-      return { result, selections: [] };
-    }
-  }
-  return { result: await answer({ action: 'submit', confirmEmpty: false }), selections: [[...wanted]] };
-}
-
-/**
- * Show on the clicked card what the core made of the click. `answered`: the
- * selection a vote submitted (a button card's is the one it last showed).
+ * Show on the clicked card what the core made of the click. `submitted`: the
+ * whole answer a `choose` sent (it is the answer the core keeps when it
+ * accepts). `votePrompt`: the click came from a vote card with this question.
  */
 async function settleAskClick(
   ctx: Parameters<typeof wecomAskCardEvent>[0],
   row: AskReceipt,
   result: AskAnswer,
-  answered?: ReadonlyArray<ReadonlyArray<string>>,
+  submitted?: ReadonlyArray<ReadonlyArray<string>>,
+  votePrompt?: string,
 ): Promise<true> {
-  const { snapshot } = row;
   const { event } = ctx;
-  const ask = snapshot.ask;
+  const { ask, origin } = row.snapshot;
   if (result === 'stale') {
-    await ctx.update(staleAskCard(event.taskId));
+    await ctx.update(staleAskCard(event.taskId), { everyone: true });
     return true;
   }
-  if (result.outcome === 'toggled') {
-    const latest = await ctx.core.asks(snapshot.origin.sessionId, snapshot.origin.turnId);
-    const next = latest.find(item => item.ask.askId === ask.askId);
-    if (next) {
-      row.snapshot = next;
-    }
+  const outcome = result.outcome;
+  if (outcome === 'accepted') {
+    row.answer = (submitted ?? []).map(keys => [...keys]);
     ctx.save();
-    await ctx.update(buildWecomAskCard(row.snapshot));
+    await ctx.update(answeredAskCard(event.taskId, ask, row.answer), { everyone: true });
     return true;
   }
-  // Someone already answered this ask (a double click, or a second person):
-  // the card already shows the submitted answer, so leave it as it is.
-  if (result.outcome === 'already_settled') {
+  // Answered before this click (a double click, a second person, a text
+  // answer): the clicker sees the answer when it came through this card, else
+  // that the ask is answered.
+  if (outcome === 'already_settled') {
+    await ctx.update(row.answer
+      ? answeredAskCard(event.taskId, ask, row.answer)
+      : wecomNoticeCard(event.taskId, '这个提问已经回答过了', '以最先提交的答案为准。'));
     return true;
   }
-  if (result.outcome === 'needs_empty_confirm') {
-    await ctx.update(buildWecomAskCard(snapshot, 0, true));
+  if (outcome === 'needs_empty_confirm') {
+    await ctx.update(votePrompt !== undefined
+      ? voteEmptyConfirmCard(event.taskId, votePrompt)
+      : buildWecomAskCard(row.snapshot, 0, true));
     return true;
   }
-  await ctx.update(result.outcome === 'accepted'
-    ? answeredAskCard(event.taskId, ask, answered ?? row.snapshot.ask.selections ?? [])
-    : wecomNoticeCard(event.taskId, '提问已失效或答案不完整'));
+  // A toggle, or an answer not taken: show the ask as the core holds it now.
+  // An answer can be refused while the ask stays open (a single choice left
+  // empty, a person the ask does not take answers from); only an ask the
+  // core no longer lists is over.
+  const latest = (await ctx.core.asks(origin.sessionId, origin.turnId)).find(item => item.ask.askId === ask.askId);
+  if (!latest) {
+    await ctx.update(outcome === 'toggled'
+      ? buildWecomAskCard(row.snapshot)
+      : staleAskCard(event.taskId), outcome === 'toggled' ? undefined : { everyone: true });
+    return true;
+  }
+  row.snapshot = latest;
+  ctx.save();
+  await ctx.update(buildWecomAskCard(latest, 0, false, outcome === 'toggled'
+    ? undefined
+    : outcome === 'stale' ? '答案不完整：单选题要选一项'
+      : outcome === 'unauthorized' ? '这个回答没有被接受：你不能这样回答这个提问'
+        : '答案没有被接受，请检查后重新提交'));
   return true;
 }
 

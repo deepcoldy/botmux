@@ -46,23 +46,24 @@ export function normalizeWecomCardEvent(raw: unknown, requestId: string, botId: 
   const chatType = body.chattype ?? 'single';
   const conversationId = chatType === 'single' ? userId : string(body.chatid);
   if (!messageId || !userId || !taskId || !eventKey || !requestId || !conversationId || (chatType !== 'single' && chatType !== 'group')) return;
-  const selectedItems = selectedCardItems(click.selected_items);
+  const selectedItems = selectedCardItems(click.selected_items ?? nested.selected_items ?? event.selected_items);
   return { messageId, botId, userId, taskId, eventKey, requestId, chatType, conversationId, receivedAt: now,
     ...(selectedItems.length ? { selectedItems } : {}) };
 }
 
+/** A list field that XML-to-JSON conversion may give as a single value when it holds one item. */
+function list(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : value === undefined || value === null ? [] : [value];
+}
+
 function selectedCardItems(raw: unknown): NonNullable<WecomCardEvent['selectedItems']> {
-  const items = object(raw).selected_item;
-  if (!Array.isArray(items)) return [];
-  return items.flatMap(rawItem => {
+  return list(object(raw).selected_item).flatMap(rawItem => {
     const item = object(rawItem);
     const questionKey = string(item.question_key);
     // The platform's field tables spell it `optionids.optionid`, its JSON
     // examples `option_ids.option_id`.
     const ids = object(item.option_ids ?? item.optionids);
-    const optionIds = ids.option_id ?? ids.optionid;
-    return questionKey && Array.isArray(optionIds)
-      ? [{ questionKey, optionIds: optionIds.filter((id): id is string => typeof id === 'string') }]
-      : [];
+    const optionIds = list(ids.option_id ?? ids.optionid).filter((id): id is string => typeof id === 'string');
+    return questionKey ? [{ questionKey, optionIds }] : [];
   });
 }
