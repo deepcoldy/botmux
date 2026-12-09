@@ -40375,7 +40375,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // operator/supervisor sees it, rather than fail-open into an inconsistent state.
   let idempotencyQuarantinedSessionIds: Set<string>;
   try {
-    idempotencyQuarantinedSessionIds = await reconcileIdempotencyLeasesOnBoot(cfg.larkAppId, getDaemonBootId());
+    idempotencyQuarantinedSessionIds = await reconcileIdempotencyLeasesOnBoot(cfg.larkAppId, getDaemonBootId(),
+      sessionStore.getOwnedSession, durableCoordinationRuntime?.mode === 'primary' && !cfg.apiOnly
+        ? durableCoordinationRuntime.store : undefined);
   } catch (err) {
     logger.error(`[idempotency] boot reconcile failed to converge — aborting bot startup (fail-closed): ${err instanceof Error ? err.message : err}`);
     throw err instanceof Error ? err : new Error(String(err));
@@ -41573,7 +41575,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           registerSessionContractPrimary(cfg.larkAppId, primaryRuntime.session, sessionId => {
             const ds = [...activeSessions.values()].find(value => value.larkAppId === cfg.larkAppId && value.session.sessionId === sessionId);
             if (ds) { retireWorkerProcessOnly(ds, 'session_contract_primary_fenced'); if (activeSessions.get(activeSessionKey(ds)) === ds) activeSessions.delete(activeSessionKey(ds)); }
-          });
+          }, durableCoordinationRuntime.store);
           eventRuntime.connect();
           void primaryRuntime.ready.then(() => {
             logger.info(`[durable-primary:${cfg.larkAppId}] runtime ready`);

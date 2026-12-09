@@ -288,6 +288,29 @@ export function recordCompletedStrict(
   });
 }
 
+/** Repair the missing second write after a committed execution. The JSON
+ * receipt has no attempt number, so the caller must prove a unique execution.
+ * Recheck pending, steer ownership and bot identity inside the writer lock. */
+export function canRecoverCompletion(result: PersistedAsyncTriggerResult): boolean {
+  return (result.status === 'pending' && !result.steerParkedBy)
+    || (result.status === 'failed' && result.reason === 'dispatch_unknown');
+}
+
+export function repairPendingCompletion(
+  sessionId: string, triggerId: string, owner: string, createdAt: number, content: string,
+): ReturnType<typeof lookup> {
+  return withFileLockSync(getFilePath(sessionId), () => {
+    const file = loadStrict(sessionId);
+    const result = file.results[triggerId];
+    if (!owner || file.ownerLarkAppId !== owner || !isValidPersistedResult(result)) return undefined;
+    if (result.createdAt === createdAt && canRecoverCompletion(result)) {
+      file.results[triggerId] = { status: 'completed', createdAt, completedAt: Date.now(), content };
+      saveStrict(sessionId, file);
+    }
+    return { triggerId, ownerLarkAppId: owner, result: file.results[triggerId] };
+  });
+}
+
 /** Park a PENDING steer-group member behind its immediate FIFO successor.
  *  Restart insurance for HTTP `options.steer` (codex-app native turn/steer):
  *  the live daemon fans the group's merged real final out in-memory; if it dies
@@ -588,6 +611,7 @@ export function lookupStrict(sessionId: string, triggerId?: string): {
 export function followSteerParkedChain(
   sessionId: string,
   firstSuccessorTurnId: string,
+  read: typeof lookup = lookup,
 ): {
   triggerId: string;
   result: PersistedAsyncTriggerResult;
@@ -598,7 +622,7 @@ export function followSteerParkedChain(
   while (next !== undefined) {
     if (visited.has(next)) return undefined;
     visited.add(next);
-    const hit = lookup(sessionId, next);
+    const hit = read(sessionId, next);
     if (!hit) return undefined;
     if (hit.result.status === 'completed' || hit.result.status === 'failed' || hit.result.status === 'interrupted') return hit;
     next = hit.result.steerParkedBy;

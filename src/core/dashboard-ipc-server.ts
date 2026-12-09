@@ -177,6 +177,7 @@ import {
   sessionEnvSessions,
   tmuxServersEnvView,
 } from './session-env-host.js';
+import { recoverAsyncCompletion, resolveAsyncCompletionSession } from './async-completion-recovery.js';
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
 import { projectCoreOnlyProgress } from './core-only-progress.js';
 import { resolveAsyncTriggerState, decideAsyncOwnership } from '../services/async-trigger-state.js';
@@ -8685,7 +8686,7 @@ function makeSessionGroupBoardFields(): (chatId: string) => { sessionGroup?: tru
 function buildAsyncTriggerLookupResponse(
   sessionId: string,
   triggerId?: string,
-  opts: { includeFailureDiagnostics?: boolean } = {},
+  opts: { includeFailureDiagnostics?: boolean; recoverySession?: Session | null } = {},
 ): TriggerResponse {
   const ds = findActiveBySessionId(sessionId);
   const storedRaw = ds?.session ?? sessionStore.getSession(sessionId);
@@ -8729,6 +8730,18 @@ function buildAsyncTriggerLookupResponse(
     }
   }
 
+  const recoverReceipt = (receipt: ReturnType<typeof asyncTriggerStore.lookup>) => {
+    const liveResult = receipt && ds?.asyncTriggerResults?.get(receipt.triggerId);
+    if (liveResult && liveResult.status !== 'pending') return receipt;
+    try {
+      return recoverAsyncCompletion(sessionId, cachedLarkAppId, receipt,
+        () => opts.recoverySession === undefined ? stored : opts.recoverySession ?? undefined);
+    } catch (err) {
+      logger.warn(`[dashboard-ipc] async result repair deferred for session=${sessionId}: ${ipcErrorText(err)}`);
+      return receipt;
+    }
+  };
+
   // HTTP steer-group restart insurance (options.steer; codex-app turn/steer): a
   // superseded member parked behind its successor carries a durable
   // `steerParkedBy` chain. Normally the live daemon fans the group's real final
@@ -8738,8 +8751,9 @@ function buildAsyncTriggerLookupResponse(
   // terminal evidence). A chain that still ends pending keeps the turn `running`.
   if (persisted?.result.status === 'pending' && persisted.result.steerParkedBy) {
     const owner = persisted.ownerLarkAppId ?? cachedLarkAppId ?? '';
-    const terminal = asyncTriggerStore.followSteerParkedChain(sessionId, persisted.result.steerParkedBy);
-    if (terminal && owner) {
+    const terminal = asyncTriggerStore.followSteerParkedChain(sessionId, persisted.result.steerParkedBy,
+      (id, turn) => recoverReceipt(asyncTriggerStore.lookup(id, turn)));
+    if (terminal && owner && (!terminal.ownerLarkAppId || terminal.ownerLarkAppId === owner)) {
       const r = terminal.result;
       const at = (r.status === 'completed' ? r.completedAt : r.status === 'interrupted' ? r.interruptedAt : r.failedAt) ?? Date.now();
       try {
@@ -8769,6 +8783,8 @@ function buildAsyncTriggerLookupResponse(
 
   const memTriggerId = triggerId || ds?.latestAsyncTriggerId;
   const memResult = ds && memTriggerId ? ds.asyncTriggerResults?.get(memTriggerId) : undefined;
+
+  if (!memTriggerId || memTriggerId === persisted?.triggerId) persisted = recoverReceipt(persisted);
 
   // Best-effort poll-side convergence for the double-fault turn (codex #818 P1-8):
   // the CONTRACT is that a double-fault returns 5xx and the caller retries with the
@@ -8857,6 +8873,53 @@ function buildAsyncTriggerLookupResponse(
     resolved.viewToken = ds.workerViewToken;
   }
   return resolved;
+}
+
+/** Async IPC entrypoints refresh the canonical primary checkpoint before the
+ * synchronous recovery walk. A coordinator/read failure degrades to the old
+ * receipt without touching local SQLite as a substitute primary authority. */
+async function buildAsyncTriggerLookupResponseWithRecovery(
+  sessionId: string,
+  triggerId?: string,
+  opts: { includeFailureDiagnostics?: boolean } = {},
+): Promise<TriggerResponse> {
+  const candidate = asyncTriggerStore.lookup(sessionId, triggerId);
+  const needsRecovery = candidate?.ownerLarkAppId === cachedLarkAppId
+    && (asyncTriggerStore.canRecoverCompletion(candidate.result)
+      || (candidate.result.status === 'pending' && !!candidate.result.steerParkedBy));
+  if (!needsRecovery) return buildAsyncTriggerLookupResponse(sessionId, triggerId, opts);
+
+  const ds = findActiveBySessionId(sessionId);
+  const stored = ds?.session ?? sessionStore.getSession(sessionId);
+  let recoverySession: Session | undefined;
+  try {
+    recoverySession = await resolveAsyncCompletionSession(stored, cachedLarkAppId);
+  } catch (err) {
+    logger.warn(`[dashboard-ipc] async result repair deferred for session=${sessionId}: ${ipcErrorText(err)}`);
+  }
+  return buildAsyncTriggerLookupResponse(sessionId, triggerId, {
+    ...opts, recoverySession: recoverySession ?? null,
+  });
+}
+
+const workflowRecoveryInFlight = new Map<string, Promise<void>>();
+
+/** The draft service polls synchronously under its file lock. Kick the same
+ * canonical recovery in the background instead of awaiting inside that lock;
+ * a later poll resolves the repaired durable receipt. */
+function scheduleWorkflowAsyncRecovery(sessionId: string, triggerId: string): void {
+  const key = JSON.stringify([cachedLarkAppId, sessionId, triggerId]);
+  if (workflowRecoveryInFlight.has(key)) return;
+  const pending = (async () => {
+    try {
+      await buildAsyncTriggerLookupResponseWithRecovery(sessionId, triggerId, { includeFailureDiagnostics: true });
+    } catch (err) {
+      logger.warn(`[dashboard-ipc] workflow async result repair deferred for session=${sessionId}: ${ipcErrorText(err)}`);
+    }
+  })().finally(() => {
+    if (workflowRecoveryInFlight.get(key) === pending) workflowRecoveryInFlight.delete(key);
+  });
+  workflowRecoveryInFlight.set(key, pending);
 }
 
 // 看板放置：dashboard 看板视图拖拽卡片后持久化列 + 列内排序位置。
@@ -9196,7 +9259,7 @@ ipcRoute('POST', '/api/headless/sessions/:sessionId/publish', requireBoundBot(as
   if (rootMessageId && !/^om_[A-Za-z0-9_-]{1,128}$/.test(rootMessageId)) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_root_message_id' });
   }
-  const result = buildAsyncTriggerLookupResponse(record.sessionId, triggerId);
+  const result = await buildAsyncTriggerLookupResponseWithRecovery(record.sessionId, triggerId);
   if (result.state !== 'completed' || result.output?.content === undefined) {
     return jsonRes(res, 409, {
       ok: false,
@@ -9309,7 +9372,7 @@ ipcRoute('POST', '/api/headless/sessions/:sessionId/bind', requireBoundBot(async
   let replayTriggerId: string | undefined;
   if (replay === 'latest') {
     if (!triggerId) return jsonRes(res, 409, { ok: false, error: 'no_trigger' });
-    const latestResult = buildAsyncTriggerLookupResponse(record.sessionId, triggerId);
+    const latestResult = await buildAsyncTriggerLookupResponseWithRecovery(record.sessionId, triggerId);
     if (latestResult.state !== 'completed' || latestResult.output?.content === undefined) {
       return jsonRes(res, 409, {
         ok: false,
@@ -9542,10 +9605,10 @@ ipcRoute('GET', '/api/sessions/:sessionId/trigger-registration', (req, res, para
   jsonRes(res, result.status, result.body);
 });
 
-ipcRoute('GET', '/api/sessions/:sessionId/trigger-result', (req, res, params) => {
+ipcRoute('GET', '/api/sessions/:sessionId/trigger-result', async (req, res, params) => {
   const url = new URL(req.url ?? '/', 'http://localhost');
   const triggerId = url.searchParams.get('triggerId') ?? undefined;
-  const result = buildAsyncTriggerLookupResponse(params.sessionId, triggerId);
+  const result = await buildAsyncTriggerLookupResponseWithRecovery(params.sessionId, triggerId);
   // Four-state semantics: the query itself succeeds (HTTP 200) for every
   // resolved state including not_found. A rejected admission whose terminal
   // write is temporarily unavailable has no resolved state to publish.
@@ -11211,8 +11274,11 @@ export function productionWorkflowDraftClarifier(): DraftClarifier {
     createHeadlessSession: (active, args) => withBotTurnAdmission(args.larkAppId, () => createHeadlessSession(active, undefined, args)),
     triggerSessionTurn,
     // In-process: the draft's failure panel shows the raw error and screen.
-    lookupTriggerResult: (sessionId, triggerId) =>
-      buildAsyncTriggerLookupResponse(sessionId, triggerId, { includeFailureDiagnostics: true }),
+    lookupTriggerResult: (sessionId, triggerId) => {
+      const result = buildAsyncTriggerLookupResponse(sessionId, triggerId, { includeFailureDiagnostics: true });
+      if (result.state === 'running') scheduleWorkflowAsyncRecovery(sessionId, triggerId);
+      return result;
+    },
     sessionStatus: (sessionId) => (findActiveBySessionId(sessionId)?.session ?? sessionStore.getOwnedSession(sessionId))?.status,
     suspendWorker,
     isSuspendable: (ds) => isSuspendableBackendType(ds.initConfig?.backendType),
