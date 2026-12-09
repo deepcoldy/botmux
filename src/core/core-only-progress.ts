@@ -34,13 +34,33 @@ export interface CoreOnlyProgress {
   usage?: CoreOnlyProgressUsage;
 }
 
-type ProgressSession = Pick<DaemonSession, 'workerGeneration' | 'lastThinkingUpdate' | 'replyExecutionStarts' | 'asyncTriggerResults' | 'principalLaneRunningTurn' | 'activeInteractiveTurn' | 'turnDispatchAttemptHighWater' | 'nativeGatewayLimit' | 'usageLimit'> & {
+type ProgressSession = Pick<DaemonSession, 'workerGeneration' | 'lastThinkingUpdate' | 'replyExecutionStarts' | 'asyncTriggerResults' | 'latestAsyncTriggerId' | 'principalLaneRunningTurn' | 'activeInteractiveTurn' | 'turnDispatchAttemptHighWater' | 'nativeGatewayLimit' | 'usageLimit'> & {
   lastNativeGatewayGoal?: { goal: NativeGoalState | null; turnId: string; dispatchAttempt?: number; workerGeneration: number };
 };
+/**
+ * Whether `triggerId` is the HTTP turn the session runs now: its result is
+ * still pending, and it is the turn the session records as running — the
+ * principal lane's, or the active interactive turn.
+ *
+ * A session that records neither falls back to the last turn dispatched to it
+ * (latestAsyncTriggerId) while it is pending. That is every native gateway
+ * session: a WeCom or DingTalk chat has no Lark owner, trigger-session.ts gives
+ * its turns no trusted caller, so no interactive turn is set, and it has no
+ * principal lane. Without this, every turn of such a session reads as not
+ * running, and its progress, goal, usage limit and asks never reach the gateway.
+ *
+ * The fallback relies on the gateway dispatching one turn of a session at a
+ * time; the core does not enforce it (it can queue a turn behind a running
+ * one). Were a second turn dispatched while the first runs, the first would
+ * read as ended — its asks end and its progress stops — and the queued one as
+ * running before it starts. Thinking, goal and limit stay keyed by turn.
+ */
 function ownsPendingTurn(ds: ProgressSession, triggerId: string): boolean {
   if (!triggerId || !ds.workerGeneration || ds.asyncTriggerResults?.get(triggerId)?.status !== 'pending') return false;
   const turn = ds.principalLaneRunningTurn;
-  return turn ? turn.turnId === triggerId && turn.workerGeneration === ds.workerGeneration : ds.activeInteractiveTurn?.turnId === triggerId;
+  if (turn) return turn.turnId === triggerId && turn.workerGeneration === ds.workerGeneration;
+  if (ds.activeInteractiveTurn) return ds.activeInteractiveTurn.turnId === triggerId;
+  return ds.latestAsyncTriggerId === triggerId;
 }
 function ownsAttempt(ds: ProgressSession, turnId: string, attempt: number | undefined): boolean {
   const highWater = ds.turnDispatchAttemptHighWater;

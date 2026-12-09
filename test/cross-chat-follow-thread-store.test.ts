@@ -20,7 +20,15 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
-import { recordBridgeReplyMarker } from '../src/services/bridge-reply-marker.js';
+import {
+  hasBridgeReplyMarker,
+  recordBridgeReplyMarker,
+  recordBridgeReplyMarkerSnapshot,
+  recoverBridgeReplyMarker,
+  recoverBridgeReplyMarkerSnapshot,
+  upsertBridgeReplyMarker,
+  type RecordBridgeReplyMarkerInput,
+} from '../src/services/bridge-reply-marker.js';
 import {
   effectiveCrossChatFollowThreadMode,
   ensureCrossChatFollowThreadAtBinding,
@@ -156,6 +164,166 @@ describe('cross-chat follow store failure and replay semantics', () => {
       }),
     })).rejects.toThrow('目标、提及或附件与已投递请求不同');
     expect(resolve()).not.toBeNull();
+  });
+
+  it('requires explicit --follow-thread-at for same-chat detoured thread sends and blocks self-binding or chat-scope', () => {
+    // Cross-chat keeps default-on and opt-out behavior.
+    expect(effectiveCrossChatFollowThreadMode({
+      targetChatId: 'oc_followed', sourceChatId: 'oc_origin', noFollowThread: false,
+    })).toBe('at');
+    expect(effectiveCrossChatFollowThreadMode({
+      targetChatId: 'oc_followed', sourceChatId: 'oc_origin', noFollowThread: true,
+    })).toBe('off');
+
+    // Same-chat thread-scope --top-level is opt-in.
+    expect(effectiveCrossChatFollowThreadMode({
+      targetChatId: 'oc_topic', sourceChatId: 'oc_topic', noFollowThread: false,
+      topLevel: true, sourceScope: 'thread', sourceRootMessageId: 'om_source_root',
+    })).toBeUndefined();
+    expect(effectiveCrossChatFollowThreadMode({
+      targetChatId: 'oc_topic', sourceChatId: 'oc_topic', noFollowThread: false,
+      followThreadAt: true, topLevel: true, sourceScope: 'thread', sourceRootMessageId: 'om_source_root',
+    })).toBe('at');
+
+    // Same-chat thread-scope --into another topic supports both explicit opt-in and opt-out tombstone.
+    expect(effectiveCrossChatFollowThreadMode({
+      targetChatId: 'oc_topic', sourceChatId: 'oc_topic', noFollowThread: false,
+      followThreadAt: true, intoRootMessageId: 'om_other_root', sourceScope: 'thread', sourceRootMessageId: 'om_source_root',
+    })).toBe('at');
+    expect(effectiveCrossChatFollowThreadMode({
+      targetChatId: 'oc_topic', sourceChatId: 'oc_topic', noFollowThread: true,
+      intoRootMessageId: 'om_other_root', sourceScope: 'thread', sourceRootMessageId: 'om_source_root',
+    })).toBe('off');
+
+    // Never self-bind the session's own topic root or ordinary in-thread replies.
+    expect(effectiveCrossChatFollowThreadMode({
+      targetChatId: 'oc_topic', sourceChatId: 'oc_topic', noFollowThread: false,
+      followThreadAt: true, intoRootMessageId: 'om_source_root', sourceScope: 'thread', sourceRootMessageId: 'om_source_root',
+    })).toBeUndefined();
+    expect(effectiveCrossChatFollowThreadMode({
+      targetChatId: 'oc_topic', sourceChatId: 'oc_topic', noFollowThread: false,
+      followThreadAt: true, sourceScope: 'thread', sourceRootMessageId: 'om_source_root',
+    })).toBeUndefined();
+
+    // --into wins over --top-level for the actual destination, including self-bind protection.
+    expect(effectiveCrossChatFollowThreadMode({
+      targetChatId: 'oc_topic', sourceChatId: 'oc_topic', noFollowThread: false,
+      followThreadAt: true, topLevel: true, intoRootMessageId: 'om_source_root',
+      sourceScope: 'thread', sourceRootMessageId: 'om_source_root',
+    })).toBeUndefined();
+    expect(effectiveCrossChatFollowThreadMode({
+      targetChatId: 'oc_topic', sourceChatId: 'oc_topic', noFollowThread: false,
+      followThreadAt: true, topLevel: true, intoRootMessageId: 'om_other_root',
+      sourceScope: 'thread', sourceRootMessageId: 'om_source_root',
+    })).toBe('at');
+
+    // Regular group chat-scope sessions never bind same-chat follow-thread.
+    expect(effectiveCrossChatFollowThreadMode({
+      targetChatId: 'oc_group', sourceChatId: 'oc_group', noFollowThread: false,
+      followThreadAt: true, topLevel: true, sourceScope: 'chat', sourceRootMessageId: 'oc_group',
+    })).toBeUndefined();
+  });
+
+  const recoveryTopologies = [
+    { topology: 'cross-chat', targetChatId: 'oc_followed', sourceSession: sessions[0] },
+    {
+      topology: 'same-chat', targetChatId: 'oc_topic',
+      sourceSession: {
+        sessionId: 'sess-a', larkAppId: 'cli_cross', chatId: 'oc_topic',
+        rootMessageId: 'om_source_root', scope: 'thread', status: 'active',
+      } as CrossChatCandidateSession,
+    },
+  ];
+  const snapshotInput = (input: RecordBridgeReplyMarkerInput) => {
+    const { content: _content, ...snapshot } = input;
+    return snapshot;
+  };
+  const lateMarkerWrites = [
+    { kind: 'upsert', write: upsertBridgeReplyMarker },
+    { kind: 'replay', write: recoverBridgeReplyMarker },
+    {
+      kind: 'snapshot replay',
+      write: (input: RecordBridgeReplyMarkerInput) => recoverBridgeReplyMarkerSnapshot(snapshotInput(input)),
+    },
+  ];
+  const freshMarkerWrites = [
+    { kind: 'marker', write: recordBridgeReplyMarker },
+    {
+      kind: 'snapshot',
+      write: (input: RecordBridgeReplyMarkerInput) => recordBridgeReplyMarkerSnapshot(snapshotInput(input)),
+    },
+  ];
+
+  describe.each(recoveryTopologies)('$topology follow-mode recovery ordering', ({ targetChatId, sourceSession }) => {
+    const marker = (mode: 'at' | 'off', messageId: string, turnId: string, sentAtMs: number) => ({
+      dataDir: tempDir, sessionId: 'sess-a', sentAtMs, messageId, turnId,
+      deliveryKind: 'detoured_send' as const, content: mode, responseKind: 'final' as const,
+      targetChatId, targetRootMessageId: 'om_root_b', crossChatFollowThread: mode,
+    });
+    const resolveTopology = () => resolveCrossChatFollowedThread({
+      dataDir: tempDir, larkAppId: 'cli_cross', chatId: targetChatId,
+      candidateRootIds: ['om_root_b'], sessions: [sourceSession],
+    });
+
+    it.each(lateMarkerWrites)('keeps a newer off after an old at $kind', ({ write }) => {
+      const oldAt = marker('at', 'om_delivery_old', 'om_turn_old', 1000);
+      recordBridgeReplyMarker(oldAt);
+      expect(resolveTopology()).toMatchObject({ sourceTurnId: 'om_turn_old' });
+      persistCrossChatFollowThreadOffBeforeProvider({
+        dataDir: tempDir, sessionId: 'sess-a', targetChatId, targetRootMessageId: 'om_root_b',
+      });
+      expect(resolveTopology()).toBeNull();
+
+      write(oldAt);
+      expect(resolveTopology()).toBeNull();
+    });
+
+    it.each(lateMarkerWrites)('keeps a newer at after an old off $kind', ({ write }) => {
+      const oldOff = marker('off', 'om_delivery_old', 'om_turn_old', 1000);
+      recordBridgeReplyMarker(oldOff);
+      recordBridgeReplyMarker(marker('at', 'om_delivery_new', 'om_turn_new', 2000));
+      expect(resolveTopology()).toMatchObject({ sourceTurnId: 'om_turn_new' });
+
+      write(oldOff);
+      expect(resolveTopology()).toMatchObject({ sourceTurnId: 'om_turn_new' });
+    });
+
+    it.each(freshMarkerWrites)('lets a fresh $kind explicitly re-enable follow after an off', ({ write }) => {
+      recordBridgeReplyMarker(marker('off', 'om_delivery_old', 'om_turn_old', 1000));
+      expect(resolveTopology()).toBeNull();
+      write(marker('at', 'om_delivery_new', 'om_turn_new', 2000));
+      expect(resolveTopology()).toMatchObject({
+        sourceTurnId: 'om_turn_new', sourceReceiptMessageId: 'om_delivery_new',
+      });
+    });
+  });
+
+  it.each([
+    { kind: 'marker', write: recoverBridgeReplyMarker },
+    {
+      kind: 'snapshot',
+      write: (input: RecordBridgeReplyMarkerInput) => recoverBridgeReplyMarkerSnapshot(snapshotInput(input)),
+    },
+  ])('does not certify a half $kind recovery before the host binding persists', ({ write }) => {
+    const pending = {
+      dataDir: tempDir, sessionId: 'sess-a', sentAtMs: 1000,
+      messageId: 'om_delivery_old', turnId: 'om_turn_old',
+      deliveryKind: 'detoured_send' as const, content: 'recover', responseKind: 'final' as const,
+      targetChatId: 'oc_followed', targetRootMessageId: 'om_root_b', crossChatFollowThread: 'at' as const,
+    };
+    const hasMarker = () => hasBridgeReplyMarker({
+      dataDir: tempDir, sessionId: 'sess-a', messageId: 'om_delivery_old',
+      turnId: 'om_turn_old', responseKind: 'final',
+    });
+    fsControl.failHostAppend = true;
+    expect(() => write(pending)).toThrow();
+    expect(hasMarker()).toBe(false);
+    expect(resolve()).toBeNull();
+
+    fsControl.failHostAppend = false;
+    write(pending);
+    expect(hasMarker()).toBe(true);
+    expect(resolve()).toMatchObject({ sourceTurnId: 'om_turn_old' });
   });
 
   it('aborts a no-turn off send before provider when the tombstone cannot persist', async () => {

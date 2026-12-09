@@ -7,6 +7,17 @@ export type { WecomInboundMessage, WecomMessage, WecomInboundEvent } from './typ
 
 interface Frame { cmd?: string; headers?: {req_id?: string}; body?: Record<string, unknown>; errcode?: number; errmsg?: string }
 interface Job {frame: Frame; resolve: () => void; reject: (error: Error) => void; timer?: ReturnType<typeof setTimeout>}
+/**
+ * The text of a request the platform refused — `WeCom request rejected
+ * (<errcode>): <errmsg>`, the platform's own words and no secrets — or
+ * undefined for any other error, whose message may hold addresses or keys.
+ */
+export function wecomRequestRefusal(error: unknown): string | undefined {
+  return error instanceof Error && /^WeCom request rejected \(-?\d+\)/.test(error.message)
+    ? error.message.slice(0, 200)
+    : undefined;
+}
+
 export type WecomTerminalReason = 'replaced' | 'authentication_failed' | 'reconnect_exhausted';
 export interface WecomTransportOptions {
   botId: string; secret: string;
@@ -212,9 +223,12 @@ export class WecomTransport {
   sendCard(conversationId: string, card: WecomTemplateCard): Promise<void> {
     return this.enqueue(`aibot_send_msg_${randomUUID()}`, 'aibot_send_msg', { chatid: conversationId, msgtype: 'template_card', template_card: card });
   }
-  updateCard(event: WecomCardEvent, card: WecomTemplateCard): Promise<void> {
+  /** Replace the clicked card for the clicker, or with `everyone` for every member of the chat (no `userids`). */
+  updateCard(event: WecomCardEvent, card: WecomTemplateCard, options?: { everyone?: boolean }): Promise<void> {
     if (Date.now() - event.receivedAt >= 5000 || card.task_id !== event.taskId || event.botId !== this.options.botId) return Promise.reject(new Error('WeCom card event expired or mismatched'));
-    return this.enqueue(event.requestId, 'aibot_respond_update_msg', { response_type: 'update_template_card', template_card: card, userids: [event.userId] });
+    return this.enqueue(event.requestId, 'aibot_respond_update_msg', {
+      response_type: 'update_template_card', template_card: card, ...(options?.everyone ? {} : { userids: [event.userId] }),
+    });
   }
   send(conversationId: string, text: string): Promise<void> { return this.sendMarkdown(conversationId, text); }
   sendMarkdown(conversationId: string, text: string): Promise<void> {

@@ -128,6 +128,9 @@ export function wecomTurnRequest(
     presentation: { thinking: 'hidden', topicMessage: null },
     options: {
       asyncReturnSessionId: true,
+      // The gateway shows this turn's `botmux ask` cards (bridge/running-turn.ts
+      // dispatchAsks). A turn handed over to another bot (bridge/peer.ts) does not.
+      nativeGatewayShowsAsks: true,
       ...(!sessionId && selected ? { connectorWorkingDirectory: selected.directory } : {}),
       ...(sessionId ? { turnIdempotencyKey: key } : { idempotencyKey: key }),
     },

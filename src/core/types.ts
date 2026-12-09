@@ -1352,6 +1352,9 @@ export interface DaemonSession {
     terminalErrorCode?: string;
     /** Fresh virtual HTTP admission has deferred, and no worker owns the input yet. */
     awaitingWorkerAdmission?: true;
+    /** The native gateway that dispatched this turn shows its asks
+     *  (options.nativeGatewayShowsAsks). In memory only. */
+    nativeGatewayShowsAsks?: true;
     /** A pre-spawn host-memory rejection awaiting its durable terminal write. */
     hostMemoryRejectedAt?: number;
     /** A deferred worker launch failure (marginal re-entry throw or refusal)
@@ -1439,6 +1442,25 @@ export interface DaemonSession {
   revokedManagedOriginCapabilities?: {
     workerGeneration: number;
     tokens: Set<string>;
+  };
+  /** Authenticated managed-origin publication/revoke order for one worker
+   * generation. The session-contract sequence is worker-wide, so the global
+   * publication high-water also fences delayed older turns. Per-execution
+   * publication/revoke evidence distinguishes a current revoke from an old-token
+   * revoke; eviction promotes that evidence into the global fail-closed fence. */
+  managedTurnOriginContractOrder?: {
+    workerGeneration: number;
+    highestSequence: number;
+    /** Latest publication observed for an execution before primary-flush
+     * admission, plus its newest proven live-revoke boundary. The global
+     * high-water preserves the ordering guarantee when this map evicts. */
+    publications: Map<string, { capability: string; sequence: number; revokedSequence?: number }>;
+    current?: {
+      capability: string;
+      turnId?: string;
+      dispatchAttempt?: number;
+      sequence: number;
+    };
   };
   /** Turns the worker typed behind the running turn (type-ahead), oldest
    *  first. Prompt-context claims evaluate them together with the managed

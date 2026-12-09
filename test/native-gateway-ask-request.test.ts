@@ -52,14 +52,18 @@ const WELL_WITHIN_DEADLINE_MS = 30_000;
 
 type GatewaySession = ReturnType<typeof gatewaySession>;
 
-/** A restored native-core session: `turn` is the gateway turn now live, if any. */
-function gatewaySession(turn?: { turnId: string; dispatchAttempt: number }, workerGeneration = 2) {
+/** A restored native-core session: `turn` is the gateway turn now live, if any.
+ * `showsAsks`: the gateway that dispatched it shows its asks (a WeCom task;
+ * not a DingTalk turn or a turn handed over from another bot). */
+function gatewaySession(turn?: { turnId: string; dispatchAttempt: number }, workerGeneration = 2, showsAsks = true) {
   return {
     larkAppId: APP, chatId: CHAT, chatType: 'p2p' as const, scope: 'chat' as const,
     session: { sessionId: SESSION, scope: 'chat', chatId: CHAT, rootMessageId: CHAT, status: 'active' } as any,
     worker: { killed: false }, workerGeneration,
     managedTurnOrigin: { capability: 'cap', ...(turn ?? {}) } as Record<string, unknown>,
-    asyncTriggerResults: new Map(turn ? [[turn.turnId, { status: 'pending' }]] : []),
+    asyncTriggerResults: new Map(turn
+      ? [[turn.turnId, { status: 'pending', ...(showsAsks ? { nativeGatewayShowsAsks: true } : {}) }]]
+      : []),
     activeInteractiveTurn: turn ? { turnId: turn.turnId } : undefined,
   };
 }
@@ -217,6 +221,14 @@ describe('botmux ask on a native gateway core', () => {
     deliverAndAnswer(ds);
     await done;
     expect(responses.at(-1)).toMatchObject({ status: 200, payload: { kind: 'answered', by: 'alice' } });
+  });
+
+  it('in a live turn whose gateway does not show asks, refuses at once as unsupported, asking nothing', async () => {
+    boot(directories(), gatewaySession({ turnId: 'turn', dispatchAttempt: 4 }, 2, false));
+    const { done, responses } = post(hookAsk({ originTurnId: 'turn', originDispatchAttempt: 4 }));
+    await done;
+    expect(responses).toEqual([{ status: 400, payload: expect.objectContaining({ error: 'unsupported' }) }]);
+    expect(listPendingAsks()).toEqual([]);
   });
 
   it('refuses an asynchronous Codex App question with an accurate error, asking nothing', async () => {

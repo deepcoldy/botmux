@@ -71,6 +71,17 @@ describe('Oncall improvement policy', () => {
     })).toThrow('invalid_analyzer');
   });
 
+  it('requires an explicit current-Bot selection and never reactivates legacy CLI routing', () => {
+    const analyzer = { kind: 'bot-cli', scope: 'current-bot' };
+    expect(normalizeOncallSelfImprovementConfig({ ...settings, analyzer })?.analyzer).toEqual(analyzer);
+    for (const legacy of [
+      { kind: 'bot-cli' }, { kind: 'bot-cli', cliId: 'codex' }, { kind: 'bot-cli', fromBot: 'cli_another' },
+      { ...analyzer, fromBot: 'cli_another' }, { ...analyzer, cliId: 'codex' }, { kind: 'unsupported' },
+    ]) {
+      expect(normalizeOncallSelfImprovementConfig({ ...settings, analyzer: legacy })?.analyzer).toEqual({ kind: 'unsupported' });
+    }
+  });
+
   it('keeps a disabled saved configuration visible when offline and in modified-only', () => {
     const saved = normalizeOncallSelfImprovementConfig({ ...settings, enabled: false });
     const offline = sparseOverridesFromRawBotConfig({ oncallSelfImprovement: saved });

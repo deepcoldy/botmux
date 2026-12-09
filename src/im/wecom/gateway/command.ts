@@ -20,7 +20,7 @@ import {
   type NativeGatewaySourceIdentity,
 } from '../../../core/native-gateway-contract.js';
 import { createWecomCoreProfileSync, WECOM_CORE_PROFILE_PUSH_TIMEOUT_MS } from './core-profile-sync.js';
-import { WecomTransport, type WecomTransportOptions } from '../protocol/transport.js';
+import { WecomTransport, wecomRequestRefusal, type WecomTransportOptions } from '../protocol/transport.js';
 import type { WecomTerminalReason } from '../protocol/transport.js';
 
 import { defaultWecomConfigFile, registerWecomConfig, wecomConfigId } from '../config/discovery.js';
@@ -306,9 +306,11 @@ export async function runWecomCommand(args: string[], deps: WecomCommandDeps = {
         ...(deps.socketFactory ? { socketFactory: deps.socketFactory } : {}),
         onCardEvent: event => bridge.receiveCardEvent(event),
         // A poisoned bridge retries nothing; its one line was logged when the state write failed.
-        onError: () => {
+        // A platform refusal keeps its code, so a rejected card or frame can be told from a dropped connection.
+        onError: error => {
           if (!bridge.poisoned) {
-            console.error('[wecom] 连接或投递失败，等待重试');
+            const refusal = wecomRequestRefusal(error);
+            console.error(`[wecom] 连接或投递失败，等待重试${refusal ? `：${refusal}` : ''}`);
           }
         },
         onConnectionState: connection => runtime.update({ connection }),

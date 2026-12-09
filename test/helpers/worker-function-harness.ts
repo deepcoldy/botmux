@@ -104,6 +104,12 @@ import { traexAutoModelPolicyKey, traexAutoModelPreflightEnabled } from '../../s
 import { traexStartupInputReady } from '../../src/core/traex-startup-input.js';
 import { TraexNativeContinuationTracker } from '../../src/core/traex-native-continuation.js';
 import { ANTIGRAVITY_PROGRAM_STATUS_BUSY_REFRESH_MAX_MS, decideFirstPromptTimeoutProgramStatus } from '../../src/core/program-status-gate.js';
+import {
+  isArgvFirstTurnTypeAheadBooted,
+  matchesFirstWritePrompt,
+  shouldArmArgvFirstTurnTypeAheadRecheck,
+  shouldFlushTypeAheadOnBusyFirstPromptTimeout,
+} from '../../src/utils/input-gate.js';
 import { traexTerminalInputBlocked } from '../../src/services/traex-terminal-session.js';
 import {
   TRAEX_FIRST_PROMPT_SLOW_POLL_MS,
@@ -615,6 +621,15 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'trackAcceptedPtyWrites') return trackAcceptedPtyWrites;
     if (key === 'hasAcceptedFrozenWriteEvidence') return hasAcceptedFrozenWriteEvidence;
     if (key === 'decideFirstPromptTimeoutProgramStatus') return decideFirstPromptTimeoutProgramStatus;
+    // PR #4914 routed firstWriteScreen's prompt matching through the shared
+    // matchesFirstWritePrompt helper. The AST-extracted function cannot see
+    // worker.ts's module import; wire the real input-gate predicates for both
+    // Node/vitest and Bun harness paths (TraeX 90s/inflight fixtures load the
+    // real firstWriteScreen and otherwise resolve the free variable to undefined).
+    if (key === 'matchesFirstWritePrompt') return matchesFirstWritePrompt;
+    if (key === 'isArgvFirstTurnTypeAheadBooted') return isArgvFirstTurnTypeAheadBooted;
+    if (key === 'shouldArmArgvFirstTurnTypeAheadRecheck') return shouldArmArgvFirstTurnTypeAheadRecheck;
+    if (key === 'shouldFlushTypeAheadOnBusyFirstPromptTimeout') return shouldFlushTypeAheadOnBusyFirstPromptTimeout;
     if (key === 'paneReplyDeliveryFromProcessTree') return paneReplyDeliveryFromProcessTree;
     if (key === 'REPLY_DELIVERY_ENV') return REPLY_DELIVERY_ENV;
     if (key === 'rewindableErrorCode') return rewindableErrorCode;
