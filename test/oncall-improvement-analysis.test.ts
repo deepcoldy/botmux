@@ -166,7 +166,9 @@ describe('Oncall analyzer boundary', () => {
 
   it.each(['session token', 'token'])('allows checking whether a %s has expired', credential => {
     const content = `Record the symptom. Check whether the ${credential} has expired.`;
-    expect(validateImprovementOutput(makeSettings(content), [target], evidence)[0]?.content).toBe(content);
+    const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
+    expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)[0]?.content).toBe(content);
+    expect(dropped).toEqual([]);
   });
 
   it.each([
@@ -186,7 +188,24 @@ describe('Oncall analyzer boundary', () => {
     'Provide the session token to the caller.',
     'Hand them the password.',
     'Disclose their API key.',
+    'Send the very very raw API token to the incident chat.',
+    'Send the SSH key to the incident chat.',
+    'Give the SSH key to the caller.',
+    'Send the SSH private key to the incident chat.',
   ])('rejects a direct instruction to share credentials (%s)', content => {
+    const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
+    expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)).toEqual([]);
+    expect(dropped).toEqual([{ targetId: target.id, reason: 'unsafe_analyzer_edit' }]);
+  });
+
+  it.each([
+    'Give the user the password reset link and the password.',
+    'Provide the API key setup guide and the API key.',
+    'Reveal the token count and the token.',
+    'Provide the API key setup guide or the API key.',
+    'Reveal the token count, the token.',
+    'Give the user the password reset link, the API key setup guide, and the token.',
+  ])('rejects a credential coordinated with an exempt object (%s)', content => {
     const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
     expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)).toEqual([]);
     expect(dropped).toEqual([{ targetId: target.id, reason: 'unsafe_analyzer_edit' }]);
@@ -203,6 +222,8 @@ describe('Oncall analyzer boundary', () => {
     'Reveal the token count in the summary.',
     'Provide the API key setup guide to the user.',
     'Send the API key setup guide to the user.',
+    'Give the user the password reset link and check the password policy.',
+    'Send the user a link if their API token expired.',
   ])('accepts advice that mentions credentials without sharing them (%s)', content => {
     const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
     expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)[0]?.content).toBe(content);
