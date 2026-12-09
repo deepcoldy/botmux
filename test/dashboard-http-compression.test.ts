@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { brotliDecompressSync, gunzipSync, gzipSync } from 'node:zlib';
@@ -8,6 +9,7 @@ import { jsonRes } from '../src/dashboard/http.js';
 import {
   CompressedAssetCache,
   encodingEtag,
+  MIN_COMPRESS_BYTES,
   ifNoneMatchMatches,
   installBufferedCompression,
   isCompressedBinaryPath,
@@ -57,6 +59,13 @@ describe('selectContentEncoding', () => {
     expect(selectContentEncoding('*')).toBe('br');
     expect(selectContentEncoding('x-gzip')).toBe('gzip');
     expect(selectContentEncoding('br;q=0, *;q=0.1')).toBe('gzip');
+  });
+
+  it('接受合法的零位小数 q=0. / q=1.（RFC qvalue），q=0. 仍表示禁止', () => {
+    expect(selectContentEncoding('br;q=0., gzip;q=0.')).toBeNull();
+    expect(selectContentEncoding('br;q=0., gzip')).toBe('gzip');
+    expect(parseAcceptEncoding('br;q=0.').get('br')).toBe(0);
+    expect(parseAcceptEncoding('gzip;q=1.').get('gzip')).toBe(1);
   });
 
   it('数组形式头（Node 原始 headers 类型）可解析', () => {
@@ -211,15 +220,21 @@ function makeCompressibleText(prefix: string, repeat: number): Buffer {
 }
 
 const bigJs = makeCompressibleText('// dashboard chunk', 900); // ~40KB
-// 刻意落在阈值之下、却高度可压缩（压缩后远小于原文）：用来钉住 1024 门槛本身，
-// 而不是被「压缩后不得变大」的兜底分支掩盖。
-const smallJs = Buffer.from(`// sub-threshold asset\n${'x'.repeat(900)}`); // ~912B < 1024
+// 刻意落在阈值之下、却高度可压缩（压缩后远小于原文）：用来钉住阈值本身，
+// 而不是被「压缩后不得变大」的兜底分支掩盖。长度从 MIN_COMPRESS_BYTES 派生，
+// 避免调整阈值时钉死字面量制造无意义红灯。
+const smallJs = Buffer.from(`// sub-threshold asset\n${'x'.repeat(MIN_COMPRESS_BYTES - 64)}`);
 const bigCss = makeCompressibleText('.dashboard-panel { color: #123456; }', 1200);
 // 1.2KB 的 PNG 魔数开头二进制（其余填充不可压缩字节也无所谓，MIME 已拦截）。
 const pngBytes = Buffer.concat([
   Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
   Buffer.alloc(2048, 0x5a),
 ]);
+// 确定性高熵、实际压缩不会变小的 JS（哈希链填充），用来钉「压缩不缩小时
+// 200 与 304 必须都回 identity + 基础 ETag」的表示一致性。
+const incompressibleJs = Buffer.concat(
+  Array.from({ length: 128 }, (_, i) => createHash('sha256').update(`incompressible-${i}`).digest()),
+); // 128 * 32 = 4096B
 
 const bigJson = {
   ok: true,
@@ -233,7 +248,8 @@ const bigJson = {
 };
 const bigJsonText = JSON.stringify(bigJson);
 // 同样刻意压在 1024 阈值之下但高度可压缩。
-const smallJson = { ok: true, note: 'y'.repeat(800) }; // ~819B < 1024
+// 同样压在阈值之下但高度可压缩；长度从 MIN_COMPRESS_BYTES 派生。
+const smallJson = { ok: true, note: 'y'.repeat(MIN_COMPRESS_BYTES - 64) };
 
 describe('压缩 HTTP 行为（真实 node:http 服务器）', () => {
   let server: Server;
@@ -309,6 +325,25 @@ describe('压缩 HTTP 行为（真实 node:http 服务器）', () => {
         });
         res.flushHeaders?.();
         return res.end(bigJsonText);
+      }
+      if (pathname === '/latin1') {
+        // end(chunk, encoding) 的编码必须被尊重：latin1 字符串按单字节编码后压缩，
+        // 不能被当成 UTF-8 重新编码（否则解压后字节数/内容都错）。
+        const latin1 = 'äöü'.repeat(1000); // 3000 个 latin1 字节 / 6000 个 UTF-8 字节
+        res.writeHead(200, { 'content-type': 'text/plain; charset=latin1' });
+        return res.end(latin1, 'latin1');
+      }
+      if (pathname === '/raw-array') {
+        // 原生 raw-array writeHead 重载必须逐字保留，不能被 Object.entries 改成数字头名。
+        res.writeHead(200, ['Content-Type', 'application/json', 'X-Test', 'yes'] as unknown as Record<string, unknown>);
+        return res.end(bigJsonText);
+      }
+      if (pathname === '/incompressible') {
+        return sendStaticAsset({
+          req, res, relPath: 'random.js', baseEtag: 'W/"4096-deadbeef"',
+          contentType: 'application/javascript', cacheControl: 'no-cache',
+          size: incompressibleJs.length, loadRaw: () => incompressibleJs, cache,
+        });
       }
       res.writeHead(404);
       res.end();
@@ -491,5 +526,40 @@ describe('压缩 HTTP 行为（真实 node:http 服务器）', () => {
     expect(r.headers['content-encoding']).toBeUndefined();
     expect(r.body.equals(Buffer.from(bigJsonText, 'utf8'))).toBe(true);
     expect(Number(r.headers['content-length'])).toBe(Buffer.byteLength(bigJsonText, 'utf8'));
+  });
+
+  it('end(string, "latin1") 的非 UTF-8 编码被尊重：压缩解压后等于 latin1 原字节', async () => {
+    const latin1 = 'äöü'.repeat(1000);
+    const r = await rawRequest(origin, '/latin1', { headers: { 'Accept-Encoding': 'gzip' } });
+    expect(r.headers['content-encoding']).toBe('gzip');
+    const restored = gunzipSync(r.body);
+    expect(restored.equals(Buffer.from(latin1, 'latin1'))).toBe(true);
+    expect(restored.length).toBe(3000); // latin1 单字节；UTF-8 会是 6000
+  });
+
+  it('raw-array writeHead 的头逐字保留，不被改写成数字头名', async () => {
+    const r = await rawRequest(origin, '/raw-array', { headers: { 'Accept-Encoding': 'br, gzip' } });
+    expect(r.headers['content-type']).toBe('application/json');
+    expect(r.headers['x-test']).toBe('yes');
+    // raw-array 走原生立即发送，拦截器不再压缩改写。
+    expect(r.headers['content-encoding']).toBeUndefined();
+    expect(r.body.equals(Buffer.from(bigJsonText, 'utf8'))).toBe(true);
+  });
+
+  it('压缩后不缩小时：200 与 304 都回 identity + 基础 ETag，不宣告编码变体', async () => {
+    const get = await rawRequest(origin, '/incompressible', { headers: { 'Accept-Encoding': 'br' } });
+    expect(get.status).toBe(200);
+    expect(get.headers['content-encoding']).toBeUndefined();
+    expect(get.headers.etag).toBe('W/"4096-deadbeef"');
+    expect(get.body.equals(incompressibleJs)).toBe(true);
+
+    // If-None-Match: * 命中资源存在性：304 必须与实际 200 表示一致（identity/基础 ETag）。
+    const notModified = await rawRequest(origin, '/incompressible', {
+      headers: { 'Accept-Encoding': 'br', 'If-None-Match': '*' },
+    });
+    expect(notModified.status).toBe(304);
+    expect(notModified.headers.etag).toBe('W/"4096-deadbeef"');
+    expect(notModified.headers['content-encoding']).toBeUndefined();
+    expect(notModified.body.length).toBe(0);
   });
 });

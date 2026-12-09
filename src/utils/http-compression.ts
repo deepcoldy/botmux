@@ -62,7 +62,8 @@ export function parseAcceptEncoding(header: AcceptEncodingHeader): Map<string, n
     if (!coding) continue;
     let q = 1;
     for (const param of params) {
-      const match = /^\s*q\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*$/i.exec(param);
+      // 允许 RFC 7231 的零位小数形式 q=0. / q=1.；小数位放宽到任意位后再收敛到 [0,1]。
+      const match = /^\s*q\s*=\s*([0-9]+(?:\.[0-9]*)?)\s*$/i.exec(param);
       if (match) {
         const parsed = Number(match[1]);
         if (Number.isFinite(parsed)) q = Math.min(1, Math.max(0, parsed));
@@ -318,34 +319,12 @@ export function sendStaticAsset(input: StaticAssetResponseInput): void {
   const negotiated: ContentEncoding | null = typeCompressible && !rangeRequested
     ? selectContentEncoding(req.headers['accept-encoding'])
     : null;
-  const sizeEligible = input.size >= MIN_COMPRESS_BYTES;
-  // 只有真正可能产出编码变体时，304 才使用带后缀的 ETag。
-  const variantEtag = negotiated && sizeEligible
-    ? encodingEtag(input.baseEtag, negotiated)
-    : input.baseEtag;
   const vary = typeCompressible ? mergeVary(res.getHeader('vary') as string | undefined) : undefined;
 
-  // 动态壳不做条件缓存：ETag 只反映磁盘文件，而票据每次请求不同。
-  if (!input.dynamic && ifNoneMatchMatches(req.headers['if-none-match'], variantEtag)) {
-    // RFC 7232：304 必须带回与对应 200 一致的 Cache-Control / Vary / ETag，
-    // 也保留 Content-Type（原 serveStatic 行为），不能因为没有 body 就丢掉。
-    const headers: Record<string, string> = {
-      'content-type': input.contentType,
-      'cache-control': input.cacheControl,
-      etag: variantEtag,
-    };
-    if (vary) headers.vary = vary;
-    if (negotiated && sizeEligible) headers['content-encoding'] = negotiated;
-    // 能从缓存得知编码后长度就带上，与对应 GET 保持一致；否则省略。
-    const cached = negotiated && sizeEligible
-      ? cache.get(input.relPath, input.baseEtag, negotiated)
-      : undefined;
-    if (cached) headers['content-length'] = String(cached.length);
-    res.writeHead(304, headers);
-    res.end();
-    return;
-  }
-
+  // 先确定真正会发送的表示：只有压缩后确实更小，才采用编码变体与带后缀 ETag。
+  // 这必须在 304 判定之前完成——否则压缩不缩小时会出现「GET 200 回 identity +
+  // 基础 ETag，而 If-None-Match 命中的 304 却宣告 br + 后缀 ETag/Content-Encoding」
+  // 的同一资源两种表示不一致。
   const raw = input.loadRaw();
   let payload: Buffer = raw;
   let usedEncoding: ContentEncoding | null = null;
@@ -363,6 +342,23 @@ export function sendStaticAsset(input: StaticAssetResponseInput): void {
       usedEncoding = negotiated;
       responseEtag = encodingEtag(input.baseEtag, negotiated);
     }
+  }
+
+  // 动态壳不做条件缓存：ETag 只反映磁盘文件，而票据每次请求不同。
+  if (!input.dynamic && ifNoneMatchMatches(req.headers['if-none-match'], responseEtag)) {
+    // RFC 7232：304 必须带回与对应 200 一致的 Cache-Control / Vary / ETag /
+    // Content-Encoding / Content-Length，也保留 Content-Type（原 serveStatic 行为）。
+    const headers: Record<string, string> = {
+      'content-type': input.contentType,
+      'cache-control': input.cacheControl,
+      etag: responseEtag,
+      'content-length': String(payload.length),
+    };
+    if (vary) headers.vary = vary;
+    if (usedEncoding) headers['content-encoding'] = usedEncoding;
+    res.writeHead(304, headers);
+    res.end();
+    return;
   }
 
   const headers: Record<string, string> = {
@@ -474,14 +470,22 @@ export function installBufferedCompression(req: IncomingMessage, res: ServerResp
     }
     const statusCode = typeof args[0] === 'number' ? args[0] : res.statusCode;
     let statusMessage: string | undefined;
-    let headers: Record<string, unknown> = {};
+    let headers: unknown;
     if (typeof args[1] === 'string') {
       statusMessage = args[1];
-      headers = (args[2] as Record<string, unknown> | undefined) ?? {};
+      headers = args[2];
     } else if (args[1] && typeof args[1] === 'object') {
-      headers = args[1] as Record<string, unknown>;
+      headers = args[1];
     }
-    pendingHead = { statusCode, statusMessage, headers };
+    // 原生 raw-array 头重载（扁平交替数组或 [k,v] 对）无法安全并入延迟合并：
+    // 逐字立即发出并视为头已提交，后续 end 只走 identity，避免 Object.entries
+    // 把数组改写成数字头名、丢掉真实头。
+    if (Array.isArray(headers)) {
+      headFlushed = true;
+      headersCommitted = true;
+      return (originalWriteHead as (...a: unknown[]) => ServerResponse)(...args);
+    }
+    pendingHead = { statusCode, statusMessage, headers: (headers as Record<string, unknown> | undefined) ?? {} };
     return res;
   }) as typeof res.writeHead;
 
@@ -510,7 +514,13 @@ export function installBufferedCompression(req: IncomingMessage, res: ServerResp
       return (originalEnd as (...a: unknown[]) => unknown)(chunk, encodingOrCallback, maybeCallback);
     }
     try {
-      const evaluation = evaluateEndChunk(req, res, chunk, streamingStarted || headersCommitted, pendingHead);
+      // end(chunk, encoding) 的 encoding 仅在第二参为字符串时存在；回调形式不传编码。
+      const stringEncoding = typeof encodingOrCallback === 'string'
+        ? encodingOrCallback as BufferEncoding
+        : undefined;
+      const evaluation = evaluateEndChunk(
+        req, res, chunk, streamingStarted || headersCommitted, pendingHead, stringEncoding,
+      );
       if (evaluation?.compressed) {
         const { compressed, vary } = evaluation;
         flushHead({
@@ -546,6 +556,7 @@ function evaluateEndChunk(
   chunk: unknown,
   streamingStarted: boolean,
   pendingHead: PendingHead | null,
+  stringEncoding?: BufferEncoding,
 ): EndEvaluation | null {
   // 已开始写体或显式 flushHeaders：头已提交，不能再改编码/长度，只能 identity。
   if (streamingStarted || res.headersSent) return null;
@@ -560,8 +571,10 @@ function evaluateEndChunk(
   const contentType = headHeader(pendingHead, res, 'content-type');
   if (!isCompressibleContentType(contentType)) return null;
 
+  // 字符串 chunk 必须按 res.end(chunk, encoding) 指定的编码落字节，
+  // 否则非 UTF-8（如 latin1）内容会被错误地按 UTF-8 重新编码后压缩。
   const body = typeof chunk === 'string'
-    ? Buffer.from(chunk)
+    ? Buffer.from(chunk, stringEncoding)
     : Buffer.isBuffer(chunk)
       ? chunk
       : chunk instanceof Uint8Array
