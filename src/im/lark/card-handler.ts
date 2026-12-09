@@ -144,7 +144,7 @@ import { cancelQueuedCardCommand, deliverCardCommand, queueCardCommand } from '.
 import { getSessionWorkingDir, buildNewTopicCliInput, getAvailableBots, persistStreamCardState, resumeSession, rememberLastCliInput, ensureSessionWhiteboard } from '../../core/session-manager.js';
 import { claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from '../../core/initial-user-turn.js';
 import { publishAttentionPatch, publishClosedSessionPatch, announcePendingRepoSession } from '../../core/session-activity.js';
-import { fallbackTurnId, rehomeReplyTargetState, inheritTurnReplyRouting } from '../../core/reply-target.js';
+import { fallbackTurnId, rehomeReplyTargetState, inheritTurnReplyRouting, voiceSummarySourceTurnId } from '../../core/reply-target.js';
 import { sendWorkerIpc } from '../../core/worker-ipc.js';
 import { stuckPageOptionAt, type StuckPageOption } from '../../core/stuck-page-catalog.js';
 import { decideStuckKeyClick } from '../../core/stuck-warning-card.js';
@@ -3904,6 +3904,21 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         logger.info(`[${tag(ds)}] voice_summary blocked for unauthorized user: ${operatorOpenId ?? '?'}`);
         return { toast: { type: 'warning', content: t('card.voice.toast_need_auth', undefined, locDs) } };
       }
+      // The summary covers the session's latest reply and goes where that reply
+      // went (see voiceSummarySourceTurnId). The button carries the same source
+      // as it stood when `botmux send` sent the card; a different one means an
+      // input was recorded after the card, so its reply is not the one that
+      // would be summarised, and the voice could land in another thread. Refuse
+      // it before the dedupe read, so a card voiced earlier gets this answer
+      // too. The stamp travels with the card and the source is persisted, so a
+      // restart changes nothing. Cards without one (sent before the button
+      // carried it, or into another session) keep the previous behaviour.
+      const voiceRoutingSourceTurnId = voiceSummarySourceTurnId(ds);
+      const cardSourceTurnId = typeof value?.source_turn_id === 'string' ? value.source_turn_id : undefined;
+      if (cardSourceTurnId && voiceRoutingSourceTurnId && cardSourceTurnId !== voiceRoutingSourceTurnId) {
+        logger.info(`[${tag(ds)}] voice_summary refused for a card sent before input ${voiceRoutingSourceTurnId}: ${cardSourceTurnId}`);
+        return { toast: { type: 'warning', content: t('card.voice.toast_stale', undefined, locDs) } };
+      }
       // Dedupe read BEFORE the busy guard: a card whose voice is already being
       // generated will have its worker back in `working`, so the busy guard would
       // otherwise shadow the "already on the way" hint with a misleading
@@ -3932,13 +3947,31 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           'application',
         ),
       };
+      // The voice summary is a turn of its own, opened like retry_last_task:
+      // runner-framed CLIs (Antigravity ACP) refuse input without a turn id.
+      // It summarises the last reply, so it takes that turn's destination
+      // (the source retry_last_task replays). The latest chat turn is not a
+      // substitute: a scheduled fire does not move it, so it can still name
+      // an older thread than the reply being summarised.
+      const voiceTurnId = `voice-${randomUUID()}`;
+      const rollbackReplyRouting = inheritTurnReplyRouting(ds, voiceRoutingSourceTurnId, voiceTurnId);
+      // `botmux send --voice` reads the turn's destination from the session
+      // file: save it before the worker can act on the turn, and admit nothing
+      // when that save fails.
+      try {
+        sessionStore.updateSession(ds.session);
+      } catch (err) {
+        rollbackReplyRouting();
+        logger.warn(
+          `[${tag(ds)}] voice_summary could not save its reply routing: `
+          + `${err instanceof Error ? err.message : String(err)}`,
+        );
+        return { toast: { type: 'warning', content: t('card.voice.toast_worker_busy', undefined, locDs) } };
+      }
       let accepted = false;
       try {
-        if (ds.worker && !ds.worker.killed) accepted = sendWorkerInput(ds, voiceInput);
-        else {
-          forkWorker(ds, voiceInput, ds.hasHistory);
-          accepted = true;
-        }
+        if (ds.worker && !ds.worker.killed) accepted = sendWorkerInput(ds, voiceInput, voiceTurnId);
+        else accepted = forkManualTurn(ds, voiceInput, voiceTurnId, forkWorker);
       } catch (err) {
         logger.warn(
           `[${tag(ds)}] voice_summary failed before acceptance: `
@@ -3946,6 +3979,15 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         );
       }
       if (!accepted) {
+        rollbackReplyRouting();
+        // Best effort: a row left behind only names a turn that never ran.
+        try { sessionStore.updateSession(ds.session); }
+        catch (err) {
+          logger.warn(
+            `[${tag(ds)}] voice_summary could not drop the refused turn's reply routing: `
+            + `${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
         return { toast: { type: 'warning', content: t('card.voice.toast_worker_busy', undefined, locDs) } };
       }
       // Burn the replay key only after live IPC or the durable activation tail

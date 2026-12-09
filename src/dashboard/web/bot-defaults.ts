@@ -148,7 +148,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     'botDefaults.oncallImproveEnabled', 'botDefaults.oncallV2Time', 'botDefaults.oncallImproveTimezone',
     'botDefaults.oncallV2Scope', 'botDefaults.oncallV2Targets', 'botDefaults.oncallV2SkillName',
     'botDefaults.oncallImproveAnalyzer', 'botDefaults.oncallImproveEndpoint', 'botDefaults.oncallImproveModel', 'botDefaults.oncallImproveKeyEnv',
-  ], aliasKeys: ['botDefaults.oncallV2Frequency', 'botDefaults.oncallV2ReviewPrompt'] },
+  ], aliasKeys: ['botDefaults.oncallV2Frequency', 'botDefaults.oncallV2ReviewPrompt', 'botDefaults.oncallImproveCurrentBotCli'] },
   { id: 'role', tab: 'common', titleKey: 'botDefaults.sectionRole', fieldKeys: ['botDefaults.profileRoles', 'roles.injectModeLabel'] },
   {
     id: 'session-mode',
@@ -165,7 +165,15 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     id: 'steward',
     tab: 'sessions',
     titleKey: 'botDefaults.sectionSteward',
-    fieldKeys: ['botDefaults.stewardEnabled', 'botDefaults.stewardChat', 'botDefaults.stewardDispatchChat', 'botDefaults.stewardWorker', 'botDefaults.stewardDecisionCards', 'botDefaults.stewardTaskBoardCard', 'botDefaults.stewardAutoJoin', 'botDefaults.stewardAutoJoinSolo', 'botDefaults.stewardCloseHints', 'botDefaults.stewardTaskHints', 'botDefaults.stewardGuide', 'botDefaults.stewardVars', 'botDefaults.stewardEffective'],
+    fieldKeys: [
+      'botDefaults.stewardEnabled', 'botDefaults.stewardChat', 'botDefaults.stewardDispatchChat', 'botDefaults.stewardWorker',
+      'botDefaults.stewardDecisionCards', 'botDefaults.stewardTaskBoardCard',
+      'botDefaults.boardCardSettings', 'botDefaults.boardCardLayout', 'botDefaults.boardCardColumns', 'botDefaults.boardCardCollapsed', 'botDefaults.boardCardSort',
+      'botDefaults.boardCardThreadJump', 'botDefaults.boardCardStats', 'botDefaults.boardCardAll',
+      'botDefaults.boardCard.headerTip', 'botDefaults.boardCard.footerTip',
+      'botDefaults.stewardAutoJoin', 'botDefaults.stewardAutoJoinSolo', 'botDefaults.stewardCloseHints',
+      'botDefaults.stewardTaskHints', 'botDefaults.stewardGuide', 'botDefaults.stewardVars', 'botDefaults.stewardEffective',
+    ],
   },
   {
     id: 'task-routing',

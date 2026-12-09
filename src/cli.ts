@@ -106,7 +106,7 @@ import {
 } from './core/dispatch-lifecycle.js';
 import { withBotSteerDirective } from './core/bot-steer-directive.js';
 import { withBotSessionDirective } from './core/topic-session-continuity.js';
-import { pickTurnReplyRequester, pickTurnReplyTarget, collectTurnWindowParticipants, dedupeParticipants } from './core/reply-target.js';
+import { pickTurnReplyRequester, pickTurnReplyTarget, collectTurnWindowParticipants, dedupeParticipants, voiceSummarySourceTurnId } from './core/reply-target.js';
 import {
   consumeAutostartUnitMarker,
   enableAutostart,
@@ -486,6 +486,8 @@ import {
   hasBridgeReplyMarker,
   recordBridgeReplyMarker,
   recordBridgeReplyMarkerSnapshot,
+  recoverBridgeReplyMarker,
+  recoverBridgeReplyMarkerSnapshot,
   upsertBridgeReplyMarker,
   withBridgeReplyMarkerLock,
 } from './services/bridge-reply-marker.js';
@@ -5603,6 +5605,8 @@ interface SessionData {
   /** Chat-scope quote chain — see Session.quoteTargetId in types.ts. */
   quoteTargetId?: string;
   currentReplyTarget?: { rootMessageId: string; turnId: string; updatedAt: string; quoteOnly?: boolean; substitute?: boolean };
+  /** See Session.lastCliInputTurnId in types.ts. */
+  lastCliInputTurnId?: string;
   /** Per-turn reply targets（见 Session.replyTargets in types.ts）——排队/并发轮次各自的回复锚点。 */
   replyTargets?: Record<string, { rootMessageId?: string; updatedAt: string; quoteOnly?: boolean; substitute?: boolean; senderOpenId?: string; participants?: import('./types.js').TurnParticipant[]; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } }>;
   /** Frozen per-turn reply contexts（见 Session.turnReplyContexts in types.ts）。
@@ -9632,8 +9636,8 @@ const SEND_HELP_BODY = [
   '       --top-level                     发顶层消息（不回复进当前话题）',
   '       --chat-id <oc_xxx>              指定目标群（默认当前话题所在群）',
   '       --into <om_xxx>                 指定回复进目标群的话题根消息（root_id）',
-  '       --follow-thread-at              跨群发送时追踪该消息话题内的 @本bot 回复回源会话（默认开启）',
-  '       --no-follow-thread              跨群发送时不追踪该消息话题内的回复回源会话',
+  '       --follow-thread-at              跨群默认开启；同群发新顶层/其他话题时显式传此项，追踪其话题内 @本bot 回复回源会话',
+  '       --no-follow-thread              关闭本次发送话题内的 @本bot 回复追踪回源会话',
   '       --attention[=kind]              举手：发消息的同时把本会话标进 dashboard',
   '                                       「需要你」列并通知你——撞到只有你能解的硬阻碍',
   '                                       （授权/拍板/缺权限）无法继续时用。消息正文即看板',
@@ -14088,12 +14092,12 @@ async function cmdSend(
         responseKind: 'final' as const,
       };
       if (final.marker) {
-        recordBridgeReplyMarkerSnapshot({ ...final.marker, ...identity });
+        recoverBridgeReplyMarkerSnapshot({ ...final.marker, ...identity });
         return;
       }
       // Pre-upgrade ledger rows have no marker snapshot. Keep their legacy
       // recovery path, but never relabel the old delivery as auxiliary/progress.
-      recordBridgeReplyMarker({
+      recoverBridgeReplyMarker({
         ...identity,
         deliveryKind: detoured ? 'detoured_send' : 'current_session_send',
         content: catchupContent,
@@ -14103,7 +14107,14 @@ async function cmdSend(
           ?? (target && target.mode !== 'plain' ? target.rootMessageId : undefined),
         targetSessionId: sid,
         crossChatFollowThread: effectiveCrossChatFollowThreadMode({
-          targetChatId, sourceChatId: (originSession ?? s).chatId, noFollowThread,
+          targetChatId,
+          sourceChatId: (originSession ?? s).chatId,
+          noFollowThread,
+          followThreadAt,
+          topLevel: sendTopLevel,
+          intoRootMessageId: sendInto,
+          sourceScope: (originSession ?? s).scope,
+          sourceRootMessageId: (originSession ?? s).rootMessageId,
         }),
         followThreadEpoch: (originSession ?? s).followThreadEpoch,
       });
@@ -14957,7 +14968,7 @@ async function cmdSend(
   const sendingToOriginSessionChat = (!overrideChatId || overrideChatId === s.chatId) && !sendInto;
   const replyingToFollowedThread = !!currentTurnId?.startsWith('om_') && originSessionId === sid
     && !!currentTurnCrossChatOrigin && !sendTopLevel && explicitQuote === undefined
-    && overrideChatId === currentTurnCrossChatOrigin.followedChatId
+    && (overrideChatId ?? s.chatId) === currentTurnCrossChatOrigin.followedChatId
     && sendInto === currentTurnCrossChatOrigin.followedRootMessageId;
   const followedThreadRequester = replyingToFollowedThread && currentTurnId
     ? pickTurnReplyRequester(s, currentTurnId) : undefined;
@@ -15218,6 +15229,11 @@ async function cmdSend(
     targetChatId: followThreadTargetChatId,
     sourceChatId: (originSession ?? s).chatId,
     noFollowThread,
+    followThreadAt,
+    topLevel: sendTopLevel,
+    intoRootMessageId: sendInto,
+    sourceScope: (originSession ?? s).scope,
+    sourceRootMessageId: (originSession ?? s).rootMessageId,
   });
   const turnRequestIdentityInput: TurnRequestIdentityInput = {
     content: expectedLinkRenderedContent,
@@ -15619,7 +15635,7 @@ async function cmdSend(
     const markerSessionId = originSessionId ?? sid;
     const markerTurnId = replayMarkerTurnId;
     if (final.marker) {
-      recordBridgeReplyMarkerSnapshot({
+      recoverBridgeReplyMarkerSnapshot({
         ...final.marker,
         dataDir: resolveDataDir(),
         sessionId: markerSessionId,
@@ -15639,7 +15655,7 @@ async function cmdSend(
     });
     const nonPatchable = asVoice || isOriginDocCommentTurn || (customCard && !customFinal)
       || pureFile || pureVideo;
-    recordBridgeReplyMarker({
+    recoverBridgeReplyMarker({
       dataDir: resolveDataDir(), sessionId: markerSessionId,
       sentAtMs: final.sentAtMs ?? final.deliveredAtMs, messageId: final.messageId,
       deliveryKind: detoured ? 'detoured_send' : 'current_session_send',
@@ -15963,6 +15979,11 @@ async function cmdSend(
         targetChatId: voicePrimaryOutputChatId,
         sourceChatId: (originSession ?? s).chatId,
         noFollowThread,
+        followThreadAt,
+        topLevel: sendTopLevel,
+        intoRootMessageId: sendInto,
+        sourceScope: (originSession ?? s).scope,
+        sourceRootMessageId: (originSession ?? s).rootMessageId,
       });
       const voiceMarkerMetadata = (): import('./services/turn-send-ledger.js').TurnSendLedgerMarkerInput => {
         const markerSessionId = originSessionId ?? sid;
@@ -16132,11 +16153,11 @@ async function cmdSend(
               turnId: markerTurnId,
             };
             if (final?.marker) {
-              recordBridgeReplyMarkerSnapshot({
+              (voiceDelivery.replayed ? recoverBridgeReplyMarkerSnapshot : recordBridgeReplyMarkerSnapshot)({
                 ...final.marker, ...identity, responseKind: 'final',
               });
             } else {
-              recordBridgeReplyMarker({
+              (voiceDelivery.replayed ? recoverBridgeReplyMarker : recordBridgeReplyMarker)({
                 ...voiceMarkerMetadata(),
                 ...identity,
                 ...(final ? { responseKind: 'final' as const } : {}),
@@ -16308,11 +16329,11 @@ async function cmdSend(
             turnId: originTurnId ?? exactDocTarget.turnId,
           };
           if (final?.marker) {
-            recordBridgeReplyMarkerSnapshot({
+            (docDelivery.replayed ? recoverBridgeReplyMarkerSnapshot : recordBridgeReplyMarkerSnapshot)({
               ...final.marker, ...identity, responseKind: 'final',
             });
           } else {
-            recordBridgeReplyMarker({
+            (docDelivery.replayed ? recoverBridgeReplyMarker : recordBridgeReplyMarker)({
               ...docMarkerMetadata(),
               ...identity,
               ...(final ? { responseKind: 'final' as const } : {}),
@@ -17778,9 +17799,17 @@ async function cmdSend(
           const { isVoiceConfigured } = await import('./services/voice/index.js');
           if (isVoiceConfigured(appId)) {
             const anchorId = (isChatScope ? s.chatId : s.rootMessageId) ?? s.chatId;
+            // source_turn_id is the session's voice summary source as this card
+            // is sent, so a click after a newer input can be told apart from
+            // the latest reply. A card sent into another session carries none:
+            // its content is not that session's reply.
+            const sourceTurnId = originSessionId === sid ? voiceSummarySourceTurnId(s) : undefined;
             voiceButton = {
               tag: 'button', text: { tag: 'plain_text', content: '🔊 语音总结' }, type: 'default',
-              behaviors: [{ type: 'callback', value: { action: 'voice_summary', session_id: sid, root_id: anchorId, lark_app_id: appId, chat_id: targetChatId } }],
+              behaviors: [{ type: 'callback', value: {
+                action: 'voice_summary', session_id: sid, root_id: anchorId, lark_app_id: appId, chat_id: targetChatId,
+                ...(sourceTurnId ? { source_turn_id: sourceTurnId } : {}),
+              } }],
             };
           }
         } catch { /* voice module/config unavailable */ }

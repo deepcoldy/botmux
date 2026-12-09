@@ -68,6 +68,7 @@ import { BlockedUsersEditor } from './blocked-users-editor.js';
 import { QuietPresetSection } from './quiet-preset-section.js';
 import { PromptCacheEditor } from './prompt-cache-editor.js';
 import { WorkspaceAgentsDialogHost, WorkspaceAgentsEditor } from './workspace-agents-editor.js';
+import { ModalDialog } from './modal-dialog.js';
 import { normalizeLauncherCommand, supportsLocalLauncher } from '../../core/cli-launcher-command.js';
 import { resolvePromptCachePolicy, type PromptCacheConfig } from '../../services/prompt-cache-policy.js';
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
@@ -205,6 +206,15 @@ import { AGENT_SECTIONS, parseStartupCommands, type AgentStartupConfig } from '.
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
 import { fetchBoards, fetchStewardGuide } from './decision-board-api.js';
 import {
+  BOARD_CARD_COLUMNS,
+  BOARD_CARD_SORTS,
+  BOARD_CARD_TIP_MAX_LENGTH,
+  TASK_BOARD_STATES,
+  resolveBoardCardConfig,
+  type BoardCardConfig,
+} from '../../core/decision-board/task-board-config.js';
+import {
+  BOARD_STATE_LABEL_KEYS,
   DECISION_BOARD_CHANGED_EVENT,
   boardSummaryHash,
   stewardErrorText,
@@ -6539,6 +6549,7 @@ function skillInjectionResolved(bot: BotDefaultsRow): string {
 interface ImprovementView {
   config: OncallSelfImprovementConfig | null;
   available: boolean;
+  botCliEligible?: boolean;
   readiness: ImprovementReadiness | null;
   nextAt: number | null;
   diagnostics?: AuthorizationDiagnostics;
@@ -7042,6 +7053,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     { id: 'rules', label: tV2('Rules'), help: tV2('RulesHelp') },
   ] as const;
   const analyzerLabel = tr(draft.analyzer.kind === 'isolated-cli' ? 'botDefaults.oncallV2LocalAnalyzer'
+    : draft.analyzer.kind === 'bot-cli' ? 'botDefaults.oncallImproveCurrentBotCli'
     : draft.analyzer.kind === 'unsupported' ? 'botDefaults.oncallImproveUnsupportedAnalyzer' : 'botDefaults.oncallImproveHttp');
   const switchToHttpAnalyzer = () => {
     setDraft(current => (current.analyzer.kind === 'openai-compatible'
@@ -7066,7 +7078,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const canSwitchToHttp = Boolean(
     latestRun?.state === 'failed'
     && isolatedCliRunErrors.has(latestRun.error ?? '')
-    && draft.analyzer.kind === 'isolated-cli',
+    && (draft.analyzer.kind === 'isolated-cli' || draft.analyzer.kind === 'bot-cli'),
   );
   const run = () => { const key = manualKey ?? oncallRequestId(); setManualKey(key); void action('run', { key }); };
   const authorize = () => void action('authorize', { config: draft });
@@ -7295,14 +7307,18 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
             <select value={draft.analyzer.kind} disabled={disabled} onChange={event => {
               const kind = event.currentTarget.value;
               setDraft({ ...draft, analyzer: kind === 'isolated-cli' ? { kind: 'isolated-cli' }
+                : kind === 'bot-cli' ? { kind: 'bot-cli', scope: 'current-bot' }
                 : { kind: 'openai-compatible', endpoint: '', model: '' } });
             }}>
               <option value="isolated-cli">{tr('botDefaults.oncallImproveIsolated')}</option>
+              <option value="bot-cli" disabled={!view?.botCliEligible}>{tr('botDefaults.oncallImproveCurrentBotCli')}</option>
               {draft.analyzer.kind === 'unsupported' && <option value="unsupported" disabled>
                 {tr('botDefaults.oncallImproveUnsupportedAnalyzer')}
               </option>}
               <option value="openai-compatible">{tr('botDefaults.oncallImproveHttp')}</option>
-            </select></label>
+            </select>
+            {draft.analyzer.kind === 'bot-cli' && <small>{tr('botDefaults.oncallImproveCurrentBotCliHelp')}</small>}
+          </label>
         </div>
         {draft.analyzer.kind === 'openai-compatible' && <div className="oncall-improve-fields">
           {(['endpoint', 'model', 'apiKeyEnv'] as const).map(key => <label key={key}><FieldTitle>{tr(key === 'endpoint' ? 'botDefaults.oncallImproveEndpoint'
@@ -11943,6 +11959,9 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   const [autoJoinSolo, setAutoJoinSolo] = useState(savedForm.autoJoinSoloGroups);
   const [decisionCards, setDecisionCards] = useState(savedForm.decisionCards);
   const [taskBoardCard, setTaskBoardCard] = useState(savedForm.taskBoardCard === true);
+  const [boardCard, setBoardCard] = useState<BoardCardConfig>(savedForm.boardCard ?? {});
+  const [boardCardOpen, setBoardCardOpen] = useState(false);
+  const savedBoardCardKey = JSON.stringify(savedForm.boardCard ?? {});
   const [closeHints, setCloseHints] = useState(savedForm.closeHints);
   const [taskHints, setTaskHints] = useState(savedForm.taskHints);
   const [guideMode, setGuideMode] = useState<StewardGuideMode>(savedForm.guideMode);
@@ -11952,6 +11971,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [guideStatus, setGuideStatus] = useState<StatusMessage>(null);
+  const [boardCardStatus, setBoardCardStatus] = useState<StatusMessage>(null);
   const [chats, setChats] = useState<GroupChat[] | null>(null);
   const [guide, setGuide] = useState<{ preset: string; effective: string } | 'offline' | null>(null);
   // 群列表要完整矩阵（memberBots），很大：只在「会话」分类打开、且开了管家时每 bot 拉一次。
@@ -11961,6 +11981,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   const dispatchPickerId = useId();
   const workerPickerId = useId();
   const guideTextId = useId();
+  const boardCardTitleId = useId();
 
   // 各自只在自己那部分的已保存值变化时同步：保存开关后不能把没保存的提示词冲掉。
   useEffect(() => { setEnabled(savedForm.enabled); }, [appId, savedForm.enabled]);
@@ -11971,6 +11992,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   useEffect(() => { setAutoJoinSolo(savedForm.autoJoinSoloGroups); }, [appId, savedForm.autoJoinSoloGroups]);
   useEffect(() => { setDecisionCards(savedForm.decisionCards); }, [appId, savedForm.decisionCards]);
   useEffect(() => { setTaskBoardCard(savedForm.taskBoardCard === true); }, [appId, savedForm.taskBoardCard]);
+  useEffect(() => { setBoardCard(JSON.parse(savedBoardCardKey)); }, [appId, savedBoardCardKey]);
   useEffect(() => { setCloseHints(savedForm.closeHints); }, [appId, savedForm.closeHints]);
   useEffect(() => { setTaskHints(savedForm.taskHints); }, [appId, savedForm.taskHints]);
   useEffect(() => {
@@ -11978,7 +12000,8 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
     setGuideText(savedForm.guideText);
   }, [appId, savedForm.guideMode, savedForm.guideText]);
   useEffect(() => { setVarRows(Object.entries(JSON.parse(savedVarsKey) as Record<string, string>)); }, [appId, savedVarsKey]);
-  useEffect(() => { setStatus(null); setGuideStatus(null); }, [appId]);
+  useEffect(() => { setStatus(null); setGuideStatus(null); setBoardCardStatus(null); setBoardCardOpen(false); }, [appId]);
+  useEffect(() => { if (!props.active || !enabled || !taskBoardCard) setBoardCardOpen(false); }, [props.active, enabled, taskBoardCard]);
 
   useEffect(() => {
     if (!props.active || !enabled) return;
@@ -12023,6 +12046,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
       saved: tr('botDefaults.stewardSaved'),
       errorText: res => stewardErrorText(res.body?.error ?? res.status, tr),
       onSaved: body => {
+        if (setSlot === setBoardCardStatus) setBoardCard(body.steward?.boardCard ?? {});
         props.patchBot(appId, { steward: body.steward ?? null });
         // 侧边栏的「决策看板」按有没有管家决定显示与否。
         window.dispatchEvent(new Event(DECISION_BOARD_CHANGED_EVENT));
@@ -12107,6 +12131,14 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
 
   const guideDirty = guideMode !== savedForm.guideMode || guideText.trim() !== savedForm.guideText.trim()
     || JSON.stringify(varRows) !== JSON.stringify(Object.entries(savedForm.vars ?? {}));
+  const card = resolveBoardCardConfig(boardCard);
+  const savedCard = resolveBoardCardConfig(savedForm.boardCard);
+  const boardCardSummary = savedForm.boardCard
+    ? [tr(`botDefaults.boardCardLayout.${savedCard.layout}`),
+      ...(savedCard.layout === 'table' ? [tr('botDefaults.boardCardSummaryColumns', { count: savedCard.columns.length })] : []),
+      tr(`botDefaults.boardCardThreadJump.${savedCard.threadJumpMode}`)].join(' · ')
+    : tr('botDefaults.boardCardDefault');
+  const boardCardDirty = JSON.stringify(boardCard) !== savedBoardCardKey;
   const chatOptions = chats
     ? [...chats, ...(chatId && !chats.some(chat => chat.chatId === chatId) ? [{ chatId }] : [])]
     : (chatId ? [{ chatId }] : []);
@@ -12193,6 +12225,106 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
             help={tr('botDefaults.stewardTaskBoardCardHelp')}
             onChange={toggleTaskBoardCard}
           />
+          {taskBoardCard ? (
+            <>
+            <button type="button" className="bd-steward-card-entry" data-action="open-board-card" disabled={busy}
+              aria-haspopup="dialog" onClick={() => { setBoardCard(savedForm.boardCard ?? {}); setBoardCardStatus(null); setBoardCardOpen(true); }}>
+              <FieldTitle>{tr('botDefaults.boardCardSettings')}</FieldTitle>
+              <small data-steward-card-summary>{boardCardSummary}</small>
+              <span aria-hidden="true">›</span>
+            </button>
+            <ModalDialog open={boardCardOpen} className="bd-dialog bd-steward-card-dialog" aria-labelledby={boardCardTitleId}
+              backdropClose={false} onRequestClose={() => { if (!busy) setBoardCardOpen(false); }} onClose={() => setBoardCardOpen(false)}>
+            {boardCardOpen ? <div className="bd-steward-card-settings" data-steward-card-settings aria-busy={busy}>
+              <div className="bd-steward-card-head">
+                <button type="button" data-action="back-board-card" disabled={busy} onClick={() => setBoardCardOpen(false)}>{tr('botDefaults.boardCardBack')}</button>
+                <h3 id={boardCardTitleId}>{tr('botDefaults.boardCardSettings')}</h3>
+              </div>
+              <p className="bd-section-note">{tr('botDefaults.boardCardSettingsHelp')}</p>
+              <div className="bd-row"><div className="bd-field">
+                <FieldTitle>{tr('botDefaults.boardCardLayout')}</FieldTitle>
+                <DropdownField dataInput="boardCardLayout" ariaLabel={tr('botDefaults.boardCardLayout')}
+                  value={card.layout} disabled={busy}
+                  options={(['compact', 'table'] as const).map(value => ({ value, label: tr(`botDefaults.boardCardLayout.${value === 'compact' ? 'compactDefault' : value}`) }))}
+                  onChange={layout => setBoardCard(current => ({ ...current, layout }))} />
+              </div></div>
+              {card.layout === 'table' ? (
+                <>
+                  <div className="bd-row"><div className="bd-field">
+                    <FieldTitle help={tr('botDefaults.boardCardColumnsHelp')}>{tr('botDefaults.boardCardColumns')}</FieldTitle>
+                    <div className="bd-steward-mode" role="group" aria-label={tr('botDefaults.boardCardColumns')}>
+                      {BOARD_CARD_COLUMNS.map(column => <label className="bd-inline-check" key={column}>
+                        <input type="checkbox" data-board-card-column={column} checked={card.columns.includes(column)}
+                          disabled={busy || (card.columns.length === 1 && card.columns.includes(column))}
+                          onChange={event => {
+                            const checked = event.currentTarget.checked;
+                            setBoardCard(current => {
+                              const selected = resolveBoardCardConfig(current).columns;
+                              const columns = BOARD_CARD_COLUMNS.filter(value => value === column ? checked : selected.includes(value));
+                              return columns.length ? { ...current, columns } : current;
+                            });
+                          }} />
+                        <span>{tr(`botDefaults.boardCardColumn.${column}`)}</span>
+                      </label>)}
+                    </div>
+                  </div></div>
+                  <div className="bd-row"><div className="bd-field">
+                    <FieldTitle>{tr('botDefaults.boardCardCollapsed')}</FieldTitle>
+                    <div className="bd-steward-mode" role="group" aria-label={tr('botDefaults.boardCardCollapsed')}>
+                      {TASK_BOARD_STATES.map(state => <label className="bd-inline-check" key={state}>
+                        <input type="checkbox" data-board-card-collapse={state} checked={card.collapsedStates.includes(state)} disabled={busy}
+                          onChange={event => {
+                            const checked = event.currentTarget.checked;
+                            setBoardCard(current => {
+                              const selected = resolveBoardCardConfig(current).collapsedStates;
+                              return { ...current, collapsedStates: TASK_BOARD_STATES.filter(value => value === state ? checked : selected.includes(value)) };
+                            });
+                          }} />
+                        <span>{tr(BOARD_STATE_LABEL_KEYS[state])}</span>
+                      </label>)}
+                    </div>
+                  </div></div>
+                  <div className="bd-row"><div className="bd-field">
+                    <FieldTitle>{tr('botDefaults.boardCardSort')}</FieldTitle>
+                    <DropdownField dataInput="boardCardSort" ariaLabel={tr('botDefaults.boardCardSort')}
+                      value={card.sort} disabled={busy}
+                      options={BOARD_CARD_SORTS.map(value => ({ value, label: tr(`botDefaults.boardCardSort.${value}`) }))}
+                      onChange={sort => setBoardCard(current => ({ ...current, sort }))} />
+                  </div></div>
+                </>
+              ) : null}
+              <div className="bd-row"><div className="bd-field">
+                <FieldTitle>{tr('botDefaults.boardCardThreadJump')}</FieldTitle>
+                <DropdownField dataInput="boardCardThreadJumpMode" ariaLabel={tr('botDefaults.boardCardThreadJump')}
+                  value={card.threadJumpMode} disabled={busy}
+                  options={(['latest', 'top'] as const).map(value => ({ value, label: tr(`botDefaults.boardCardThreadJump.${value}`) }))}
+                  onChange={threadJumpMode => setBoardCard(current => ({ ...current, threadJumpMode }))} />
+              </div></div>
+              <ToggleRow checked={card.showStats} disabled={busy} dataAction="toggle-board-card-stats"
+                title={tr('botDefaults.boardCardStats')} onChange={showStats => setBoardCard(current => ({ ...current, showStats }))} />
+              <ToggleRow checked={card.showAll} disabled={busy} dataAction="toggle-board-card-all"
+                title={tr('botDefaults.boardCardAll')} onChange={showAll => setBoardCard(current => ({ ...current, showAll }))} />
+              {(['headerTip', 'footerTip'] as const).map(key => <div className="bd-row" key={key}>
+                <div className="bd-field">
+                  {key === 'headerTip'
+                    ? <FieldTitle help={tr('botDefaults.boardCardTipHelp', { max: BOARD_CARD_TIP_MAX_LENGTH })}>{tr('botDefaults.boardCard.headerTip')}</FieldTitle>
+                    : <FieldTitle help={tr('botDefaults.boardCardTipHelp', { max: BOARD_CARD_TIP_MAX_LENGTH })}>{tr('botDefaults.boardCard.footerTip')}</FieldTitle>}
+                  <textarea className="bd-steward-card-tip" data-input={`boardCard-${key}`} aria-label={tr(`botDefaults.boardCard.${key}`)}
+                    value={card[key]} rows={2} maxLength={BOARD_CARD_TIP_MAX_LENGTH} disabled={busy}
+                    onChange={event => { const value = event.currentTarget.value; setBoardCard(current => ({ ...current, [key]: value })); }} />
+                </div>
+              </div>)}
+              <div className="actions bd-steward-guide-actions">
+                <button type="button" className="primary" data-action="save-board-card" disabled={busy || !boardCardDirty}
+                  onClick={() => void save({ ...savedForm, boardCard }, setBoardCardStatus)}>{tr('botDefaults.boardCardSave')}</button>
+                <button type="button" data-action="reset-board-card" disabled={busy || (!savedForm.boardCard && !boardCardDirty)}
+                  onClick={() => { void save({ ...savedForm, boardCard: undefined }, setBoardCardStatus); }}>{tr('botDefaults.boardCardReset')}</button>
+                <StatusSpan status={boardCardStatus} attr={{ 'data-steward-card-status': '' }} />
+              </div>
+            </div> : null}
+            </ModalDialog>
+            </>
+          ) : null}
           <ToggleRow
             checked={autoJoin}
             disabled={busy}

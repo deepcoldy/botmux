@@ -102,7 +102,16 @@ describe('Store clears a stale restoreFailed marker via lifecycle patches', () =
   });
 });
 
-// PR #4053 后续：previous_turn 等待按实际投递回执 + CLI 能力拆成
+describe('sessionWaitingText queued CLI input', () => {
+  it('shows queued input instead of an unqualified idle label', () => {
+    const waiting = { reason: 'cli_input' as const, sinceMs: 1_000, observedAtMs: 5_000, elapsedSeconds: 4 };
+    expect(sessionWaitingText(waiting, 5_000))
+      .toBe(`${t('sessions.wait.cli_input')} · ${t('sessions.wait.elapsed', { seconds: 4 })}`);
+    expect(sessionTaskStatusText({ status: 'idle', inputPending: true, waiting }, 5_000))
+      .toBe(`${t('sessions.wait.cli_input')} · ${t('sessions.wait.elapsed', { seconds: 4 })}`);
+  });
+});
+
 // Pending / Steer / Queued 三个精确状态，Dashboard 表格徽标与看板卡片行共用
 // sessionWaitingText，且 0 秒首拍不拼接计时前缀。
 describe('sessionWaitingText previous_turn dispatch states', () => {

@@ -16,6 +16,8 @@ import * as sessionStore from '../src/services/session-store.js';
 import * as types from '../src/core/types.js';
 import * as registry from '../src/bot-registry.js';
 import * as handler from '../src/im/lark/card-handler.js';
+import { beginReplyTargetTurn } from '../src/core/reply-target.js';
+import { rememberLastCliInput } from '../src/core/session-manager.js';
 
 const deps = { activeSessions: new Map(), sessionReply: vi.fn(async () => 'mid'), lastRepoScan: new Map() } as any;
 
@@ -32,10 +34,13 @@ function fakeSession(workerSend: ReturnType<typeof vi.fn>, killed = false, lastS
   };
 }
 
-function voiceAction(openMsgId?: string): any {
+/** `sourceTurnId` is the session's summary source `botmux send` stamped on
+ *  the card; cards sent before the button carried it have none. */
+function voiceAction(openMsgId?: string, sourceTurnId?: string): any {
   const data: any = {
     operator: { open_id: 'ou_clicker' },
-    action: { value: { action: 'voice_summary', root_id: 'om_root', session_id: 'sess1', lark_app_id: 'h1', chat_id: 'oc_1' } },
+    action: { value: { action: 'voice_summary', root_id: 'om_root', session_id: 'sess1', lark_app_id: 'h1', chat_id: 'oc_1',
+      ...(sourceTurnId ? { source_turn_id: sourceTurnId } : {}) } },
   };
   if (openMsgId) data.context = { open_message_id: openMsgId };
   return data;
@@ -64,7 +69,10 @@ beforeEach(() => {
   vi.stubEnv('SESSION_DATA_DIR', dir);
   deps.activeSessions = new Map();
 });
-afterEach(() => { registry.__testOnly_resetBotRegistry(); vi.unstubAllEnvs(); vi.restoreAllMocks(); });
+afterEach(() => {
+  sessionStore.__testOnly_setBeforeRowPersist(undefined);
+  registry.__testOnly_resetBotRegistry(); vi.unstubAllEnvs(); vi.restoreAllMocks();
+});
 
 describe('card-handler voice_summary', () => {
   it('injects a condense+speak instruction and returns the "please wait" toast', async () => {
@@ -192,6 +200,194 @@ describe('card-handler voice_summary', () => {
     expect(msg.codexAppInput.text).not.toContain('botmux send --voice');
     expect(Object.values(msg.codexAppInput.additionalContext).map((entry: any) => entry.value).join(''))
       .toContain('botmux send --voice');
+  });
+
+  // Runner-framed CLIs (Antigravity ACP) refuse an input without a turn id, so
+  // the click must open a turn of its own; `botmux send --voice` then resolves
+  // that turn's destination from the session file.
+  it('opens its own turn and persists the summarised turn\'s reply destination for it', async () => {
+    const { types, handler } = await fresh();
+    const send = vi.fn();
+    const ds = fakeSession(send);
+    ds.lastCliInputTurnId = 'om_question';
+    ds.session.turnReplyContexts = {
+      om_question: { target: { mode: 'thread', rootMessageId: 'om_root' }, quoteTargetId: 'om_question' },
+    };
+    deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+
+    const res = await handler.handleCardAction(voiceAction('om_card_own_turn'), deps, 'h1');
+
+    expect(res?.toast?.type).toBe('success');
+    const turnId = send.mock.calls[0][0].turnId;
+    expect(turnId).toEqual(expect.any(String));
+    expect(turnId).not.toBe('om_question');
+    expect(sessionStore.getSessionFresh('sess1')?.turnReplyContexts?.[turnId]).toEqual({
+      target: { mode: 'thread', rootMessageId: 'om_root' }, quoteTargetId: 'om_question',
+    });
+  });
+
+  it('in a chat-scope session follows the reply being summarised, not an older thread', async () => {
+    const { types, handler } = await fresh();
+    const send = vi.fn();
+    const ds = fakeSession(send);
+    ds.scope = 'chat';
+    deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+
+    // A question asked in thread om_A: the voice joins that thread.
+    beginReplyTargetTurn(ds, 'om_A', 'om_A', new Date().toISOString(),
+      { senderOpenId: 'ou_user', inThread: true, sourceMessageId: 'om_A' });
+    rememberLastCliInput(ds, '在话题里问的问题', '在话题里问的问题', 'om_A');
+    await handler.handleCardAction(voiceAction('om_card_thread_answer'), deps, 'h1');
+    const threadVoice = send.mock.calls[0][0].turnId;
+    expect(ds.session.turnReplyContexts[threadVoice]?.target).toEqual({ mode: 'thread', rootMessageId: 'om_A' });
+
+    // Then a scheduled fire without a shared topic answers at the top level.
+    // It records its input but leaves the latest chat turn on om_A.
+    rememberLastCliInput(ds, '早报', '早报', 'schedule:task1:run1');
+    await handler.handleCardAction(voiceAction('om_card_scheduled_answer'), deps, 'h1');
+    const scheduledVoice = send.mock.calls[1][0].turnId;
+    expect(ds.session.turnReplyContexts[scheduledVoice]?.target).toEqual({ mode: 'plain', chatId: 'oc_1' });
+  });
+
+  it('legacy chat-scope Codex App session without lastCliInputTurnId keeps the current reply thread', async () => {
+    // Restored old sessions predate lastCliInputTurnId but still carry an exact
+    // currentReplyTarget turn. The voice turn must inherit that destination,
+    // otherwise the explicit voice turn id resolves to chat top level.
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-cardvoice-legacy-'));
+    const cfg = join(dir, 'bots.json');
+    writeFileSync(cfg, JSON.stringify([{
+      larkAppId: 'h1', larkAppSecret: 's', cliId: 'codex-app', codexAppCleanInput: true,
+    }], null, 2));
+    process.env.BOTS_CONFIG = cfg;
+    const { types, handler } = await fresh();
+    const send = vi.fn();
+    const ds = fakeSession(send);
+    ds.scope = 'chat';
+    ds.session.cliId = 'codex-app';
+    ds.lastCliInputTurnId = undefined;
+    ds.currentReplyTarget = { mode: 'thread', rootMessageId: 'om_A', turnId: 'om_A' };
+    ds.session.currentReplyTarget = { mode: 'thread', rootMessageId: 'om_A', turnId: 'om_A' };
+    ds.session.turnReplyContexts = { om_A: { target: { mode: 'thread', rootMessageId: 'om_A' } } };
+    ds.session.replyTargets = { om_A: { rootMessageId: 'om_A', updatedAt: new Date().toISOString() } };
+    deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+
+    const res = await handler.handleCardAction(voiceAction('om_card_legacy_codex'), deps, 'h1');
+
+    expect(res?.toast?.type).toBe('success');
+    const turnId = send.mock.calls[0][0].turnId;
+    expect(turnId).toEqual(expect.any(String));
+    expect(ds.session.turnReplyContexts[turnId]?.target).toEqual({ mode: 'thread', rootMessageId: 'om_A' });
+    const ledger = ds.session.codexAppDispatchLedger ?? [];
+    expect(ledger.at(-1)?.replyTarget).toEqual({ mode: 'thread', rootMessageId: 'om_A' });
+  });
+
+  it('refuses a card sent before a newer input: answered in thread A, then thread B, a click on A\'s card', async () => {
+    const { types, handler } = await fresh();
+    const send = vi.fn();
+    const ds = fakeSession(send);
+    ds.scope = 'chat';
+    deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+    for (const turn of ['om_A', 'om_B']) {
+      beginReplyTargetTurn(ds, turn, turn, new Date().toISOString(),
+        { senderOpenId: 'ou_user', inThread: true, sourceMessageId: turn });
+      rememberLastCliInput(ds, `在话题 ${turn} 里问的问题`, `在话题 ${turn} 里问的问题`, turn);
+    }
+
+    const older = await handler.handleCardAction(voiceAction('om_card_A', 'om_A'), deps, 'h1');
+
+    // The summary would cover B's reply and land in B's thread: say so instead.
+    expect(older?.toast?.type).toBe('warning');
+    expect(send).not.toHaveBeenCalled();
+    expect(Object.keys(ds.session.turnReplyContexts).sort()).toEqual(['om_A', 'om_B']);
+
+    const latest = await handler.handleCardAction(voiceAction('om_card_B', 'om_B'), deps, 'h1');
+
+    expect(latest?.toast?.type).toBe('success');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(ds.session.turnReplyContexts[send.mock.calls[0][0].turnId]?.target).toEqual({ mode: 'thread', rootMessageId: 'om_B' });
+  });
+
+  it('in a restored session without lastCliInputTurnId, judges a card against the current reply turn', async () => {
+    const { types, handler } = await fresh();
+    const send = vi.fn();
+    const ds = fakeSession(send);
+    ds.scope = 'chat';
+    ds.lastCliInputTurnId = undefined;
+    ds.currentReplyTarget = { mode: 'thread', rootMessageId: 'om_B', turnId: 'om_B' };
+    deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+
+    const older = await handler.handleCardAction(voiceAction('om_card_restored_A', 'om_A'), deps, 'h1');
+
+    expect(older?.toast?.type).toBe('warning');
+    expect(send).not.toHaveBeenCalled();
+    const latest = await handler.handleCardAction(voiceAction('om_card_restored_B', 'om_B'), deps, 'h1');
+    expect(latest?.toast?.type).toBe('success');
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('tells a card voiced before a newer input that it is out of date, not that its voice is on the way', async () => {
+    const { types, handler } = await fresh();
+    const send = vi.fn();
+    const ds = fakeSession(send);
+    deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+    rememberLastCliInput(ds, '第一个问题', '第一个问题', 'om_first');
+    const first = await handler.handleCardAction(voiceAction('om_card_first', 'om_first'), deps, 'h1');
+    expect(first?.toast?.type).toBe('success');
+
+    rememberLastCliInput(ds, '第二个问题', '第二个问题', 'om_second');
+    const again = await handler.handleCardAction(voiceAction('om_card_first', 'om_first'), deps, 'h1');
+
+    expect(again?.toast?.type).toBe('warning');
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('removes the voice turn\'s routing again when the worker refuses it', async () => {
+    const { types, handler } = await fresh();
+    const send = vi.fn(() => { throw new Error('worker exited'); });
+    const ds = fakeSession(send);
+    ds.lastCliInputTurnId = 'om_question';
+    ds.session.turnReplyContexts = { om_question: { target: { mode: 'thread', rootMessageId: 'om_root' } } };
+    deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+
+    const res = await handler.handleCardAction(voiceAction('om_card_refused_turn'), deps, 'h1');
+
+    expect(res?.toast?.type).toBe('warning');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(Object.keys(ds.session.turnReplyContexts)).toEqual(['om_question']);
+    expect(ds.session.replyTargets).toBeUndefined();
+  });
+
+  it('delivers nothing while the voice turn\'s destination cannot be saved, and stays clickable', async () => {
+    const { types, handler } = await fresh();
+    const send = vi.fn();
+    const ds = fakeSession(send);
+    ds.lastCliInputTurnId = 'om_question';
+    ds.session.turnReplyContexts = { om_question: { target: { mode: 'thread', rootMessageId: 'om_root' } } };
+    deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+    sessionStore.__testOnly_setBeforeRowPersist(() => { throw new Error('disk full'); });
+
+    const failed = await handler.handleCardAction(voiceAction('om_card_unsaved'), deps, 'h1');
+
+    expect(failed?.toast?.type).toBe('warning');
+    expect(send).not.toHaveBeenCalled();
+    expect(Object.keys(ds.session.turnReplyContexts)).toEqual(['om_question']);
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    expect((await handler.handleCardAction(voiceAction('om_card_unsaved'), deps, 'h1'))?.toast?.type).toBe('success');
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('still answers a refused click when its routing cannot be dropped from the session file', async () => {
+    const { types, handler } = await fresh();
+    let refused = false;
+    const send = vi.fn(() => { refused = true; throw new Error('worker exited'); });
+    const ds = fakeSession(send);
+    ds.lastCliInputTurnId = 'om_question';
+    deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+    sessionStore.__testOnly_setBeforeRowPersist(() => { if (refused) throw new Error('disk full'); });
+
+    const res = await handler.handleCardAction(voiceAction('om_card_refused_unsaved'), deps, 'h1');
+
+    expect(res?.toast?.type).toBe('warning');
   });
 });
 

@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -85,7 +85,11 @@ function runCapturedSend(args: string[], session: Record<string, unknown>, turnI
     const requests = String(result.stdout).split('\n')
       .filter(line => line.startsWith('CAPTURE_REPLY='))
       .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)));
-    return { status: result.status, stderr: String(result.stderr), requests };
+    const followPath = join(dataDir, '.dashboard-secret.cross-chat-follow-thread', 'sid_capture.jsonl');
+    const followBindings = existsSync(followPath)
+      ? readFileSync(followPath, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      : [];
+    return { status: result.status, stderr: String(result.stderr), requests, followBindings };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -225,6 +229,57 @@ describe('cmdSend hook context wiring', () => {
     const footer = JSON.parse(card).body.elements.find((element: any) => element.element_id === 'botmux_reply_footer');
     if (expected.length) expect(footer?.content).toContain('<at id=ou_requester></at>');
     if (isBot === undefined) expect(result.stderr).toContain('om_turn_a');
+  }, 40_000);
+
+  it('persists same-chat --top-level follow binding only when --follow-thread-at is passed and supports replying with --into alone', () => {
+    // Without --follow-thread-at: same-chat --top-level does not write a host follow binding.
+    const plainTopLevel = runCapturedSend(
+      ['--top-level', '--no-mention', 'broadcast'],
+      {},
+      'om_turn_a',
+    );
+    expect(plainTopLevel.status, plainTopLevel.stderr).toBe(0);
+    expect(plainTopLevel.followBindings).toEqual([]);
+
+    // With --follow-thread-at: same-chat --top-level writes an 'at' host follow binding.
+    const followedTopLevel = runCapturedSend(
+      ['--chat-id', 'oc_test', '--top-level', '--follow-thread-at', '--no-mention', 'mr card'],
+      {},
+      'om_turn_a',
+    );
+    expect(followedTopLevel.status, followedTopLevel.stderr).toBe(0);
+    expect(followedTopLevel.followBindings).toEqual([
+      expect.objectContaining({
+        sessionId: 'sid_capture',
+        deliveryKind: 'detoured_send',
+        messageId: 'om_separate_message',
+        targetChatId: 'oc_test',
+        crossChatFollowThread: 'at',
+        sourceTurnId: 'om_turn_a',
+      }),
+    ]);
+
+    // Replying back to a same-chat followed thread with `--into <root>` (without `--chat-id`)
+    // resolves replyingToFollowedThread and addresses the followed-thread requester.
+    const sameChatOrigin = { sourceChatId: 'oc_test', followedChatId: 'oc_test', followedRootMessageId: 'om_followed' };
+    const reply = runCapturedSend(
+      ['--into', 'om_followed', '--response-kind', 'progress', 'answer'],
+      {
+        ownerOpenId: 'ou_owner', quoteTargetId: 'om_newer', quoteTargetSenderOpenId: 'ou_newer',
+        turnReplyContexts: { om_turn_a: {
+          target: { mode: 'thread', rootMessageId: 'om_root' }, crossChatOrigin: sameChatOrigin,
+          requesterOpenId: 'ou_requester', requesterIsBot: false,
+        } },
+        replyTargets: {},
+      },
+      'om_turn_a',
+      { replyFooterEnabled: false },
+    );
+    expect(reply.status, reply.stderr).toBe(0);
+    expect(reply.requests).toHaveLength(1);
+    expect(reply.requests[0].path).toContain('/messages/om_followed/reply');
+    const card = reply.requests[0].body.content as string;
+    expect([...card.matchAll(/<at id=(ou_\w+)><\/at>/g)].map(match => match[1])).toEqual(['ou_requester']);
   }, 40_000);
 
   it.each(['http_async', 'suppressed'] as const)(

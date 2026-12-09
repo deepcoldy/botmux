@@ -8,7 +8,7 @@ import { getWebhookSecret } from '../services/webhook-key.js';
 import type { TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
 import { hasTriggerIdentityClaim } from '../services/trigger-types.js';
 import { isPlatformTunnelPeer } from '../platform/tunnel-peers.js';
-import { userWebhookPrefix, webhookAssertionHeader, webhookCredentialProofHeader, verifyWebhookUserProof } from '../platform/webhook-user.js';
+import { userWebhookPrefix, webhookAssertionHeader, webhookCredentialProofHeader, webhookChatScopeHeader, type VerifiedWebhookUser, verifyWebhookUserProof } from '../platform/webhook-user.js';
 import {
   appendTriggerLog,
   pruneTriggerLogsByConnectorRetention,
@@ -559,6 +559,7 @@ async function handleWebhookRouteImpl(
   // the audit log or a connector's prompt header allowlist.
   delete req.headers[webhookAssertionHeader];
   delete req.headers[webhookCredentialProofHeader];
+  delete req.headers[webhookChatScopeHeader];
   const optIn = req.method === 'POST' && req.headers['x-botmux-webhook-user-auth'] === 'v1';
   if (((userRoute || optIn) && req.headers['rpc-persist-jwt-token'] !== undefined)
     || (!userRoute && assertion !== undefined)) {
@@ -739,7 +740,7 @@ async function handleWebhookRouteImpl(
   }
 
   const responseOptions = parseTriggerResponseOptions(req, url);
-  let webhookUser: { email: string; credentialProof?: string } | undefined;
+  let webhookUser: VerifiedWebhookUser | undefined;
   if (userRoute && target) {
     const person = verifyWebhookUserProof(assertion, target, req.headers, rawBody);
     if (!person) {
@@ -754,7 +755,9 @@ async function handleWebhookRouteImpl(
       fail(400, 'bad_request', 'user webhooks require a turn in an existing chat');
       return true;
     }
-    webhookUser = { email: person.email, credentialProof: person.credential && typeof assertion === 'string' ? assertion : undefined };
+    webhookUser = {
+      chatScope: connector.target.mode === 'fixed' ? [connector.target.chatId!] : [...(connector.target.allowChats ?? [])],
+      email: person.email, credentialProof: person.credential && typeof assertion === 'string' ? assertion : undefined };
   }
 
   // ── Inbound idempotency (duplicate-delivery suppression) ──

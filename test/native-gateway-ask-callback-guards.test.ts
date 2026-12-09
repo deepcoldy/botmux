@@ -200,7 +200,12 @@ describe('a repeated answer', () => {
     await click('ask:submit', 'e2');
     await click('ask:submit', 'e3');
     await expect(result).resolves.toMatchObject({ kind: 'answered', by: 'alice' });
-    expect(updates.at(-1)).toMatchObject({ card_type: 'text_notice' });
-    expect(updates.filter(update => update.card_type === 'text_notice')).toHaveLength(1);
+    // After the submit, every update shows the answer (no choices left): the repeat shows it again.
+    const [, ...afterSubmit] = updates;
+    expect(afterSubmit).toHaveLength(2);
+    for (const update of afterSubmit) {
+      expect(!!update.checkbox || (update.button_list ?? []).some(button => button.key.startsWith('ask:'))).toBe(false);
+    }
+    expect(afterSubmit[1]).toEqual(afterSubmit[0]);
   });
 });

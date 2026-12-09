@@ -256,11 +256,17 @@ describe('a native gateway ask is never persisted', () => {
 });
 
 describe('a native gateway ask ends with the execution that asked', () => {
-  function liveSession(): NativeGatewayAskLiveSession {
+  // A session with a Lark owner records its running turn as the active
+  // interactive turn. A WeCom / DingTalk session has no owner and records none:
+  // its running turn is the last one its gateway dispatched, while pending.
+  type Shape = 'owned' | 'ownerless';
+  function liveSession(shape: Shape = 'owned'): NativeGatewayAskLiveSession {
     return {
       workerGeneration: origin.workerGeneration,
       asyncTriggerResults: new Map([[origin.turnId, { status: 'pending' }]]),
-      activeInteractiveTurn: { turnId: origin.turnId },
+      ...(shape === 'owned'
+        ? { activeInteractiveTurn: { turnId: origin.turnId } }
+        : { latestAsyncTriggerId: origin.turnId }),
       managedTurnOrigin: { capability: 'cap', turnId: origin.turnId, dispatchAttempt: origin.dispatchAttempt },
     } as unknown as NativeGatewayAskLiveSession;
   }
@@ -271,8 +277,8 @@ describe('a native gateway ask ends with the execution that asked', () => {
       && nativeGatewayAskOriginIsLive(ask.nativeGatewayOrigin, sessions.get(ask.sessionId)));
   }
 
-  function liveSessions(): { sessions: Map<string, NativeGatewayAskLiveSession>; session: NativeGatewayAskLiveSession } {
-    const session = liveSession();
+  function liveSessions(shape: Shape = 'owned'): { sessions: Map<string, NativeGatewayAskLiveSession>; session: NativeGatewayAskLiveSession } {
+    const session = liveSession(shape);
     return { sessions: new Map([[origin.sessionId, session]]), session };
   }
 
@@ -298,9 +304,18 @@ describe('a native gateway ask ends with the execution that asked', () => {
     }],
   ];
 
-  for (const [when, end] of endings) {
-    it(`is invalidated when ${when}, and a late receipt or answer is refused`, async () => {
-      const live = liveSessions();
+  const ownerlessEndings: Array<[string, Ending]> = [
+    ['a later turn is dispatched to its ownerless session', ({ session }) => {
+      (session as { latestAsyncTriggerId?: string }).latestAsyncTriggerId = 'turn-next';
+    }],
+  ];
+  const cases: Array<[Shape, string, Ending]> = [
+    ...endings.map(([when, end]): [Shape, string, Ending] => ['owned', when, end]),
+    ...[...endings, ...ownerlessEndings].map(([when, end]): [Shape, string, Ending] => ['ownerless', when, end]),
+  ];
+  for (const [shape, when, end] of cases) {
+    it(`[${shape}] is invalidated when ${when}, and a late receipt or answer is refused`, async () => {
+      const live = liveSessions(shape);
       wireLiveness(live.sessions);
       const { ask, result } = await deliveredAsk();
       // The execution stays live for a while first: the check keeps running.
@@ -335,14 +350,16 @@ describe('a native gateway ask ends with the execution that asked', () => {
     expect(answerYes(ask)).toBe('accepted');
   });
 
-  it('stays pending and answerable while its execution is live', async () => {
-    wireLiveness(liveSessions().sessions);
-    const { ask, result } = await deliveredAsk();
-    await vi.advanceTimersByTimeAsync(WELL_WITHIN_DEADLINE_MS);
-    await expect(stillWaiting(result)).resolves.toBe('still-waiting');
-    expect(answerYes(ask)).toBe('accepted');
-    await expect(result).resolves.toMatchObject({ kind: 'answered', by: 'alice' });
-  });
+  for (const shape of ['owned', 'ownerless'] as const) {
+    it(`[${shape}] stays pending and answerable while its execution is live`, async () => {
+      wireLiveness(liveSessions(shape).sessions);
+      const { ask, result } = await deliveredAsk();
+      await vi.advanceTimersByTimeAsync(WELL_WITHIN_DEADLINE_MS);
+      await expect(stillWaiting(result)).resolves.toBe('still-waiting');
+      expect(answerYes(ask)).toBe('accepted');
+      await expect(result).resolves.toMatchObject({ kind: 'answered', by: 'alice' });
+    });
+  }
 
   it('a hook that reconnects after its execution ended gets the terminal result instead of a live ask', async () => {
     const { sessions, session } = liveSessions();

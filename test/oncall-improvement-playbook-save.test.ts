@@ -208,3 +208,35 @@ it.each([false, true])('rejects stale project skills when the working directory 
   await expect(pending).rejects.toThrow('configuration_changed');
   expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].oncallSelfImprovement).toBeUndefined();
 });
+
+it.skipIf(process.platform !== 'linux').each(['owner', 'launch'] as const)('checks the locked current Bot CLI configuration after a %s change', async change => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'oncall-native-cli-save-')));
+  configPath = join(root, 'bots.json');
+  const entry = {
+    larkAppId: appId, larkAppSecret: 'fixture-secret', brand: 'feishu', cliId: 'codex', allowedUsers: [owner],
+    envPolicy: { mode: 'strict' },
+    defaultOncall: { enabled: true, workingDir: root },
+  };
+  writeFileSync(configPath, JSON.stringify([entry]));
+  vi.stubEnv('BOTS_CONFIG', configPath);
+  vi.stubEnv('BOTMUX_SANDBOX', undefined);
+  registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+  const draft = {
+    enabled: true, time: '18:00', timezone: 'UTC', teamRole: true, skillPaths: [],
+    analyzer: { kind: 'bot-cli', scope: 'current-bot' },
+  };
+
+  await saveOncallImprovementConfig(appId, owner, draft);
+  const [persisted] = registry.loadBotConfigs();
+  expect(persisted!.oncallSelfImprovement?.analyzer).toEqual(draft.analyzer);
+
+  const latest = change === 'owner' ? { allowedUsers: ['ou_replacement'] } : { wrapperCli: '/fixture/wrapper' };
+  const lockedEntry = { ...entry, ...latest, oncallSelfImprovement: { ...draft, enabled: false } };
+  let pending!: ReturnType<typeof saveOncallImprovementConfig>;
+  await withFileLock(configPath, async () => {
+    pending = saveOncallImprovementConfig(appId, owner, draft);
+    writeFileSync(configPath, JSON.stringify([lockedEntry]));
+  });
+  await expect(pending).rejects.toThrow(change === 'owner' ? 'owner_required' : 'isolated_cli_unsupported');
+  expect(JSON.parse(readFileSync(configPath, 'utf8'))).toEqual([lockedEntry]);
+});

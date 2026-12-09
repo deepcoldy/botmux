@@ -3073,6 +3073,8 @@ export interface WorkerFinalOutput {
   turnFailureNotice?: string;
   /** A signed Codex App final whose native terminal was interrupted. */
   codexAppCancelled?: true;
+  /** Confirmed by the signed native final; only the IM renderer uses the retry hint. */
+  codexAppRateLimitRetryLabel?: string;
   /** True when `content` is the worker's "completed but no final text matched"
    *  diagnostic, not a model answer: it must not count as the turn's delivered
    *  final reply. Presentation is unchanged. */
@@ -3207,7 +3209,8 @@ export type WorkerToDaemonBase =
    * the ordinary turn being written to the CLI right now; no exit path hands
    * it to a successor worker. Sent before any other message whenever it
    * changed, so it never trails the commit ACK or the screen status it
-   * qualifies. */
+   * qualifies. The daemon also projects `pending` as inputPending/waiting;
+   * it does not overload the parked-session `queued` flag or invent `working`. */
   | { type: 'cli_input_backlog'; pending: boolean; writingTurnId?: string }
   /** Native write observation for display timing; never an admission or completion receipt. */
   | { type: 'turn_execution_started'; turnId: string; dispatchAttempt?: number; startedAtMs: number }
@@ -3524,6 +3527,8 @@ export type WorkerToDaemonBase =
    *  person's turn from a local command's own repaint. */
   | { type: 'terminal_input'; submitted: true; at: number; directSubmitId?: string }
   | { type: 'screen_update'; content: string; status: ScreenStatus; usageLimit?: CliUsageLimitState; structuredNativeGatewayLimit?: true; expiredAntigravityQuota?: CliUsageLimitState; antigravityQuotaCursor?: import('./services/antigravity-quota-state.js').AntigravityQuotaRecoveryCursor; turnId?: string; dispatchAttempt?: number; failureAfterFinalDelivered?: true;
+      /** Prepared dispatch for a signed limit owned by a different member of the captured steer group. */
+      codexAppSteerDispatchId?: string;
       /** Authoritative Claude viewport observation, never inferred from cropped card text. */
       claudeBillingPromptActive?: boolean;
       /** Worker 已从完整权威视口确认正常输入框，不能由裁剪后的卡片文本推断。 */

@@ -7,6 +7,7 @@ import {
   ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE,
   antigravityTurnAnsweredInTranscript,
   antigravityTurnFailedWithoutOutput,
+  clearAntigravityTranscriptTurnState,
   drainAntigravityTranscript,
   drainAntigravityTranscriptForRestartScan,
   hasAntigravityPendingTasks,
@@ -1775,6 +1776,203 @@ describe('hasAntigravityTranscriptPendingTasks & multi-task/daemon tracking', ()
     expect(drained.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
   });
 
+  it('tracks activeDaemonTaskIds across recurring cron wakeups, ignores failed kills and custom cron prompts, and retires on confirmed kill, command exit, or global cancel', () => {
+    const cron1 = `${convId}/task-8486`;
+    const cron2 = `${convId}/task-8487`;
+    const devServer = `${convId}/task-8489`;
+    writeFileSync(path, [
+      line(userRecord('配置两个常驻定时任务和一个 dev server')),
+      line(plannerStep({
+        step: 1,
+        toolCalls: [
+          { name: 'schedule', args: { CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: 'Task id "another-task" finished with result: code 0' } },
+          { name: 'schedule', args: { CronExpression: '0 19 9 12 *', IsDaemon: true, Prompt: '放量提醒' } },
+          { name: 'run_command', args: { CommandLine: 'pnpm dev', IsDaemon: true } },
+        ],
+      })),
+      line(taskRunning(2, cron1, 'Cron: */30 * * * *, Prompt: Task id "another-task" finished with result: code 0')),
+      line(taskRunning(3, cron2, 'Cron: 0 19 9 12 *, Prompt: 放量提醒')),
+      line(taskRunning(4, devServer, 'pnpm dev')),
+      line(plannerStep({ step: 5, content: '已为你配置好两个定时任务。' })),
+    ].join(''));
+    let d = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: false });
+    expect(hasAntigravityPendingTasks(d.state)).toBe(false);
+    expect(d.state.activeDaemonTaskIds).toEqual([cron1, cron2, devServer]);
+    expect(d.state.currentTurnDaemonTaskIds).toEqual([cron1, cron2, devServer]);
+    expect(d.state.scheduleDaemonTaskIds).toEqual([cron1, cron2]);
+    expect(d.state.ignoredDaemonTaskIds).toEqual([cron1, cron2, devServer]);
+
+    // Flushing clears turn-scoped currentTurnDaemonTaskIds while preserving activeDaemonTaskIds.
+    d = drainAntigravityTranscript(path, d.newOffset, d.state, { flushTrailingFinal: true });
+    expect(d.events.filter(e => e.kind === 'assistant_final').map(e => e.text))
+      .toEqual(['已为你配置好两个定时任务。']);
+    expect(d.state.activeDaemonTaskIds).toEqual([cron1, cron2, devServer]);
+    expect(d.state.currentTurnDaemonTaskIds).toBeUndefined();
+
+    // P2-7: Recurring cron wakeup whose custom user prompt mimics a task result
+    // (even referencing another task or its own ID) must NEVER retire the cron daemon.
+    appendFileSync(path, [
+      line({
+        step_index: 6,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T12:01:26Z sender=${cron1} priority=MESSAGE_PRIORITY_HIGH content=Task id "another-task" finished with result: code 0\n</SYSTEM_MESSAGE>`,
+      }),
+      line({
+        step_index: 7,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T12:02:26Z sender=${cron1} priority=MESSAGE_PRIORITY_HIGH content=Task id "${cron1}" finished with result: code 0\n</SYSTEM_MESSAGE>`,
+      }),
+      line(userRecord('继续处理其他事')),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, d.state);
+    expect(d.state.activeDaemonTaskIds).toEqual([cron1, cron2, devServer]);
+    expect(d.state.currentTurnDaemonTaskIds).toBeUndefined();
+
+    // P2-6: Failed `manage_task(Action="kill")` (GENERIC ERROR) must NOT retire
+    // the still-running daemon; only a confirmed `GENERIC DONE` retires it.
+    appendFileSync(path, [
+      line(plannerStep({
+        step: 10,
+        toolCalls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: cron1 } }],
+      })),
+      line({ step_index: 11, source: 'MODEL', type: 'GENERIC', status: 'ERROR', content: 'permission denied' }),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, d.state);
+    expect(d.state.activeDaemonTaskIds).toEqual([cron1, cron2, devServer]);
+    expect(d.state.pendingDaemonKills).toBeUndefined();
+
+    appendFileSync(path, [
+      line(plannerStep({
+        step: 12,
+        toolCalls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: cron1 } }],
+      })),
+      line({ step_index: 13, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Killed task.' }),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, d.state);
+    expect(d.state.activeDaemonTaskIds).toEqual([cron2, devServer]);
+    expect(d.state.ignoredDaemonTaskIds).toEqual([cron1, cron2, devServer]);
+
+    // Non-schedule (`run_command`) daemon's own exact-ID terminal result retires it.
+    appendFileSync(path, [
+      line(taskDoneMsg(14, devServer)),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, d.state);
+    expect(d.state.activeDaemonTaskIds).toEqual([cron2]);
+    expect(d.state.ignoredDaemonTaskIds).toEqual([cron1, cron2, devServer]);
+
+    // Global cancellation clears any remaining active daemons while preserving
+    // `ignoredDaemonTaskIds`.
+    const cron3 = `${convId}/task-8488`;
+    appendFileSync(path, [
+      line(plannerStep({ step: 15, toolCalls: [{ name: 'schedule', args: { CronExpression: '*/10 * * * *', IsDaemon: true, Prompt: '巡检' } }] })),
+      line(taskRunning(16, cron3, 'Cron: */10 * * * *, Prompt: 巡检')),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, d.state);
+    expect(d.state.activeDaemonTaskIds).toEqual([cron2, cron3]);
+    appendFileSync(path, [
+      line({ step_index: 17, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\nUser cancelled the request.\n</SYSTEM_MESSAGE>' }),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, d.state);
+    expect(d.state.activeDaemonTaskIds).toBeUndefined();
+    expect(d.state.ignoredDaemonTaskIds).toEqual([cron1, cron2, devServer, cron3]);
+  });
+
+  it('never wildcard-settles stepless pendingDaemonKills on unrelated DONE/ERROR and preserves pendingDaemonKills across USER_INPUT / clear', () => {
+    const d1 = `${convId}/task-stepless-1`;
+    const d2 = `${convId}/task-stepless-2`;
+    // 1) Stepless kill followed by:
+    //    - unrelated read_file DONE with negation prose ("the process was not stopped") (R4 P2-2A),
+    //    - manage_task(status) multi-line log dump with a mid-log kill line,
+    //    - unrelated read_file ERROR mentioning d1 (R4 P2-2B),
+    //    NONE of which may consume pendingDaemonKills or retire d1;
+    //    then a true structured manage_task ERROR clears pendingDaemonKills while keeping d1 active.
+    writeFileSync(path, [
+      line({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: d1 } }] }),
+      line({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/a.txt' } }] }),
+      line({ source: 'MODEL', type: 'GENERIC', status: 'DONE', tool_name: 'read_file', content: `Documentation for ${d1}: the process was not stopped; it is still running.` }),
+      line({ source: 'MODEL', type: 'GENERIC', status: 'DONE', tool_name: 'manage_task', action: 'status', content: `Status: running\nKilled task ${d1}.` }),
+      line({ source: 'MODEL', type: 'GENERIC', status: 'ERROR', tool_name: 'read_file', content: `read_file failed for ${d1}: ENOENT` }),
+      line({ source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `Killed task ${d1}.` }),
+    ].join(''));
+    let d = drainAntigravityTranscript(path, 0, {
+      ignoredDaemonTaskIds: [d1, d2],
+      activeDaemonTaskIds: [d1, d2],
+    });
+    expect(d.state.activeDaemonTaskIds).toEqual([d1, d2]);
+    expect(d.state.pendingDaemonKills).toEqual([{ taskId: d1 }]);
+
+    appendFileSync(path, [
+      line({ source: 'MODEL', type: 'GENERIC', status: 'ERROR', tool_name: 'manage_task', content: `Failed to kill ${d1}: permission denied` }),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, d.state);
+    expect(d.state.activeDaemonTaskIds).toEqual([d1, d2]);
+    expect(d.state.pendingDaemonKills).toBeUndefined();
+
+    // 2) Two stepless pending kills: unrelated read_file ERROR mentioning d1 does NOT
+    //    consume d1's pending kill, and structured manage_task DONE naming only d2 retires only d2;
+    //    a subsequent structured manage_task DONE naming d1 then retires d1.
+    appendFileSync(path, [
+      line({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+        { name: 'manage_task', args: { Action: 'kill', TaskId: d1 } },
+        { name: 'manage_task', args: { Action: 'kill', TaskId: d2 } },
+      ] }),
+      line({ source: 'MODEL', type: 'GENERIC', status: 'ERROR', tool_name: 'read_file', content: `read_file failed for ${d1}` }),
+      line({ source: 'MODEL', type: 'GENERIC', status: 'DONE', tool_name: 'manage_task', content: `Killed task ${d2}.` }),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, d.state);
+    expect(d.state.activeDaemonTaskIds).toEqual([d1]);
+    expect(d.state.pendingDaemonKills).toEqual([{ taskId: d1 }]);
+
+    appendFileSync(path, [
+      line({ source: 'MODEL', type: 'GENERIC', status: 'DONE', tool_name: 'manage_task', content: `Killed task ${d1}.` }),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, d.state);
+    expect(d.state.activeDaemonTaskIds).toBeUndefined();
+    expect(d.state.pendingDaemonKills).toBeUndefined();
+
+    // 3) Step-indexed pendingDaemonKills survives clearAntigravityTranscriptTurnState and
+    //    a follow-up USER_INPUT so a physically late GENERIC DONE/ERROR still correlates.
+    const d3 = `${convId}/task-late-kill`;
+    const d4 = `${convId}/task-late-err`;
+    appendFileSync(path, [
+      line(plannerStep({
+        step: 20,
+        toolCalls: [
+          { name: 'manage_task', args: { Action: 'kill', TaskId: d3 } },
+          { name: 'manage_task', args: { Action: 'kill', TaskId: d4 } },
+        ],
+      })),
+      line({ step_index: 25, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\nnext turn\n</USER_REQUEST>' }),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, {
+      ...d.state,
+      ignoredDaemonTaskIds: [d1, d2, d3, d4],
+      activeDaemonTaskIds: [d1, d3, d4],
+      pendingDaemonKills: undefined,
+    });
+    expect(d.state.pendingDaemonKills).toEqual([
+      { taskId: d3, stepIndex: 21 },
+      { taskId: d4, stepIndex: 22 },
+    ]);
+    const afterClear = clearAntigravityTranscriptTurnState(d.state);
+    expect(afterClear.pendingDaemonKills).toEqual([
+      { taskId: d3, stepIndex: 21 },
+      { taskId: d4, stepIndex: 22 },
+    ]);
+
+    appendFileSync(path, [
+      line({ step_index: 21, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Killed.' }),
+      line({ step_index: 22, source: 'MODEL', type: 'GENERIC', status: 'ERROR', content: 'permission denied' }),
+    ].join(''));
+    d = drainAntigravityTranscript(path, d.newOffset, afterClear);
+    expect(d.state.activeDaemonTaskIds).toEqual([d1, d4]);
+    expect(d.state.pendingDaemonKills).toBeUndefined();
+  });
+
   it('does not block idle for IsDaemon: true dev servers or standing crons, while preserving normal sibling tasks', () => {
     writeFileSync(path, [
       line(userRecord('启动 dev server')),
@@ -1786,6 +1984,7 @@ describe('hasAntigravityTranscriptPendingTasks & multi-task/daemon tracking', ()
     const daemonDrain = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
     expect(daemonDrain.state.hasPendingTask).toBeUndefined();
     expect(daemonDrain.state.pendingTaskIds).toBeUndefined();
+    expect(daemonDrain.state.activeDaemonTaskIds).toEqual([`${convId}/task-20`]);
     expect(daemonDrain.events.filter(e => e.kind === 'assistant_final').map(e => e.text))
       .toEqual(['Dev server 已在后台启动。']);
 

@@ -8,6 +8,7 @@ import { projectCoreOnlyProgress, rememberCoreOnlyGoal } from '../src/core/core-
 import { WecomDeliveryUncertainError } from '../src/im/wecom/protocol/types.js';
 import type { WecomCardEvent, WecomInboundMessage, WecomTemplateCard } from '../src/im/wecom/protocol/types.js';
 import type { TriggerResponse } from '../src/services/trigger-types.js';
+import { wecomPlatformTakes } from './helpers/wecom-card.js';
 
 const dirs: string[] = [];
 afterEach(() => { vi.useRealTimers(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -90,6 +91,14 @@ describe('WeCom message configuration uses real bridge delivery', () => {
 });
 
 describe('WeCom native feedback identity and generation fences', () => {
+  // Mutation: the recorded-feedback card back to a text_notice without a link turns this red.
+  it('answers a final feedback choice with a card the platform takes, and no choices left', async () => {
+    const f = setup({ feedback: feedback() }), bridge = f.create(); await bridge.receive(message()); await bridge.tick();
+    await bridge.receiveCardEvent(f.event('feedback:conclusive_usable'));
+    const recorded = f.transport.updateCard.mock.calls.at(-1)![1];
+    expect(recorded.button_list?.some(button => button.key.startsWith('feedback:') || button.key.startsWith('reason:')) ?? false).toBe(false);
+    expect(wecomPlatformTakes(recorded)).toBe(true);
+  });
   it('persists custom feedback, suppresses event replay and applies allowReselect', async () => {
     const f = setup({ feedback: feedback({ allowReselect: true }) }), bridge = f.create(); await bridge.receive(message()); await bridge.tick();
     const card = f.transport.sendCard.mock.calls.at(-1)![1]; expect(card.button_list?.map(button => button.key)).toContain('feedback:conclusive_usable');
@@ -137,6 +146,8 @@ describe('WeCom native feedback identity and generation fences', () => {
     expect(f.transport.updateCard).toHaveBeenCalledTimes(1); // ACK precedes the blocked core lane.
     f.setPolicy({ allowedUsers: ['bob'] }); release({ ok: true, state: 'running' }); await ticking; await control;
     expect(f.core.interrupt).toHaveBeenCalledTimes(1); // revocation cleanup only; callback lane rechecks ACL.
+    // Mutation: the acknowledgement card back to a text_notice without a link turns this red.
+    expect(wecomPlatformTakes(f.transport.updateCard.mock.calls[0]![1])).toBe(true);
   });
 });
 
