@@ -2047,6 +2047,7 @@ export const messages: Record<string, string> = {
   'card.reply_actions.model_title': 'Switch this session’s model',
   'card.reply_actions.model_current': '(current)',
   'card.reply_actions.model_empty': '⚠️ This CLI has no enumerated models; use /model inside the terminal',
+  'card.reply_actions.model_empty_relay_pin': '⚠️ This Relay session has no enumerable model candidates. Send /modelpin <model ID> in the topic to pin a model; use the full ID published by your gateway (IDs may contain "/"). The pin takes effect on an idle restart or the next launch.',
   'card.reply_actions.custom_models_empty': '⚠️ The custom model list is empty. Update the bot configuration; an existing topic pin can still be cleared below',
   'card.reply_actions.model_sent': 'Sent to the session: /model {model}',
   'card.reply_actions.model_failed': 'The model command was not accepted. Retry later.',
