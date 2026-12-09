@@ -162,6 +162,8 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     { auth_mode: 'chatgpt', OPENAI_API_KEY: 'apikey-A', tokens: { access_token: 'chat-A', id_token: 'id-A' } },
     { auth_mode: 'chatgpt', OPENAI_API_KEY: 'apikey-A' },
     { auth_mode: 'apikey', tokens: { access_token: 'chat-A', id_token: 'id-A' } },
+    // No explicit auth mode: field presence alone must not pick one of two accounts.
+    { OPENAI_API_KEY: 'apikey-A', tokens: { access_token: 'chat-A', id_token: 'id-A' } },
   ])('refuses ambiguous or contradictory Codex stored login before sending evidence', async stored => {
     writeFileSync(join(profile, 'auth.json'), JSON.stringify(stored));
     const probe = childReturning(codexHelp);
