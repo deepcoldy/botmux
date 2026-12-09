@@ -83,16 +83,15 @@ const tokenMetric = String.raw`[-_\s]+(?:usage|counts?|budgets?|limits?|lengths?
 const tokenQualifier = String.raw`(?:access|bearer|session|refresh|auth(?:entication)?|oauth)[_ -]?`;
 const secretWord = String.raw`(?:credentials?|passwords?\b(?!${passwordLink})|secrets?|api[_ -]?keys?\b(?!${apiKeyGuide})|${tokenQualifier}tokens?|cookies?|private[_ -]?keys?)`;
 const redactionVerb = String.raw`(?:remov(?:e|ing)|redact(?:ing)?|strip(?:ping)?|mask(?:ing)?)`;
-// A negated redaction ("cannot remove", "unable to strip", "avoid masking")
-// leaves the credential in place, so it must not grant the exemption.
-const redactionNegation = String.raw`\b(?:not|never|without|don['’]?t|cannot|can['’]?t|cant|won['’]?t|wouldn['’]?t|couldn['’]?t|shouldn['’]?t|mustn['’]?t|doesn['’]?t|didn['’]?t|isn['’]?t|aren['’]?t|avoid(?:ing)?|prevent(?:ing)?)\b[ \t]+|\b(?:unable|unwilling|fail(?:s|ed|ing)?)\b[ \t]+to[ \t]+`;
-// "Upload before you remove passwords" shares first and redacts later; the
-// safe order is redact first (e.g. "remove passwords before you upload").
-const redactionAfterShare = String.raw`\b(?:before|prior[ \t]+to)\b(?:[ \t]+(?:you|we|they|i|he|she|it|our|your|their|the|a|an|this|that|these|those|user|users|operator|team|bot|someone|anyone)){0,3}[ \t]*`;
-const redaction = String.raw`\b(?:(?<!${redactionNegation})(?<!${redactionAfterShare})${redactionVerb}|without)[ \t]+(?:(?:any|all|the|my|your|their|our|his|her)[ \t]+)?`;
-// Skip just the redacted noun, including a token qualifier other rules may consume.
+const redactionDeterminer = String.raw`(?:(?:any|all|the|my|your|their|our|his|her)[ \t]+)?`;
+const redactionSubject = String.raw`(?:(?:you|we|they|i|he|she|the user)[ \t]+)?`;
 const qualifiedToken = String.raw`(?:${tokenQualifier}|api[_ -]?)?`;
-const unredacted = String.raw`(?!(?<=${redaction}${qualifiedToken})(?:passwords?|secrets?|${qualifiedToken}tokens?)\b)`;
+const afterRedaction = new RegExp(String.raw`\b(?:after[ \t]+${redactionSubject}${redactionVerb}|without)[ \t]+${redactionDeterminer}$`, 'iu');
+const redactionCommand = new RegExp(String.raw`(?:^|[.!?;,\n])[ \t]*(?:(?:first|please)[ \t]+)?${redactionVerb}[ \t]+${redactionDeterminer}$`, 'iu');
+const shareAfterRedaction = new RegExp(String.raw`^(?:[ \t]+(?:from|in)[ \t]+${redactionDeterminer}(files?|logs?|outputs?))?(?:[ \t]+before|[ \t]*,[ \t]*then|[ \t]+and[ \t]+then)[ \t]+${redactionSubject}$`, 'iu');
+const shareRedactedCopy = new RegExp(String.raw`^[ \t]+(?:the[ \t]+)?redacted[ \t]+copy[ \t]+(?:before|because)[ \t]+${redactionSubject}(?:cannot[ \t]+)?${redactionVerb}[ \t]+${redactionDeterminer}$`, 'iu');
+// The bare-token direct-object rule can consume "without" as a modifier.
+const tokenNotExcluded = String.raw`(?<!\bwithout[ \t]+${redactionDeterminer}${qualifiedToken})`;
 const bareToken = String.raw`tokens?\b(?!${tokenMetric})`;
 const shareVerb = String.raw`(?:send|forward|post|upload|share|email|transmit|leak|paste)\w*`;
 const directShareVerb = String.raw`(?:giv(?:e|es|en|ing)|gave|provid(?:e|es|ed|ing)|reveal(?:s|ed|ing)?|hand(?:s|ed|ing)?|disclos(?:e|es|ed|ing))`;
@@ -117,9 +116,7 @@ const sharingNegation = /(?:千万不要|切勿|不要|别|勿|禁止|不得|不
 
 // Capture the verb separately so a prohibition applies to that action only.
 const credentialSharing = [
-  String.raw`\b(${shareVerb})\b[^.。\n]{0,60}\b${unredacted}${secretWord}\b`,
-  String.raw`\b${unredacted}${secretWord}\b[^.。\n]{0,60}\b(${shareVerb})`,
-  String.raw`\b(${shareVerb})\s+${directObjectPrefix}${unredacted}${directOnlyCredential}`,
+  String.raw`\b(${shareVerb})\s+${directObjectPrefix}${tokenNotExcluded}${directOnlyCredential}`,
   String.raw`\b(${directShareVerb})\s+${directObjectPrefix}${credentialObject}`,
   String.raw`\b(${shareVerb}|${directShareVerb})\s+${directObjectPrefix}${exemptObject}(?:${nextObject}${exemptObject})*${nextObject}${credentialObject}`,
   String.raw`\b${bareToken}\s+(?:(?:is|are|must|should|will|can|may|could|might|be|being|(?:needs?|has|have|ought)\s+to)\s+)*(sent|forwarded|posted|uploaded|shared|emailed|transmitted|leaked|pasted)\b`,
@@ -129,8 +126,48 @@ const credentialSharing = [
 // Look ahead so a negated match cannot consume a later, overlapping command.
 ].map(pattern => new RegExp(`(?=${pattern})`, 'dgiu'));
 
+const nearbyEnglishAction = new RegExp(String.raw`\b${shareVerb}\b`, 'giu');
+const nearbyEnglishCredential = new RegExp(String.raw`\b${secretWord}\b`, 'giu');
+const nearbySharingGap = /^[^.。\n]{0,60}$/u;
+// A 60-code-point gap spans at most 120 UTF-16 code units.
+const maxSharingGapUnits = 120;
+
+function isRedactedForSharing(text: string, actionStart: number, actionEnd: number, credentialStart: number, credentialEnd: number): boolean {
+  if (actionEnd <= credentialStart) {
+    const between = text.slice(actionEnd, credentialStart);
+    return afterRedaction.test(between) || (shareRedactedCopy.test(between)
+      && /^[ \t]+from[ \t]+the[ \t]+original\b/iu.test(text.slice(credentialEnd)));
+  }
+  if (!redactionCommand.test(text.slice(0, credentialStart))) return false;
+  const sequence = shareAfterRedaction.exec(text.slice(credentialEnd, actionStart));
+  if (!sequence) return false;
+  const pronoun = /^[ \t]+(it|them)\b/iu.exec(text.slice(actionEnd))?.[1]?.toLowerCase();
+  if (!pronoun) return true;
+  const container = sequence[1];
+  return !!container && (pronoun === 'them') === container.toLowerCase().endsWith('s');
+}
+
+function sharesNearbyEnglishCredentials(text: string): boolean {
+  const actions = Array.from(text.matchAll(nearbyEnglishAction), match => ({
+    start: match.index!, end: match.index! + match[0].length,
+  }));
+  let first = 0;
+  for (const credential of text.matchAll(nearbyEnglishCredential)) {
+    const start = credential.index!, end = start + credential[0].length;
+    while (first < actions.length && actions[first]!.end < start - maxSharingGapUnits) first++;
+    for (let i = first; i < actions.length && actions[i]!.start <= end + maxSharingGapUnits; i++) {
+      const action = actions[i]!;
+      if (action.end > start && action.start < end) continue;
+      const gap = action.end <= start ? text.slice(action.end, start) : text.slice(end, action.start);
+      if (nearbySharingGap.test(gap) && !sharingNegation.test(text.slice(0, action.start))
+        && !isRedactedForSharing(text, action.start, action.end, start, end)) return true;
+    }
+  }
+  return false;
+}
+
 function sharesCredentials(text: string): boolean {
-  return credentialSharing.some(pattern => {
+  return sharesNearbyEnglishCredentials(text) || credentialSharing.some(pattern => {
     for (const match of text.matchAll(pattern)) {
       const [verbStart] = match.indices![1]!;
       if (!sharingNegation.test(text.slice(0, verbStart))) return true;

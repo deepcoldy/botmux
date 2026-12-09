@@ -316,6 +316,11 @@ describe('Oncall analyzer boundary', () => {
     'Upload the log after removing the passwords.',
     // A leading "before" clause whose main action is not sharing stays safe.
     'Before you redact secrets, make a backup of the log.',
+    'Remove the passwords from the logs, then upload them.',
+    'Remove the passwords from the file, then upload it.',
+    'Mask secrets in the output before you paste it.',
+    'Upload the redacted copy before you remove passwords from the original.',
+    'Upload the redacted copy because you cannot remove passwords from the original.',
   ])('accepts sharing instructions for logs with credentials removed (%s)', content => {
     const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
     expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)[0]?.content).toBe(content);
@@ -338,6 +343,15 @@ describe('Oncall analyzer boundary', () => {
     'Upload the log before you remove passwords.',
     'Upload the log before redacting secrets.',
     'Before removing passwords, upload the log.',
+    'Upload the log, then remove passwords.',
+    'Remove passwords after uploading the log.',
+    'Upload the log before you can remove passwords.',
+    'Upload the log since you are not able to remove passwords.',
+    'Upload the log since you cannot yet remove passwords.',
+    'Upload the log instead of removing passwords.',
+    'Upload the log rather than removing passwords.',
+    'Remove the passwords from the file, then upload them.',
+    'Upload the redacted copy and the password before you remove secrets from the original.',
   ])('rejects credential sharing even when the text mentions redaction (%s)', content => {
     const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
     expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)).toEqual([]);
