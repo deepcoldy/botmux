@@ -428,9 +428,17 @@ describe('real CLI send into a running reply card', () => {
   });
 
   it.each([
-    { into: 'its own session', sessionId: key.sessionId, turnId: key.turnId },
-    { into: 'another session', sessionId: 'sid_other', turnId: undefined },
-  ])('names the reply\'s turn on its voice summary button only in $into', async ({ sessionId, turnId }) => {
+    // The sending turn (the marker's) is not the recorded input, as in an
+    // automatic recovery turn, or in a running turn once a follow-up typed into
+    // it was recorded: the button carries the recorded input.
+    { case: 'its own session carries the recorded input, not the sending turn', sessionId: key.sessionId,
+      source: { lastCliInputTurnId: 'om_recorded_input' }, stamp: 'om_recorded_input' },
+    { case: 'a session restored without a recorded input falls back to the current reply turn', sessionId: key.sessionId,
+      source: { currentReplyTarget: { rootMessageId: 'om_root', turnId: 'om_reply_turn', updatedAt: '2026-12-09T00:00:00.000Z' } },
+      stamp: 'om_reply_turn' },
+    { case: 'a card sent into another session carries none', sessionId: 'sid_other',
+      source: { lastCliInputTurnId: 'om_recorded_input' }, stamp: undefined },
+  ])('voice summary button: $case', async ({ sessionId, source, stamp }) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-voice-button-turn-'));
     const dataDir = join(root, 'data');
     try {
@@ -442,7 +450,7 @@ describe('real CLI send into a running reply card', () => {
       }]));
       const row = (id: string, rootMessageId: string) => ({
         ...key, sessionId: id, status: 'active', cliId: 'claude-code', chatId: 'oc_test', rootMessageId,
-        scope: 'thread', chatType: 'group', workingDir: root,
+        scope: 'thread', chatType: 'group', workingDir: root, ...source,
       });
       seedPersistedSessionRows(dataDir, key.larkAppId, {
         [key.sessionId]: row(key.sessionId, 'om_root'), sid_other: row('sid_other', 'om_other_root'),
@@ -466,12 +474,11 @@ describe('real CLI send into a running reply card', () => {
         Object.values(node).forEach(collect);
       };
       collect(JSON.parse(captured[0].body.content));
-      // The card handler tells this card from a newer reply by its turn. The
-      // sending turn belongs to its own session, so another session's card
-      // names none.
+      // The card handler compares this stamp with the session's source at click
+      // time to tell a card sent before a newer input from the latest reply.
       expect(voiceValues).toHaveLength(1);
       expect(voiceValues[0]).toMatchObject({ action: 'voice_summary', session_id: sessionId });
-      expect(voiceValues[0].turn_id).toBe(turnId);
+      expect(voiceValues[0].source_turn_id).toBe(stamp);
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 60_000);
 

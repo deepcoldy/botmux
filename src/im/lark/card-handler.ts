@@ -144,8 +144,7 @@ import { cancelQueuedCardCommand, deliverCardCommand, queueCardCommand } from '.
 import { getSessionWorkingDir, buildNewTopicCliInput, getAvailableBots, persistStreamCardState, resumeSession, rememberLastCliInput, ensureSessionWhiteboard } from '../../core/session-manager.js';
 import { claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from '../../core/initial-user-turn.js';
 import { publishAttentionPatch, publishClosedSessionPatch, announcePendingRepoSession } from '../../core/session-activity.js';
-import { fallbackTurnId, rehomeReplyTargetState, inheritTurnReplyRouting } from '../../core/reply-target.js';
-import { sameMergedTurnGroup } from '../../core/turn-absorption-state.js';
+import { fallbackTurnId, rehomeReplyTargetState, inheritTurnReplyRouting, voiceSummarySourceTurnId } from '../../core/reply-target.js';
 import { sendWorkerIpc } from '../../core/worker-ipc.js';
 import { stuckPageOptionAt, type StuckPageOption } from '../../core/stuck-page-catalog.js';
 import { decideStuckKeyClick } from '../../core/stuck-warning-card.js';
@@ -3905,6 +3904,21 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         logger.info(`[${tag(ds)}] voice_summary blocked for unauthorized user: ${operatorOpenId ?? '?'}`);
         return { toast: { type: 'warning', content: t('card.voice.toast_need_auth', undefined, locDs) } };
       }
+      // The summary covers the session's latest reply and goes where that reply
+      // went (see voiceSummarySourceTurnId). The button carries the same source
+      // as it stood when `botmux send` sent the card; a different one means an
+      // input was recorded after the card, so its reply is not the one that
+      // would be summarised, and the voice could land in another thread. Refuse
+      // it before the dedupe read, so a card voiced earlier gets this answer
+      // too. The stamp travels with the card and the source is persisted, so a
+      // restart changes nothing. Cards without one (sent before the button
+      // carried it, or into another session) keep the previous behaviour.
+      const voiceRoutingSourceTurnId = voiceSummarySourceTurnId(ds);
+      const cardSourceTurnId = typeof value?.source_turn_id === 'string' ? value.source_turn_id : undefined;
+      if (cardSourceTurnId && voiceRoutingSourceTurnId && cardSourceTurnId !== voiceRoutingSourceTurnId) {
+        logger.info(`[${tag(ds)}] voice_summary refused for a card sent before input ${voiceRoutingSourceTurnId}: ${cardSourceTurnId}`);
+        return { toast: { type: 'warning', content: t('card.voice.toast_stale', undefined, locDs) } };
+      }
       // Dedupe read BEFORE the busy guard: a card whose voice is already being
       // generated will have its worker back in `working`, so the busy guard would
       // otherwise shadow the "already on the way" hint with a misleading
@@ -3914,23 +3928,6 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const dedupeKey = cardMessageId ?? `${sessionAnchorId(ds)}::voice`;
       if (voicedCardIds.has(dedupeKey)) {
         return { toast: { type: 'info', content: t('card.voice.toast_already', undefined, locDs) } };
-      }
-      // The summary covers the session's latest reply and goes where that reply
-      // went: the last CLI input's turn (the source retry_last_task replays).
-      // Restored sessions from before lastCliInputTurnId existed lack the
-      // source turn but keep currentReplyTarget on the exact turn the card
-      // belongs to; fall back only when the newer field is absent. When it is
-      // present it stays authoritative: the single slot can be stale after a
-      // scheduled fire, which must not beat the reply being summarised.
-      const voiceRoutingSourceTurnId = ds.lastCliInputTurnId ?? ds.currentReplyTarget?.turnId;
-      // A card from an older turn would get another reply's summary in another
-      // place, so it is refused. Cards without turn_id (sent before the button
-      // named its turn) and sessions with no source turn keep the previous
-      // behaviour.
-      const cardTurnId = typeof value?.turn_id === 'string' ? value.turn_id : undefined;
-      if (cardTurnId && voiceRoutingSourceTurnId && !sameMergedTurnGroup(ds, cardTurnId, voiceRoutingSourceTurnId)) {
-        logger.info(`[${tag(ds)}] voice_summary refused for an older reply card: ${cardTurnId}`);
-        return { toast: { type: 'warning', content: t('card.voice.toast_stale', undefined, locDs) } };
       }
       if (!isLiveWorkerIdleOrLimited(ds)) {
         logger.info(`[${tag(ds)}] voice_summary blocked because worker is busy: ${ds.lastScreenStatus ?? 'unknown'}`);

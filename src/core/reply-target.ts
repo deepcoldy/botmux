@@ -479,6 +479,24 @@ export function setFinalOutputOriginRecorder(recorder: typeof finalOutputOriginR
   finalOutputOriginRecorder = recorder;
 }
 
+/** The turn a voice summary takes its reply routing from: the session's last
+ * CLI input, the source retry_last_task replays. Sessions restored from before
+ * lastCliInputTurnId existed lack it but keep currentReplyTarget on the exact
+ * turn their cards belong to, so that is the fallback only when the newer
+ * field is absent. When present it stays authoritative: the single slot can be
+ * stale after a scheduled fire, which must not beat the reply being summarised.
+ *
+ * `botmux send` stamps this value from the persisted session on the voice
+ * button. The daemon records an input as it hands it to the worker, so a card
+ * sent in reply already carries it; turns that record no input of their own
+ * (automatic recovery, continuations, the voice turn) leave it unchanged. */
+export function voiceSummarySourceTurnId(session: {
+  lastCliInputTurnId?: string;
+  currentReplyTarget?: { turnId?: string };
+}): string | undefined {
+  return session.lastCliInputTurnId ?? session.currentReplyTarget?.turnId;
+}
+
 /** Copy only the exact prior turn's destination, never its execution identity.
  * The returned rollback must run synchronously on dispatch refusal, before any
  * await. Restore evicted entries too; deleting only the new turn loses history.

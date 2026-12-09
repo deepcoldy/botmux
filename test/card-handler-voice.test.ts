@@ -18,7 +18,6 @@ import * as registry from '../src/bot-registry.js';
 import * as handler from '../src/im/lark/card-handler.js';
 import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { rememberLastCliInput } from '../src/core/session-manager.js';
-import { recordTurnAbsorption } from '../src/core/turn-absorption-state.js';
 
 const deps = { activeSessions: new Map(), sessionReply: vi.fn(async () => 'mid'), lastRepoScan: new Map() } as any;
 
@@ -35,13 +34,13 @@ function fakeSession(workerSend: ReturnType<typeof vi.fn>, killed = false, lastS
   };
 }
 
-/** `turnId` is the turn the card's reply belongs to; cards sent before the
- *  button named its turn carry none. */
-function voiceAction(openMsgId?: string, turnId?: string): any {
+/** `sourceTurnId` is the session's summary source `botmux send` stamped on
+ *  the card; cards sent before the button carried it have none. */
+function voiceAction(openMsgId?: string, sourceTurnId?: string): any {
   const data: any = {
     operator: { open_id: 'ou_clicker' },
     action: { value: { action: 'voice_summary', root_id: 'om_root', session_id: 'sess1', lark_app_id: 'h1', chat_id: 'oc_1',
-      ...(turnId ? { turn_id: turnId } : {}) } },
+      ...(sourceTurnId ? { source_turn_id: sourceTurnId } : {}) } },
   };
   if (openMsgId) data.context = { open_message_id: openMsgId };
   return data;
@@ -282,7 +281,7 @@ describe('card-handler voice_summary', () => {
     expect(ledger.at(-1)?.replyTarget).toEqual({ mode: 'thread', rootMessageId: 'om_A' });
   });
 
-  it('refuses an older reply card: answered in thread A, then thread B, a click on A\'s card', async () => {
+  it('refuses a card sent before a newer input: answered in thread A, then thread B, a click on A\'s card', async () => {
     const { types, handler } = await fresh();
     const send = vi.fn();
     const ds = fakeSession(send);
@@ -298,7 +297,6 @@ describe('card-handler voice_summary', () => {
 
     // The summary would cover B's reply and land in B's thread: say so instead.
     expect(older?.toast?.type).toBe('warning');
-    expect(older?.toast?.content).toContain('过期');
     expect(send).not.toHaveBeenCalled();
     expect(Object.keys(ds.session.turnReplyContexts).sort()).toEqual(['om_A', 'om_B']);
 
@@ -327,18 +325,19 @@ describe('card-handler voice_summary', () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
-  it('accepts the latest card when the newest input was folded into that card\'s turn', async () => {
+  it('tells a card voiced before a newer input that it is out of date, not that its voice is on the way', async () => {
     const { types, handler } = await fresh();
     const send = vi.fn();
     const ds = fakeSession(send);
-    // A follow-up typed while om_question ran was answered in the same reply.
-    ds.lastCliInputTurnId = 'om_followup';
-    recordTurnAbsorption(ds, 'om_followup', 'om_question');
     deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+    rememberLastCliInput(ds, '第一个问题', '第一个问题', 'om_first');
+    const first = await handler.handleCardAction(voiceAction('om_card_first', 'om_first'), deps, 'h1');
+    expect(first?.toast?.type).toBe('success');
 
-    const res = await handler.handleCardAction(voiceAction('om_card_folded', 'om_question'), deps, 'h1');
+    rememberLastCliInput(ds, '第二个问题', '第二个问题', 'om_second');
+    const again = await handler.handleCardAction(voiceAction('om_card_first', 'om_first'), deps, 'h1');
 
-    expect(res?.toast?.type).toBe('success');
+    expect(again?.toast?.type).toBe('warning');
     expect(send).toHaveBeenCalledTimes(1);
   });
 
