@@ -177,12 +177,13 @@ describe('recipient identity boundaries', () => {
       resolveHuman: async () => undefined, resolveMachine, mapEmail,
       userInfo: async () => { await new Promise(r => setTimeout(r, 200)); return { open_id: 'ou_machine', email: 'machine@example.com' }; },
     });
-    // Abort first so the rejection settles before subscribing: bun's
-    // expect(pending).rejects blocks the event loop and deadlocks fake timers.
+    // Observe rejection immediately without expect(pending).rejects: bun's
+    // latter blocks the event loop, while a late handler is unhandled in vitest.
+    const observed = operation.catch(caught => caught as unknown);
     await vi.advanceTimersByTimeAsync(100);
     controller.abort();
-    let aborted: unknown;
-    try { await operation; } catch (caught) { aborted = caught; }
+    const aborted = await observed;
+    expect(aborted).toBeInstanceOf(Error);
     expect((aborted as Error).message).toContain('aborted');
     await vi.advanceTimersByTimeAsync(200);
     expect(resolveMachine).toHaveBeenCalledTimes(1); expect(mapEmail).not.toHaveBeenCalled();
@@ -206,11 +207,13 @@ describe('delivery recovery after partial state writes', () => {
     expect(requestId).not.toBe('');
     const update = { requestId, command: 'docs +update', options: { doc: 'doc_created', command: 'append', content: '<p>partial</p>' } };
     const write = executeTrackedLarkDocument(update, context(), t.store, original, async () => { await new Promise(r => setTimeout(r, 1000)); throw new Error('response lost after write'); });
-    // Let the fake 1s response timer fire before subscribing to the rejection;
-    // bun's expect(pending).rejects blocks and would starve the fake timer.
+    // Attach a normal rejection observer before advancing time. Unlike bun's
+    // expect(pending).rejects this does not block fake timers, and unlike a late
+    // try/catch it cannot produce an unhandled rejection in vitest.
+    const observed = write.catch(caught => caught as unknown);
     await vi.advanceTimersByTimeAsync(1000);
-    let writeError: unknown;
-    try { await write; } catch (caught) { writeError = caught; }
+    const writeError = await observed;
+    expect(writeError).toBeInstanceOf(Error);
     expect((writeError as Error).message).toContain('write_outcome_unknown');
     const restarted = new LarkDocumentDeliveryStore(dir), recovered = restarted.findObject('cli_target', 'later-session', 'doc_created')!;
     expect(recovered.requestId).toBe(input.requestId);

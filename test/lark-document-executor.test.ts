@@ -59,12 +59,12 @@ describe('owner transfer API protocol', () => {
       await new Promise(r => setTimeout(r, 200)); return { code: 0, data: { metas: [{ doc_token: 'doc_id', owner_id: 'ou_target' }] } };
     } } } };
     const operation = verifyLarkDocumentOwner(client, 'doc_id', { memberType: 'openid', memberId: 'ou_target', openId: 'ou_target', source: 'requester' }, deadline.signal);
-    // Advance the deadline first so the rejection is already queued before the
-    // assertion subscribes: bun's expect(pending).rejects blocks synchronously
-    // and would never let the fake timer run (vitest returns a promise instead).
+    // Attach a normal rejection observer before advancing time. Unlike bun's
+    // expect(pending).rejects this does not block fake timers, and unlike a late
+    // try/catch it cannot produce an unhandled rejection in vitest.
+    const observed = operation.catch(caught => caught as unknown);
     await vi.advanceTimersByTimeAsync(101);
-    let error: unknown;
-    try { await operation; } catch (caught) { error = caught; }
+    const error = await observed;
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).toContain('timed_out');
     await vi.advanceTimersByTimeAsync(200);
