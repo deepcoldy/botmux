@@ -119,6 +119,24 @@ export function peerBody(
   };
 }
 
+/**
+ * The instruction the backup connection runs a handed-over turn with. The
+ * rebuild deliberately drops the source instruction (its delivery/role lines
+ * are source-bot policy); only the user text is carried in the envelope. When
+ * the source turn carried downloaded media, its `<attachments>` block names
+ * paths in the SOURCE connection's bucket, which this connection's sandbox does
+ * not grant and which are not transferred yet. Say so explicitly so the backup
+ * model does not pretend to have seen the image/file; full cross-connection
+ * transfer is a separate follow-up.
+ */
+export function peerFallbackInstruction(sourceInstruction: unknown): string {
+  const base = '处理本机受控交接请求。结果仅返回源网关，由源网关投递；不要发送消息或使用飞书工具。';
+  if (typeof sourceInstruction === 'string' && sourceInstruction.includes('<attachments')) {
+    return `${base}源消息包含图片或文件，但这些附件保存在源 Bot 的附件目录、未转移到本备用 Bot，你无法读取；不要声称已查看其内容，请简要告知用户在原 Bot 重新发送该图片或文件。`;
+  }
+  return base;
+}
+
 /** Whether this connection (the target) accepts `operation` from `sourceId` under both current configurations. */
 function sourceAccepted(bridge: WecomBridge, sourceId: string, sourceBotId: string, operation: WecomPeerOperation): boolean {
   const source = readLocalWecomConnection(sourceId, root(bridge));
@@ -272,7 +290,7 @@ async function acceptFallback(
     target: { kind: 'turn' },
     envelope: { format: 'text', sourceName: '本机显式授权交接', trusted: false, rawText: raw.envelope.rawText },
     payloadTrusted: true,
-    instruction: '处理本机受控交接请求。结果仅返回源网关，由源网关投递；不要发送消息或使用飞书工具。',
+    instruction: peerFallbackInstruction(raw.instruction),
     presentation: { thinking: 'hidden', topicMessage: null },
     options: { asyncReturnSessionId: true, idempotencyKey: input.requestId },
   };

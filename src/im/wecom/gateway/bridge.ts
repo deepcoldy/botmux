@@ -66,6 +66,16 @@ export class WecomBridge {
   savedState: string | undefined = undefined;
   /** When this bridge last pruned its state (bridge/prune.ts); unset until the first prune. Memory only. */
   lastPruneAt: number | undefined = undefined;
+  /**
+   * The one media admission currently downloading inside the serial lane, with a
+   * stop intent the synchronous `/stop` fast path sets before the task exists.
+   * The lane runs one admission at a time; memory-only is enough because a
+   * restart kills the in-flight download and the message is redelivered.
+   */
+  inflightMediaAdmission: { route: string; userId: string; stopped: boolean } | undefined = undefined;
+  /** Route whose pre-admission media was cancelled by `/stop`; the queued stop
+   *  command consumes it for an accurate reply. Memory only. */
+  stopCancelledAdmissionRoute: string | undefined = undefined;
 
   constructor(readonly options: {
     botId: string;

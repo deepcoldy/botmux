@@ -16,7 +16,7 @@
  */
 import { createDecipheriv, createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { WecomAttachment } from '../protocol/types.js';
 
 /** One downloaded attachment, as the turn's task instruction lists it. */
@@ -242,6 +242,17 @@ export async function saveWecomAttachments(
 
 function xmlEscape(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+/**
+ * Remove the whole per-message directory after a downloaded set is rejected
+ * before admission (`/stop` mid-download, repo/quota refusal). All items of one
+ * message live in the same `wecom-<msgid>` directory; no task references them.
+ */
+export function discardWecomAttachments(attachments: readonly WecomLocalAttachment[]): void {
+  const first = attachments[0];
+  if (!first) return;
+  rmSync(dirname(first.path), { recursive: true, force: true });
 }
 
 /** The `<attachments>` list a turn's task instruction carries (the shape Feishu turns use). */

@@ -39,7 +39,7 @@ import {
   commandTriggerArgs,
 } from '../../../../services/command-trigger.js';
 import { turnRepository, wecomTurnEnvelope, wecomTurnRequest } from './turn-request.js';
-import { saveWecomAttachments, WecomMediaError, WECOM_MEDIA_MAX_BYTES, WECOM_MEDIA_MAX_ITEMS, type WecomLocalAttachment } from '../media.js';
+import { saveWecomAttachments, discardWecomAttachments, WecomMediaError, WECOM_MEDIA_MAX_BYTES, WECOM_MEDIA_MAX_ITEMS, type WecomLocalAttachment } from '../media.js';
 import { taskCardActionsExpired } from './card-events.js';
 import { isSlashSessionGone } from '../core-client.js';
 import type { WecomInboundMessage, WecomTemplateCard } from '../../protocol/types.js';
@@ -191,15 +191,37 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
     }
     let attachments: WecomLocalAttachment[] | undefined;
     if (media.length && this.options.media) {
+      // Published before the await so the synchronous /stop fast path can mark
+      // this admission even while the download is in flight and no task exists.
+      this.inflightMediaAdmission = { route: ctx.route, userId: message.userId, stopped: false };
       try {
-        attachments = await saveWecomAttachments(message.messageId, media, this.options.media);
-      } catch (error) {
-        this.options.log?.(`[wecom] 消息附件未能保存：${error instanceof Error ? error.message : String(error)}`);
-        await refuseTurn.call(this, ctx, 'unsupported', mediaRefusal(error));
-        return;
+        try {
+          attachments = await saveWecomAttachments(message.messageId, media, this.options.media);
+        } catch (error) {
+          if (this.inflightMediaAdmission?.stopped) {
+            // The user stopped while the download was failing/slow: report the
+            // cancellation from the queued /stop command, not a download error.
+            this.stopCancelledAdmissionRoute = ctx.route;
+            return;
+          }
+          this.options.log?.(`[wecom] 消息附件未能保存：${error instanceof Error ? error.message : String(error)}`);
+          await refuseTurn.call(this, ctx, 'unsupported', mediaRefusal(error));
+          return;
+        }
+        if (this.inflightMediaAdmission.stopped) {
+          // /stop arrived during the download: drop the bytes and never admit.
+          // The queued /stop command owns the user-facing reply.
+          discardWecomAttachments(attachments);
+          this.stopCancelledAdmissionRoute = ctx.route;
+          return;
+        }
+        await admitTask.call(this, ctx, turn, sessionId, attachments);
+      } finally {
+        this.inflightMediaAdmission = undefined;
       }
+    } else {
+      await admitTask.call(this, ctx, turn, sessionId, attachments);
     }
-    await admitTask.call(this, ctx, turn, sessionId, attachments);
   });
 }
 
@@ -236,6 +258,13 @@ function stopBesideTheLane(this: WecomBridge, message: WecomInboundMessage): voi
         task.result = '任务已停止。';
       }
       this.save();
+    } else if (this.inflightMediaAdmission?.route === route
+      && this.inflightMediaAdmission.userId === message.userId) {
+      // The media task does not exist yet (download in flight), same sender as
+      // the /stop. Mark the admission so it discards its bytes and never
+      // creates/dispatches a task; this runs synchronously ahead of the queued
+      // tick and /stop lane jobs.
+      this.inflightMediaAdmission.stopped = true;
     }
   }
 }
@@ -587,6 +616,7 @@ async function stopCommand(this: WecomBridge, ctx: InboundContext): Promise<void
   const { active } = ctx;
   this.admission('command', ctx.message);
   this.save();
+  let reply: string;
   if (active) {
     active.stopRequested = true;
     this.save();
@@ -598,8 +628,15 @@ async function stopCommand(this: WecomBridge, ctx: InboundContext): Promise<void
         await this.options.core.interrupt(active.sessionId, active.triggerId);
       } catch { /* poll authoritative terminal state */ }
     }
+    reply = '已请求停止当前任务。';
+  } else if (this.stopCancelledAdmissionRoute === ctx.route) {
+    // The /stop fast path landed while the media was downloading, before the task existed.
+    this.stopCancelledAdmissionRoute = undefined;
+    reply = '已停止该消息的处理。';
+  } else {
+    reply = '当前没有运行中的任务。';
   }
-  await this.options.transport.reply(ctx.message, active ? '已请求停止当前任务。' : '当前没有运行中的任务。');
+  await this.options.transport.reply(ctx.message, reply);
 }
 
 /** A configured CLI command, passed to the route's idle session at most once. */
@@ -669,11 +706,20 @@ async function admitTask(
   const policy = this.policy();
   const userText = policy.senderTag === false ? promptText : `[企业微信用户 ${message.userId}]\n${promptText}`;
   const repository = await turnRepository.call(this, { route, message, key, policy, sessionId });
+  // A /stop that arrived during the (possibly peer) repository lookup wins over
+  // admission: drop the files and stay silent; the queued stop command replies.
+  if (attachments?.length && this.inflightMediaAdmission?.route === route && this.inflightMediaAdmission.stopped) {
+    discardWecomAttachments(attachments);
+    this.stopCancelledAdmissionRoute = route;
+    return;
+  }
   if ('refusal' in repository) {
+    if (attachments?.length) discardWecomAttachments(attachments);
     await saveThenReply.call(this, ctx, repository.refusal);
     return;
   }
   if (!nativeReserve(this.state.native!, policy, message, key, Date.now())) {
+    if (attachments?.length) discardWecomAttachments(attachments);
     await saveThenReply.call(this, ctx, '当前对话额度已用完。');
     return;
   }

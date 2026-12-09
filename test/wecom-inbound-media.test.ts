@@ -16,6 +16,7 @@ import {
 import { normalizeWecomMessage } from '../src/im/wecom/protocol/messages.js';
 import { WecomBridge, type WecomCore } from '../src/im/wecom/gateway/bridge.js';
 import { CoreRejectedError } from '../src/im/wecom/gateway/core-client.js';
+import { peerFallbackInstruction } from '../src/im/wecom/gateway/bridge/peer.js';
 import type { WecomInboundMessage } from '../src/im/wecom/protocol/types.js';
 import type { TriggerRequest } from '../src/services/trigger-types.js';
 
@@ -311,5 +312,58 @@ describe('企微入站媒体：评审补充的完整性与交叠覆盖', () => {
     expect(renewed.target.sessionId).toBeUndefined();
     expect(renewed.instruction).toContain(join(f.mediaDir, 'wecom-mrenew', 'image-1.png'));
     expect(renewed.instruction).toContain('<attachments>');
+  });
+
+  it('交叠：下载期间收到 /stop，排在 stop 前入队的 tick 也不得派发该媒体任务', async () => {
+    const dir = tempDir();
+    const transport = { reply: vi.fn(async () => {}), send: vi.fn(async () => {}) };
+    const trigger = vi.fn(async () => ({ ok: true, triggerId: 't1', target: { kind: 'turn', sessionId: 's1' } }));
+    const core: WecomCore = {
+      trigger,
+      result: vi.fn(async () => ({ ok: true, state: 'completed', output: { content: 'ANSWER' } })),
+      interrupt: vi.fn(async () => {}),
+    };
+    let resolveDownload: (response: Response) => void = () => {};
+    const download = vi.fn(() => new Promise<Response>(resolve => {
+      resolveDownload = resolve;
+    })) as unknown as typeof fetch;
+    const mediaDir = join(dir, 'attachments', 'local_wecom_x');
+    const bridge = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice'], transport, core,
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true }),
+      media: { dir: mediaDir, download },
+    } as any);
+
+    const media = imageMessage('mstop');
+    const mediaP = bridge.receive(media);
+    await vi.waitFor(() => expect(download).toHaveBeenCalledTimes(1));
+
+    // A periodic tick enqueued while the download is pending goes ahead of the
+    // /stop lane job (the /stop fast path only sees a task once admission ran).
+    const tickP = bridge.tick();
+    const stop: WecomInboundMessage = {
+      messageId: 'mstop-cmd', userId: 'alice', conversationId: 'alice', chatType: 'single',
+      text: '/stop', attachments: [], replyContext: { requestId: 'req-mstop-cmd' },
+    };
+    const stopP = bridge.receive(stop);
+
+    resolveDownload(new Response(encrypt(png, aesKey), { status: 200 }));
+    await Promise.all([mediaP, tickP, stopP]);
+
+    expect(trigger).not.toHaveBeenCalled();
+    expect(transport.send).not.toHaveBeenCalled();
+    // The cancelled admission must not leave the downloaded plaintext behind.
+    expect(existsSync(join(mediaDir, 'wecom-mstop'))).toBe(false);
+    // The queued /stop command reports the pre-admission cancellation once.
+    expect(transport.reply).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'mstop-cmd' }), expect.stringContaining('已停止'));
+  });
+
+  it('额度交接重建请求时，源指令带附件则明确告知备用 Bot 无法读取，不静默丢失', () => {
+    const base = peerFallbackInstruction(undefined);
+    expect(base).toContain('受控交接');
+    expect(peerFallbackInstruction('无关指令')).toBe(base);
+    const withMedia = peerFallbackInstruction('前缀\n<attachments>\n  <image n="1" path="/x/a.png" />\n</attachments>');
+    expect(withMedia).toContain('无法读取');
+    expect(withMedia).toContain('重新发送');
   });
 });
