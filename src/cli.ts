@@ -15520,6 +15520,9 @@ async function cmdSend(
           ...(sentAtMs !== undefined ? { sentAtMs } : {}),
           ...(marker ? { marker } : {}),
           ...(legacyRenderedContent !== undefined ? { legacyRenderedContent } : {}),
+          // Structured identity (not the version-pinned serialization) drives
+          // the version-independent provider-UUID lineage key (R22 Option B).
+          identityInput: turnRequestIdentityInput,
           beforeDispatch: persistOffBeforeProvider,
           resolveSettledAbsorbedTurnIds: resolveSettledAbsorbedTurnIdsForLedger,
           absorbedSettlementIneligible: explicitReplyTo !== undefined

@@ -5,6 +5,13 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { FileLockTimeoutError, withFileLock, withFileLockSync } from '../utils/file-lock.js';
 import { PROVIDER_TTL_MS } from '../workflows/shared/provider-reconciler.js';
 import { buildBridgeSendMarkerContent } from './bridge-fallback-gate.js';
+import {
+  buildProviderLineageKey,
+  lineageKeyForRenderedContent,
+  SqliteProviderUuidRegistry,
+  type ProviderUuidRegistryStore,
+} from './provider-uuid-registry.js';
+import type { TurnRequestIdentityInput } from '../core/turn-request-identity.js';
 import type {
   BridgeReplyMarkerSnapshot,
   RecordBridgeReplyMarkerInput,
@@ -142,9 +149,31 @@ function normalizeSentAtMs(value: number | undefined): number | undefined {
 
 export class TurnSendLedger {
   readonly directory: string;
+  private readonly dataDir: string;
+  private readonly injectedRegistry?: ProviderUuidRegistryStore;
+  private lazyRegistry?: ProviderUuidRegistryStore;
 
-  constructor(dataDir: string) {
+  constructor(
+    dataDir: string,
+    options: { providerUuidRegistry?: ProviderUuidRegistryStore } = {},
+  ) {
+    this.dataDir = dataDir;
     this.directory = join(dataDir, 'turn-send-ledger');
+    this.injectedRegistry = options.providerUuidRegistry;
+  }
+
+  /**
+   * Durable provider-UUID lineage registry (Option B). Production ledgers
+   * lazily open the SQLite file next to the ledger root so every CLI/daemon
+   * process sharing the data dir shares lineage bindings; tests inject an
+   * in-memory registry.
+   */
+  private providerUuidRegistry(): ProviderUuidRegistryStore {
+    if (this.injectedRegistry) return this.injectedRegistry;
+    if (!this.lazyRegistry) {
+      this.lazyRegistry = SqliteProviderUuidRegistry.open(join(this.dataDir, 'provider-uuid-registry.sqlite'));
+    }
+    return this.lazyRegistry;
   }
 
   id(key: TurnSendLedgerKey): string {
@@ -549,7 +578,7 @@ export class TurnSendLedger {
     kind: TurnSendKind,
     renderedContent: string,
     dispatch: (providerUuid?: string) => Promise<string>,
-    options: { fenced?: boolean; providerUuid?: string; reuseExistingFinal?: boolean; sentAtMs?: number; marker?: TurnSendLedgerMarkerSource; beforeDispatch?: () => void; noSideEffect?: (error: unknown) => boolean; resolveSettledAbsorbedTurnIds?: () => string[] | undefined; absorbedSettlementIneligible?: boolean; legacyRenderedContent?: string } = {},
+    options: { fenced?: boolean; providerUuid?: string; reuseExistingFinal?: boolean; sentAtMs?: number; marker?: TurnSendLedgerMarkerSource; beforeDispatch?: () => void; noSideEffect?: (error: unknown) => boolean; resolveSettledAbsorbedTurnIds?: () => string[] | undefined; absorbedSettlementIneligible?: boolean; legacyRenderedContent?: string; identityInput?: TurnRequestIdentityInput } = {},
   ): Promise<TurnSendLedgerResult> {
     this.ensureSessionDirectory(key);
     return withFileLock(this.recordPath(key), async () => {
@@ -614,19 +643,50 @@ export class TurnSendLedger {
         // its idempotency key instead of minting a second provider effect.
         this.assertPublicationRetry(publication);
       }
-      // The fallback provider idempotency key is derived from the CURRENT
-      // request fingerprint, which includes the plugin attribution dimension,
-      // so two different plugin requests in the same turn get distinct Feishu
-      // keys even when their stripped v1 legacy bases coincide. Cross-version
-      // UUID reuse for an upgrade-era in-flight send is handled by the persisted
-      // publication.providerUuid (reused above) or by the legacy fingerprint
-      // match on a stored final/sequence — NOT by deriving every new send's key
-      // from the plugin-stripped legacy base (that collapsed A/B keys, R19
-      // providerUuidCollision).
-      const providerUuid = kind === 'final'
-        ? publication?.providerUuid ?? options.providerUuid ??
-          `bts_${createHash('sha256').update(`${this.id(key)}:${fingerprint}`).digest('hex').slice(0, 32)}`
-        : undefined;
+      // Provider idempotency UUID resolution for finals.
+      //
+      // Precedence: a live in-record publication UUID (upgrade recovery of an
+      // in-flight send) > an explicit caller UUID (worker bridge / handoff
+      // transports) > the durable version-independent lineage registry (Option
+      // B, PR #4872 R22 / Kimi review 6251740721) > the deterministic
+      // current-fingerprint derivation.
+      //
+      // The deterministic candidate is derived from the CURRENT fingerprint,
+      // which includes the plugin attribution dimension, so two different
+      // plugin requests in the same turn get distinct Feishu keys even when
+      // their stripped v1 legacy bases coincide (R19 providerUuidCollision).
+      // The lineage registry additionally persists the UUID under a key that
+      // ignores the identity schema `version` tag but keeps every semantic
+      // field (incl. pluginCardActionId): when the ledger record is entirely
+      // deleted and a retry presents a drifted/legacy serialization, the same
+      // logical request recovers its original UUID instead of minting a second
+      // provider effect. `bindOrGet` is atomic first-writer-wins and runs
+      // BEFORE dispatch, so concurrent retries converge on one UUID.
+      let providerUuid: string | undefined;
+      if (kind === 'final') {
+        const ledgerId = this.id(key);
+        const deterministicUuid = `bts_${createHash('sha256').update(`${ledgerId}:${fingerprint}`).digest('hex').slice(0, 32)}`;
+        const lineageKey = options.identityInput
+          ? buildProviderLineageKey({ ledgerId, identity: options.identityInput })
+          : lineageKeyForRenderedContent(ledgerId, renderedContent);
+        const registry = this.providerUuidRegistry();
+        const lineageMeta = {
+          lineageKey,
+          ledgerId,
+          currentFingerprint: fingerprint,
+          ...(legacyFingerprint !== undefined ? { legacyFingerprint } : {}),
+        };
+        if (publication?.providerUuid) {
+          providerUuid = publication.providerUuid;
+          registry.bindOrGet({ ...lineageMeta, providerUuid });
+        } else if (options.providerUuid) {
+          providerUuid = options.providerUuid;
+          registry.bindOrGet({ ...lineageMeta, providerUuid });
+        } else {
+          const binding = registry.bindOrGet({ ...lineageMeta, providerUuid: deterministicUuid });
+          providerUuid = binding.providerUuid;
+        }
+      }
       options.beforeDispatch?.();
       if (kind === 'final' && (publication || options.fenced || this.handoffFenced(key))) {
         if (!providerUuid || !/^[A-Za-z0-9_-]{1,50}$/.test(providerUuid)) throw new Error('Invalid final provider UUID');

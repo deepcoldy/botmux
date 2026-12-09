@@ -1,0 +1,159 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  MemoryProviderUuidRegistry,
+  PROVIDER_UUID_REGISTRY_TTL_MS,
+  SqliteProviderUuidRegistry,
+  buildProviderLineageKey,
+  lineageKeyForRenderedContent,
+} from '../src/services/provider-uuid-registry.js';
+import {
+  buildLegacyTurnRequestIdentity,
+  buildTurnRequestIdentity,
+  type TurnRequestIdentityInput,
+} from '../src/core/turn-request-identity.js';
+
+const baseIdentity = (pluginCardActionId?: string): TurnRequestIdentityInput => ({
+  content: 'final answer body',
+  destination: { mode: 'lark-im', larkAppId: 'cli_a', sessionId: 'sess-1', chatId: 'oc_1' },
+  addressing: { mentions: [], replyTargetSenderOpenId: 'ou_owner' },
+  presentation: { voice: false, slash: false },
+  controls: { followThreadMode: 'off' },
+  attachments: [],
+  ...(pluginCardActionId ? { pluginCardActionId } : {}),
+});
+
+describe('provider UUID lineage key (version-independent, plugin-aware)', () => {
+  it('is stable across identity schema v1/v2 serializations of the same structured input', () => {
+    const input = baseIdentity('plugin-a');
+    // The ledger key coordinate is folded into the core by the caller.
+    const coreFromInput = { ledgerId: 'abc123', identity: input };
+    const keyFromStructured = buildProviderLineageKey(coreFromInput);
+
+    // The v2 serialized string (what cli passes as renderedContent) parses back
+    // to the same semantic core after stripping the schema version tag.
+    const v2 = buildTurnRequestIdentity(input);
+    const keyFromV2String = lineageKeyForRenderedContent('abc123', v2);
+    expect(keyFromV2String).toBe(keyFromStructured);
+
+    // The v1 legacy serialization strips the plugin dimension AND pins version 1;
+    // the structured-input key still carries the plugin attribution, so the
+    // production cli path (which passes identityInput) keeps the true lineage.
+    const v1 = buildLegacyTurnRequestIdentity(input);
+    expect(v1).not.toBe(v2);
+    const keyFromV1String = lineageKeyForRenderedContent('abc123', v1);
+    expect(keyFromV1String).not.toBe(keyFromStructured);
+  });
+
+  it('distinguishes plugin A/B requests that differ only in pluginCardActionId', () => {
+    const keyA = buildProviderLineageKey({ ledgerId: 'abc123', identity: baseIdentity('plugin-a') });
+    const keyB = buildProviderLineageKey({ ledgerId: 'abc123', identity: baseIdentity('plugin-b') });
+    const keyPlain = buildProviderLineageKey({ ledgerId: 'abc123', identity: baseIdentity() });
+    expect(keyA).toMatch(/^[0-9a-f]{64}$/);
+    expect(keyA).not.toBe(keyB);
+    expect(keyA).not.toBe(keyPlain);
+  });
+
+  it('binds the ledger coordinates and semantic content into the key', () => {
+    const k1 = buildProviderLineageKey({ ledgerId: 'L1', identity: baseIdentity('plugin-a') });
+    const k2 = buildProviderLineageKey({ ledgerId: 'L2', identity: baseIdentity('plugin-a') });
+    const changedContent = buildProviderLineageKey({
+      ledgerId: 'L1',
+      identity: { ...baseIdentity('plugin-a'), content: 'different body' },
+    });
+    expect(k1).not.toBe(k2);
+    expect(k1).not.toBe(changedContent);
+  });
+
+  it('falls back to a content-bound key for non-identity JSON/plain strings', () => {
+    const key = lineageKeyForRenderedContent('L1', 'plain bridge payload');
+    const keyOther = lineageKeyForRenderedContent('L1', 'plain bridge payload');
+    const keyDiff = lineageKeyForRenderedContent('L1', 'other payload');
+    expect(key).toBe(keyOther);
+    expect(key).not.toBe(keyDiff);
+    // A JSON array (worker bridge content) is not an identity envelope.
+    const arrKey = lineageKeyForRenderedContent('L1', JSON.stringify(['target', 'interactive', 'card']));
+    expect(arrKey).toMatch(/^[0-9a-f]{64}$/);
+  });
+});
+
+describe('MemoryProviderUuidRegistry', () => {
+  it('bindOrGet is atomic first-writer-wins and get returns the authoritative binding', () => {
+    const store = new MemoryProviderUuidRegistry();
+    const first = store.bindOrGet({ lineageKey: 'k1', providerUuid: 'bts_first', ledgerId: 'L1' });
+    expect(first).toMatchObject({ lineageKey: 'k1', providerUuid: 'bts_first' });
+
+    // A concurrent/later bind with a different candidate must NOT replace it.
+    const second = store.bindOrGet({ lineageKey: 'k1', providerUuid: 'bts_second', ledgerId: 'L1' });
+    expect(second.providerUuid).toBe('bts_first');
+    expect(store.get('k1')?.providerUuid).toBe('bts_first');
+
+    // A fresh lineage gets its own UUID.
+    const other = store.bindOrGet({ lineageKey: 'k2', providerUuid: 'bts_other' });
+    expect(other.providerUuid).toBe('bts_other');
+    expect(store.get('k2')?.providerUuid).toBe('bts_other');
+  });
+
+  it('hides expired bindings on read and prunes them', () => {
+    const store = new MemoryProviderUuidRegistry();
+    const now = Date.now();
+    store.bindOrGet({ lineageKey: 'old', providerUuid: 'bts_old', createdAt: now - PROVIDER_UUID_REGISTRY_TTL_MS - 1000 });
+    store.bindOrGet({ lineageKey: 'new', providerUuid: 'bts_new', createdAt: now });
+    expect(store.get('old', now)).toBeUndefined();
+    expect(store.get('new', now)?.providerUuid).toBe('bts_new');
+    expect(store.prune(now)).toBe(1);
+    expect(store.get('old', now)).toBeUndefined();
+  });
+});
+
+describe('SqliteProviderUuidRegistry', () => {
+  let dir: string;
+  const stores: SqliteProviderUuidRegistry[] = [];
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'pr4872-uuid-reg-'));
+  });
+  afterEach(() => {
+    for (const store of stores.splice(0)) store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('persists bindings across instances (new process restart) and keeps first writer', () => {
+    const dbPath = join(dir, 'provider-uuid-registry.sqlite');
+    const first = SqliteProviderUuidRegistry.open(dbPath);
+    stores.push(first);
+    const bound = first.bindOrGet({ lineageKey: 'lineage-1', providerUuid: 'bts_persisted_1', ledgerId: 'L1' });
+    expect(bound.providerUuid).toBe('bts_persisted_1');
+    first.close();
+    stores.pop();
+
+    // Reopen the same DB file (simulates a retry in a new CLI process after
+    // the ledger record was deleted).
+    const second = SqliteProviderUuidRegistry.open(dbPath);
+    stores.push(second);
+    expect(second.get('lineage-1')?.providerUuid).toBe('bts_persisted_1');
+
+    // A competing candidate for the same lineage loses to the persisted UUID.
+    const race = second.bindOrGet({ lineageKey: 'lineage-1', providerUuid: 'bts_competing' });
+    expect(race.providerUuid).toBe('bts_persisted_1');
+    expect(second.get('lineage-1')?.providerUuid).toBe('bts_persisted_1');
+
+    // Distinct lineage (plugin B) gets its own row/UUID.
+    const b = second.bindOrGet({ lineageKey: 'lineage-b', providerUuid: 'bts_plugin_b' });
+    expect(b.providerUuid).toBe('bts_plugin_b');
+  });
+
+  it('prunes expired rows from SQLite', () => {
+    const store = SqliteProviderUuidRegistry.open(join(dir, 'reg.sqlite'));
+    stores.push(store);
+    const now = Date.now();
+    store.bindOrGet({ lineageKey: 'old', providerUuid: 'bts_old', createdAt: now - PROVIDER_UUID_REGISTRY_TTL_MS - 5000 });
+    store.bindOrGet({ lineageKey: 'fresh', providerUuid: 'bts_fresh', createdAt: now });
+    expect(store.get('old', now)).toBeUndefined();
+    const removed = store.prune(now, PROVIDER_UUID_REGISTRY_TTL_MS);
+    expect(removed).toBe(1);
+    expect(store.get('fresh', now)?.providerUuid).toBe('bts_fresh');
+  });
+});

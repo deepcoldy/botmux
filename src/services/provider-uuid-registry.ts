@@ -1,0 +1,315 @@
+/**
+ * Durable, schema-version-independent provider idempotency-key lineage
+ * registry (PR #4872 R22 — closes Kimi R21 review `6251740721` Option B).
+ *
+ * Background: `TurnSendLedger.execute` mints a final Feishu provider UUID as
+ * `bts_<sha256(ledgerId:fingerprint)[:32]>` and checkpoints it in
+ * `record.publication.providerUuid` BEFORE the provider effect. That
+ * checkpoint lives inside the turn-send ledger record. If the whole ledger
+ * record (final/publication) is deleted — e.g. receipt loss plus manual
+ * cleanup — and the retry's identity serialization has moved schema
+ * (identity v1 lacked the `pluginCardActionId` dimension; v2 includes it),
+ * the deterministic derivation mints a different UUID and Feishu may accept
+ * the same final twice (Kimi probes `bts_5c62…` vs `bts_507a…`).
+ *
+ * This registry is a SEPARATE durable table keyed by a lineage key that is
+ * independent of the identity schema `version` tag but still contains every
+ * semantic request field — crucially `pluginCardActionId`, so two plugin
+ * attributions A/B that are otherwise identical never share a lineage. The
+ * binding is atomically get-or-created before the provider dispatch:
+ *   • a deleted ledger record or a new process still recovers the original
+ *     UUID for the same logical request (no duplicate provider effect);
+ *   • concurrent retries converge on the first persisted UUID
+ *     (`INSERT … ON CONFLICT DO NOTHING` + authoritative SELECT);
+ *   • A/B requests with different plugin dimensions get different keys and
+ *     therefore different UUIDs (the R19 providerUuidCollision stays closed).
+ *
+ * The registry never weakens the ledger's own fences: an existing
+ * `publication.providerUuid` or an explicit caller UUID (worker bridge /
+ * handoff transports) keeps precedence and is merely associated with the
+ * lineage. Retention matches the ledger's completed-record horizon (30 days);
+ * reads enforce the TTL directly so an expired row is never served.
+ *
+ * Same cross-process / shared-HOME topology as the card-action provenance
+ * store: the SQLite file lives in the ledger data directory and is shared by
+ * CLI processes and the daemon under one HOME/data dir. A sandboxed send with
+ * a disjoint private data dir has its own registry — the same documented
+ * boundary as provenance; host-side outbox-relay re-execution uses the host
+ * data dir.
+ */
+import { mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { createHash } from 'node:crypto';
+import {
+  openDatabaseSyncOrThrow,
+  type DatabaseSyncLike,
+  type StatementLike,
+} from './sqlite-compat.js';
+import { canonicalJson } from '../utils/canonical-input-hash.js';
+import { logger } from '../utils/logger.js';
+import { botmuxHome } from '../core/plugins/paths.js';
+
+/** Keep lineage bindings as long as completed ledger records are retained. */
+export const PROVIDER_UUID_REGISTRY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+export interface ProviderUuidBinding {
+  /** Schema-version-independent lineage hash (sha256 hex). */
+  lineageKey: string;
+  /** The authoritative Feishu provider idempotency UUID for this lineage. */
+  providerUuid: string;
+  /** Turn-send ledger id (`sha256([larkAppId,sessionId,turnId])[:32]`). */
+  ledgerId: string;
+  /** Current (identity v2) fingerprint at bind time, for diagnostics. */
+  currentFingerprint?: string;
+  /** Legacy (identity v1) fingerprint at bind time, for diagnostics. */
+  legacyFingerprint?: string;
+  createdAt: number;
+  lastUsedAt: number;
+}
+
+export interface BindProviderUuidInput {
+  lineageKey: string;
+  /** Candidate UUID for a new lineage; ignored when the key already exists. */
+  providerUuid: string;
+  ledgerId?: string;
+  currentFingerprint?: string;
+  legacyFingerprint?: string;
+  createdAt?: number;
+}
+
+export interface ProviderUuidRegistryStore {
+  /**
+   * Atomic first-writer-wins get-or-create. Returns the authoritative
+   * binding: the newly inserted row for a fresh lineage, or the pre-existing
+   * row for a concurrent/earlier bind (the caller MUST dispatch with the
+   * returned `providerUuid` so retries dedupe at the provider).
+   */
+  bindOrGet(input: BindProviderUuidInput): ProviderUuidBinding;
+  /** Read a live (non-expired) binding; undefined when absent/expired. */
+  get(lineageKey: string, now?: number): ProviderUuidBinding | undefined;
+  /** Delete bindings older than maxAgeMs; returns the number deleted. */
+  prune(now?: number, maxAgeMs?: number): number;
+  close?(): void;
+}
+
+/**
+ * Hash a version-independent lineage core. The core is built by the caller
+ * from ledger coordinates plus the structured request identity (or the
+ * parsed semantic content of a serialized identity), NEVER from a
+ * version-pinned fingerprint string.
+ */
+export function buildProviderLineageKey(core: unknown): string {
+  return createHash('sha256')
+    .update('provider-uuid-lineage:v1')
+    .update(canonicalJson(core))
+    .digest('hex');
+}
+
+/**
+ * Derive a lineage key from a ledger execute's serialized `renderedContent`
+ * when the caller did not supply the structured identity input.
+ *
+ * Canonical send identities serialize as `canonicalJson({ version: N, ...input })`.
+ * Stripping the schema `version` tag makes the key stable across identity
+ * schema versions while retaining every semantic field — including
+ * `pluginCardActionId` (v2) — so plugin A/B lineages stay distinct. A
+ * non-identity content string (worker bridge payloads, tests) is bound to
+ * the ledger id and used verbatim.
+ */
+export function lineageKeyForRenderedContent(ledgerId: string, renderedContent: string): string {
+  try {
+    const parsed: unknown = JSON.parse(renderedContent);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && 'version' in parsed) {
+      const record = parsed as Record<string, unknown>;
+      const semantic: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(record)) {
+        if (key !== 'version') semantic[key] = value;
+      }
+      return buildProviderLineageKey({ ledgerId, identity: semantic });
+    }
+  } catch {
+    // Not JSON / not an identity envelope: use the raw content below.
+  }
+  return buildProviderLineageKey({ ledgerId, content: renderedContent });
+}
+
+export function isProviderUuidBindingExpired(binding: ProviderUuidBinding, now: number = Date.now()): boolean {
+  return binding.createdAt > 0 && now - binding.createdAt > PROVIDER_UUID_REGISTRY_TTL_MS;
+}
+
+function normalizeBinding(row: unknown): ProviderUuidBinding | undefined {
+  if (!row || typeof row !== 'object') return undefined;
+  const r = row as Record<string, unknown>;
+  if (typeof r.lineage_key !== 'string' || typeof r.provider_uuid !== 'string') return undefined;
+  return {
+    lineageKey: r.lineage_key,
+    providerUuid: r.provider_uuid,
+    ledgerId: typeof r.ledger_id === 'string' ? r.ledger_id : '',
+    ...(typeof r.current_fingerprint === 'string' ? { currentFingerprint: r.current_fingerprint } : {}),
+    ...(typeof r.legacy_fingerprint === 'string' ? { legacyFingerprint: r.legacy_fingerprint } : {}),
+    createdAt: typeof r.created_at === 'number' ? r.created_at : 0,
+    lastUsedAt: typeof r.last_used_at === 'number' ? r.last_used_at : (typeof r.created_at === 'number' ? r.created_at : 0),
+  };
+}
+
+const BIND_INSERT_SQL = `
+  INSERT INTO provider_uuid_lineage
+    (lineage_key, provider_uuid, ledger_id, current_fingerprint, legacy_fingerprint, created_at, last_used_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(lineage_key) DO NOTHING
+`;
+
+const BIND_SELECT_SQL = `
+  SELECT lineage_key, provider_uuid, ledger_id, current_fingerprint, legacy_fingerprint,
+         created_at, last_used_at
+  FROM provider_uuid_lineage WHERE lineage_key = ?
+`;
+
+const TOUCH_USED_SQL = `UPDATE provider_uuid_lineage SET last_used_at = ? WHERE lineage_key = ?`;
+
+const PRUNE_SQL = `DELETE FROM provider_uuid_lineage WHERE created_at < ?`;
+
+/** In-memory registry for unit tests and isolated ledgers. */
+export class MemoryProviderUuidRegistry implements ProviderUuidRegistryStore {
+  private readonly rows = new Map<string, ProviderUuidBinding>();
+
+  bindOrGet(input: BindProviderUuidInput): ProviderUuidBinding {
+    const existing = this.rows.get(input.lineageKey);
+    if (existing) {
+      const now = input.createdAt ?? Date.now();
+      existing.lastUsedAt = now;
+      return { ...existing };
+    }
+    const now = input.createdAt ?? Date.now();
+    const binding: ProviderUuidBinding = {
+      lineageKey: input.lineageKey,
+      providerUuid: input.providerUuid,
+      ledgerId: input.ledgerId ?? '',
+      ...(input.currentFingerprint !== undefined ? { currentFingerprint: input.currentFingerprint } : {}),
+      ...(input.legacyFingerprint !== undefined ? { legacyFingerprint: input.legacyFingerprint } : {}),
+      createdAt: now,
+      lastUsedAt: now,
+    };
+    this.rows.set(input.lineageKey, binding);
+    return { ...binding };
+  }
+
+  get(lineageKey: string, now: number = Date.now()): ProviderUuidBinding | undefined {
+    const binding = this.rows.get(lineageKey);
+    if (!binding || isProviderUuidBindingExpired(binding, now)) return undefined;
+    return { ...binding };
+  }
+
+  prune(now: number = Date.now(), maxAgeMs: number = PROVIDER_UUID_REGISTRY_TTL_MS): number {
+    let removed = 0;
+    for (const [key, binding] of this.rows) {
+      if (binding.createdAt > 0 && now - binding.createdAt > maxAgeMs) {
+        this.rows.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+}
+
+/** SQLite-backed durable registry shared by CLI/daemon processes under one data dir. */
+export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
+  private readonly stmts = new Map<string, StatementLike>();
+
+  private constructor(private readonly db: DatabaseSyncLike) {}
+
+  static open(dbPath?: string): SqliteProviderUuidRegistry {
+    const path = dbPath ?? join(botmuxHome(), 'provider-uuid-registry.sqlite');
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    const db = openDatabaseSyncOrThrow(path);
+    db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS provider_uuid_lineage (
+        lineage_key TEXT PRIMARY KEY,
+        provider_uuid TEXT NOT NULL,
+        ledger_id TEXT NOT NULL DEFAULT '',
+        current_fingerprint TEXT,
+        legacy_fingerprint TEXT,
+        created_at INTEGER NOT NULL,
+        last_used_at INTEGER NOT NULL
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS idx_provider_uuid_lineage_created
+        ON provider_uuid_lineage(created_at);
+    `);
+    const store = new SqliteProviderUuidRegistry(db);
+    try {
+      store.prune();
+    } catch (err) {
+      logger.warn(`[provider-uuid-registry] initial prune failed: ${(err as Error)?.message ?? String(err)}`);
+    }
+    return store;
+  }
+
+  private stmt(key: string, sql: string): StatementLike {
+    let statement = this.stmts.get(key);
+    if (!statement) {
+      statement = this.db.prepare(sql);
+      this.stmts.set(key, statement);
+    }
+    return statement;
+  }
+
+  private selectRow(lineageKey: string): ProviderUuidBinding | undefined {
+    return normalizeBinding(this.stmt('select', BIND_SELECT_SQL).get(lineageKey));
+  }
+
+  bindOrGet(input: BindProviderUuidInput): ProviderUuidBinding {
+    const lineageKey = input.lineageKey?.trim();
+    const providerUuid = input.providerUuid?.trim();
+    if (!lineageKey || !providerUuid) throw new Error('provider uuid lineage bind requires key and uuid');
+    const now = input.createdAt ?? Date.now();
+    this.stmt('insert', BIND_INSERT_SQL).run(
+      lineageKey,
+      providerUuid,
+      input.ledgerId ?? '',
+      input.currentFingerprint ?? null,
+      input.legacyFingerprint ?? null,
+      now,
+      now,
+    );
+    const binding = this.selectRow(lineageKey);
+    if (!binding) throw new Error('provider uuid lineage bind did not persist');
+    if (binding.providerUuid !== providerUuid) {
+      // First writer won (concurrent/earlier lineage): refresh last-used and
+      // return the authoritative UUID so the caller dedupes.
+      try {
+        this.stmt('touch', TOUCH_USED_SQL).run(now, lineageKey);
+      } catch { /* last-used is diagnostics only */ }
+      binding.lastUsedAt = now;
+    }
+    return binding;
+  }
+
+  get(lineageKey: string, now: number = Date.now()): ProviderUuidBinding | undefined {
+    const binding = this.selectRow(lineageKey?.trim());
+    if (!binding || isProviderUuidBindingExpired(binding, now)) return undefined;
+    return binding;
+  }
+
+  prune(now: number = Date.now(), maxAgeMs: number = PROVIDER_UUID_REGISTRY_TTL_MS): number {
+    const result = this.stmt('prune', PRUNE_SQL).run(now - maxAgeMs);
+    return Number(result.changes ?? 0);
+  }
+
+  close(): void {
+    try { this.db.close(); } catch { /* already closed */ }
+  }
+}
+
+/** Process-wide singleton for callers that do not own a ledger data dir. */
+let singleton: ProviderUuidRegistryStore | undefined;
+
+export function getProviderUuidRegistry(dbPath?: string): ProviderUuidRegistryStore {
+  if (!singleton) singleton = SqliteProviderUuidRegistry.open(dbPath);
+  return singleton;
+}
+
+/** Test seam: inject an in-memory/fake registry or reset the singleton. */
+export function setProviderUuidRegistryForTest(store: ProviderUuidRegistryStore | undefined): void {
+  singleton = store;
+}
