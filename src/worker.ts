@@ -8172,6 +8172,7 @@ function argvFirstTurnTypeAheadBooted(supportsTypeAhead: boolean): boolean {
     hasStartupPendingPattern: !!cliAdapter.startupPendingPattern,
     composerVisible: promptVisible,
     startupBlockerVisible: Boolean(viewport && detectCliStartupBlocker(viewport)),
+    firstWriteConfirmed: firstWriteLivenessConfirmed,
   });
 }
 
@@ -8180,9 +8181,17 @@ function argvFirstTurnTypeAheadBooted(supportsTypeAhead: boolean): boolean {
  *  queued follow-ups for type-ahead adapters now that `awaitingFirstPrompt`
  *  has been cleared — without declaring the CLI idle. */
 function flushTypeAheadOnBusyFirstPromptTimeout(forced: boolean): boolean {
+  const inputBoxReady = adapterInputBoxReady();
+  // A confirmed earlier write is durable per-spawn evidence; otherwise require
+  // the composer/input box on the current frame. The hard-cap clock alone must
+  // not admit this busy-defer branch (see shouldFlushTypeAhead...).
+  const hasComposerEvidence = firstWriteLivenessConfirmed
+    || inputBoxReady === true
+    || firstWriteScreen().promptVisible;
   if (!shouldFlushTypeAheadOnBusyFirstPromptTimeout({
     supportsTypeAhead: runtimePtyInputPolicy().supportsTypeAhead,
     hasPendingInput: hasPendingInputForFlush(),
+    hasComposerEvidence,
   })) {
     return false;
   }

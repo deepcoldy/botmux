@@ -344,3 +344,59 @@ describe('Cursor argv-baked first turn type-ahead delivery', () => {
     });
   });
 });
+
+// Independent adversarial probes for review P2s (Kimi R1/R2, re-derived here).
+describe('argv first-turn type-ahead adversarial regressions', () => {
+  const MINIMAL_QUOTED_WITHIN_TAIL = [
+    'Cursor Agent',
+    'Discussing "→ Add a follow-up" earlier',
+    'Loading…',
+  ].join('\n');
+
+  const TOOL_VIEW_WITHOUT_COMPOSER = [
+    '  ⠙ Running  10.26k tokens',
+    '  Output from a foreground tool',
+    '',
+  ].join('\n');
+
+  it('P2-2: a quoted placeholder inside the retained tail is not a mounted composer', () => {
+    const { scope, pendingMessages, delivered } = makeHarness({
+      screen: MINIMAL_QUOTED_WITHIN_TAIL,
+    });
+
+    expect(scope.sendToPty('不应写进 Loading 的追问', 'om_quote_tail', {})).toBe(true);
+    expect(delivered).toEqual([]);
+    expect(pendingMessages).toHaveLength(1);
+    expect(scope.firstWriteLivenessConfirmed).toBe(false);
+  });
+
+  it('P2-1: a later follow-up still delivers after the composer hides once the spawn proved it', () => {
+    const { scope, delivered } = makeHarness({
+      screen: CURSOR_BUSY_COMPOSER_SCREEN,
+    });
+
+    expect(scope.sendToPty('第一条追问', 'om_first', {})).toBe(true);
+    expect(delivered).toEqual(['第一条追问']);
+    expect(scope.firstWriteLivenessConfirmed).toBe(true);
+
+    // Cursor switches to a tool view whose tail has no composer row.
+    scope.screen = TOOL_VIEW_WITHOUT_COMPOSER;
+    expect(scope.sendToPty('第二条追问', 'om_second', {})).toBe(true);
+    expect(delivered).toEqual(['第一条追问', '第二条追问']);
+  });
+
+  it('P2-3: busy-timeout flush refuses hard-cap admission without composer evidence or a prior confirmed write', () => {
+    const { scope, pendingMessages, delivered } = makeHarness({
+      screen: CURSOR_LOADING_SCREEN,
+    });
+    pendingMessages.push({ content: 'cold-resume follow-up', turnId: 'om_cold' });
+    // Simulate the 90s hard cap having elapsed since this spawn.
+    scope.firstWriteSpawnedAtMs = Date.now() - 90_001;
+    scope.firstWriteLivenessConfirmed = false;
+
+    expect(scope.flushTypeAheadOnBusyFirstPromptTimeout(true)).toBe(false);
+    expect(scope.flushPending).not.toHaveBeenCalled();
+    expect(delivered).toEqual([]);
+    expect(pendingMessages).toHaveLength(1);
+  });
+});

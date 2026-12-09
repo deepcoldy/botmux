@@ -451,6 +451,11 @@ describe('argv-baked opening turn type-ahead gates', () => {
   it('admits type-ahead during an argv-baked first turn once the live composer is visible', () => {
     expect(isArgvFirstTurnTypeAheadBooted(bootedBase)).toBe(true);
     expect(isArgvFirstTurnTypeAheadBooted({ ...bootedBase, composerVisible: false })).toBe(false);
+    // A per-spawn confirmed first write is a durable latch: the composer may be
+    // scrolled out of a tool-view tail but type-ahead stays safe.
+    expect(isArgvFirstTurnTypeAheadBooted({ ...bootedBase, composerVisible: false, firstWriteConfirmed: true })).toBe(true);
+    // A current blocker still vetoes even after the latch.
+    expect(isArgvFirstTurnTypeAheadBooted({ ...bootedBase, composerVisible: false, firstWriteConfirmed: true, startupBlockerVisible: true })).toBe(false);
     expect(isArgvFirstTurnTypeAheadBooted({ ...bootedBase, startupBlockerVisible: true })).toBe(false);
     expect(isArgvFirstTurnTypeAheadBooted({ ...bootedBase, spawnArgvNeedsWorkingSeed: false })).toBe(false);
     expect(isArgvFirstTurnTypeAheadBooted({ ...bootedBase, supportsTypeAhead: false })).toBe(false);
@@ -479,9 +484,13 @@ describe('argv-baked opening turn type-ahead gates', () => {
   });
 
   it('flushes queued type-ahead follow-ups when first-prompt timeout defers ready on a busy turn', () => {
-    expect(shouldFlushTypeAheadOnBusyFirstPromptTimeout({ supportsTypeAhead: true, hasPendingInput: true })).toBe(true);
-    expect(shouldFlushTypeAheadOnBusyFirstPromptTimeout({ supportsTypeAhead: false, hasPendingInput: true })).toBe(false);
-    expect(shouldFlushTypeAheadOnBusyFirstPromptTimeout({ supportsTypeAhead: true, hasPendingInput: false })).toBe(false);
+    const evidence = { supportsTypeAhead: true, hasPendingInput: true, hasComposerEvidence: true };
+    expect(shouldFlushTypeAheadOnBusyFirstPromptTimeout(evidence)).toBe(true);
+    expect(shouldFlushTypeAheadOnBusyFirstPromptTimeout({ ...evidence, supportsTypeAhead: false })).toBe(false);
+    expect(shouldFlushTypeAheadOnBusyFirstPromptTimeout({ ...evidence, hasPendingInput: false })).toBe(false);
+    // Hard-cap clock alone is not enough on the busy-defer branch: a confirmed
+    // busy turn with no mounted composer and no prior write must stay queued.
+    expect(shouldFlushTypeAheadOnBusyFirstPromptTimeout({ ...evidence, hasComposerEvidence: false })).toBe(false);
   });
 
   it('scopes Cursor first-write prompt matching to the bottom composer region', () => {
@@ -498,6 +507,15 @@ describe('argv-baked opening turn type-ahead gates', () => {
 
     expect(matchesFirstWritePrompt(cursorReady, quotedAboveLoading, 'cursor')).toBe(false);
     expect(matchesFirstWritePrompt(cursorReady, liveComposer, 'cursor')).toBe(true);
+    // A quote inside the retained 12-line tail still must not match: the marker
+    // is inline after prose, not at the start of a composer row.
+    const quotedWithinTail = [
+      'Cursor Agent',
+      'Discussing "→ Add a follow-up" earlier',
+      'Loading…',
+    ].join('\n');
+    expect(matchesFirstWritePrompt(cursorReady, quotedWithinTail, 'cursor')).toBe(false);
+    expect(matchesFirstWritePrompt(cursorReady, `  → Add a follow-up${' '.repeat(40)}ctrl+c to stop`, 'cursor')).toBe(true);
     expect(decideFirstWriteLiveness({
       readyPattern: cursorReady,
       viewport: quotedAboveLoading,

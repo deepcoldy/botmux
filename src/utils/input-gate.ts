@@ -445,6 +445,20 @@ export function decideHardTimeoutAction(supportsTypeAhead: boolean): 'flush' | '
 }
 
 /**
+ * Cursor's composer placeholder is also quoted inside scrollback and tool
+ * output. The shared `readyPattern` arrow alternative is unanchored (it serves
+ * idle detection), so for a FIRST write we require the `→`/`>` marker at the
+ * start of a composer row (leading whitespace allowed). An inline quote such as
+ * `Discussing "→ Add a follow-up" earlier` must not count even when it falls
+ * inside `busyProbeRegion`'s retained tail. The placeholder vocabulary must
+ * stay in sync with `CURSOR_PLACEHOLDER` in `adapters/cli/cursor.ts`.
+ */
+const CURSOR_FIRST_WRITE_COMPOSER_ROW = new RegExp(
+  String.raw`^[ \t]*(?:→[ \t]+(?:Plan, search, build anything|Add a follow-up(?: — /plan to review and build)?)|>[ \t]+(?:Plan, search, build anything|Add a follow-up(?: — /plan to review and build)?))`,
+  'm',
+);
+
+/**
  * Single source of truth for checking whether a rendered viewport shows a
  * CLI's mounted prompt/composer for first-write liveness and argv-baked
  * opening-turn type-ahead. For Cursor, scope the check to the bottom composer
@@ -457,9 +471,10 @@ export function matchesFirstWritePrompt(
   cliId?: string,
 ): boolean {
   if (!readyPattern || !viewport) return false;
-  const region = cliId === 'cursor'
-    ? busyProbeRegion(viewport, 'cursor')
-    : stripAnsiScreenText(viewport);
+  if (cliId === 'cursor') {
+    return CURSOR_FIRST_WRITE_COMPOSER_ROW.test(busyProbeRegion(viewport, 'cursor'));
+  }
+  const region = stripAnsiScreenText(viewport);
   return readyPattern.test(region);
 }
 
@@ -534,13 +549,21 @@ export function isArgvFirstTurnTypeAheadBooted(state: {
   hasStartupPendingPattern: boolean;
   composerVisible: boolean;
   startupBlockerVisible?: boolean;
+  /**
+   * The composer was already proven and the first write released this spawn
+   * (`firstWriteLivenessConfirmed`). Cursor can scroll the composer out of the
+   * captured tail while a tool view runs; the one-time proof still establishes
+   * type-ahead safety for later follow-ups. Per-frame blocker/startup gates and
+   * the full `flushPending` checks remain in force.
+   */
+  firstWriteConfirmed?: boolean;
 }): boolean {
   if (!state.spawnArgvNeedsWorkingSeed) return false;
   if (!state.supportsTypeAhead) return false;
   if (!state.hasReadyPattern) return false;
   if (state.hasStartupPendingPattern) return false;
   if (state.startupBlockerVisible) return false;
-  return state.composerVisible;
+  return state.composerVisible || state.firstWriteConfirmed === true;
 }
 
 /**
@@ -577,6 +600,17 @@ export function shouldArmArgvFirstTurnTypeAheadRecheck(state: {
 export function shouldFlushTypeAheadOnBusyFirstPromptTimeout(state: {
   supportsTypeAhead: boolean;
   hasPendingInput: boolean;
+  /**
+   * Positive input evidence for this spawn: the composer is visible right now,
+   * the backend judges the input box ready, or the first write was already
+   * confirmed. The hard-cap fallback in `decideFirstWriteLiveness` must not by
+   * itself admit a write on the NEW busy-defer branch: that branch already
+   * proved the CLI is mid-turn (e.g. an Antigravity cold resume whose transcript
+   * still holds an open tool call) while the composer may not be mounted yet.
+   */
+  hasComposerEvidence: boolean;
 }): boolean {
-  return decideHardTimeoutAction(state.supportsTypeAhead) === 'flush' && state.hasPendingInput;
+  return decideHardTimeoutAction(state.supportsTypeAhead) === 'flush'
+    && state.hasPendingInput
+    && state.hasComposerEvidence;
 }
