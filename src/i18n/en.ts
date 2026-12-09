@@ -2071,6 +2071,7 @@ export const messages: Record<string, string> = {
   'card.voice.toast_session_gone': '⚠️ Session is offline; cannot generate a voice summary.',
   'card.voice.toast_need_auth': '🔒 You are not authorized to use this bot, so you cannot generate a voice summary. Ask an admin for access.',
   'card.voice.toast_worker_busy': '⚠️ The session is still running. Wait for it to go idle, then generate the voice summary.',
+  'card.voice.toast_stale': '⚠️ This card is out of date: a voice summary only covers the latest reply. Use the button on the newest reply card.',
   'card.repo.toast_stale_picker': '⚠️ This repo picker is no longer current. Use the latest card.',
   'card.voice.user_message': 'Generate a voice summary',
   'card.action.takeover_retired': '⚠️ The old "Take Over" button is retired. In bridge mode, botmux bridges the original CLI so replies still come back to Lark — no takeover needed. Full takeover (`/adopt --takeover`) is on the roadmap.',

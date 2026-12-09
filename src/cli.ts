@@ -17760,9 +17760,15 @@ async function cmdSend(
           const { isVoiceConfigured } = await import('./services/voice/index.js');
           if (isVoiceConfigured(appId)) {
             const anchorId = (isChatScope ? s.chatId : s.rootMessageId) ?? s.chatId;
+            // turn_id names the turn whose reply this card shows, so a click on
+            // an older card can be told apart from the latest reply. A card sent
+            // into another session names no turn: this turn is not one of its.
             voiceButton = {
               tag: 'button', text: { tag: 'plain_text', content: '🔊 语音总结' }, type: 'default',
-              behaviors: [{ type: 'callback', value: { action: 'voice_summary', session_id: sid, root_id: anchorId, lark_app_id: appId, chat_id: targetChatId } }],
+              behaviors: [{ type: 'callback', value: {
+                action: 'voice_summary', session_id: sid, root_id: anchorId, lark_app_id: appId, chat_id: targetChatId,
+                ...(currentTurnId && originSessionId === sid ? { turn_id: currentTurnId } : {}),
+              } }],
             };
           }
         } catch { /* voice module/config unavailable */ }

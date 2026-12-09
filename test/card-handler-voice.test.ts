@@ -18,6 +18,7 @@ import * as registry from '../src/bot-registry.js';
 import * as handler from '../src/im/lark/card-handler.js';
 import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { rememberLastCliInput } from '../src/core/session-manager.js';
+import { recordTurnAbsorption } from '../src/core/turn-absorption-state.js';
 
 const deps = { activeSessions: new Map(), sessionReply: vi.fn(async () => 'mid'), lastRepoScan: new Map() } as any;
 
@@ -34,10 +35,13 @@ function fakeSession(workerSend: ReturnType<typeof vi.fn>, killed = false, lastS
   };
 }
 
-function voiceAction(openMsgId?: string): any {
+/** `turnId` is the turn the card's reply belongs to; cards sent before the
+ *  button named its turn carry none. */
+function voiceAction(openMsgId?: string, turnId?: string): any {
   const data: any = {
     operator: { open_id: 'ou_clicker' },
-    action: { value: { action: 'voice_summary', root_id: 'om_root', session_id: 'sess1', lark_app_id: 'h1', chat_id: 'oc_1' } },
+    action: { value: { action: 'voice_summary', root_id: 'om_root', session_id: 'sess1', lark_app_id: 'h1', chat_id: 'oc_1',
+      ...(turnId ? { turn_id: turnId } : {}) } },
   };
   if (openMsgId) data.context = { open_message_id: openMsgId };
   return data;
@@ -276,6 +280,66 @@ describe('card-handler voice_summary', () => {
     expect(ds.session.turnReplyContexts[turnId]?.target).toEqual({ mode: 'thread', rootMessageId: 'om_A' });
     const ledger = ds.session.codexAppDispatchLedger ?? [];
     expect(ledger.at(-1)?.replyTarget).toEqual({ mode: 'thread', rootMessageId: 'om_A' });
+  });
+
+  it('refuses an older reply card: answered in thread A, then thread B, a click on A\'s card', async () => {
+    const { types, handler } = await fresh();
+    const send = vi.fn();
+    const ds = fakeSession(send);
+    ds.scope = 'chat';
+    deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+    for (const turn of ['om_A', 'om_B']) {
+      beginReplyTargetTurn(ds, turn, turn, new Date().toISOString(),
+        { senderOpenId: 'ou_user', inThread: true, sourceMessageId: turn });
+      rememberLastCliInput(ds, `在话题 ${turn} 里问的问题`, `在话题 ${turn} 里问的问题`, turn);
+    }
+
+    const older = await handler.handleCardAction(voiceAction('om_card_A', 'om_A'), deps, 'h1');
+
+    // The summary would cover B's reply and land in B's thread: say so instead.
+    expect(older?.toast?.type).toBe('warning');
+    expect(older?.toast?.content).toContain('过期');
+    expect(send).not.toHaveBeenCalled();
+    expect(Object.keys(ds.session.turnReplyContexts).sort()).toEqual(['om_A', 'om_B']);
+
+    const latest = await handler.handleCardAction(voiceAction('om_card_B', 'om_B'), deps, 'h1');
+
+    expect(latest?.toast?.type).toBe('success');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(ds.session.turnReplyContexts[send.mock.calls[0][0].turnId]?.target).toEqual({ mode: 'thread', rootMessageId: 'om_B' });
+  });
+
+  it('in a restored session without lastCliInputTurnId, judges a card against the current reply turn', async () => {
+    const { types, handler } = await fresh();
+    const send = vi.fn();
+    const ds = fakeSession(send);
+    ds.scope = 'chat';
+    ds.lastCliInputTurnId = undefined;
+    ds.currentReplyTarget = { mode: 'thread', rootMessageId: 'om_B', turnId: 'om_B' };
+    deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+
+    const older = await handler.handleCardAction(voiceAction('om_card_restored_A', 'om_A'), deps, 'h1');
+
+    expect(older?.toast?.type).toBe('warning');
+    expect(send).not.toHaveBeenCalled();
+    const latest = await handler.handleCardAction(voiceAction('om_card_restored_B', 'om_B'), deps, 'h1');
+    expect(latest?.toast?.type).toBe('success');
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('accepts the latest card when the newest input was folded into that card\'s turn', async () => {
+    const { types, handler } = await fresh();
+    const send = vi.fn();
+    const ds = fakeSession(send);
+    // A follow-up typed while om_question ran was answered in the same reply.
+    ds.lastCliInputTurnId = 'om_followup';
+    recordTurnAbsorption(ds, 'om_followup', 'om_question');
+    deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+
+    const res = await handler.handleCardAction(voiceAction('om_card_folded', 'om_question'), deps, 'h1');
+
+    expect(res?.toast?.type).toBe('success');
+    expect(send).toHaveBeenCalledTimes(1);
   });
 
   it('removes the voice turn\'s routing again when the worker refuses it', async () => {
