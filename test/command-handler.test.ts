@@ -2174,7 +2174,7 @@ describe('/botconfig set allowedUsers surfaces owner-identity verdicts', () => {
 
   it('rejects a foreign-app open_id with a localized reason that lists the entry', async () => {
     const { replies, stored, bot } = await runAllow('/botconfig set allowedUsers ou_sender, ou_foreign 确认', ['ou_foreign']);
-    expect(vi.mocked(detectUnusableOwnerEntries)).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', ['ou_foreign'], undefined);
+    expect(vi.mocked(detectUnusableOwnerEntries)).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', ['ou_foreign'], { openApiBaseUrl: undefined, larkTransport: undefined });
     expect(replies).toEqual([t('cmd.config.allow_unusable_owner', { items: 'ou_foreign' }, 'zh')]);
     expect(replies[0]).not.toContain('unusable_owner_entries');
     expect(stored).toEqual(['ou_sender']);

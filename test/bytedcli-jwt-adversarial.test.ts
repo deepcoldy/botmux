@@ -15,6 +15,9 @@ vi.mock('node:os', async importOriginal => {
   return { ...orig, homedir: () => home, default: { ...orig, homedir: () => home } };
 });
 vi.mock('node:child_process', () => ({
+  // The lark transport graph now pulls in git-worktree, which promisifies
+  // execFile at module top level; these timing probes only drive spawn.
+  execFile: vi.fn(),
   spawn: vi.fn((_cmd: string, args: string[], options: { env: Record<string, string> }) => {
     calls.push([...args]);
     active += 1;
