@@ -39,6 +39,7 @@ import type { LinkRefConfig } from './services/link-ref-types.js';
 import { applyEnvOps, envLayerWithinBudget, globalEnvLayer, isEmptyEnvLayer, type EnvLayer, type EnvOp } from './core/session-env.js';
 import { readPromptCacheConfig, type PromptCacheConfig } from './services/prompt-cache-policy.js';
 import { readProviderRecoveryConfig, type ProviderRecoveryConfig } from './services/provider-recovery-policy.js';
+import { readIdleAutoCompactConfig, type IdleAutoCompactConfig } from './services/idle-auto-compact-policy.js';
 import { normalizeMcpGatewayMaxToolTimeoutMs } from './core/plugins/mcp/runtime-options.js';
 import { canonicalScheduleBotGrant, isScheduleBotGrant } from './core/schedule-bot-grant.js';
 import {
@@ -407,6 +408,11 @@ export interface GlobalConfig {
    *  `providerRecovery` in bots.json overrides it field by field
    *  (services/provider-recovery-policy.ts). */
   providerRecovery?: ProviderRecoveryConfig;
+  /** Default `/idlecompact` for sessions that set none themselves, and which
+   *  idle-compact notices reach the topic. Machine-level, default OFF (and
+   *  every notice sent); a bot's own `idleAutoCompact` in bots.json overrides
+   *  it field by field (services/idle-auto-compact-policy.ts). */
+  idleAutoCompact?: IdleAutoCompactConfig;
   /** Machine-wide meeting listener kill-switch. Missing / enabled !== false
    *  preserves legacy behavior; set false to stop accepting new VC meetings
    *  and skip restore/readiness for this host. */
@@ -1350,6 +1356,8 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   if (promptCache) out.promptCache = promptCache;
   const providerRecovery = readProviderRecoveryConfig(raw.providerRecovery);
   if (providerRecovery) out.providerRecovery = providerRecovery;
+  const idleAutoCompact = readIdleAutoCompactConfig(raw.idleAutoCompact);
+  if (idleAutoCompact) out.idleAutoCompact = idleAutoCompact;
   const vcMeetingAgent = readVcMeetingAgent(raw.vcMeetingAgent);
   if (vcMeetingAgent) out.vcMeetingAgent = vcMeetingAgent;
   const workflow = readWorkflowFeature(raw.workflow);

@@ -113,8 +113,18 @@ export class SessionEventGateway {
     // binding before its goal is dispatched. Only a recorded continuation of
     // this worker's runtime lets that observation mark the live runtime ready.
     const continuedRuntimeObservation = ['active_runtime', 'native_reasoning', 'claude_effort', 'model_fallback', 'codex_service_tier'].includes(type);
+    // Worker-process receipts (ready, session_ready_ack, input receive/commit
+    // ACKs) are often stamped with the launcher's binding and then await
+    // flushPrimary() while the relay/scope resolves the real leaf CLI PID in
+    // the same physical process (runtime_binding with continuesBindingId). By
+    // the time gateway.admit() re-checks them, activeRuntime has advanced to
+    // the continued runtime while the opening execution is still queued
+    // (unbound) or bound to that continued runtime. Any named execution was
+    // already proven against the store and lineage above; replaced physical
+    // processes (without continuesBindingId) still fail closed.
+    const continuedWorkerReceipt = ['ready', 'turn_input_received', 'turn_input_committed', 'session_ready_ack'].includes(type);
     const continued = !!state.activeRuntime && !sameRuntime(state.activeRuntime, runtime) && sameWorker(state.worker, channel)
-      && ((continuedRuntimeObservation || (this.admitContinuedPromptReady && type === 'prompt_ready')) && !context.scope.execution
+      && (continuedWorkerReceipt || ((continuedRuntimeObservation || (this.admitContinuedPromptReady && type === 'prompt_ready')) && !context.scope.execution)
         ? this.store.runtimeContinues(this.session, runtime, state.activeRuntime, channel)
         : this.store.continuedExecution(this.session, runtime, channel, context.scope.execution));
     if (!recovery && !observation && sameWorker(state.worker, channel) && (sameRuntime(state.activeRuntime, runtime) || continued) && state.lifecycle !== 'closed' && state.lifecycle !== 'closing') {

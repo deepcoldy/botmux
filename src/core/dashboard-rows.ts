@@ -22,6 +22,7 @@ import { type Brand, chatAppLink, threadAppLink } from '../im/lark/lark-hosts.js
 import { getSessionUsageWithContext, type SessionTokenUsage } from './cost-calculator.js';
 import { buildContextUsage } from './session-context-usage.js';
 import { sanitizeSessionUsageCredits } from './dashboard-usage-patch.js';
+import { mergeAtomcodeLiveUsageWithRowUsage } from '../services/atomcode-live-notifications.js';
 import { mergeQoderLiveUsageWithRowUsage } from '../services/qoder-live-notifications.js';
 import type { ObserveContext } from '../services/session-observe.js';
 import { readStatuslineSnapshot } from '../services/statusline-snapshot.js';
@@ -477,6 +478,9 @@ function maybeSessionRowUsage(
   const base = readSessionRowUsage(s, workingDir, opts);
   if (ds?.qoderLiveUsage && (!s.cliId || s.cliId === 'qodercli')) {
     return mergeQoderLiveUsageWithRowUsage(base, ds.qoderLiveUsage, s.cliSessionId);
+  }
+  if (ds?.atomcodeLiveUsage && (!s.cliId || s.cliId === 'atomcode')) {
+    return mergeAtomcodeLiveUsageWithRowUsage(base, ds.atomcodeLiveUsage, s.cliSessionId);
   }
   return base;
 }

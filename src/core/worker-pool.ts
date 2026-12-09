@@ -1011,7 +1011,17 @@ function readDaemonSessionUsageSnapshot(
             contextObservation?.measuredAtMs,
           );
         })()
-      : getSessionUsageSnapshot(usageQuery);
+      : resolvedCliId === 'atomcode' && ds.atomcodeLiveUsage
+        ? (() => {
+            const { snapshot: baseSnapshot, contextObservation } = getSessionUsageWithContext(usageQuery);
+            return mergeAtomcodeLiveUsageWithSnapshot(
+              baseSnapshot,
+              ds.atomcodeLiveUsage,
+              cliSessionId,
+              contextObservation?.measuredAtMs,
+            );
+          })()
+        : getSessionUsageSnapshot(usageQuery);
     // Claude Code / Antigravity statusline 快照（`botmux statusline` 落盘的 ctx / 5h / 7d 百分比）：
     // 回复卡页脚、流式卡用量行、IPC /usage 三个读取点都经本函数，只在这里合并一次。
     // 校验启动代际时间下界（statuslineNotBeforeMs）与当前期望模型兼容性，避免切换模型后
@@ -1400,6 +1410,10 @@ export function mergeModelFallbackObservation(
 import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { publishTurnFinished, turnFinishedSenderOpenId } from './turn-finished-event.js';
+import {
+  mergeAtomcodeLiveUsage,
+  mergeAtomcodeLiveUsageWithSnapshot,
+} from '../services/atomcode-live-notifications.js';
 import {
   publishSessionPreviewCleared,
   takeSessionPreviewTarget,
@@ -2023,6 +2037,8 @@ export interface WorkerPoolCallbacks {
   loadScheduledTaskForInput?: (larkAppId: string, taskId: string) => ScheduledTask | undefined;
   /** Connector-owned live card for a handoff whose exact input has started. */
   onTriggerTurnStarted?: (ds: DaemonSession, title: string, turnId: string) => void;
+  /** Any worker generation of this session reached ready. */
+  onSessionWorkerReady?: (ds: DaemonSession) => void;
   /** Direct Web Terminal submission observed on this session (human intervention). */
   onTerminalInputSubmitted?: (ds: DaemonSession, at: number) => void;
   /** Close a stale session (message withdrawn, etc.). `false` means the
@@ -28786,6 +28802,7 @@ function setupWorkerHandlers(
     persistStreamCardState(ds);
   }
   ds.pendingActiveRuntimeCardRefresh = undefined;
+  ds.atomcodeLiveUsage = undefined;
   const sessionController = ds.initConfig?.sessionContract ? controllerForSession(ds) : undefined;
   const contractWorker = sessionController?.bindWorker(workerGeneration).worker;
   if (sessionController) {
@@ -32256,6 +32273,10 @@ function setupWorkerHandlers(
         catch (error) {
           logger.error(`[${t}] Worker-ready callback failed: ${error instanceof Error ? error.message : String(error)}`);
         }
+        try { cb.onSessionWorkerReady?.(ds); }
+        catch (error) {
+          logger.error(`[${t}] Session worker-ready callback failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
         resumeCotMessage(ds);
         // A generation reached ready: the transient-startup failing streak is
         // over. Clear the budget and any still-pending retry timer (an inbound
@@ -33450,6 +33471,9 @@ function setupWorkerHandlers(
           && (ds.session.cliAutoTitle || ds.session.titleSource === 'cli')) {
           ds.session.cliTitleNativeSessionId = previousNativeId;
         }
+        if (nativeEpisodeChanged) {
+          ds.atomcodeLiveUsage = undefined;
+        }
         if (nativeEpisodeChanged && !ds.session.pendingForkSession) {
           ds.session.projectRouteRevision = (ds.session.projectRouteRevision ?? 1) + 1;
           // Native /clear or /resume is a new execution episode, not another
@@ -33573,6 +33597,73 @@ function setupWorkerHandlers(
         });
         goalStatusCard.update(msg.goal, msg.turnId);
         if (msg.signature) worker.send({ type: 'goal_update_ack', signature: msg.signature });
+        break;
+      }
+
+      case 'atomcode_usage_update': {
+        if (
+          ds.worker !== worker
+          || ds.workerGeneration !== workerGeneration
+          || ds.session.workerGeneration !== workerGeneration
+        ) {
+          logger.warn(`[${t}] Ignored atomcode_usage_update from stale worker generation`);
+          break;
+        }
+        if (effectiveCliId !== 'atomcode') break;
+        if (!ds.session.cliSessionId || ds.session.cliSessionId !== msg.nativeSessionId) break;
+        const merged = mergeAtomcodeLiveUsage(ds.atomcodeLiveUsage, msg.nativeSessionId, msg.usage);
+        if (!merged) break;
+        ds.atomcodeLiveUsage = merged;
+        try {
+          publishLiveSessionUsagePatch(ds, { fresh: false });
+        } catch { /* best-effort live SSE usage patch */ }
+        break;
+      }
+
+      case 'atomcode_session_info': {
+        if (
+          ds.worker !== worker
+          || ds.workerGeneration !== workerGeneration
+          || ds.session.workerGeneration !== workerGeneration
+        ) {
+          logger.warn(`[${t}] Ignored atomcode_session_info from stale worker generation`);
+          break;
+        }
+        if (effectiveCliId !== 'atomcode') break;
+        if (!ds.session.cliSessionId || ds.session.cliSessionId !== msg.nativeSessionId) break;
+        if (Object.hasOwn(msg.info, 'title')) {
+          if (msg.info.title === null) {
+            if (!hasManualSessionTitle(ds.session)) {
+              let changed = false;
+              const prevAutoTitle = ds.session.cliAutoTitle;
+              const prevNativeTitle = ds.session.nativeSessionTitle;
+              if (
+                ds.session.cliAutoTitle !== undefined
+                && (ds.session.cliTitleNativeSessionId === msg.nativeSessionId || ds.session.cliTitleNativeSessionId === undefined)
+              ) {
+                ds.session.cliAutoTitle = undefined;
+                changed = true;
+              }
+              if (ds.session.nativeSessionTitle !== undefined) {
+                ds.session.nativeSessionTitle = undefined;
+                changed = true;
+              }
+              if (changed) {
+                try {
+                  sessionStore.updateSession(ds.session);
+                  scheduleStreamingCardTitlePatch(ds);
+                } catch (error) {
+                  ds.session.cliAutoTitle = prevAutoTitle;
+                  ds.session.nativeSessionTitle = prevNativeTitle;
+                  logger.warn(`[${t}] AtomCode session_info title clear persistence failed: ${error instanceof Error ? error.message : String(error)}`);
+                }
+              }
+            }
+          } else if (typeof msg.info.title === 'string') {
+            const title = msg.info.title.trim();
+            if (title) applyNativeTitle(title);
+          }
+        }
         break;
       }
 
@@ -39737,7 +39828,10 @@ function setupWorkerHandlers(
     // restart status card and lifts the workerReady fence, so a scope rejection
     // here leaves the card stuck at 重启超时 and fork/relay at worker_busy for a
     // CLI that is plainly back at its prompt — diagnosable at debug level only,
-    // which production never has on (2026-11-23).
+    // which production never has on (2026-11-23). The same applies to current
+    // worker readiness and input-receipt ACKs (ready, turn_input_received,
+    // turn_input_committed, session_ready_ack): dropping them silently strands
+    // workerReady or parks deferred scheduled runs until timeout.
     const logRejected = (reason: string) => {
       if (msg.type === 'plugin_result_delivery' && ds.worker === worker) {
         const delivery = /^host_[a-f0-9]{64}$/.test(msg.deliveryId) ? msg.deliveryId.slice(0, 24) : '-';
@@ -39747,12 +39841,15 @@ function setupWorkerHandlers(
         return;
       }
       if ((msg.type === 'managed_turn_origin' || msg.type === 'managed_turn_origin_revoked' || msg.type === 'session_identity_decision'
-        || msg.type === 'terminal_turn_started' || msg.type === 'restart_result' || msg.type === 'queued_activation_submitted') && ds.worker === worker) {
+        || msg.type === 'terminal_turn_started' || msg.type === 'restart_result' || msg.type === 'queued_activation_submitted'
+        || msg.type === 'ready' || msg.type === 'turn_input_received' || msg.type === 'turn_input_committed' || msg.type === 'session_ready_ack') && ds.worker === worker) {
         const detail = msg.type === 'restart_result'
           ? `attempt=${msg.attemptId.slice(0, 8)} status=${msg.status}`
           : msg.type === 'queued_activation_submitted'
             ? `token=${msg.activationToken.slice(0, 8)}`
-            : `turn=${msg.turnId ?? '-'}`;
+            : msg.type === 'session_ready_ack'
+              ? `request=${msg.requestId.slice(0, 8)}`
+              : `turn=${msg.turnId ?? '-'}`;
         logger.warn(`[${t}] Dropped ${msg.type} from current worker ${detail} reason=${reason}`);
       } else if (msg.type === 'final_output' && ds.worker === worker) {
         reportUndeliveredFinal(msg, reason);

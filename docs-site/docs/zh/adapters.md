@@ -84,6 +84,37 @@ macOS 上用 Codex / Codex App 时，如果 PATH 里找不到 `codex`，botmux �
 - riff 例外：它的模型只从机器人的 `riff` 配置块读取，不看 `model`。
 - 有些 CLI 支持指定模型，但没有内置候选列表（如 Seed、Relay、Pi），setup 不会弹模型选择，需要时手填，或在 CLI 里用原生 `/model` 切。
 
+### Relay（Seed 新版）的模型候选与 `/modelpin` {#relay-custom-models}
+
+Relay（`cliId: "relay"`）是 Seed 的新版 Claude Code 分支，模型由你接入的网关公布，适配器本身不内置候选列表。因此 `botmux setup` 不会为它弹模型下拉；普通受管 Relay 话题里打开 `/models`，在没有配置候选时也可能只看到一张空卡。这不是切换逻辑故障：Relay 的启动路径确实会把 `model` 带给 CLI（见上表 ✅），只是 botmux 无从得知网关公布了哪些模型 ID。
+
+想让飞书里的 `/models` 下拉直接可选，在机器人配置里同时写默认 `model` 和候选列表 `customModels`：
+
+```json
+{
+  "cliId": "relay",
+  "model": "model_api/your-default-model",
+  "customModels": [
+    "model_api/your-default-model",
+    "model_api/your-other-model"
+  ]
+}
+```
+
+两个字段职责不同，不要混为一谈：
+
+- `model` 是这个 Bot 的**默认启动模型**，启动 Relay 时作为模型参数传入；新话题首轮指令头里的 `/model <ID>` 也是覆盖这条启动模型。
+- `customModels` 只是飞书模型菜单的**候选列表**，按配置顺序排在目录前面，不会改变默认模型。它最多 50 项，ID 区分大小写、最长 64 字符，以 ASCII 字母或数字开头，可包含 `.`、`_`、`:`、`/`、`-`；完整规则见 [bots.json](/bots-json)。列表里的 ID 是否真的可调用，仍由 Relay 和网关校验，botmux 不硬编码任何网关模型。
+
+只想在某个话题里临时固定模型、不改 Bot 配置时，直接在该话题内发送 `/modelpin <模型 ID>`（可再附推理强度）。ID 填网关公布的完整 ID，支持含 `/` 的形式（例如 `model_api/seed-serving-...`）。固定写入话题 pin：会话空闲时会重启 CLI 并保留对话上下文，忙碌时保存为下次启动设置；命令完整语义见 [斜杠命令](/slash-commands)。若同时设置了 `customModelsOnly: true`，`/modelpin` 也只能固定 `customModels` 名单内的 ID。
+
+空卡上的指引按会话形态区分：
+
+- **普通受管 Relay 话题**（会话冻结形态与 Bot 配置一致）：空卡提示在话题内用 `/modelpin <模型 ID>` 固定；配置了 `customModels` 后，卡片下拉会列出这些候选（复现验证：空配置时卡片无选项，加入两项 `customModels` 后下拉出现两项）。
+- **接管话题**（用 `/adopt` 接入本机已有的 CLI 会话）或由独立配置 / 启动器拉起的 Relay：Bot 的 `customModels` 不继承到这类会话，空卡仍提示在终端内使用原生 `/model`，切换逻辑不变。
+
+手改 `bots.json` 后，daemon 的周期核对会自动接入（约 30 秒内）；想立即生效可执行 `botmux restart`。新候选对之后打开的 `/models` 卡片生效，已发出的旧卡片不会刷新。
+
 ### Gemini CLI 已下线
 
 上游已停止维护 Gemini CLI，botmux 移除了 `gemini` 适配器，Dashboard 和 `botmux setup` 不再提供它。替代品是 `antigravity`（Antigravity，命令 `agy`）。

@@ -712,11 +712,9 @@ export function createOpenCodeLikeAdapter(pathOverride: string | undefined, runt
 
       try {
         if (pty.sendText && pty.sendSpecialKeys) {
-          if (needsPaste && pty.pasteText) {
-            pty.pasteText(content);
-          } else {
-            pty.sendText(content);
-          }
+          const written = needsPaste && pty.pasteText ? pty.pasteText(content) : pty.sendText(content);
+          // A rejected (possibly partial) write must not be submitted.
+          if (written === false) throw new Error('opencode input write rejected');
           await delay(200);
           pty.sendSpecialKeys('Enter');
         } else {
