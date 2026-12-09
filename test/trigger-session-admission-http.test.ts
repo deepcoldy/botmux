@@ -74,9 +74,9 @@ async function startFixture(cliId: 'claude-code' | 'codex' = 'claude-code', apiO
   setLarkAppId(app);
   handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true, coreOnlyPublicRoutes: true });
   const endpoint = `http://127.0.0.1:${handle.port}`;
-  const post = async (key?: string, sessionId?: string, chatId?: string) => {
+  const post = async (key?: string, sessionId?: string, chatId?: string, extraOptions: Record<string, unknown> = {}) => {
     const request = { source: { type: 'webhook' }, target: { kind: 'turn', botId: app, ...(sessionId ? { sessionId } : {}), ...(chatId ? { chatId } : {}) }, instruction: 'Run the offline acceptance test',
-      envelope: { format: 'text', sourceName: 'repro', trusted: false }, options: { asyncReturnSessionId: true,
+      envelope: { format: 'text', sourceName: 'repro', trusted: false }, options: { asyncReturnSessionId: true, ...extraOptions,
         ...(key ? sessionId ? { turnIdempotencyKey: key } : { idempotencyKey: key } : {}) } };
     const response = await fetch(endpoint + '/api/trigger', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(request) });
     return { status: response.status, body: await response.json() };
@@ -240,6 +240,26 @@ it.each([false, true])('a marginal retry with healthy memory converges cleanly w
     workerPool.__testOnly_deliverFinalOutput(ds, { type: 'final_output', content: 'DONE', lastUuid: triggerId, turnId: triggerId }, 'test', 0);
     expect(await poll(sessionId, triggerId)).toMatchObject({ status: 200, body: { state: 'completed', output: { content: 'DONE' } } });
   }
+});
+
+it('records, per turn, whether the gateway that dispatched it shows its asks', async () => {
+  // A WeCom task declares it (options.nativeGatewayShowsAsks); a DingTalk turn
+  // or a turn handed over from another bot does not, and `botmux ask` in such a
+  // turn is refused at once (native-gateway-ask-dispatch.ts).
+  const { post } = await startFixture();
+  workerPool.__testOnly_setWorkerSpawner(vi.fn(() => fakeWorker()));
+  vi.spyOn(workerBudget, 'checkWorkerAdmission').mockReturnValue(memoryAvailable(8192));
+  const opening = await post('shows-asks-fresh', undefined, undefined, { nativeGatewayShowsAsks: true });
+  expect(opening).toMatchObject({ status: 200, body: { action: 'queued' } });
+  const { sessionId } = opening.body.target;
+  const shows = (triggerId: string) => workerPool.findActiveBySessionId(sessionId)?.asyncTriggerResults?.get(triggerId)?.nativeGatewayShowsAsks;
+  expect(shows(opening.body.triggerId)).toBe(true);
+  const undeclared = await post('shows-asks-follow-up', sessionId);
+  expect(undeclared).toMatchObject({ status: 200, body: { target: { sessionId } } });
+  expect(shows(undeclared.body.triggerId)).toBeUndefined();
+  const declared = await post('shows-asks-follow-up-2', sessionId, undefined, { nativeGatewayShowsAsks: true });
+  expect(declared).toMatchObject({ status: 200, body: { target: { sessionId } } });
+  expect(shows(declared.body.triggerId)).toBe(true);
 });
 
 it('converges to durable dispatch_unknown when marginal re-entry recursive forkWorker returns false', async () => {

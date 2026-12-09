@@ -195,6 +195,22 @@ describe('the quota-limit hand-over between two connections', () => {
     expect(sourceTask()).toMatchObject({ delivered: true, peer: { id: b.id } });
   });
 
+  // Mutation: dropping nativeGatewayShowsAsks from wecomTurnRequest, or adding it to the peer request, turns this red.
+  it('declares it shows asks for its own task, never for a turn it runs for another bot', async () => {
+    await source.receive(groupMessage('m1'));
+    await source.tick();
+    limit = true;
+    sourceCore.result.mockResolvedValueOnce({ ok: true, state: 'running' });
+    await source.tick();
+    expect(handovers().map(c => c.operation)).toEqual(['fallback']);
+    const firstRequest = (core: { trigger: unknown }) => (vi.mocked(core.trigger as (r: TriggerRequest) => unknown).mock.calls[0] as [TriggerRequest])[0];
+    // The source shows its own task's ask cards; the target never polls the
+    // asks of a turn it runs for the source (bridge/running-turn.ts skips peers).
+    expect(firstRequest(sourceCore).options?.nativeGatewayShowsAsks).toBe(true);
+    expect(targetCore.trigger).toHaveBeenCalledTimes(1);
+    expect(firstRequest(targetCore).options?.nativeGatewayShowsAsks).toBeUndefined();
+  });
+
   it.each([
     ['the source has an allowed user the target does not know', () => { a.write({ quotaFallbackBot: { enabled: true, peerId: b.id, kinds: ['usage'] } }, ['alice', 'mallory']); }],
     ['the target switched trustSameOwnerBots off', () => { b.write({ trustSameOwnerBots: false }); }],

@@ -13757,7 +13757,9 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
   // an interactive Lark card and blocks the turn on a human click — impossible
   // without a real Feishu chat. The one exception is a native gateway core,
   // whose gateway delivers the ask itself (native gateway asks, polled over host
-  // HMAC) for a turn it dispatched. Everything else — including a bare
+  // HMAC) for a turn it dispatched and declared it shows asks for
+  // (options.nativeGatewayShowsAsks: a WeCom task, not a DingTalk turn or a
+  // turn handed over from another bot). Everything else — including a bare
   // core-only service with no gateway — fails fast with `unsupported` instead
   // of hanging the agent on a card that can never render. On a native gateway
   // core an ask whose turn is no longer live (no live turn, or the caller names
@@ -13771,13 +13773,17 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
       workerGeneration: askSession.workerGeneration,
       claimedTurnId: typeof body.originTurnId === 'string' && body.originTurnId ? body.originTurnId : undefined,
       claimedDispatchAttempt: typeof body.originDispatchAttempt === 'number' ? body.originDispatchAttempt : undefined,
+      gatewayShowsAsks: !!askSession.managedTurnOrigin?.turnId
+        && askSession.asyncTriggerResults?.get(askSession.managedTurnOrigin.turnId)?.nativeGatewayShowsAsks === true,
     })
     : undefined;
   if (askRoute?.kind === 'unsupported') {
     return jsonRes(res, 400, {
       ok: false,
       error: 'unsupported',
-      detail: 'botmux ask requires a Feishu chat; this session has no Lark transport (apiOnly / HTTP virtual session)',
+      detail: isNativeGatewayCoreProcess()
+        ? 'botmux ask is not available in this turn: its gateway does not show asks (DingTalk, or a turn handed over from another bot)'
+        : 'botmux ask requires a Feishu chat; this session has no Lark transport (apiOnly / HTTP virtual session)',
     });
   }
   // A Codex App asynchronous question is answered after its turn moved on, and
