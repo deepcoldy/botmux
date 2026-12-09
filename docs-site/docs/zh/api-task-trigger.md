@@ -214,6 +214,12 @@ curl "http://<daemon-host>:7891/api/sessions/2eed60c4-.../trigger-result" \
 
 ---
 
+### 4.6 覆盖 harness 启动环境变量
+
+调用 `POST /api/trigger`，使用 Dashboard 管理 token 鉴权，在请求体的 `options.env` 中提交字符串键值，例如 `{"PROVIDER_API_KEY": "…", "PROVIDER_REGION": "example"}`。请求使用 `source.type: "webhook"`、`target.kind: "turn"` 和 `options.asyncReturnSessionId: true`，适用于由 botmux 在本地启动 harness 的虚拟会话。Codex、Claude Code 等本地 harness 共用 worker 的启动环境。远端或外部附加的会话由各自的启动端管理环境。
+
+续聊时发送 `target.sessionId` 和同一份 `options.env`。环境变量在进程启动时生效，变更后新建会话。持久会话记录只保存校验摘要。通过 HTTPS 传输环境变量。
+
 ## 5. 任务落在哪、飞书里能看到什么
 
 ### 5.1 不传目标 → 虚拟会话（飞书零打扰）

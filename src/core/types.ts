@@ -91,6 +91,8 @@ export type TurnTerminalCarrier = {
  *  in the ImAdapter implementation (e.g. Map<string, ImRenderState>
  *  inside LarkImAdapter), NOT on this type. */
 export interface DaemonSession {
+  /** In-memory environment overrides supplied by the authenticated trigger client. */
+  triggerEnv?: Record<string, string>;
   session: Session;
   /** Last session-tag sequence whose compact related-topic catalog was offered.
    * In-memory only: a daemon restart may show the catalog once more. */

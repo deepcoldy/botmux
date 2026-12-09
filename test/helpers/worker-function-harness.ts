@@ -494,6 +494,12 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
       return dependencies.get(key);
     }
+    // Real spawn paths validate request env even when no overrides are present.
+    // Share the caller's scope so environment policy checks stay executable.
+    if (key === 'validatedLaunchEnv') {
+      if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
+      return dependencies.get(key);
+    }
     if (key === 'WebTerminalInputController') return WebTerminalInputController;
     if (key === 'TmuxPipeBackend') return TmuxPipeBackend;
     if (key === 'WebTerminalInputWireState') return WebTerminalInputWireState;

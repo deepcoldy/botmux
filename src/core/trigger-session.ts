@@ -62,6 +62,7 @@ import * as messageQueue from '../services/message-queue.js';
 import type { DaemonSession } from './types.js';
 import { activeSessionKey, sessionKey, larkTransportEnabled, isHttpVirtualSession } from './types.js';
 import type { TriggerErrorCode, TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
+import { triggerEnvDigest } from '../services/trigger-env.js';
 import { computeInputHash } from '../utils/canonical-input-hash.js';
 import { logger } from '../utils/logger.js';
 import type { CliTurnPayload, LarkAttachment } from '../types.js';
@@ -79,6 +80,8 @@ import { headlessChatId, isHeadlessId, newHeadlessId, saveHeadlessSession, updat
 export interface TriggerSessionDeps {
   larkAppId: string;
   activeSessions: Map<string, DaemonSession>;
+  /** Supplied only by the authenticated host trigger handler. */
+  triggerEnv?: Record<string, string>;
   /** Set only by the daemon's public trigger entry for a request submitted
    *  from outside (core/turn-origin isExternallySubmittedTriggerSource).
    *  Internal relays calling triggerSessionTurn directly never set it. */
@@ -1486,6 +1489,17 @@ async function dispatchSessionTurn(
   if (req.target.kind !== 'turn') {
     return { ok: false, errorCode: 'workflow_trigger_not_implemented', error: 'only turn triggers are implemented in this daemon route' };
   }
+  const triggerEnv = deps.triggerEnv;
+  const envDigest = triggerEnv === undefined ? undefined : triggerEnvDigest(triggerEnv);
+  if (triggerEnv !== undefined) {
+    const bot = getBot(larkAppId).config;
+    if (req.source.type !== 'webhook' || !req.options?.asyncReturnSessionId || req.options.dryRun
+      || req.options.workingDir !== undefined || req.options.steer || req.options.allowChatMessages
+      || req.target.chatId !== undefined || req.target.rootMessageId !== undefined
+      || req.actor || req.runAs !== undefined || req.payloadTrusted || bot.assistantMode || isNativeGatewayCoreProcess()) {
+      return { ok: false, triggerId, errorCode: 'bad_request', error: 'Environment overrides require an async virtual turn' };
+    }
+  }
 
   // apiOnly (core-only) fail-closed: a bot with no Feishu transport must never
   // be steered into a real chat. Enforce the request SHAPE, not just the boot
@@ -1579,6 +1593,7 @@ async function dispatchSessionTurn(
         source: req.source,
         presentation: req.presentation ?? null,
         options: optionsForHash,
+        ...(envDigest ? { envDigest } : {}),
       })
     : '';
   const ownerBootId = getDaemonBootId();
@@ -1688,6 +1703,7 @@ async function dispatchSessionTurn(
         source: req.source,
         presentation: req.presentation ?? null,
         options: turnOptionsForHash,
+        ...(envDigest ? { envDigest } : {}),
       })
     : '';
   let turnIdempotencyTakeover: idempotencyStore.IdempotencyRecord | undefined;
@@ -1957,6 +1973,11 @@ async function dispatchSessionTurn(
   }
 
   const deliverToExisting = async (target: DaemonSession): Promise<TriggerResponse> => {
+    if (envDigest !== target.session.triggerEnvDigest
+      || (triggerEnv !== undefined && (!isHttpVirtualSession(target.chatId) || target.larkAppId !== larkAppId))) {
+      return { ok: false, triggerId, errorCode: 'trigger_env_mismatch', error: 'Send the original environment overrides or start a new session' };
+    }
+    if (triggerEnv !== undefined) target.triggerEnv = triggerEnv;
     if (runAs !== undefined && (target.session.assistantOwnerOpenId || getBot(larkAppId).config.assistantMode === true)) {
       return { ok: false, errorCode: 'bad_request', error: 'assistant mode: runAs is not supported; the session belongs to the chat owner' };
     }
@@ -2672,6 +2693,7 @@ async function dispatchSessionTurn(
       : undefined;
     const session = sessionStore.createSession(chatId, anchor, triggerTitle(req), 'group', undefined, {
       source: 'http', messageListenerRun: internal?.messageListenerRun,
+      ...(envDigest ? { triggerEnvDigest: envDigest } : {}),
       cliLaunchSnapshot, entryAgentModel: triggerModelOverride,
       webhookEntry: cliLaunchSnapshot && req.source.type === 'webhook' && req.source.connectorId
         ? { connectorId: req.source.connectorId, groupChatId: routingChatId }
@@ -2733,6 +2755,7 @@ async function dispatchSessionTurn(
 
     const newDs: DaemonSession = {
       session,
+      ...(triggerEnv !== undefined ? { triggerEnv } : {}),
       worker: null,
       workerPort: null,
       workerToken: null,
@@ -3351,6 +3374,7 @@ export async function triggerSessionTurn(
   deps: TriggerSessionDeps,
   internal?: TriggerSessionInternalOptions,
 ): Promise<TriggerResponse> {
+  if (req.options?.env !== undefined) return { ok: false, errorCode: 'trigger_env_not_allowed' };
   const admit = () => withBotTurnAdmission(
     deps.larkAppId,
     () => {
