@@ -175,6 +175,7 @@ export type TriggerErrorCode =
   | 'owner_mismatch'
   | 'bot_not_found'
   | 'bot_not_in_chat'
+  | 'bot_chat_membership_unverified'
   | 'daemon_offline'
   | 'daemon_upgrade_required'
   | 'dry_run'
