@@ -584,7 +584,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     const visible = page.flatMap(entry => store.loadProposal(entry) ?? []);
     return {
       config: ctx.config ?? null, available: ctx.available, readiness: readiness ?? null,
-      botCliEligible: supportsCurrentBotCli(ctx.bot),
+      botCliEligible: supportsCurrentBotCli(ctx.bot, dataDir),
       nextAt: ctx.config?.enabled && ctx.available ? improvementWindow(ctx.config, deps.now()).nextAt : null,
       pendingCount: owned.filter(entry => entry.state === 'pending').length,
       candidates: candidates(), run: run ?? null,
@@ -856,7 +856,9 @@ export async function saveOncallImprovementConfig(appId: string, owner: string, 
       // A disk owner change can precede hot reload of the registry.
       if (entry.ownerOpenId !== bot.config.ownerOpenId || entry.ownerUnionId !== bot.config.ownerUnionId
         || !isDeepStrictEqual(entry.allowedUsers, bot.config.allowedUsers)) throw new Error('owner_required');
-      if (draft.enabled && !supportsCurrentBotCli({ ...bot.config, ...entry })) throw new Error('isolated_cli_unsupported');
+      if (draft.enabled && !supportsCurrentBotCli({ ...bot.config, ...entry }, config.session.dataDir)) {
+        throw new Error('isolated_cli_unsupported');
+      }
     }
     // The allowlist was scanned against this entry's original workspace. Never mix
     // project paths from that stale draft with a newer working directory published while waiting for the config lock.

@@ -766,8 +766,10 @@ it.skipIf(process.platform !== 'linux')('rechecks the running Bot CLI before han
   });
   try {
     f.bot.cliId = 'codex';
+    f.bot.codexAuthSync = 'isolated';
     f.bot.envPolicy = { mode: 'strict' };
     f.bot.oncallSelfImprovement = { ...f.config, analyzer: { kind: 'bot-cli', scope: 'current-bot' } };
+    expect(f.runtime.status(owner).botCliEligible).toBe(true);
     const collection = f.blockCollection();
     await claimRun(f.runtime, 'cli-changed-during-collection');
     await vi.waitFor(() => expect(f.collectionWindows).toHaveLength(1));

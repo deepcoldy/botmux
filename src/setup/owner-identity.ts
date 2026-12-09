@@ -13,7 +13,11 @@
  * on these helpers. A format-only sister path can otherwise reintroduce the
  * same lockout while every existing onboarding regression test remains green.
  */
-import { type Brand, sdkDomain } from '../im/lark/lark-runtime-hosts.js';
+import { type Brand } from '../im/lark/lark-runtime-hosts.js';
+import {
+  createLarkRequestExecutor,
+  type LarkRequestTransportOptions,
+} from '../im/lark/hosted/request-executor.js';
 import {
   LARK_CODE_CONTACT_INVALID_PARAM,
   LARK_CODE_CONTACT_NO_SUCH_USER,
@@ -47,6 +51,16 @@ function larkErrorCode(err: unknown): number | undefined {
   return undefined;
 }
 
+export interface OwnerIdentityRequestOptions extends LarkRequestTransportOptions {
+  openApiBaseUrl?: string;
+}
+
+function ownerRequestOptions(
+  value: string | OwnerIdentityRequestOptions | undefined,
+): OwnerIdentityRequestOptions {
+  return typeof value === 'string' || value === undefined ? { openApiBaseUrl: value } : value;
+}
+
 /**
  * Validate an open_id with the app that is supposed to own it. Prefer the
  * cross-app-stable union_id; never preserve an open_id the app cannot prove.
@@ -56,14 +70,18 @@ export async function resolveScannerAllowedUser(
   appSecret: string,
   openId: string,
   brand: Brand = 'feishu',
-  openApiBaseUrl?: string,
+  openApiBaseUrlOrOptions?: string | OwnerIdentityRequestOptions,
 ): Promise<string | undefined> {
+  const options = ownerRequestOptions(openApiBaseUrlOrOptions);
   try {
-    const { Client } = await import('@larksuiteoapi/node-sdk');
-    const client = new Client({ appId, appSecret, domain: sdkDomain(brand, openApiBaseUrl), disableTokenCache: false });
-    const res = await larkGet(client, `/open-apis/contact/v3/users/${encodeURIComponent(openId)}`, {
-      user_id_type: 'open_id',
+    const executor = createLarkRequestExecutor({
+      appId, appSecret, brand, ...options,
     });
+    const res: any = await executor.withClient(client => larkGet(
+      client,
+      `/open-apis/contact/v3/users/${encodeURIComponent(openId)}`,
+      { user_id_type: 'open_id' },
+    ));
     if (res.code === 0 && res.data?.user) return res.data.user.union_id ?? openId;
   } catch { /* do not trust an open_id that this app could not validate */ }
   return undefined;
@@ -79,15 +97,15 @@ export async function resolveSessionEmailAllowedUser(
   appSecret: string,
   email: string,
   brand: Brand = 'feishu',
-  openApiBaseUrl?: string,
+  openApiBaseUrlOrOptions?: string | OwnerIdentityRequestOptions,
 ): Promise<string | undefined> {
+  const options = ownerRequestOptions(openApiBaseUrlOrOptions);
   try {
-    const { Client } = await import('@larksuiteoapi/node-sdk');
-    const client = new Client({ appId, appSecret, domain: sdkDomain(brand, openApiBaseUrl), disableTokenCache: false });
-    const res = await (client as any).contact.v3.user.batchGetId({
+    const executor = createLarkRequestExecutor({ appId, appSecret, brand, ...options });
+    const res: any = await executor.withClient(client => (client as any).contact.v3.user.batchGetId({
       params: { user_id_type: 'union_id' },
       data: { emails: [email], include_resigned: false },
-    });
+    }));
     if (res?.code === 0) {
       const list: any[] = res.data?.user_list ?? [];
       const hit = list.find(user => typeof user?.user_id === 'string' && user.user_id);
@@ -106,13 +124,14 @@ export async function detectUnusableOwnerEntries(
   appSecret: string,
   brand: Brand,
   entries: string[],
-  openApiBaseUrl?: string,
+  openApiBaseUrlOrOptions?: string | OwnerIdentityRequestOptions,
 ): Promise<string[]> {
-  if (!appSecret) return [];
+  const options = ownerRequestOptions(openApiBaseUrlOrOptions);
+  if (!appSecret && options.larkTransport?.mode !== 'hosted') return [];
   let client: any;
   try {
-    const { Client } = await import('@larksuiteoapi/node-sdk');
-    client = new Client({ appId, appSecret, domain: sdkDomain(brand, openApiBaseUrl), disableTokenCache: false });
+    const executor = createLarkRequestExecutor({ appId, appSecret, brand, ...options });
+    client = await executor.withClient(async current => current);
   } catch {
     return [];
   }

@@ -47,6 +47,11 @@ function loadAckDispatcher(): typeof dispatcher {
     getBot: () => mocks.bot,
     logger: { warn: mocks.warn, info: vi.fn(), error: vi.fn() },
     resolveCardActionAckTimeoutMs,
+    // The extracted seam now reads the hosted ingress ALS budget/duplicate mark.
+    // This harness exercises the non-hosted ACK ordering path: no hosted store
+    // means the configured timeout is used and duplicate marks are no-ops.
+    hostedIngressCardAckBudgetMs: () => undefined,
+    markHostedIngressDuplicate: () => {},
     cardActionInFlight: new Set<string>(),
     CARD_ACTION_TIMEOUT: Symbol('timeout'),
     eventIdForKey: () => undefined,

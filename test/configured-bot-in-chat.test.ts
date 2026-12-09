@@ -31,6 +31,9 @@ vi.mock('../src/bot-registry.js', () => ({
     if (appId !== 'cli_self') throw new Error(`Bot not registered: ${appId}`);
     return new MockClient({ appId });
   }),
+  // client.ts 的多 Bot 探测缓存改走 createDetachedLarkClient；Bun 的整模块
+  // mock 缺 named 绑定会在加载期 SyntaxError，这里按真实工厂返回同一 MockClient。
+  createDetachedLarkClient: vi.fn((cfg: { larkAppId: string }) => new MockClient({ appId: cfg.larkAppId })),
   formatLarkError: vi.fn(() => ''),
   LARK_REQUEST_TIMEOUT_MS: 20,
   LarkTransportDisabledError: class LarkTransportDisabledError extends Error {},

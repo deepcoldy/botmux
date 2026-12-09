@@ -2631,7 +2631,7 @@ export async function cmdSetupScripted(
         async (sourceAppId, sourceOwnerOpenId) => {
           usedSourceBotForOwner = true;
           const sourceBot = existing.find(bot => bot?.larkAppId === sourceAppId);
-          if (!sourceBot?.larkAppSecret) return undefined;
+          if (!sourceBot || (!sourceBot.larkAppSecret && sourceBot.larkTransport?.mode !== 'hosted')) return undefined;
           // A deliberate account/platform switch may create under another
           // developer tenant, where the source app's union_id is not stable.
           // Require an explicit target-account identity before creating.
@@ -2643,7 +2643,10 @@ export async function cmdSetupScripted(
             sourceBot.larkAppSecret,
             sourceOwnerOpenId,
             botBrand(sourceBot),
-            sourceBot.openApiBaseUrl,
+            {
+              openApiBaseUrl: sourceBot.openApiBaseUrl,
+              larkTransport: sourceBot.larkTransport,
+            },
           );
         },
       );
@@ -2859,7 +2862,10 @@ export async function cmdSetupScripted(
 
     // 凭证校验与 TUI 同口径：换不到 tenant_access_token 一律不写盘。
     const { validateCredentials } = await import('./setup/verify-permissions.js');
-    const v = await validateCredentials(bot.larkAppId, bot.larkAppSecret, botBrand(bot), { openApiBaseUrl: bot.openApiBaseUrl });
+    const v = await validateCredentials(bot.larkAppId, bot.larkAppSecret, botBrand(bot), {
+      openApiBaseUrl: bot.openApiBaseUrl,
+      larkTransport: bot.larkTransport,
+    });
     if (!v.ok) {
       const continueCommand = createdAppId
         ? setupAddContinuationCommand(createdAppId, botBrand(bot), undefined, extraScopesFile)
@@ -2882,7 +2888,10 @@ export async function cmdSetupScripted(
       bot.larkAppSecret,
       botBrand(bot),
       bot.allowedUsers ?? [],
-      bot.openApiBaseUrl,
+      {
+        openApiBaseUrl: bot.openApiBaseUrl,
+        larkTransport: bot.larkTransport,
+      },
     );
     if (unusableOwners.length > 0) {
       const continueCommand = createdAppId
@@ -3124,7 +3133,10 @@ export async function cmdSetupScripted(
     }
     if ((appIdChanged || edited.larkAppSecret !== original.larkAppSecret) && edited.apiOnly !== true) {
       const { validateCredentials } = await import('./setup/verify-permissions.js');
-      const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited), { openApiBaseUrl: edited.openApiBaseUrl });
+      const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited), {
+        openApiBaseUrl: edited.openApiBaseUrl,
+        larkTransport: edited.larkTransport,
+      });
       if (!v.ok) {
         failSetupScripted(cmd.json, `凭证校验失败 (${v.error}): ${v.message}。配置未修改。`);
         return;
@@ -3398,7 +3410,10 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
         if ((appIdChanged || appSecretChanged) && edited.apiOnly !== true) {
           console.log(`\n${t('setup.credentials.validating')}`);
           const { validateCredentials } = await import('./setup/verify-permissions.js');
-          const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited), { openApiBaseUrl: edited.openApiBaseUrl });
+          const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited), {
+            openApiBaseUrl: edited.openApiBaseUrl,
+            larkTransport: edited.larkTransport,
+          });
           if (!v.ok) {
             rl.close();
             console.log(`\n${t('setup.credentials.invalid', { error: v.error, message: v.message })}`);
@@ -3722,8 +3737,11 @@ async function preflightConfiguredBotCredentials() {
     const { validateCredentials } = await import('./setup/verify-permissions.js');
     const invalid = await findInvalidFleetCredentials(botsForCheck, {
       blockedBotIds,
-      validate: (appId, secret, brand, openApiBaseUrl) =>
-        validateCredentials(appId, secret, brand, { openApiBaseUrl }),
+      validate: (appId, secret, brand, openApiBaseUrl, bot) =>
+        validateCredentials(appId, secret, brand, {
+          openApiBaseUrl,
+          larkTransport: bot?.larkTransport,
+        }),
       brandOf: botBrand,
       warn: line => console.warn(line),
     });

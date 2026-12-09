@@ -82,15 +82,18 @@ import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
 import { parseExternalActorAuthorizationConfig } from './services/external-actor-authorizer.js';
 import { parseBudgetConfig } from './services/budget-tracker.js';
 import { type Brand, normalizeBrand, assertEffectiveClientAssertionCombo } from './im/lark/lark-runtime-hosts.js';
-import { assertLarkClientAssertionConfig, normalizeLarkClientAssertionConfig, larkCredentialParams, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
+import { assertLarkClientAssertionConfig, normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
 import {
+  createDirectLarkClient,
   createHostedLarkClient,
-  hostedLoopbackHttpAllowed,
-  normalizeHostedPlatformUrl,
   type HostedClientPurpose,
   type HostedLarkTransport,
 } from './im/lark/hosted/hosted-client-factory.js';
-import { assertHostedCredentialRef } from './im/lark/hosted/hosted-credential.js';
+import {
+  hostedLoopbackHttpAllowed,
+  parseLarkTransportConfig,
+  type LarkTransportConfig,
+} from './im/lark/hosted/transport-config.js';
 import type { BotSkillPolicy, SkillSelector } from './core/skills/types.js';
 import { normalizeStartupCommandList } from './core/startup-commands.js';
 import { DAEMON_COMMANDS, SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
@@ -1546,54 +1549,6 @@ export interface SessionGroupConfig {
   avatar?: 'auto' | 'off';
 }
 
-export type LarkTransportConfig =
-  | { mode: 'direct' }
-  | {
-      mode: 'hosted';
-      /** Selected hosted platform origin. Never inferred from a primary binding. */
-      platformUrl: string;
-      /** Optional 0600 JSON file containing hbt and runtime identity/fences. */
-      credentialRef?: string;
-      /** May instead be supplied by the credential/runtime provider. */
-      hostedBotId?: string;
-    };
-
-function parseLarkTransportConfig(raw: unknown, context: string): LarkTransportConfig | undefined {
-  if (raw === undefined) return undefined;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error(`${context} must be an object`);
-  }
-  const input = raw as Record<string, unknown>;
-  if (input.mode !== 'direct' && input.mode !== 'hosted') {
-    throw new Error(`${context}.mode must be "direct" or "hosted"`);
-  }
-  const allowedKeys = input.mode === 'hosted'
-    ? new Set(['mode', 'platformUrl', 'credentialRef', 'hostedBotId'])
-    : new Set(['mode']);
-  for (const key of Object.keys(input)) {
-    if (!allowedKeys.has(key)) throw new Error(`${context} contains unsupported field: ${key}`);
-  }
-  if (input.mode === 'direct') return { mode: 'direct' };
-  const platformUrl = normalizeHostedPlatformUrl(input.platformUrl, {
-    allowLoopbackHttp: hostedLoopbackHttpAllowed(),
-  });
-  const credentialRef = input.credentialRef === undefined
-    ? undefined
-    : assertHostedCredentialRef(input.credentialRef);
-  if (input.hostedBotId !== undefined && (
-    typeof input.hostedBotId !== 'string'
-    || !input.hostedBotId
-    || /[\s\p{Cc}]/u.test(input.hostedBotId)
-  )) {
-    throw new Error(`${context}.hostedBotId must be a non-empty id without whitespace`);
-  }
-  return {
-    mode: 'hosted',
-    platformUrl,
-    credentialRef,
-    hostedBotId: input.hostedBotId as string | undefined,
-  };
-}
 
 export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApprovalPolicy {
   larkAppId: string;
@@ -3251,18 +3206,18 @@ function createRegisteredLarkClients(cfg: BotConfig, domain: string): { client: 
       uploadClient: createHostedLarkClientForConfig(cfg, domain, 'upload', larkLogger),
     };
   }
-  const { Client } = larkSdk();
   const clientParams = {
     appId: cfg.larkAppId,
-    ...larkCredentialParams(cfg),
+    appSecret: cfg.larkAppSecret,
+    clientAssertion: cfg.clientAssertion,
     domain,
     logger: larkLogger,
   };
-  const client = new Client(clientParams);
+  const client = createDirectLarkClient(clientParams);
   configureLarkClientHttpTimeout(client);
   const uploadHttpInstance = larkUploadHttpInstance();
   const uploadClient = uploadHttpInstance
-    ? new Client({ ...clientParams, httpInstance: uploadHttpInstance as any })
+    ? createDirectLarkClient({ ...clientParams, httpInstance: uploadHttpInstance })
     : client;
   return { client, uploadClient };
 }
@@ -3582,10 +3537,10 @@ export function createDetachedLarkClient(
   if (cfg.larkTransport?.mode === 'hosted') {
     return createHostedLarkClientForConfig(cfg, domain, 'probe', detachedLarkLogger, transport);
   }
-  const { Client } = larkSdk();
-  const client = new Client({
+  const client = createDirectLarkClient({
     appId: cfg.larkAppId,
-    ...larkCredentialParams(cfg),
+    appSecret: cfg.larkAppSecret,
+    clientAssertion: cfg.clientAssertion,
     domain,
     logger: detachedLarkLogger,
   });

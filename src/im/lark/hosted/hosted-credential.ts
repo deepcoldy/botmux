@@ -140,3 +140,21 @@ export function createHostedFileCredentialProvider(credentialRef: string): Hoste
   const path = assertHostedCredentialRef(credentialRef);
   return () => readCredentialFile(path);
 }
+
+/**
+ * Run the exact local snapshot validation the runtime file provider performs
+ * on its first request (absolute path, regular non-symlink file, mode 0600,
+ * valid JSON and required fields) without returning the credential. Used by
+ * fleet preflight so a missing/unreadable local file is a deterministic config
+ * error instead of being misclassified as a transient network failure.
+ *
+ * The thrown message is generic: the underlying Node error may contain the
+ * absolute path and must not be propagated into logs or the user-facing list.
+ */
+export function assertHostedCredentialFileReady(credentialRef: string): void {
+  try {
+    createHostedFileCredentialProvider(credentialRef)();
+  } catch {
+    throw new Error('hosted credential file is missing, unreadable, not a regular 0600 file, or has invalid JSON/fields');
+  }
+}
