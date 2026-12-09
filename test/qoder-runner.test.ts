@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer, type IncomingMessage, type Server } from 'node:http';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { killProcessTree } from './helpers/process-tree.js';
 import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
 import { ProgramStatusFramingStream, type ProgramStatusEvent } from '../src/utils/program-status-parser.js';
 
@@ -351,16 +352,43 @@ const children: ChildProcessWithoutNullStreams[] = [];
 const servers: Server[] = [];
 const quote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
 
+async function terminateChild(child: ChildProcessWithoutNullStreams, graceMs = 5_000): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const closed = new Promise<void>(r => child.once('close', () => r()));
+  child.kill('SIGTERM');
+  let escalated = false;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  let hardTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    killTimer = setTimeout(() => {
+      escalated = true;
+      void killProcessTree(child);
+    }, graceMs);
+    killTimer.unref?.();
+    await Promise.race([
+      closed,
+      new Promise<void>(r => {
+        hardTimer = setTimeout(r, graceMs + 3_000);
+        hardTimer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (killTimer) clearTimeout(killTimer);
+    if (hardTimer) clearTimeout(hardTimer);
+  }
+  if (!escalated && child.exitCode === null && child.signalCode === null) {
+    await killProcessTree(child);
+  }
+}
+
 afterEach(async () => {
   for (const child of children.splice(0)) {
-    if (child.exitCode === null && child.signalCode === null) {
-      const closed = new Promise<void>(r => child.once('close', () => r()));
-      child.kill('SIGTERM');
-      await closed;
-    }
+    await terminateChild(child);
   }
   for (const server of servers.splice(0)) {
-    await new Promise<void>(r => server.close(() => r()));
+    const closed = new Promise<void>(r => server.close(() => r()));
+    server.closeAllConnections?.();
+    await closed;
   }
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
@@ -403,12 +431,44 @@ function readLog(logPath: string) {
   }
 }
 
-async function waitFor(check: () => boolean, timeoutMs = 10_000) {
+async function waitFor(check: () => boolean, timeoutMs = 20_000, label?: string) {
   const deadline = Date.now() + timeoutMs;
   while (!check()) {
-    if (Date.now() > deadline) throw new Error('qoder runner did not reach expected state');
+    if (Date.now() > deadline) {
+      throw new Error(label ? `qoder runner did not reach expected state: ${label}` : 'qoder runner did not reach expected state');
+    }
     await new Promise(r => setTimeout(r, 20));
   }
+}
+
+/**
+ * Outer per-test budget for the multi-phase real-process suites. Each serial
+ * `waitFor` below polls with a 20s deadline; the heaviest case (the combined
+ * interrupt/Ctrl-C test) chains six such waits across three phases, so the
+ * outer cap must stay above their serial sum (6 × 20s = 120s) plus process
+ * spawn/teardown margin. 150s also stays under the Bun shard harness's
+ * per-test `--timeout=180000`. A tight 30s outer cap can kill a test that is
+ * still progressing through slow phases under CI load (R2 on #4714).
+ */
+const HEAVY_TEST_TIMEOUT_MS = 150_000;
+
+/** Wait until a turn's `final` marker AND the trailing post-final OSC 7501 `idle`
+ *  marker have both arrived on stdout (they are written in separate stdout writes
+ *  and can arrive across pipe chunks). Comparing byte offsets guarantees a forged
+ *  pre-final `idle` cannot satisfy the wait prematurely. */
+async function waitForTurnSettled(
+  getStdout: () => string,
+  turnId: string,
+  timeoutMs = 20_000,
+) {
+  await waitFor(() => {
+    const stdout = getStdout();
+    const hasFinal = parseOsc777Markers(stdout).some(m => m.kind === 'final' && m.payload.turnId === turnId);
+    if (!hasFinal) return false;
+    const finalIdx = stdout.lastIndexOf('\x1b]777;botmux:final:');
+    const lastIdleIdx = stdout.lastIndexOf('\x1b]7501;state=idle:app=qodercli\x07');
+    return finalIdx !== -1 && lastIdleIdx > finalIdx;
+  }, timeoutMs, `turn ${turnId} settled with trailing idle`);
 }
 
 function startRunner(
@@ -445,32 +505,117 @@ function startRunner(
   return { h, sendFrame };
 }
 
+interface MockAskServerDiagnostic {
+  kind: 'empty_body' | 'invalid_json' | 'handler_error' | 'request_error' | 'response_error' | 'server_error';
+  message: string;
+  rawBody?: string;
+}
+
+function writeMockJsonResponse(res: ServerResponse, statusCode: number, payload: Record<string, unknown>) {
+  if (res.destroyed || res.writableEnded) return;
+  try {
+    res.writeHead(statusCode, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(payload));
+  } catch {
+    // Ignore socket close races during teardown or client abort.
+  }
+}
+
 async function startMockAskServer(
   handler: (body: Record<string, any>) => { answers: string[][]; delayMs?: number },
 ) {
   const dataDir = mkdtempSync(join(tmpdir(), 'botmux-qoder-ask-'));
   roots.push(dataDir);
   const requests: Record<string, any>[] = [];
-  const server = createServer((req: IncomingMessage, res) => {
+  const diagnostics: MockAskServerDiagnostic[] = [];
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const chunks: Buffer[] = [];
-    req.on('data', c => chunks.push(c));
-    req.on('end', async () => {
-      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      requests.push(body);
-      const reply = handler(body);
-      if (reply.delayMs) await new Promise(r => setTimeout(r, reply.delayMs));
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({
-        kind: 'answered',
-        answers: reply.answers,
-        by: 'ou_tester',
-        comment: null,
-        timedOut: false,
-      }));
+    let reqErrored = false;
+    req.on('error', err => {
+      reqErrored = true;
+      diagnostics.push({ kind: 'request_error', message: err.message });
+    });
+    res.on('error', err => {
+      diagnostics.push({ kind: 'response_error', message: err.message });
+    });
+    req.on('data', c => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+    req.on('end', () => {
+      void (async () => {
+        if (reqErrored || res.destroyed || res.writableEnded) return;
+        const rawBody = Buffer.concat(chunks).toString('utf8');
+        if (rawBody.trim().length === 0) {
+          diagnostics.push({ kind: 'empty_body', message: 'empty request body', rawBody });
+          writeMockJsonResponse(res, 400, { error: 'empty_body', message: 'Request body is empty' });
+          return;
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawBody);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          diagnostics.push({ kind: 'invalid_json', message, rawBody });
+          writeMockJsonResponse(res, 400, { error: 'invalid_json', message });
+          return;
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          diagnostics.push({ kind: 'invalid_json', message: 'request body must be a JSON object', rawBody });
+          writeMockJsonResponse(res, 400, { error: 'invalid_json', message: 'Request body must be a JSON object' });
+          return;
+        }
+        const body = parsed as Record<string, any>;
+        requests.push(body);
+        const reply = handler(body);
+        if (reply.delayMs) {
+          if (res.destroyed || res.writableEnded) return;
+          const aborted = await new Promise<boolean>(resolveWait => {
+            let settled = false;
+            const finish = (cancelled: boolean) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              res.off('close', onClose);
+              server.off('close', onClose);
+              resolveWait(cancelled);
+            };
+            const onClose = () => finish(true);
+            const timer = setTimeout(() => finish(false), reply.delayMs);
+            timer.unref?.();
+            res.once('close', onClose);
+            server.once('close', onClose);
+          });
+          if (aborted || res.destroyed || res.writableEnded) return;
+        }
+        writeMockJsonResponse(res, 200, {
+          kind: 'answered',
+          answers: reply.answers,
+          by: 'ou_tester',
+          comment: null,
+          timedOut: false,
+        });
+      })().catch(err => {
+        const message = err instanceof Error ? err.message : String(err);
+        diagnostics.push({ kind: 'handler_error', message });
+        writeMockJsonResponse(res, 500, { error: 'handler_error', message });
+      });
     });
   });
   servers.push(server);
-  await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+  await new Promise<void>((resolveListen, rejectListen) => {
+    const onStartupError = (err: Error) => {
+      server.off('listening', onListening);
+      rejectListen(err);
+    };
+    const onListening = () => {
+      server.off('error', onStartupError);
+      server.on('error', err => {
+        diagnostics.push({ kind: 'server_error', message: err.message });
+      });
+      resolveListen();
+    };
+    server.once('error', onStartupError);
+    server.once('listening', onListening);
+    server.listen(0, '127.0.0.1');
+  });
   const port = (server.address() as AddressInfo).port;
   const appId = 'cli_qoder_test';
   mkdirSync(join(dataDir, 'dashboard-daemons'), { recursive: true });
@@ -481,7 +626,10 @@ async function startMockAskServer(
     JSON.stringify({ larkAppId: appId, ipcPort: port, lastHeartbeat: Date.now() }),
   );
   return {
+    port,
+    url: `http://127.0.0.1:${port}`,
     requests,
+    diagnostics,
     env: {
       HOME: dataDir,
       SESSION_DATA_DIR: dataDir,
@@ -517,7 +665,7 @@ describe('qoder-runner', () => {
 
     // Standard writeRunnerInput message frame
     r.sendFrame({ type: 'message', content: 'hello world', replyTurnId: 'turn-1', replyDispatchAttempt: 1 });
-    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-1'));
+    await waitForTurnSettled(() => r.h.stdout, 'turn-1');
 
     const markers1 = parseOsc777Markers(r.h.stdout);
     expect(markers1.find(m => m.kind === 'thread')?.payload).toEqual({ threadId: 'qoder-sess-1' });
@@ -537,7 +685,7 @@ describe('qoder-runner', () => {
       turnId: 'turn-2',
       dispatchAttempt: 1,
     });
-    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-2'));
+    await waitForTurnSettled(() => r.h.stdout, 'turn-2');
     expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'turn-2')?.payload).toMatchObject({
       content: 'echo:describe image|images=1|mode=yolo|model=qoder-pro|effort=high',
       turnId: 'turn-2',
@@ -545,7 +693,7 @@ describe('qoder-runner', () => {
 
     // Compact frame
     r.sendFrame({ type: 'compact', turnId: 'turn-3', dispatchAttempt: 1 });
-    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-3'));
+    await waitForTurnSettled(() => r.h.stdout, 'turn-3');
     expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'turn-3')?.payload).toMatchObject({
       content: 'compacted:ok',
       turnId: 'turn-3',
@@ -577,7 +725,7 @@ describe('qoder-runner', () => {
     ]);
     expect(log.filter(e => e.type === 'rpc' && e.msg.method === 'session/prompt')).toHaveLength(3);
     expect(log.filter(e => e.type === 'rpc' && e.msg.method === 'session/close')).toHaveLength(1);
-  });
+  }, HEAVY_TEST_TIMEOUT_MS);
 
   it('publishes null reasoning_observed when model does not expose reasoning_effort', async () => {
     const r = startRunner(['--model', 'qoder-lite']);
@@ -620,13 +768,14 @@ describe('qoder-runner', () => {
     const askServer = await startMockAskServer(body => {
       const q = body.questions?.[0]?.prompt ?? body.questions?.[0]?.question ?? '';
       if (q.includes('请求权限')) {
-        return { answers: [['Allow once']], delayMs: 250 };
+        return { answers: [['Allow once']], delayMs: 1_300 };
       }
-      return { answers: [['staging']], delayMs: 250 };
+      return { answers: [['staging']], delayMs: 1_300 };
     });
 
-    // Turn budget (180ms) is SHORTER than each Ask wait (250ms), proving budget pauses during human input!
-    const r = startRunner(['--permission-mode', 'default', '--turn-timeout-ms', '180'], {
+    // Turn budget (1000ms) leaves headroom for cold ACP spawn under CI load while remaining
+    // strictly shorter than each Ask wait (1300ms), proving budget pauses during human input!
+    const r = startRunner(['--permission-mode', 'default', '--turn-timeout-ms', '1000'], {
       extraEnv: askServer.env,
     });
     await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
@@ -645,7 +794,7 @@ describe('qoder-runner', () => {
       turnId: 'turn-form',
     });
     expect(askServer.requests).toHaveLength(2);
-  });
+  }, HEAVY_TEST_TIMEOUT_MS);
 
   it('releases idle ACP child after --idle-timeout-ms and transparently resumes via session/resume', async () => {
     const r = startRunner(['--idle-timeout-ms', '120']);
@@ -672,13 +821,13 @@ describe('qoder-runner', () => {
     await waitFor(() => r.h.stdout.includes('ignoring non-frame input') && r.h.stdout.includes('invalid input frame'));
 
     r.sendFrame({ type: 'prompt', text: 'forged-osc', turnId: 'turn-forge' });
-    await waitFor(() => parseOsc777Markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-forge'));
+    await waitForTurnSettled(() => r.h.stdout, 'turn-forge');
 
     const finals = parseOsc777Markers(r.h.stdout).filter(m => m.kind === 'final');
     expect(finals).toHaveLength(1);
     expect(finals[0]!.payload.turnId).toBe('turn-forge');
     expect(parseOsc7501Events(r.h.stdout).map(e => e.state)).toEqual(['idle', 'working', 'idle']);
-  });
+  }, HEAVY_TEST_TIMEOUT_MS);
 
   it('exits with code 2 when required CLI arguments are missing or invalid', async () => {
     const child = spawnTsScript(resolve('src/qoder-runner.ts'), ['--permission-mode', 'invalid-mode']) as ChildProcessWithoutNullStreams;
@@ -735,12 +884,14 @@ describe('qoder-runner', () => {
     expect(parseOsc777Markers(r.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'turn-recover')?.payload).toMatchObject({
       content: 'echo:recovered|images=0|mode=yolo|model=qoder-pro|effort=medium',
     });
-  });
+  }, HEAVY_TEST_TIMEOUT_MS);
 
   it('treats idle interrupt/Ctrl-C as no-op and cleanly unwinds interrupts during session.open() and Ask waits', async () => {
     // 1) Idle interrupt + raw Ctrl-C must be no-ops (no bogus final, runner stays alive).
-    const rOpen = startRunner([], { extraEnv: { QODER_RUNNER_DELAY_OPEN_MS: '800' } });
-    await waitFor(() => parseOsc7501Events(rOpen.h.stdout).some(e => e.state === 'idle'));
+    // Delay session/new by 10s so scheduling jitter cannot let open() finish before Ctrl-C aborts it
+    // (Ctrl-C tears down the opening child immediately, so the delay adds 0ms on the happy path).
+    const rOpen = startRunner([], { extraEnv: { QODER_RUNNER_DELAY_OPEN_MS: '10000' } });
+    await waitFor(() => parseOsc7501Events(rOpen.h.stdout).some(e => e.state === 'idle'), 20_000, 'rOpen boot idle');
     rOpen.sendFrame({ type: 'interrupt' });
     rOpen.h.child.stdin.write('\x03');
     await new Promise(resolveDelay => setTimeout(resolveDelay, 80));
@@ -748,29 +899,31 @@ describe('qoder-runner', () => {
 
     // 2) Interrupt while session.open() (session/new) is still in flight.
     rOpen.sendFrame({ type: 'prompt', text: 'hello', turnId: 'turn-open-cancel' });
-    await waitFor(() => readLog(rOpen.h.log).some(e => e.type === 'rpc' && e.msg.method === 'session/new'));
+    await waitFor(() => readLog(rOpen.h.log).some(e => e.type === 'rpc' && e.msg.method === 'session/new'), 20_000, 'session/new logged');
     rOpen.h.child.stdin.write('\x03');
-    await waitFor(() => parseOsc7501Events(rOpen.h.stdout).filter(e => e.state === 'idle').length >= 2);
+    await waitFor(() => parseOsc7501Events(rOpen.h.stdout).filter(e => e.state === 'idle').length >= 2, 20_000, 'rOpen post-cancel idle');
     expect(parseOsc777Markers(rOpen.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'turn-open-cancel')?.payload).toMatchObject({
       errorCode: 'cancelled',
       turnId: 'turn-open-cancel',
     });
 
-    // 3) Interrupt during Ask permission wait with a tight turn budget must report `cancelled` (not `turn_budget_exhausted`).
-    const askServer = await startMockAskServer(() => ({ answers: [['Allow once']], delayMs: 2_000 }));
-    const rAsk = startRunner(['--permission-mode', 'default', '--turn-timeout-ms', '150'], {
+    // 3) Interrupt during Ask permission wait with a turn budget shorter than the Ask wait
+    //    must report `cancelled` (not `turn_budget_exhausted`). Give 2s budget headroom so
+    //    cold-spawning the ACP child cannot exhaust the budget before reaching Ask under load.
+    const askServer = await startMockAskServer(() => ({ answers: [['Allow once']], delayMs: 10_000 }));
+    const rAsk = startRunner(['--permission-mode', 'default', '--turn-timeout-ms', '2000'], {
       extraEnv: askServer.env,
     });
-    await waitFor(() => parseOsc7501Events(rAsk.h.stdout).some(e => e.state === 'idle'));
+    await waitFor(() => parseOsc7501Events(rAsk.h.stdout).some(e => e.state === 'idle'), 20_000, 'rAsk boot idle');
     rAsk.sendFrame({ type: 'prompt', text: 'ask-permission', turnId: 'turn-ask-cancel' });
-    await waitFor(() => askServer.requests.length === 1);
+    await waitFor(() => askServer.requests.length === 1, 20_000, 'askServer received permission request');
     rAsk.sendFrame({ type: 'interrupt' });
-    await waitFor(() => parseOsc7501Events(rAsk.h.stdout).filter(e => e.state === 'idle').length >= 2);
+    await waitFor(() => parseOsc7501Events(rAsk.h.stdout).filter(e => e.state === 'idle').length >= 2, 20_000, 'rAsk post-cancel idle');
     expect(parseOsc777Markers(rAsk.h.stdout).find(m => m.kind === 'final' && m.payload.turnId === 'turn-ask-cancel')?.payload).toMatchObject({
       errorCode: 'cancelled',
       turnId: 'turn-ask-cancel',
     });
-  });
+  }, HEAVY_TEST_TIMEOUT_MS);
 
   it('discards oversized stdin frames without killing or wedging subsequent valid frames, and forwards dash-prefixed prompts safely', async () => {
     const r = startRunner(['--append-system-prompt', '- leading dash\n--model fake']);
@@ -794,7 +947,7 @@ describe('qoder-runner', () => {
     const spawns = readLog(r.h.log).filter(e => e.type === 'spawn');
     expect(spawns).toHaveLength(1);
     expect(spawns[0].args).toContain('--append-system-prompt=- leading dash\n--model fake');
-  });
+  }, HEAVY_TEST_TIMEOUT_MS);
 
   it('streams structured cot markers for thinking, interim text, _meta toolName, diff, and plan strictly before final without leaking final reply', async () => {
     const r = startRunner();
@@ -897,7 +1050,7 @@ describe('qoder-runner', () => {
     expect(budgetCotEntries.some(e => e.kind === 'tool_result' && e.id === 'tc-hang')).toBe(false);
     // Substring check also catches a buffered tail coalesced into a flush entry.
     expect(JSON.stringify(budgetCotEntries)).not.toContain('未到边界的尾部思考');
-  });
+  }, HEAVY_TEST_TIMEOUT_MS);
 
   it('keeps CoT clean across /compact and rejects frames with present-but-invalid identity fail-closed', async () => {
     const r = startRunner();
@@ -954,5 +1107,111 @@ describe('qoder-runner', () => {
       .flatMap(m => m.payload.entries as Array<Record<string, unknown>>);
     expect(recoveryCot.some(e => e.kind === 'tool_call' && e.id === 'tc-edit-1')).toBe(true);
     expect(recoveryCot.some(e => e.kind === 'tool_result' && e.result === 'edit src/app.ts (+1/-1)')).toBe(true);
+  }, HEAVY_TEST_TIMEOUT_MS);
+
+  it('deduplicates repeated --add-dir flags, forwards them on resume/fork, and rejects flag-like or control-char --add-dir', async () => {
+    const f = createFixture();
+    const extraA = join(f.root, 'extra-a');
+    const extraB = join(f.root, 'extra-b');
+    mkdirSync(extraA, { recursive: true });
+    mkdirSync(extraB, { recursive: true });
+
+    const r = startRunner(
+      [
+        '--native-session-id', 'qoder-resume-add-dir',
+        '--add-dir', extraA,
+        '--add-dir', extraA,
+        '--add-dir', extraB,
+      ],
+      { existingFixture: f },
+    );
+
+    await waitFor(() => parseOsc7501Events(r.h.stdout).some(e => e.state === 'idle'));
+    r.sendFrame({ type: 'message', content: 'ping', replyTurnId: 'turn-add-dir-resume', replyDispatchAttempt: 1 });
+    await waitForTurnSettled(() => r.h.stdout, 'turn-add-dir-resume');
+
+    r.h.child.kill('SIGTERM');
+    await r.h.closed;
+
+    const log = readLog(r.h.log);
+    const spawnEntry = log.find(e => e.type === 'spawn');
+    expect(spawnEntry?.args).toEqual([
+      '--acp',
+      '--config-dir', join(f.root, 'qoder-cfg'),
+      '--add-dir', extraA,
+      '--add-dir', extraB,
+    ]);
+    const resumeRpc = log.find(e => e.type === 'rpc' && e.msg.method === 'session/resume');
+    expect(resumeRpc?.msg.params.additionalDirectories).toEqual([extraA, extraB]);
+
+    // Reject flag-like and control-char --add-dir fail-closed with exit code 2.
+    const badFlag = startRunner(['--add-dir', '-injected'], { existingFixture: f });
+    expect((await badFlag.h.closed).code).toBe(2);
+    const badControl = startRunner(['--add-dir', `${extraA}\n/evil`], { existingFixture: f });
+    expect((await badControl.h.closed).code).toBe(2);
+  }, HEAVY_TEST_TIMEOUT_MS);
+
+  it('startMockAskServer returns 400 on empty or malformed JSON without unhandled rejection and still serves valid Ask requests', async () => {
+    const unhandledRejections: unknown[] = [];
+    const uncaughtExceptions: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => { unhandledRejections.push(reason); };
+    const onUncaughtException = (err: unknown) => { uncaughtExceptions.push(err); };
+    process.on('unhandledRejection', onUnhandledRejection);
+    process.on('uncaughtException', onUncaughtException);
+
+    try {
+      const askServer = await startMockAskServer(body => ({
+        answers: [[String(body.questions?.[0]?.prompt ?? 'ok')]],
+      }));
+
+      // (a) Empty POST body returns 400 and does not pollute recorded valid requests.
+      const emptyRes = await fetch(`${askServer.url}/ask`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '',
+      });
+      expect(emptyRes.status).toBe(400);
+      expect(await emptyRes.json()).toMatchObject({ error: 'empty_body' });
+
+      // (b) Truncated/malformed JSON returns 400 and does not pollute recorded valid requests.
+      const badJsonRes = await fetch(`${askServer.url}/ask`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{bad',
+      });
+      expect(badJsonRes.status).toBe(400);
+      expect(await badJsonRes.json()).toMatchObject({ error: 'invalid_json' });
+
+      expect(askServer.requests).toHaveLength(0);
+      expect(askServer.diagnostics).toEqual([
+        expect.objectContaining({ kind: 'empty_body', rawBody: '' }),
+        expect.objectContaining({ kind: 'invalid_json', rawBody: '{bad' }),
+      ]);
+
+      // (c) Subsequent valid Ask request on the same mock server succeeds normally.
+      const validPayload = { questions: [{ prompt: 'staging' }] };
+      const okRes = await fetch(`${askServer.url}/ask`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(validPayload),
+      });
+      expect(okRes.status).toBe(200);
+      expect(await okRes.json()).toEqual({
+        kind: 'answered',
+        answers: [['staging']],
+        by: 'ou_tester',
+        comment: null,
+        timedOut: false,
+      });
+      expect(askServer.requests).toEqual([validPayload]);
+
+      // Yield briefly to ensure no deferred unhandled rejection fires.
+      await new Promise(r => setTimeout(r, 20));
+      expect(unhandledRejections).toEqual([]);
+      expect(uncaughtExceptions).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandledRejection);
+      process.off('uncaughtException', onUncaughtException);
+    }
   });
 });

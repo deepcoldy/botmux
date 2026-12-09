@@ -46,8 +46,12 @@ const FILE_INSPECT_CONCURRENCY = 16;
 const DISCOVER_META_CACHE_MAX_ENTRIES = 1024;
 const RESUME_INSPECT_CACHE_MAX_ENTRIES = 512;
 
-const OPEN_NOFOLLOW_FLAGS =
-  constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+// Compute open(2) flags lazily rather than at module evaluation time so test
+// suites that partially mock `node:fs` without `constants` can safely import
+// this module (matching `atomcode-sessions.ts`).
+function openNoFollowFlags(): number {
+  return constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+}
 
 interface FileStatSignature {
   readonly dev: bigint;
@@ -86,12 +90,19 @@ interface ResumeInspectCacheEntry {
   readonly summary: CachedSyncResumeSummary;
 }
 
+export type QoderSessionsReadHookKind = 'discover' | 'resume';
+export type QoderSessionsReadHook = (
+  kind: QoderSessionsReadHookKind,
+  filePath: string,
+) => void | Promise<void>;
+
 const discoverMetaCache = new Map<string, DiscoverMetaCacheEntry>();
 const resumeInspectCache = new Map<string, ResumeInspectCacheEntry>();
 let discoverCacheHits = 0;
 let discoverCacheMisses = 0;
 let resumeCacheHits = 0;
 let resumeCacheMisses = 0;
+let qoderSessionsReadHookForTest: QoderSessionsReadHook | undefined;
 
 function fileStatSignature(st: BigIntStats): FileStatSignature {
   return {
@@ -145,6 +156,13 @@ export function clearQoderSessionsCache(): void {
   resumeCacheMisses = 0;
 }
 
+/** Register or clear a test-only hook invoked between pre-read and post-read fstat checks. */
+export function __setQoderSessionsReadHookForTest(
+  hook: QoderSessionsReadHook | undefined,
+): void {
+  qoderSessionsReadHookForTest = hook;
+}
+
 /** Inspect bounded stat-cache sizes and hit/miss counters (intended for tests). */
 export function __getQoderSessionsCacheStatsForTest(): {
   discoverSize: number;
@@ -176,16 +194,17 @@ function isMissingFsError(err: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
+/** Errors that deterministically prove the path cannot be a readable session
+ *  file (missing path component or symlink loop). Other open/stat failures —
+ *  e.g. EMLINK/ENXIO/EOPNOTSUPP on FUSE/network/special filesystems — are
+ *  environment uncertainty and must stay `inconclusive` so the Tier-1
+ *  preflight returns undefined and the worker's Tier-2 real resume attempt runs;
+ *  treating them as definitive `invalid` can make a valid session bypass resume.
+ *  Symlink/FIFO/non-regular rejections are handled earlier by lstat/fstat type
+ *  checks, not by this error classification. */
 function isNonRegularOrMissingFsError(err: unknown): boolean {
   const code = (err as NodeJS.ErrnoException | undefined)?.code;
-  return (
-    code === 'ENOENT'
-    || code === 'ENOTDIR'
-    || code === 'ELOOP'
-    || code === 'EMLINK'
-    || code === 'ENXIO'
-    || code === 'EOPNOTSUPP'
-  );
+  return code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP';
 }
 
 function resolveHome(env?: NodeJS.ProcessEnv): string {
@@ -341,7 +360,7 @@ function probeRegularFileSync(filePath: string): RegularFileProbeSync {
   try {
     const lst = lstatSync(filePath);
     if (lst.isSymbolicLink() || !lst.isFile()) return { kind: 'absent_or_invalid' };
-    fd = openSync(filePath, OPEN_NOFOLLOW_FLAGS);
+    fd = openSync(filePath, openNoFollowFlags());
     const st = fstatSync(fd);
     if (!st.isFile()) return { kind: 'absent_or_invalid' };
     return { kind: 'ok', size: st.size, mtimeMs: st.mtimeMs };
@@ -556,7 +575,7 @@ function inspectJsonlForResumeSync(
   resumeCacheMisses += 1;
   let fd: number | undefined;
   try {
-    fd = openSync(filePath, OPEN_NOFOLLOW_FLAGS);
+    fd = openSync(filePath, openNoFollowFlags());
     const stBefore = fstatSync(fd, { bigint: true });
     if (!stBefore.isFile() || stBefore.size <= 0n) {
       resumeInspectCache.delete(cacheKey);
@@ -594,6 +613,10 @@ function inspectJsonlForResumeSync(
         SYNC_CWD_TAIL_BYTES + (hasLead ? 1 : 0),
       );
       collectLines(splitTailSliceLines(tailBuf, hasLead));
+    }
+
+    if (qoderSessionsReadHookForTest) {
+      qoderSessionsReadHookForTest('resume', filePath);
     }
 
     const stAfter = fstatSync(fd, { bigint: true });
@@ -997,7 +1020,7 @@ async function inspectQoderJsonlCandidate(
   discoverCacheMisses += 1;
   let handle: fs.FileHandle | undefined;
   try {
-    handle = await fs.open(candidate.filePath, OPEN_NOFOLLOW_FLAGS);
+    handle = await fs.open(candidate.filePath, openNoFollowFlags());
     const stBefore = await handle.stat({ bigint: true });
     if (!stBefore.isFile() || stBefore.size <= 0n) {
       discoverMetaCache.delete(cacheKey);
@@ -1207,6 +1230,10 @@ async function inspectQoderJsonlCandidate(
           lastActivityAt: maxTimestampMs ?? Math.round(bigintMtimeMs(stBefore.mtimeNs)),
           ...(model ? { model } : {}),
         };
+
+    if (qoderSessionsReadHookForTest) {
+      await qoderSessionsReadHookForTest('discover', candidate.filePath);
+    }
 
     const stAfter = await handle.stat({ bigint: true });
     const sigBefore = fileStatSignature(stBefore);

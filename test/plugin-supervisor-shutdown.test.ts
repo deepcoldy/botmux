@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stopPluginServices } from '../src/core/plugins/service-manager.js';
+import { shutdownPluginSupervisor } from '../src/core/plugins/supervisor-client.js';
 import { pluginSupervisorDir, pluginSupervisorDesiredPath, pluginSupervisorResultPath, pluginSupervisorStatePath } from '../src/core/plugins/supervisor-store.js';
 
 const runtime = vi.hoisted(() => ({ identity: vi.fn(), zombie: vi.fn(), signal: vi.fn() }));
@@ -69,7 +70,9 @@ describe('explicit plugin host shutdown failures', () => {
   });
   it('rejects ownership uncertainty when the result is missing but the lock remains', async () => {
     writeFileSync(join(pluginSupervisorDir(), 'owner.lock'), 'unknown');
-    await expect(stopAll()).rejects.toThrow('plugin_supervisor_identity_unknown');
+    // The strict direct helper still refuses uncertainty; the public stopAll
+    // recovery path is exercised with real lock arbitration in integration.
+    await expect(shutdownPluginSupervisor()).rejects.toThrow('plugin_supervisor_identity_unknown');
   });
   it('rejects conflicting durable host records before attempting a signal', async () => {
     result({ processStart: 'known-birth' });
@@ -149,17 +152,17 @@ describe('explicit plugin host shutdown failures', () => {
   it('rejects a dead host with unfinished member state', async () => {
     result({ pid: 2_147_483_647, processStart: 'old-birth' });
     state({ supervisorPid: 2_147_483_647, procs: [{ name: 'botmux-plugin-lost', appId: '', pid: 0, status: 'launching' }] });
-    await expect(stopAll()).rejects.toThrow('plugin_supervisor_shutdown_incomplete');
+    await expect(shutdownPluginSupervisor()).rejects.toThrow('plugin_supervisor_shutdown_incomplete');
   });
   it('rejects a dead host whose durable process-state file vanished', async () => {
     result({ pid: 2_147_483_647, processStart: 'old-birth' });
-    await expect(stopAll()).rejects.toThrow('plugin_supervisor_shutdown_incomplete');
+    await expect(shutdownPluginSupervisor()).rejects.toThrow('plugin_supervisor_shutdown_incomplete');
     expect(runtime.signal).not.toHaveBeenCalled();
   });
   it('rejects a still live member after the host exited', async () => {
     result({ pid: 2_147_483_647, processStart: 'old-birth' });
     state({ supervisorPid: 0, procs: [{ name: 'botmux-plugin-lost', appId: '', pid: process.pid, status: 'online' }] });
-    await expect(stopAll()).rejects.toThrow('plugin_supervisor_shutdown_incomplete');
+    await expect(shutdownPluginSupervisor()).rejects.toThrow('plugin_supervisor_shutdown_incomplete');
     expect(runtime.signal).not.toHaveBeenCalled();
   });
 });

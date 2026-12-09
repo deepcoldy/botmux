@@ -23,6 +23,7 @@ export function botProfileCapabilities(kind: ProviderKind, context: ProfileConte
 export function botProfileTabs(caps: BotProfileCapabilities): BotProfileTab[] {
   return [
     ...(caps.agent || caps.workingDirectory || caps.role ? ['common' as const] : []),
+    ...(caps.provider === 'lark' && caps.workingDirectory ? ['oncall' as const] : []),
     ...(caps.sessions ? ['sessions' as const] : []),
     ...(caps.security ? ['security' as const] : []),
     ...(caps.cards ? ['cards' as const] : []),
@@ -39,7 +40,7 @@ export function botProfileSectionSupported(
   if (section.provider) return section.provider === caps.provider && caps.platformSections;
   if (section.id === 'agent') return caps.agent;
   if (section.id === 'working-dir') return caps.workingDirectory;
-  if (section.id === 'oncall-self-improve') return caps.provider === 'lark' && caps.workingDirectory;
+  if (section.tab === 'oncall') return caps.provider === 'lark' && caps.workingDirectory;
   if (section.id === 'role') return caps.role;
   if (section.id === 'backend') return caps.backend;
   if (section.tab === 'sessions') return caps.sessions;
@@ -83,6 +84,7 @@ export const CARD_BEHAVIOR_FIELD_LABEL_KEYS: Readonly<Record<CardBehaviorField, 
   replyFooterEnabled: ['botDefaults.replyFooterEnabled'],
   replyFooterBrand: ['botDefaults.replyFooterBrand'],
   replyFooterModel: ['botDefaults.replyFooterModel'],
+  replyFooterEffortSource: ['botDefaults.replyFooterEffortSource'],
   replyFooterUsage: ['botDefaults.replyFooterUsage'],
   replyFooterRecipients: ['botDefaults.replyFooterRecipients'],
   replyFooterVoice: ['botDefaults.replyFooterVoice'],
@@ -118,6 +120,10 @@ function cardBehaviorKeySupported(caps: BotProfileCapabilities, key: string): bo
   return fields.some(field => cardFieldSupported(caps, field));
 }
 
+export const FEEDBACK_CHAT_OVERRIDE_FIELD_KEYS: readonly string[] = [
+  'botDefaults.feedbackChatOverrides', 'botDefaults.feedbackChat', 'botDefaults.feedbackChatJson',
+];
+
 /** 区块里的某个配置项（按 i18n 键）是否出现。 */
 export function botProfileFieldSupported(
   caps: BotProfileCapabilities,
@@ -130,16 +136,17 @@ export function botProfileFieldSupported(
     if (rule.hidden.includes(key)) return false;
   }
   if (section === 'card-behavior') return cardBehaviorKeySupported(caps, key);
+  if (section === 'feedback' && FEEDBACK_CHAT_OVERRIDE_FIELD_KEYS.includes(key)) return caps.feedbackChatOverrides;
   if (section === 'agent' && !caps.agentExtended) {
     return ['botDefaults.agentCli', 'botDefaults.agentModel'].includes(key);
   }
   if (section === 'working-dir' && !caps.workingDirectoryModes) {
     return [
       'botDefaults.groupWorkingDir', 'botDefaults.workingDirField',
-      ...(caps.worktree ? ['botDefaults.autoWorktree'] : []),
+      ...(caps.worktree ? ['botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify'] : []),
     ].includes(key);
   }
-  if (!caps.worktree && key === 'botDefaults.autoWorktree') return false;
+  if (!caps.worktree && (key === 'botDefaults.autoWorktree' || key === 'botDefaults.autoWorktreeNotify')) return false;
   return true;
 }
 

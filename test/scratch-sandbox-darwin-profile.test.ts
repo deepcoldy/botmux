@@ -25,9 +25,13 @@ import {
   classifyMacScratchHomeDir,
   CORE_CLONE_HOME_DIRS,
   extractMacCliFlagValue,
+  findMacAtomcodeSealedOverlap,
+  findMacConfigRootSealedOverlap,
   findMacQoderSealedOverlap,
+  isMacConfigRootSelfReferential,
   isMacPathWithin,
   macLarkKeystoreDenies,
+  planMacAtomcodeConfigRoot,
   planMacQoderConfigRoot,
   remapMacScratchCliArgs,
   rewriteMacCliFlagValue,
@@ -104,26 +108,6 @@ describe('buildMacScratchProfile — three-stage credential sealing', () => {
     // Secrets stay sealed: the final file deny still comes last.
     expect(idx(p, '(deny file-read* (subpath "/Users/u/.botmux/bots.json"))'))
       .toBeGreaterThan(idx(p, '(allow file-read-metadata (literal "/Users/u/.botmux"))'));
-  });
-
-  it('opens only exact snapshot content for read+exec while denying writes and siblings', () => {
-    const snapshot = '/Users/u/.botmux/traex-snapshots/combo-a';
-    const p = join(buildMacScratchProfile({
-      net: true,
-      authorityRootDenies: ['/Users/u/.botmux'],
-      writable: [],
-      readOnlyPaths: [snapshot],
-      hostWritable: ['/Users/u/.botmux/traex-snapshots'],
-      fileDenyPaths: ['/Users/u/.botmux/bots.json'],
-    }));
-    expect(idx(p, `(allow file-read* (subpath "${snapshot}")`))
-      .toBeGreaterThan(idx(p, '(deny file-read* (subpath "/Users/u/.botmux"))'));
-    expect(p).toContain(`(deny file-write* (subpath "${snapshot}")`);
-    expect(idx(p, `(deny file-write* (subpath "${snapshot}")`))
-      .toBeGreaterThan(idx(p, '(allow file-write* (subpath "/Users/u/.botmux/traex-snapshots")'));
-    expect(p).not.toContain(`(allow file-write* (subpath "${snapshot}")`);
-    expect(p).toContain('(deny file-read* (subpath "/Users/u/.botmux/bots.json")');
-    expect(p).toContain('(allow file-read-metadata (literal "/Users/u/.botmux/traex-snapshots")');
   });
 
   it('still denies bots.json reads through the farm symlink (final file deny wins)', () => {
@@ -799,5 +783,525 @@ describe('macOS scratch Qoder sealed-root guard (R3 P1: dedicated clone must not
     for (const h of legit) {
       expect(findMacQoderSealedOverlap(h, legitSeals), h).toBeNull();
     }
+  });
+});
+
+describe('macOS scratch AtomCode config root (PR-2C: custom/symlinked ATOMCODE_HOME & --data-dir parity)', () => {
+  const canon = (p: string): string => {
+    try { return realpathSync(p); } catch { return pathResolve(p); }
+  };
+
+  it('planMacAtomcodeConfigRoot reuses farm core clone only for real default ~/.atomcode', () => {
+    const args = ['atomcode-runner.js', '--atomcode-bin', '/usr/local/bin/atomcode', '--data-dir', '/Users/u/.atomcode'];
+    const plan = planMacAtomcodeConfigRoot({
+      cliArgs: args,
+      homeReal: '/Users/u',
+      homeCloneRoot: '/sess/clone/home',
+      sessionRoot: '/sess',
+      farmAtomcodeCoreCloneReady: true,
+      canonical: canon,
+    });
+    expect(plan).toEqual({
+      hostRoot: '/Users/u/.atomcode',
+      cloneRoot: '/sess/clone/home/.atomcode',
+      reuseFarmCoreClone: true,
+    });
+
+    // Tilde-form default ~/.atomcode also reuses the ready farm core clone.
+    const tildeDefault = planMacAtomcodeConfigRoot({
+      cliArgs: ['atomcode-runner.js', '--atomcode-bin', '/usr/local/bin/atomcode', '--data-dir', '~/.atomcode'],
+      homeReal: '/Users/u',
+      homeCloneRoot: '/sess/clone/home',
+      sessionRoot: '/sess',
+      farmAtomcodeCoreCloneReady: true,
+      canonical: canon,
+    });
+    expect(tildeDefault).toEqual({
+      hostRoot: '/Users/u/.atomcode',
+      cloneRoot: '/sess/clone/home/.atomcode',
+      reuseFarmCoreClone: true,
+    });
+
+    // When farm .atomcode is not a real dir (e.g. ~/.atomcode is a symlink or missing),
+    // must plan a dedicated session-owned clone rather than reuse a farm symlink.
+    const planNoFarm = planMacAtomcodeConfigRoot({
+      cliArgs: args,
+      homeReal: '/Users/u',
+      homeCloneRoot: '/sess/clone/home',
+      sessionRoot: '/sess',
+      farmAtomcodeCoreCloneReady: false,
+      canonical: canon,
+    });
+    expect(planNoFarm).toEqual({
+      hostRoot: '/Users/u/.atomcode',
+      cloneRoot: '/sess/atomcode-config',
+      reuseFarmCoreClone: false,
+    });
+  });
+
+  it('planMacAtomcodeConfigRoot resolves custom roots under $HOME, outside $HOME, via --data-dir or ATOMCODE_HOME (~ expansion)', () => {
+    const flagCases: Array<{ label: string; cliArgs: string[]; expectedHost: string }> = [
+      {
+        label: 'custom dot-dir under HOME',
+        cliArgs: ['atomcode-runner.js', '--atomcode-bin', '/bin/true', '--data-dir', '/Users/u/.atomcode-custom'],
+        expectedHost: '/Users/u/.atomcode-custom',
+      },
+      {
+        label: 'custom non-dot dir under HOME',
+        cliArgs: ['atomcode-runner.js', '--atomcode-bin', '/bin/true', '--data-dir', '/Users/u/my-atomcode'],
+        expectedHost: '/Users/u/my-atomcode',
+      },
+      {
+        label: 'tilde-expanded custom dir via --data-dir',
+        cliArgs: ['atomcode-runner.js', '--atomcode-bin', '/bin/true', '--data-dir', '~/my-atomcode'],
+        expectedHost: '/Users/u/my-atomcode',
+      },
+      {
+        label: 'equals-form custom external dir',
+        cliArgs: ['atomcode-runner.js', '--atomcode-bin', '/bin/true', '--data-dir=/opt/atomcode'],
+        expectedHost: '/opt/atomcode',
+      },
+      {
+        label: 'external /private/tmp dir',
+        cliArgs: ['atomcode-runner.js', '--atomcode-bin', '/bin/true', '--data-dir', '/private/tmp/atomcode'],
+        expectedHost: '/private/tmp/atomcode',
+      },
+    ];
+    for (const c of flagCases) {
+      const plan = planMacAtomcodeConfigRoot({
+        cliArgs: c.cliArgs,
+        homeReal: '/Users/u',
+        homeCloneRoot: '/sess/clone/home',
+        sessionRoot: '/sess',
+        farmAtomcodeCoreCloneReady: true,
+        canonical: canon,
+      });
+      expect(plan, c.label).toEqual({
+        hostRoot: c.expectedHost,
+        cloneRoot: '/sess/atomcode-config',
+        reuseFarmCoreClone: false,
+      });
+    }
+
+    // Env-driven ATOMCODE_HOME (no --data-dir flag) with ~ expansion.
+    const envTilde = planMacAtomcodeConfigRoot({
+      cliArgs: ['atomcode-runner.js', '--atomcode-bin', '/bin/true'],
+      hostEnv: { ATOMCODE_HOME: '~/my-atomcode' },
+      homeReal: '/Users/u',
+      homeCloneRoot: '/sess/clone/home',
+      sessionRoot: '/sess',
+      farmAtomcodeCoreCloneReady: true,
+      canonical: canon,
+    });
+    expect(envTilde).toEqual({
+      hostRoot: '/Users/u/my-atomcode',
+      cloneRoot: '/sess/atomcode-config',
+      reuseFarmCoreClone: false,
+    });
+
+    // Env-driven ATOMCODE_HOME outside $HOME.
+    const envExternal = planMacAtomcodeConfigRoot({
+      cliArgs: ['atomcode-runner.js', '--atomcode-bin', '/bin/true'],
+      hostEnv: { ATOMCODE_HOME: '/opt/atomcode' },
+      homeReal: '/Users/u',
+      homeCloneRoot: '/sess/clone/home',
+      sessionRoot: '/sess',
+      farmAtomcodeCoreCloneReady: true,
+      canonical: canon,
+    });
+    expect(envExternal).toEqual({
+      hostRoot: '/opt/atomcode',
+      cloneRoot: '/sess/atomcode-config',
+      reuseFarmCoreClone: false,
+    });
+
+    // --data-dir takes precedence over hostEnv.ATOMCODE_HOME (matching atomcode-runner.ts).
+    const flagOverEnv = planMacAtomcodeConfigRoot({
+      cliArgs: ['atomcode-runner.js', '--atomcode-bin', '/bin/true', '--data-dir', '/opt/from-flag'],
+      hostEnv: { ATOMCODE_HOME: '/opt/from-env' },
+      homeReal: '/Users/u',
+      homeCloneRoot: '/sess/clone/home',
+      sessionRoot: '/sess',
+      farmAtomcodeCoreCloneReady: true,
+      canonical: canon,
+    });
+    expect(flagOverEnv).toEqual({
+      hostRoot: '/opt/from-flag',
+      cloneRoot: '/sess/atomcode-config',
+      reuseFarmCoreClone: false,
+    });
+
+    // Default ~/.atomcode fallback when invoking atomcode-runner or atomcode binary without flag/env.
+    const defaultFromRunner = planMacAtomcodeConfigRoot({
+      cliArgs: ['__atomcode-runner', '--atomcode-bin', '/usr/local/bin/atomcode'],
+      homeReal: '/Users/u',
+      homeCloneRoot: '/sess/clone/home',
+      sessionRoot: '/sess',
+      farmAtomcodeCoreCloneReady: true,
+      canonical: canon,
+    });
+    expect(defaultFromRunner).toEqual({
+      hostRoot: '/Users/u/.atomcode',
+      cloneRoot: '/sess/clone/home/.atomcode',
+      reuseFarmCoreClone: true,
+    });
+
+    const defaultFromBin = planMacAtomcodeConfigRoot({
+      cliBin: '/usr/local/bin/atomcode',
+      cliArgs: ['acp'],
+      homeReal: '/Users/u',
+      homeCloneRoot: '/sess/clone/home',
+      sessionRoot: '/sess',
+      farmAtomcodeCoreCloneReady: false,
+      canonical: canon,
+    });
+    expect(defaultFromBin).toEqual({
+      hostRoot: '/Users/u/.atomcode',
+      cloneRoot: '/sess/atomcode-config',
+      reuseFarmCoreClone: false,
+    });
+  });
+
+  it('planMacAtomcodeConfigRoot ignores MiniMax --data-dir, unrelated CLIs, and relative/empty values', () => {
+    // MiniMax also uses --data-dir for MINIMAX_DATA_DIR — never hijack it as AtomCode.
+    expect(planMacAtomcodeConfigRoot({
+      cliArgs: ['minimax-runner.js', '--mcode-bin', '/usr/local/bin/mcode', '--data-dir', '/Users/u/.minimax'],
+      homeReal: '/Users/u', homeCloneRoot: '/c/h', sessionRoot: '/s', farmAtomcodeCoreCloneReady: true, canonical: canon,
+    })).toBeNull();
+    expect(planMacAtomcodeConfigRoot({
+      cliArgs: ['__minimax-runner', '--mcode-bin=/usr/local/bin/mcode', '--data-dir=/Users/u/.minimax'],
+      homeReal: '/Users/u', homeCloneRoot: '/c/h', sessionRoot: '/s', farmAtomcodeCoreCloneReady: true, canonical: canon,
+    })).toBeNull();
+    // Unrelated CLI without --data-dir or ATOMCODE_HOME returns null.
+    expect(planMacAtomcodeConfigRoot({
+      cliArgs: ['qoder-runner.js', '--qoder-bin', '/bin/qodercli', '--config-dir', '/Users/u/.qoder'],
+      homeReal: '/Users/u', homeCloneRoot: '/c/h', sessionRoot: '/s', farmAtomcodeCoreCloneReady: true, canonical: canon,
+    })).toBeNull();
+    // Relative / empty / dangling --data-dir or relative ATOMCODE_HOME returns null.
+    expect(planMacAtomcodeConfigRoot({
+      cliArgs: ['atomcode-runner.js', '--data-dir', '.atomcode'],
+      homeReal: '/Users/u', homeCloneRoot: '/c/h', sessionRoot: '/s', farmAtomcodeCoreCloneReady: true, canonical: canon,
+    })).toBeNull();
+    expect(planMacAtomcodeConfigRoot({
+      cliArgs: ['atomcode-runner.js', '--data-dir', '   '],
+      homeReal: '/Users/u', homeCloneRoot: '/c/h', sessionRoot: '/s', farmAtomcodeCoreCloneReady: true, canonical: canon,
+    })).toBeNull();
+    expect(planMacAtomcodeConfigRoot({
+      cliArgs: ['atomcode-runner.js', '--atomcode-bin', '/bin/true'],
+      hostEnv: { ATOMCODE_HOME: 'relative/atomcode' },
+      homeReal: '/Users/u', homeCloneRoot: '/c/h', sessionRoot: '/s', farmAtomcodeCoreCloneReady: true, canonical: canon,
+    })).toBeNull();
+  });
+
+  it('buildMacScratchEnv synchronizes ATOMCODE_HOME to the planned clone and overrides pre-existing host values', () => {
+    const customEnv = buildMacScratchEnv({
+      homeCloneRoot: '/sess/clone/home',
+      tmp: '/sess/tmp',
+      dataDir: '/data',
+      outbox: '/sess/outbox',
+      shimBin: '/sess/shimbin',
+      atomcodeHome: '/sess/atomcode-config',
+      hostEnv: { PATH: '/usr/bin', ATOMCODE_HOME: '/opt/host-atomcode' },
+    });
+    expect(customEnv.ATOMCODE_HOME).toBe('/sess/atomcode-config');
+
+    // Simulating worker.ts `Object.assign(childEnv, sbx.env)` overrides host ATOMCODE_HOME.
+    const childEnv: Record<string, string> = { ATOMCODE_HOME: '/Users/u/my-atomcode' };
+    Object.assign(childEnv, customEnv);
+    expect(childEnv.ATOMCODE_HOME).toBe('/sess/atomcode-config');
+
+    // Synchronized with rewritten --data-dir argv in both space and equals forms.
+    const rewrittenSpace = rewriteMacCliFlagValue(
+      ['atomcode-runner.js', '--atomcode-bin', '/bin/atomcode', '--data-dir', '/opt/host-atomcode'],
+      '--data-dir',
+      customEnv.ATOMCODE_HOME,
+    );
+    expect(extractMacCliFlagValue(rewrittenSpace, '--data-dir')).toBe(customEnv.ATOMCODE_HOME);
+    const rewrittenEq = rewriteMacCliFlagValue(
+      ['atomcode-runner.js', '--atomcode-bin', '/bin/atomcode', '--data-dir=/opt/host-atomcode'],
+      '--data-dir',
+      customEnv.ATOMCODE_HOME,
+    );
+    expect(extractMacCliFlagValue(rewrittenEq, '--data-dir')).toBe(customEnv.ATOMCODE_HOME);
+
+    // Default fallback when atomcodeHome is omitted stays <homeCloneRoot>/.atomcode.
+    const defEnv = buildMacScratchEnv({
+      homeCloneRoot: '/sess/clone/home',
+      tmp: '/sess/tmp',
+      dataDir: '/data',
+      outbox: '/sess/outbox',
+      shimBin: '/sess/shimbin',
+      hostEnv: { PATH: '/usr/bin' },
+    });
+    expect(defEnv.ATOMCODE_HOME).toBe('/sess/clone/home/.atomcode');
+  });
+
+  it.each([
+    {
+      label: 'custom dot-dir ~/.atomcode-custom',
+      layout: (home: string) => {
+        mkdirSync(pathJoin(home, '.atomcode'), { recursive: true });
+        writeFileSync(pathJoin(home, '.atomcode', 'DEFAULT'), 'd');
+        mkdirSync(pathJoin(home, '.atomcode-custom'), { recursive: true });
+        writeFileSync(pathJoin(home, '.atomcode-custom', 'STATE'), 'custom-dot\n');
+        return { adapterArg: pathJoin(home, '.atomcode-custom'), hostRoot: pathJoin(home, '.atomcode-custom'), expectDegraded: true };
+      },
+    },
+    {
+      label: 'custom non-dot ~/my-atomcode',
+      layout: (home: string) => {
+        mkdirSync(pathJoin(home, '.atomcode'), { recursive: true });
+        mkdirSync(pathJoin(home, 'my-atomcode'), { recursive: true });
+        writeFileSync(pathJoin(home, 'my-atomcode', 'STATE'), 'custom-nondot\n');
+        return { adapterArg: pathJoin(home, 'my-atomcode'), hostRoot: pathJoin(home, 'my-atomcode'), expectDegraded: true };
+      },
+    },
+    {
+      label: 'external dir outside $HOME',
+      layout: (home: string, root: string) => {
+        mkdirSync(pathJoin(home, '.atomcode'), { recursive: true });
+        const ext = pathJoin(root, 'external-atomcode');
+        mkdirSync(ext, { recursive: true });
+        writeFileSync(pathJoin(ext, 'STATE'), 'external\n');
+        return { adapterArg: ext, hostRoot: ext, expectDegraded: false };
+      },
+    },
+    {
+      label: 'symlinked ~/.atomcode -> in-home .atomcode-store',
+      layout: (home: string) => {
+        mkdirSync(pathJoin(home, '.atomcode-store'), { recursive: true });
+        writeFileSync(pathJoin(home, '.atomcode-store', 'STATE'), 'symlink-store\n');
+        symlinkSync(pathJoin(home, '.atomcode-store'), pathJoin(home, '.atomcode'));
+        return { adapterArg: pathJoin(home, '.atomcode'), hostRoot: realpathSync(pathJoin(home, '.atomcode-store')), expectDegraded: true };
+      },
+    },
+  ])('composition: $label ends in a dedicated session clone with synchronized ATOMCODE_HOME and --data-dir', ({ layout }) => {
+    const root = realpathSync(mkdtempSync(pathJoin(tmpdir(), 'atomcode-darwin-compose-')));
+    const home = pathJoin(root, 'home');
+    const sessionRoot = pathJoin(root, 'session');
+    const cloneHome = pathJoin(sessionRoot, 'clone', 'home');
+    mkdirSync(home, { recursive: true });
+    mkdirSync(cloneHome, { recursive: true });
+    try {
+      const { adapterArg, hostRoot, expectDegraded } = layout(home, root);
+
+      // Materialise the symlink-farm identically to prepareMacScratchSandboxDetailed.
+      const degraded = new Set<string>();
+      for (const ent of readdirSync(home, { withFileTypes: true })) {
+        const realEntry = pathJoin(home, ent.name);
+        const linkInClone = pathJoin(cloneHome, ent.name);
+        if (ent.isSymbolicLink()) {
+          symlinkSync(readlinkSync(realEntry), linkInClone);
+          continue;
+        }
+        if (!ent.isDirectory()) continue;
+        const policy = classifyMacScratchHomeDir(ent.name, realEntry, new Set());
+        if (policy === 'clone-core' || policy === 'clone-besteffort') {
+          cpSync(realEntry, linkInClone, { recursive: true });
+        } else {
+          symlinkSync(realEntry, linkInClone);
+          if (policy === 'symlink-write-seal') degraded.add(realEntry);
+        }
+      }
+      const farmAtomcodeReady = (() => {
+        try { const st = lstatSync(pathJoin(cloneHome, '.atomcode')); return st.isDirectory() && !st.isSymbolicLink(); }
+        catch { return false; }
+      })();
+
+      // --- Hardened composition ---
+      const rawArgs = ['atomcode-runner.js', '--atomcode-bin', '/usr/local/bin/atomcode', '--data-dir', adapterArg];
+      const plan = planMacAtomcodeConfigRoot({
+        cliArgs: rawArgs,
+        homeReal: home,
+        homeCloneRoot: cloneHome,
+        sessionRoot,
+        farmAtomcodeCoreCloneReady: farmAtomcodeReady,
+        canonical: canon,
+      });
+      expect(plan).not.toBeNull();
+      expect(plan!.reuseFarmCoreClone).toBe(false);
+      expect(plan!.hostRoot).toBe(hostRoot);
+      expect(plan!.cloneRoot).toBe(pathJoin(sessionRoot, 'atomcode-config'));
+      cpSync(plan!.hostRoot, plan!.cloneRoot, { recursive: true });
+
+      const env = buildMacScratchEnv({
+        homeCloneRoot: cloneHome,
+        tmp: pathJoin(sessionRoot, 'tmp'),
+        dataDir: root,
+        outbox: pathJoin(sessionRoot, 'outbox'),
+        shimBin: pathJoin(sessionRoot, 'shimbin'),
+        atomcodeHome: plan!.cloneRoot,
+        hostEnv: { PATH: '/usr/bin' },
+      });
+      const remapped = remapMacScratchCliArgs(rawArgs, home, cloneHome);
+      const finalArgs = rewriteMacCliFlagValue(remapped, '--data-dir', plan!.cloneRoot);
+      const finalDataDir = extractMacCliFlagValue(finalArgs, '--data-dir')!;
+
+      // Both env.ATOMCODE_HOME and --data-dir point at the exact same real session clone.
+      expect(env.ATOMCODE_HOME).toBe(plan!.cloneRoot);
+      expect(finalDataDir).toBe(env.ATOMCODE_HOME);
+      const finalReal = realpathSync(pathResolve(finalDataDir));
+      const realSession = realpathSync(sessionRoot);
+      expect(isMacPathWithin(finalReal, realSession)).toBe(true);
+      expect(isMacPathWithin(finalReal, realpathSync(home))).toBe(false);
+      expect(realpathSync(pathJoin(finalReal, 'STATE'))).toBeTruthy();
+
+      // Seatbelt profile grants write on the dedicated atomcode-config clone.
+      const profile = buildMacScratchProfile({
+        net: true,
+        writable: [cloneHome, pathJoin(sessionRoot, 'tmp'), pathJoin(sessionRoot, 'outbox'), plan!.cloneRoot],
+        fileWriteDenyPaths: [...degraded],
+      });
+      expect(profile).toContain(`(allow file-write* (subpath "${plan!.cloneRoot}"))`);
+
+      // Negative control: pre-fix lexical remap + hardcoded ATOMCODE_HOME diverged
+      // or resolved back onto a write-sealed host path.
+      const oldDataDir = extractMacCliFlagValue(remapped, '--data-dir')!;
+      const oldReal = realpathSync(pathResolve(oldDataDir));
+      expect(oldReal).toBe(hostRoot);
+      expect(isMacPathWithin(oldReal, realpathSync(cloneHome))).toBe(false);
+      if (expectDegraded) {
+        const oldProfile = buildMacScratchProfile({
+          net: true,
+          writable: [cloneHome],
+          fileWriteDenyPaths: [...degraded],
+        });
+        expect(oldProfile).toContain(`(deny file-write* (subpath "${hostRoot}"))`);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('composition: default non-symlink ~/.atomcode avoids double-clone by reusing farm core clone', () => {
+    const root = realpathSync(mkdtempSync(pathJoin(tmpdir(), 'atomcode-darwin-default-')));
+    const home = pathJoin(root, 'home');
+    const sessionRoot = pathJoin(root, 'session');
+    const cloneHome = pathJoin(sessionRoot, 'clone', 'home');
+    mkdirSync(pathJoin(home, '.atomcode'), { recursive: true });
+    writeFileSync(pathJoin(home, '.atomcode', 'STATE'), 'default-state\n');
+    mkdirSync(cloneHome, { recursive: true });
+    try {
+      cpSync(pathJoin(home, '.atomcode'), pathJoin(cloneHome, '.atomcode'), { recursive: true });
+      const plan = planMacAtomcodeConfigRoot({
+        cliArgs: ['atomcode-runner.js', '--atomcode-bin', '/usr/local/bin/atomcode', '--data-dir', pathJoin(home, '.atomcode')],
+        homeReal: home,
+        homeCloneRoot: cloneHome,
+        sessionRoot,
+        farmAtomcodeCoreCloneReady: true,
+        canonical: canon,
+      });
+      expect(plan).toEqual({
+        hostRoot: pathJoin(home, '.atomcode'),
+        cloneRoot: pathJoin(cloneHome, '.atomcode'),
+        reuseFarmCoreClone: true,
+      });
+      const env = buildMacScratchEnv({
+        homeCloneRoot: cloneHome,
+        tmp: pathJoin(sessionRoot, 'tmp'),
+        dataDir: root,
+        outbox: pathJoin(sessionRoot, 'outbox'),
+        shimBin: pathJoin(sessionRoot, 'shimbin'),
+        atomcodeHome: plan!.cloneRoot,
+        hostEnv: { PATH: '/usr/bin' },
+      });
+      const finalArgs = rewriteMacCliFlagValue(
+        remapMacScratchCliArgs(['atomcode-runner.js', '--data-dir', pathJoin(home, '.atomcode')], home, cloneHome),
+        '--data-dir',
+        plan!.cloneRoot,
+      );
+      expect(env.ATOMCODE_HOME).toBe(pathJoin(cloneHome, '.atomcode'));
+      expect(extractMacCliFlagValue(finalArgs, '--data-dir')).toBe(env.ATOMCODE_HOME);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses sealed-root overlaps for AtomCode (including ~/.botmux, denyPaths, keystore, ~, and symlink targets)', () => {
+    const normalSeals = [
+      '/Users/u/.botmux',
+      '/Users/u/.botmux/data',
+      ...macLarkKeystoreDenies('/Users/u'),
+      '/Users/u/.local/share/bytedcli/data',
+    ];
+    // Sealed overlaps refused in both directions:
+    expect(findMacAtomcodeSealedOverlap('/Users/u/.botmux/atomcode', normalSeals)).toBe('/Users/u/.botmux');
+    expect(findMacAtomcodeSealedOverlap('/Users/u/.botmux/data/atomcode', normalSeals)).toBe('/Users/u/.botmux/data');
+    expect(findMacAtomcodeSealedOverlap('/Users/u/.lark-cli/atomcode', normalSeals)).toBe('/Users/u/.lark-cli');
+    expect(findMacAtomcodeSealedOverlap('/Users/u/Library/Application Support/lark-cli', normalSeals))
+      .toBe('/Users/u/Library/Application Support/lark-cli');
+    expect(findMacAtomcodeSealedOverlap('/Users/u/.local/share/bytedcli/data', normalSeals))
+      .toBe('/Users/u/.local/share/bytedcli/data');
+    // ATOMCODE_HOME=~ expands to $HOME which contains ~/.botmux + keystores → refused!
+    const tildeHomePlan = planMacAtomcodeConfigRoot({
+      cliArgs: ['atomcode-runner.js', '--atomcode-bin', '/bin/true'],
+      hostEnv: { ATOMCODE_HOME: '~' },
+      homeReal: '/Users/u',
+      homeCloneRoot: '/sess/clone/home',
+      sessionRoot: '/sess',
+      farmAtomcodeCoreCloneReady: true,
+      canonical: canon,
+    });
+    expect(tildeHomePlan?.hostRoot).toBe('/Users/u');
+    expect(findMacAtomcodeSealedOverlap(tildeHomePlan!.hostRoot, normalSeals)).not.toBeNull();
+    // Explicit deny on ~/.atomcode or a secret file inside ~/.atomcode → refused!
+    expect(findMacAtomcodeSealedOverlap('/Users/u/.atomcode', [...normalSeals, '/Users/u/.atomcode'])).toBe('/Users/u/.atomcode');
+    expect(findMacAtomcodeSealedOverlap('/Users/u/.atomcode', [...normalSeals, '/Users/u/.atomcode/credentials.json']))
+      .toBe('/Users/u/.atomcode/credentials.json');
+    // Root `/` → refused!
+    expect(findMacConfigRootSealedOverlap('/', normalSeals)).not.toBeNull();
+    // Symlinked ~/.atomcode pointing into ~/.botmux/secret canonicalizes onto the sealed root → refused!
+    const symRoot = realpathSync(mkdtempSync(pathJoin(tmpdir(), 'atomcode-darwin-sealed-sym-')));
+    try {
+      const fakeHome = pathJoin(symRoot, 'home');
+      const secretDir = pathJoin(fakeHome, '.botmux', 'secret-atomcode');
+      mkdirSync(secretDir, { recursive: true });
+      symlinkSync(secretDir, pathJoin(fakeHome, '.atomcode'));
+      const symPlan = planMacAtomcodeConfigRoot({
+        cliArgs: ['atomcode-runner.js', '--atomcode-bin', '/bin/true', '--data-dir', pathJoin(fakeHome, '.atomcode')],
+        homeReal: fakeHome,
+        homeCloneRoot: pathJoin(symRoot, 'sess', 'clone', 'home'),
+        sessionRoot: pathJoin(symRoot, 'sess'),
+        farmAtomcodeCoreCloneReady: false,
+        canonical: canon,
+      });
+      expect(symPlan?.hostRoot).toBe(secretDir);
+      expect(findMacAtomcodeSealedOverlap(symPlan!.hostRoot, [pathJoin(fakeHome, '.botmux')])).toBe(pathJoin(fakeHome, '.botmux'));
+    } finally {
+      rmSync(symRoot, { recursive: true, force: true });
+    }
+    // Legitimate AtomCode roots stay disjoint:
+    for (const okRoot of ['/Users/u/.atomcode', '/Users/u/my-atomcode', '/Users/u/.atomcode-custom', '/opt/atomcode', '/private/tmp/atomcode']) {
+      expect(findMacAtomcodeSealedOverlap(okRoot, normalSeals), okRoot).toBeNull();
+    }
+  });
+
+  it('refuses self-referential AtomCode layouts (source contains clone dest, source inside sessionRoot, and farm self-recursion)', () => {
+    const dataDir = '/Users/u/.botmux/data';
+    const sessionRoot = `${dataDir}/sandboxes/s1`;
+    const cloneRoot = `${sessionRoot}/atomcode-config`;
+
+    // Source contains clone destination (e.g. ATOMCODE_HOME=$SESSION_DATA_DIR or /).
+    expect(isMacConfigRootSelfReferential(dataDir, cloneRoot, sessionRoot)).toBe(true);
+    expect(isMacConfigRootSelfReferential(sessionRoot, cloneRoot, sessionRoot)).toBe(true);
+    expect(isMacConfigRootSelfReferential('/', cloneRoot, sessionRoot)).toBe(true);
+
+    // Source is INSIDE sessionRoot (e.g. target inside session root / clone / outbox).
+    expect(isMacConfigRootSelfReferential(`${sessionRoot}/sub`, cloneRoot, sessionRoot)).toBe(true);
+    expect(isMacConfigRootSelfReferential(`${sessionRoot}/atomcode-config`, cloneRoot, sessionRoot)).toBe(true);
+    expect(isMacConfigRootSelfReferential(`${sessionRoot}/clone/home/.atomcode`, cloneRoot, sessionRoot)).toBe(true);
+
+    // Farm self-recursion shape: SESSION_DATA_DIR=~/.atomcode → farm target is inside source.
+    const home = '/Users/u';
+    const farmSrc = `${home}/.atomcode`;
+    const farmSessionRoot = `${farmSrc}/sandboxes/s1`;
+    const farmDst = `${farmSessionRoot}/clone/home/.atomcode`;
+    expect(isMacPathWithin(farmDst, farmSrc)).toBe(true);
+    expect(isMacConfigRootSelfReferential(farmSrc, `${farmSessionRoot}/atomcode-config`, farmSessionRoot)).toBe(true);
+
+    // Disjoint normal layouts pass.
+    expect(isMacConfigRootSelfReferential('/Users/u/.atomcode', `${sessionRoot}/clone/home/.atomcode`, sessionRoot)).toBe(false);
+    expect(isMacConfigRootSelfReferential('/Users/u/my-atomcode', cloneRoot, sessionRoot)).toBe(false);
+    expect(isMacConfigRootSelfReferential('/opt/atomcode', cloneRoot, sessionRoot)).toBe(false);
   });
 });

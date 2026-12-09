@@ -34,7 +34,7 @@ import { t } from '../src/i18n/index.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { isBunRuntime, resolveNodeExecutable, spawnTsScript } from './helpers/ts-runner.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
-import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
+import { useWorkerTestModulesCleanup, workerTestModules, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
 
 const fixture = fileURLToPath(new URL('./fixtures/send-reply-card-capture.ts', import.meta.url));
 const replayWinnerCrashFixture = fileURLToPath(new URL('./fixtures/send-replay-winner-crash.ts', import.meta.url));
@@ -71,7 +71,7 @@ beforeAll(() => {
     writeFileSync(outPath, rewritten);
     compiledFixtures.set(sourcePath, outPath);
   }
-}, 60_000);
+}, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
 
 afterAll(() => {
   for (const child of liveChildren) {

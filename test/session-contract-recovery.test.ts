@@ -10,6 +10,8 @@ import { WorkerSessionEventScope } from '../src/services/session-event-scope.js'
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { sameWorker, type WorkerRef } from '../src/services/session-contract.js';
 import { RestartCoordinator } from '../src/core/restart-coordinator.js';
+import { decideAutoRestart } from '../src/core/restart-policy.js';
+import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -611,6 +613,12 @@ describe('restored transcript terminal delivery', () => {
     const checkpoint = vi.fn(() => { throw Error('delivery reached'); });
     const emit = loadWorkerFunction<() => void>('emitReadyCodexTurns', {
       codexBridgeQueue: queue, workerSessionEventScope: scope, recoverTraexQuotaTurn: () => false,
+      // The extracted emit path evaluates zeroPromptTerminalSync() and the
+      // gate-input mapper while building the superseded-host gate; this
+      // Codex/tmux recovery fixture only exercises the queue/observer handoff
+      // and expects the checkpoint mock to throw 'delivery reached' next.
+      zeroPromptTerminalSync: () => false,
+      bridgeGateInputForTurn: () => ({}),
       universalOutputHandoff: undefined, checkpointCodexAdoptRecovery: checkpoint,
       // Only a persistent Codex tmux binding can still receive a host grant.
       lastInitConfig: { cliId: 'codex' }, effectiveBackendType: 'tmux',
@@ -660,5 +668,68 @@ describe('restored transcript terminal delivery', () => {
     expect(send.mock.calls.map(([message]) => message.turnId)).toEqual(owned ? ['old', 'successor'] : ['successor']);
     expect(terminal.mock.calls.map(([turnId]) => turnId)).toEqual(owned ? ['old', 'successor'] : ['successor']);
     expect(queue.size()).toBe(0);
+  });
+
+  it('admits a queued-turn cli_frozen through the full contract host into the real pool recovery branch', async () => {
+    const s = fixture();
+    const pair = workerHostPair(s);
+    s.ds.workerGeneration = 1;
+    s.ds.session.workerGeneration = 1;
+    const requestSessionRestart = vi.fn(() => ({ attemptId: 'restart-frozen', joined: false }));
+    const scopedReply = vi.fn(async () => 'notice');
+    const poolScope: any = {
+      ds: s.ds, worker: pair.worker, workerGeneration: 1, t: 'frozen-contract', botCfg: {},
+      sessionCliDisplayName: () => 'Claude', logger: { warn: vi.fn(), info: vi.fn() },
+      isSharedAdoptSession: () => false, isRemoteBackendSession: () => false,
+      isSessionTransferring: () => false, hasProtectedSessionMutationOwnership: () => false,
+      isSessionRestartInFlight: () => false, requestSessionRestart, scopedReply,
+      decideAutoRestart, restartCounts: new Map(), tr: (key: string) => key, loc: 'zh',
+    };
+    const pool = loadWorkerPoolMessageHandlers(['cli_frozen'], poolScope, true);
+    pair.legacy.mockImplementation(pool);
+
+    const execution = s.controller.admitInput('om_frozen_queued', 1);
+    pair.workerScope.rememberExecution(execution, pair.previous);
+    const directAdmission = s.controller.ingest(pair.metadata({
+      type: 'cli_frozen', reason: 'stale_busy_unresponsive', screenRevision: 7,
+      autoRestartEligible: true, turnId: execution.turnId, dispatchAttempt: 1,
+    }), s.worker);
+    if (directAdmission.kind !== 'current' && directAdmission.kind !== 'worker') {
+      throw new Error(`frozen admission rejected: ${JSON.stringify(directAdmission)}`);
+    }
+    expect(directAdmission.context.scope.execution).toBeUndefined();
+
+    pair.env.send({
+      type: 'cli_frozen', reason: 'stale_busy_unresponsive', screenRevision: 7,
+      autoRestartEligible: true, turnId: execution.turnId, dispatchAttempt: 1,
+    });
+    await pair.drain();
+
+    expect(pair.legacy).toHaveBeenCalledWith(expect.objectContaining({ type: 'cli_frozen' }));
+    expect(requestSessionRestart).toHaveBeenCalledExactlyOnceWith(s.ds, {
+      source: 'cli_crash', notify: expect.any(Function),
+    });
+    expect(s.store.execution(s.ref, execution.executionId)?.phase).toBe('queued');
+
+    // An unknown display turn must not be minted into a new execution either.
+    pair.env.send({
+      type: 'cli_frozen', reason: 'stale_busy_unresponsive', screenRevision: 7,
+      autoRestartEligible: true, turnId: 'om_frozen_unknown', dispatchAttempt: 1,
+    });
+    await pair.drain();
+    expect(s.store.executions(s.ref, 'om_frozen_unknown', 1)).toHaveLength(0);
+    expect(requestSessionRestart).toHaveBeenCalledTimes(2);
+
+    // The same physical observation is also a worker event before any runtime
+    // binding exists; it never depends on execution reconstruction.
+    const unboundScope = new WorkerSessionEventScope(s.ref, s.worker);
+    unboundScope.envelope(); unboundScope.envelope();
+    const stamp = loadWorkerFunction('sessionEventMetadata', { workerSessionEventScope: unboundScope });
+    const unbound = stamp({
+      type: 'cli_frozen', reason: 'stale_busy_unresponsive', screenRevision: 7,
+      autoRestartEligible: false,
+    });
+    expect(unbound.sessionContract.scope.runtime).toBeUndefined();
+    expect(s.controller.ingest(unbound, s.worker).kind).toBe('worker');
   });
 });

@@ -7,7 +7,7 @@ import {
   type ResourceDaemonSeed,
   type ResourceSessionSeed,
 } from '../core/resource-monitor/attribution.js';
-import { readCliPidMarkers } from '../core/resource-monitor/cli-markers.js';
+import { readCliPidMarkersAsync } from '../core/resource-monitor/cli-markers.js';
 import { sampleProcfsAsync as defaultSampleProcfs, unsupportedSample, type ProcfsSampleOptions } from '../core/resource-monitor/procfs.js';
 import { NumericRingSeries } from '../core/resource-monitor/ring-buffer.js';
 import { buildRuntimeMonitorSummary } from '../core/resource-monitor/runtime.js';
@@ -41,7 +41,7 @@ export interface ResourceMonitorDeps {
    * can confine the expensive PSS read to those subtrees.
    */
   sampleProcfs?: (nowMs: number, opts: ProcfsSampleOptions) => ProcfsSample | Promise<ProcfsSample>;
-  readCliMarkers?: () => Map<number, CliMarkerInfo>;
+  readCliMarkers?: () => Map<number, CliMarkerInfo> | Promise<Map<number, CliMarkerInfo>>;
   nowMs?: () => number;
 }
 
@@ -49,10 +49,9 @@ export interface ResourceMonitorService {
   start(): void;
   stop(): void;
   /**
-   * Take one sample and fold it into `current()`/history. Synchronous when the
-   * configured sampler is synchronous; otherwise resolves once the snapshot has
-   * been applied. Overlapping async samples are coalesced: a tick that fires while
-   * the previous sweep is still in flight is skipped rather than queued.
+   * Take one sample and fold it into `current()`/history. When either the marker
+   * reader or the procfs sampler is async, resolve after applying the snapshot.
+   * Overlapping ticks are skipped while seeds or a process sample are in flight.
    */
   sampleOnce(): void | Promise<void>;
   current(): ResourceCurrentSnapshot;
@@ -306,7 +305,7 @@ export function createResourceMonitorService(deps: ResourceMonitorDeps): Resourc
   const aggregateHistoryMs = deps.aggregateHistoryMs ?? DEFAULT_AGGREGATE_HISTORY_MS;
   const topGraceMs = deps.topGraceMs ?? DEFAULT_TOP_GRACE_MS;
   const sampleProcfs = deps.sampleProcfs ?? defaultSampleProcfs;
-  const readCliMarkers = deps.readCliMarkers ?? (() => readCliPidMarkers());
+  const readCliMarkers = deps.readCliMarkers ?? readCliPidMarkersAsync;
   const listBotmuxPids = deps.listBotmuxPids ?? (() => [process.pid]);
   const nowMs = deps.nowMs ?? (() => Date.now());
   const hostSeries = new NumericRingSeries(capacityFor(aggregateHistoryMs, intervalMs), ['cpuPct', 'memUsedPct']);
@@ -407,15 +406,6 @@ export function createResourceMonitorService(deps: ResourceMonitorDeps): Resourc
     });
   }
 
-  function collectSeeds(): SampleSeeds {
-    return {
-      sessions: deps.listSessions(),
-      daemons: deps.listDaemons(),
-      botmuxPids: listBotmuxPids(),
-      cliMarkers: readCliMarkers(),
-    };
-  }
-
   /** Roots of every subtree attribution sums memory for — the only pids worth a
    *  PSS read (see ProcfsSampleOptions.pssRoots). */
   function pssRootsFrom(seeds: SampleSeeds): number[] {
@@ -433,23 +423,36 @@ export function createResourceMonitorService(deps: ResourceMonitorDeps): Resourc
 
   function sampleOnce(): void | Promise<void> {
     if (inFlight) return; // previous async sweep still running — skip this tick, don't pile up
-    const now = nowMs();
-    const seeds = collectSeeds();
-    const result = sampleProcfs(now, { pssRoots: pssRootsFrom(seeds) });
-    if (result && typeof (result as PromiseLike<ProcfsSample>).then === 'function') {
-      inFlight = true;
-      return Promise.resolve(result)
-        .then((sample) => applySample(sample, now, seeds))
-        // The async sampler already degrades its own errors to an unsupported
-        // snapshot; a rejection here is a bug. It still must not become an
-        // unhandled rejection in the dashboard process, nor freeze the monitor on
-        // a stale "fresh" sample — degrade to unsupported like the sync path does.
-        .catch(() => {
-          try { applySample(unsupportedSample(now), now, seeds); } catch { /* keep the loop alive */ }
-        })
-        .finally(() => { inFlight = false; });
+    inFlight = true;
+    try {
+      const now = nowMs();
+      const seeds: SampleSeeds = {
+        sessions: deps.listSessions(),
+        daemons: deps.listDaemons(),
+        botmuxPids: listBotmuxPids(),
+        cliMarkers: new Map(),
+      };
+      const sampleWithMarkers = (markers: Map<number, CliMarkerInfo>) => {
+        seeds.cliMarkers = markers;
+        return sampleProcfs(now, { pssRoots: pssRootsFrom(seeds) });
+      };
+      const markers = readCliMarkers();
+      const result = markers instanceof Map ? sampleWithMarkers(markers) : Promise.resolve(markers).then(sampleWithMarkers);
+      if ('then' in result) {
+        return Promise.resolve(result)
+          .then(sample => applySample(sample, now, seeds))
+          .catch(() => {
+            // Clear an outdated snapshot if an async stage unexpectedly fails.
+            try { applySample(unsupportedSample(now), now, seeds); } catch { /* keep the loop alive */ }
+          })
+          .finally(() => { inFlight = false; });
+      }
+      applySample(result, now, seeds);
+    } catch (error) {
+      inFlight = false;
+      throw error;
     }
-    applySample(result as ProcfsSample, now, seeds);
+    inFlight = false;
   }
 
   function applySample(sample: ProcfsSample, now: number, seeds: SampleSeeds): void {

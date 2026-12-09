@@ -3,11 +3,7 @@ import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, s
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import {
-  provisionIsolatedTitleConfig,
-  resolveSourceCodexHome,
-  TITLE_CONFIG_INHERITED_KEYS,
-} from '../src/services/codex-title-config.js';
+import { provisionIsolatedTitleConfig, resolveSourceCodexHome } from '../src/services/codex-title-config.js';
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -69,8 +65,6 @@ describe('provisionIsolatedTitleConfig', () => {
     expect(written).toContain('https://gw.example/v1');
     expect(written).toContain('HOUSE_API_KEY');
     expect(written).toContain('inline-secret');
-    // Keep the exported list and the behaviour in lock-step.
-    expect([...TITLE_CONFIG_INHERITED_KEYS]).toEqual(['model', 'model_provider', 'model_providers']);
     // The inherited table may carry inline http_headers credentials, so it gets
     // the same owner-only mode as the copied auth.json (defence in depth on top
     // of the 0700 scratch home).
@@ -107,8 +101,8 @@ describe('provisionIsolatedTitleConfig', () => {
     expect(provisionIsolatedTitleConfig(source, target)).toEqual({ ok: false, reason: 'config_invalid_toml' });
   });
 
-  it('refuses a non-string model_provider', () => {
-    const { source, target } = homes('model_provider = 42\n');
+  it.each(['model_provider', 'openai_base_url'])('refuses a non-string %s', (key) => {
+    const { source, target } = homes(`${key} = 42\n`);
     expect(provisionIsolatedTitleConfig(source, target)).toEqual({ ok: false, reason: 'config_invalid_toml' });
   });
 

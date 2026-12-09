@@ -16,6 +16,11 @@ describe('sessionWakeAcquireTimeoutMs', () => {
     expect(sessionWakeAcquireTimeoutMs(String(now + 999_999), now)).toBe(SESSION_WAKE_TIMEOUT_MS);
   });
 
+  it('does not reinterpret an expired absolute deadline or a relative duration as a fresh timeout', () => {
+    expect(sessionWakeAcquireTimeoutMs(String(now - 1), now)).toBe(0);
+    expect(sessionWakeAcquireTimeoutMs('30000', now)).toBe(0);
+  });
+
   it('falls back to the cap for non-numeric or non-positive headers', () => {
     expect(sessionWakeAcquireTimeoutMs('abc', now)).toBe(SESSION_WAKE_TIMEOUT_MS);
     expect(sessionWakeAcquireTimeoutMs('-5', now)).toBe(SESSION_WAKE_TIMEOUT_MS);

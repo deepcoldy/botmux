@@ -1,3 +1,4 @@
+import { matchesOpeningTemplate, type ConnectorAgent } from './agent-template-selector.js';
 import { parseBotSteerDirective } from './bot-steer-directive.js';
 import { isHistoryInput } from '../utils/duty-steering.js';
 import { isDutyTurn, privateHistoryDeliveryContext } from '../utils/duty-turn.js';
@@ -20,6 +21,8 @@ import { zeroPromptInjectionForBot, sessionPromptInjection } from './prompt-inje
 import { assertEntryAgentBackend, plannedOpeningBackendType } from './opening-backend.js';
 import { withLarkTurnIdempotency } from './lark-turn-idempotency.js';
 import * as sessionStore from '../services/session-store.js';
+import type { DurableCoordinationStore } from '../services/durable-coordination.js';
+import { recoverAsyncCompletion, resolveAsyncCompletionSession } from './async-completion-recovery.js';
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
 import { HOST_MEMORY_ADMISSION_REJECTED, resolveAsyncTriggerState } from '../services/async-trigger-state.js';
 import * as idempotencyStore from '../services/idempotency-store.js';
@@ -68,7 +71,7 @@ import { stagePendingRepoSetup } from './pending-repo-journal.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
 import { cliLaunchAcceptsReasoningEffort } from '../services/codex-reasoning-effort.js';
 import { allowsTaskModelOverride } from './launch-model-capability.js';
-import { selectEntryAgent, type EntryAgent } from './entry-agent.js';
+import { selectEntryAgent } from './entry-agent.js';
 import { resolveEntryAgent } from './resolve-entry-agent.js';
 import { sessionCliPathOverride } from './cli-selection-snapshot.js';
 import { entryCreationKey } from './thread-delivery-key.js';
@@ -87,7 +90,7 @@ export interface TriggerSessionDeps {
   verifiedUserWebhook?: boolean;
   webhookCredentialProof?: string;
   /** Supplied by the host-only connector dispatch route; read only when opening a session. */
-  connectorAgent?: EntryAgent;
+  connectorAgent?: ConnectorAgent;
   /** Admission of a request's `runAs` person for a chat. Supplied by the trusted
    *  host IPC route only; a request carrying `runAs` is refused without it. */
   resolveRunAs?: (chatId: string, runAs: string) => Promise<RunAsResolution>;
@@ -616,6 +619,7 @@ export async function reconcileIdempotencyLeasesOnBoot(
   ownerLarkAppId: string,
   currentBootId: string,
   getSession: (id: string) => { chatId?: string } | undefined = sessionStore.getOwnedSession,
+  primaryStore?: Pick<DurableCoordinationStore, 'readSession'>,
 ): Promise<Set<string>> {
   const now = Date.now();
   const quarantined = new Set<string>();
@@ -641,13 +645,21 @@ export async function reconcileIdempotencyLeasesOnBoot(
   // (decideAsyncOwnership positive-proof gate). Aborting startup there would be
   // the same cross-bot DoS shape as finding #4. So skip the durable write for a
   // foreign slot; the caller still quarantines + closes OUR orphan session.
-  const terminalizeAttempting = (rec: idempotencyStore.IdempotencyRecord): void => {
-    const dest = asyncTriggerStore.lookup(rec.sessionId, rec.triggerId);
+  const recoverReceipt = async (record: idempotencyStore.IdempotencyRecord) => {
+    const receipt = asyncTriggerStore.lookup(record.sessionId, record.triggerId);
+    if (!receipt || receipt.ownerLarkAppId !== ownerLarkAppId || !asyncTriggerStore.canRecoverCompletion(receipt.result)) return receipt;
+    const session = await resolveAsyncCompletionSession(
+      sessionStore.getOwnedSession(record.sessionId), ownerLarkAppId, primaryStore);
+    return recoverAsyncCompletion(record.sessionId, ownerLarkAppId, receipt, () => session);
+  };
+  const terminalizeAttempting = async (rec: idempotencyStore.IdempotencyRecord): Promise<boolean> => {
+    const dest = await recoverReceipt(rec);
+    if (dest?.ownerLarkAppId === ownerLarkAppId && dest.result.status === 'completed') return true;
     if (dest?.ownerLarkAppId && dest.ownerLarkAppId !== ownerLarkAppId) {
       logger.warn(`[idempotency] reconcile NOT terminalizing ${rec.sessionId}/${rec.triggerId}: async slot owned by ${dest.ownerLarkAppId} (foreign) — at-most-once held via lease + poll owner-gate, not aborting startup`);
-      return;
+      return false;
     }
-    asyncTriggerStore.recordFailedStrict(rec.sessionId, rec.triggerId, now, ownerLarkAppId, 'dispatch_unknown');
+    return asyncTriggerStore.recordFailedStrict(rec.sessionId, rec.triggerId, now, ownerLarkAppId, 'dispatch_unknown') === 'already_completed';
   };
   // Phase 1 — settle TURN leases BEFORE any fresh-session quarantine decision.
   // Turn leases govern a follow-up turn on a SHARED, long-lived session (reconcile
@@ -662,7 +674,7 @@ export async function reconcileIdempotencyLeasesOnBoot(
   // provably pre-dispatch `reserved` leases are CAS-removed, and unresolved
   // CAS/IO cases conservatively keep the session protected.
   const protectedTurnSessions = new Set<string>();
-  const settleTurnLease = ({ file, record }: { file: string; record: idempotencyStore.IdempotencyRecord }): void => {
+  const settleTurnLease = async ({ file, record }: { file: string; record: idempotencyStore.IdempotencyRecord }): Promise<void> => {
     if (record.ownerLarkAppId !== ownerLarkAppId) return;
     if (record.ownerBootId === currentBootId) {
       // This boot's own in-flight turn (reconcile normally runs before bind).
@@ -670,11 +682,11 @@ export async function reconcileIdempotencyLeasesOnBoot(
       return;
     }
     try {
-      const asyncRec = asyncTriggerStore.lookup(record.sessionId, record.triggerId);
+      const asyncRec = await recoverReceipt(record);
       const outcome = (asyncRec && asyncRec.ownerLarkAppId === ownerLarkAppId) ? asyncRec.result.status : undefined;
       if (outcome === 'completed' || outcome === 'failed' || outcome === 'interrupted') return; // already durable-terminal
       if (record.state === 'attempting') {
-        terminalizeAttempting(record); // durable dispatch_unknown; throws on real I/O failure
+        await terminalizeAttempting(record); // durable dispatch_unknown; throws on real I/O failure
         return;
       }
       // reserved: provably never dispatched → fenced remove (only if still this
@@ -683,7 +695,7 @@ export async function reconcileIdempotencyLeasesOnBoot(
       if (rm.kind === 'changed' && rm.current.state === 'attempting' && rm.current.ownerBootId !== currentBootId) {
         // A previous-boot crossed the commit-unknown barrier for this same turn
         // → terminalize by the current record so phase 2's store check sees it.
-        terminalizeAttempting(rm.current);
+        await terminalizeAttempting(rm.current);
         return;
       }
       if (rm.kind === 'changed') {
@@ -699,7 +711,7 @@ export async function reconcileIdempotencyLeasesOnBoot(
     }
   };
   for (const entry of leases) {
-    if (entry.record.kind === 'turn') settleTurnLease(entry);
+    if (entry.record.kind === 'turn') await settleTurnLease(entry);
   }
   const sessionUsedByAnotherOwnedTurn = (sessionId: string, freshTriggerId: string): boolean =>
     protectedTurnSessions.has(sessionId)
@@ -717,7 +729,7 @@ export async function reconcileIdempotencyLeasesOnBoot(
       // foreign completed/failed on the same sessionId/triggerId must NOT let us
       // declare this owner's lease converged (codex #776 round-4 finding #3):
       // ignore it and fall through to lease-state handling.
-      const asyncRec = asyncTriggerStore.lookup(record.sessionId, record.triggerId);
+      const asyncRec = await recoverReceipt(record);
       const outcome = (asyncRec && asyncRec.ownerLarkAppId === ownerLarkAppId) ? asyncRec.result.status : undefined;
       if (asyncRec && asyncRec.ownerLarkAppId !== ownerLarkAppId) {
         logger.warn(`[idempotency] reconcile ignoring foreign async evidence for ${record.sessionId}/${record.triggerId}: record owner=${asyncRec.ownerLarkAppId ?? '(unstamped)'} != ${ownerLarkAppId}`);
@@ -742,7 +754,7 @@ export async function reconcileIdempotencyLeasesOnBoot(
       if (record.state === 'attempting') {
         // Write the authoritative terminal FIRST (throws on I/O failure), THEN
         // quarantine + close only if no other owned turn used this session.
-        terminalizeAttempting(record);
+        if (await terminalizeAttempting(record)) continue;
         if (sessionUsedByAnotherOwnedTurn(record.sessionId, record.triggerId)) continue;
         quarantined.add(record.sessionId);
         if (getSession(record.sessionId)) await closeSessionForBackgroundCleanup(record.sessionId, 'trigger-session cleanup');
@@ -785,7 +797,7 @@ export async function reconcileIdempotencyLeasesOnBoot(
           // crossed fence → terminalize + quarantine/close by the CURRENT record.
           if (cur.ownerBootId === currentBootId) continue;
           if (cur.state === 'attempting') {
-            terminalizeAttempting(cur);
+            if (await terminalizeAttempting(cur)) continue;
             quarantined.add(cur.sessionId);
             if (getSession(cur.sessionId)) await closeSessionForBackgroundCleanup(cur.sessionId, 'trigger-session cleanup');
             continue;
@@ -804,7 +816,7 @@ export async function reconcileIdempotencyLeasesOnBoot(
         const liveWinner = !!getSession(cur.sessionId); // session row present → may be restored/live
         if (cur.state === 'attempting') {
           // Old-boot crossed fence with no live owner → durable failed + quarantine.
-          terminalizeAttempting(cur);
+          if (await terminalizeAttempting(cur)) continue;
           quarantined.add(cur.sessionId);
           if (getSession(cur.sessionId)) await closeSessionForBackgroundCleanup(cur.sessionId, 'trigger-session cleanup');
           continue;
@@ -1301,14 +1313,18 @@ async function triggerSessionTurnAdmitted(
 }
 
 function resolveTriggerOpeningAgent(
-  rule: EntryAgent | undefined, chatId: string | undefined,
+  rule: ConnectorAgent | undefined, chatId: string | undefined,
   bot: ReturnType<typeof getBot>['config'], options: TriggerRequest['options'],
 ) {
   let cliLaunchSnapshot;
   try {
-    const agent = rule && selectEntryAgent(rule, chatId);
+    if (rule?.kind === 'template-replay-only') throw new Error('Unknown Agent alias for this connector');
+    const agent = rule?.kind === 'explicit-template'
+      ? { kind: 'template' as const, agentId: rule.agentId }
+      : rule && selectEntryAgent(rule, chatId);
     if (agent) {
       cliLaunchSnapshot = resolveEntryAgent(agent);
+      if (rule?.kind === 'explicit-template') cliLaunchSnapshot.entryAlias = rule.alias;
       assertEntryAgentBackend(bot, cliLaunchSnapshot.cliId);
     }
   } catch (error) {
@@ -1645,6 +1661,9 @@ async function dispatchSessionTurn(
       idempotencyTakeover = hit;
     }
   }
+  if (deps.connectorAgent?.kind === 'template-replay-only') {
+    return { ok: false, errorCode: 'bad_request', error: 'Unknown Agent alias for this connector' };
+  }
 
   // ── Turn-level idempotency (follow-up async append; validator guarantees the
   // shape: target.sessionId set, asyncReturnSessionId, no wait/dryRun, and
@@ -1851,12 +1870,13 @@ async function dispatchSessionTurn(
   const requestedHeadlessId = req.source.type === 'headless' && chatId.startsWith('headless_')
     ? chatId.slice('headless_'.length)
     : undefined;
-  let inChat = true;
   if (!httpVirtual) {
-    inChat = await groupsStore.isInChat(larkAppId, chatId);
-  }
-  if (!inChat) {
-    return { ok: false, errorCode: 'bot_not_in_chat', error: `bot ${larkAppId} is not in chat ${chatId}` };
+    const inChat = await groupsStore.botInChat(larkAppId, chatId);
+    if (inChat !== true) {
+      return inChat === false
+        ? { ok: false, errorCode: 'bot_not_in_chat', error: `bot ${larkAppId} is not in chat ${chatId}` }
+        : { ok: false, errorCode: 'bot_chat_membership_unverified', error: `could not verify membership of bot ${larkAppId} in chat ${chatId}` };
+    }
   }
   let runAsPerson: ResolvedSender | undefined;
   let runAsUnionId: string | undefined;
@@ -1918,7 +1938,14 @@ async function dispatchSessionTurn(
     ds = deps.activeSessions.get(sessionKey(chatId, larkAppId));
   }
 
+  const templateConflict = (session: DaemonSession['session']): TriggerResponse | undefined => {
+    if (deps.connectorAgent?.kind === 'explicit-template' && !matchesOpeningTemplate(session, deps.connectorAgent)) {
+      return { ok: false, errorCode: 'agent_template_conflict', error: 'Session uses another Agent template. Start a new topic.' };
+    }
+  };
   if (dryRun) {
+    const conflict = ds && templateConflict(ds.session);
+    if (conflict) return conflict;
     return {
       ok: true,
       triggerId,
@@ -1961,6 +1988,8 @@ async function dispatchSessionTurn(
       : runAsPerson;
     if (ownerOpenId && getStrictOwnerOpenId(larkAppId) !== owner?.openId) return ownerUnresolved();
     const checkExistingRunnable = (): TriggerResponse | undefined => {
+      const conflict = templateConflict(target.session);
+      if (conflict) return conflict;
       const policyError = webhookPolicyError(target);
       if (policyError) return policyError;
       // Ownership guard (PR #597): the target must still be the live, registered
@@ -2782,7 +2811,7 @@ async function dispatchSessionTurn(
   // Human opening turns may be preparing their first session under this lock.
   // Release both locks before dispatch or wait-for-output on the same topic.
   const sharedWebhookAnchor = req.source.type === 'webhook' && !httpVirtual
-    && (deps.connectorAgent || bot.config.feishuMentionAgent);
+    && (deps.connectorAgent || bot.config.feishuMentionAgent || bot.config.agentAliases?.length);
   const claim = sharedWebhookAnchor
     ? await withActiveSessionKeyLock(deps.activeSessions, entryCreationKey(larkAppId, anchor), claimOwner)
     : await claimOwner();

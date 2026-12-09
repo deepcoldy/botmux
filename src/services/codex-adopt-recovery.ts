@@ -1,6 +1,6 @@
 import { CodexBridgeQueue, codexBridgeEventRolloutOffset } from './codex-bridge-queue.js';
 import { splitCodexEventsByCutoff, type CodexBridgeEvent } from './codex-transcript.js';
-import { clearBridgeTurnJournal, readBridgeTurnJournal, selectRestorableBridgeTurns, writeBridgeTurnJournal } from './bridge-turn-journal.js';
+import { clearBridgeTurnJournal, readBridgeTurnJournal, selectRestorableBridgeTurns, writeBridgeTurnJournal, type BridgeTurnJournalEntry } from './bridge-turn-journal.js';
 
 /** Persist attribution only. Recovery never re-submits input to the CLI.
  * Durable deliveries have a separate recovery owner and are excluded. */
@@ -10,6 +10,7 @@ export function checkpointCodexAdoptTurns(
   queue: CodexBridgeQueue,
   offsetAtMark: number = 0,
   persistNativeUserProof = false,
+  antigravityCursor?: BridgeTurnJournalEntry['antigravityCursor'],
 ): void {
   const previous = readBridgeTurnJournal(path);
   const safeOffsetAtMark = Number.isSafeInteger(offsetAtMark) && offsetAtMark >= 0
@@ -57,7 +58,20 @@ export function checkpointCodexAdoptTurns(
       ? turn.finalText !== undefined ? prior?.nativeUserProof
         : { ...turn.nativeUserProof, trajectoryOffset: safeOffsetAtMark }
       : undefined;
+    const currentCursor = antigravityCursor?.transcriptPath === rolloutPath
+      && antigravityCursor.transcriptFileIdentity
+      ? antigravityCursor
+      : undefined;
+    // Ordinary pending marks keep the cursor captured WITH their original
+    // offset. Advancing only the cursor would filter the pending USER_INPUT on
+    // a shrunk-file restore. A passed successor deliberately advances both.
+    // A legacy prior without a cursor must not acquire a late one after its
+    // native input was already consumed.
+    const cursor = turn.passedBySuccessor
+      ? currentCursor ?? prior?.antigravityCursor
+      : prior ? prior.antigravityCursor : currentCursor;
     return [{ turnId: turn.turnId, markTimeMs: turn.markTimeMs,
+      ...(cursor ? { antigravityCursor: { ...cursor } } : {}),
       ...(nativeUserProof ? { nativeUserProof } : {}),
       fingerprint: turn.contentFingerprint, jsonlPath: rolloutPath,
       ...(turn.inputTextHash ? { inputTextHash: turn.inputTextHash } : {}),
@@ -85,6 +99,7 @@ export function checkpointCodexAdoptTurns(
 export function restoreCodexAdoptTurns(
   path: string, rolloutPath: string, queue: CodexBridgeQueue,
   events: readonly CodexBridgeEvent[], cutoffMs: number, nowMs = Date.now(),
+  opts: { transcriptReanchored?: boolean } = {},
 ): { history: CodexBridgeEvent[]; live: CodexBridgeEvent[]; restored: number } {
   // New pre-attach inputs stay in place behind the restored marks. A duplicate
   // message belongs to this generation, including any durable delivery attempt.
@@ -108,7 +123,7 @@ export function restoreCodexAdoptTurns(
   // provide the same evidence. The timestamp floor covers synthetic/legacy
   // events without either form, but never overrides a newer append-only offset.
   const offsets = entries.map(entry => entry.offsetAtMark);
-  const byteFloor = offsets.every(offset => Number.isSafeInteger(offset) && offset >= 0)
+  const byteFloor = !opts.transcriptReanchored && offsets.every(offset => Number.isSafeInteger(offset) && offset >= 0)
     ? Math.min(...offsets) : undefined;
   const passedFloorMs = Math.max(...passed.map(entry => entry.passedBySuccessor!.replayFloorMs));
   const onlyPassed = passed.length === entries.length;

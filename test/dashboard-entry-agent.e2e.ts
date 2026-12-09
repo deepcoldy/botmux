@@ -36,14 +36,16 @@ describe('Dashboard entry Agent settings', () => {
 
   it.each([
     ['bot', 'single'], ['connectors', 'single'], ['bot', 'weighted'], ['connectors', 'weighted'],
-    ['bot', 'statistics'], ['connectors', 'statistics'],
+    ['bot', 'statistics'], ['connectors', 'statistics'], ['bot', 'aliases'], ['connectors', 'aliases'],
   ] as const)('supports %s %s entry settings', async (surface, mode) => {
     const page = await browser.newPage({ viewport: { width: 1000, height: 760 } });
     let saved: unknown = null;
+    let aliases: unknown[] = [];
+    let agentAliasPath: string | undefined;
     let statsState: 'ready' | 'error' | 'empty' = 'ready';
     const targetPath = surface === 'bot' ? '/api/bots/cli_demo/feishu-mention-agent' : '/api/connectors/hooks';
     const connector = () => ({ id: 'hooks', name: '代码评审 Webhook', enabled: true,
-      verify: { type: 'token' }, target: { kind: 'turn', mode: 'dynamic', botId: 'cli_demo', agent: saved },
+      verify: { type: 'token' }, target: { kind: 'turn', mode: 'dynamic', botId: 'cli_demo', agent: saved, agentAliases: aliases, agentAliasPath },
       promptEnvelope: { sourceName: 'review' } });
     try {
       await page.route(origin + '/**', route => {
@@ -55,8 +57,11 @@ describe('Dashboard entry Agent settings', () => {
           ['design-tokens.css', 'style.css'].map(file => readFileSync(join('src/dashboard/web', file), 'utf8')).join('\n') });
         if (path === targetPath && route.request().method() === 'PUT') {
           const body = route.request().postDataJSON();
-          saved = surface === 'bot' ? body.agent : body.target.agent;
-          return route.fulfill({ json: { ok: true, agent: saved, connector: connector() } });
+          const target = surface === 'bot' ? body : body.target;
+          if ('agent' in target) saved = target.agent;
+          aliases = target.aliases ?? target.agentAliases ?? aliases;
+          agentAliasPath = target.agentAliasPath ?? agentAliasPath;
+          return route.fulfill({ json: { ok: true, agent: saved, aliases, connector: connector() } });
         }
         if (path === '/api/bots/cli_demo/entry-agent-stats') {
           if (statsState === 'error') return route.fulfill({ status: 503, json: { error: 'store_unavailable' } });
@@ -75,7 +80,7 @@ describe('Dashboard entry Agent settings', () => {
         if (path === '/api/bots') return route.fulfill({ json: { bots: [{ larkAppId: 'cli_demo', botName: '代码助手' }] } });
         if (path === '/api/groups') return route.fulfill({ json: { chats: [] } });
         if (path === '/api/connectors') return route.fulfill({ json: { connectors: [connector()] } });
-        if (path === targetPath) return route.fulfill({ json: { ok: true, agent: saved } });
+        if (path === targetPath) return route.fulfill({ json: { ok: true, agent: saved, aliases } });
         return route.fulfill({ status: 404 });
       });
       const openForm = async () => {
@@ -120,6 +125,25 @@ describe('Dashboard entry Agent settings', () => {
       async function choose(control: Locator, choice: string) {
         await control.click({ timeout: 5000 });
         await page.getByRole('option', { name: choice, exact: true }).click({ timeout: 5000 });
+      }
+      if (mode === 'aliases') {
+        const editor = page.getByRole('group', { name: '允许点名的模板' });
+        await editor.getByRole('button', { name: '添加模板别名' }).click();
+        await editor.getByLabel('调用别名').fill('review');
+        await editor.getByRole('combobox').selectOption(template.id);
+        if (surface === 'connectors') await editor.getByLabel('Webhook JSON 字段路径').fill('routing.team');
+        await save.click();
+        await expect.poll(() => aliases).toEqual([{ alias: 'review', agentId: template.id }]);
+        await page.reload();
+        await openForm();
+        await editor.getByText(surface === 'bot' ? '/agent_review 任务内容' : '{"routing":{"team":"review"}}', { exact: true }).waitFor();
+        if (process.env.BOTMUX_ALIAS_SCREENSHOTS) {
+          await editor.screenshot({ path: join(process.env.BOTMUX_ALIAS_SCREENSHOTS, surface + '.png'), animations: 'disabled' });
+        }
+        await editor.getByRole('button', { name: '移除', exact: true }).click();
+        await save.click();
+        await expect.poll(() => aliases).toEqual([]);
+        return;
       }
       if (mode === 'single') {
         const choice = surface === 'bot' ? 'Codex' : '模板 · 代码评审';

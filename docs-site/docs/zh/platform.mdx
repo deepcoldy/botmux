@@ -29,22 +29,57 @@ botmux 跑在你自己的机器上，单机使用不依赖任何中心服务。�
 
 ## 工作方式
 
-- 机器通常在平台访问不到的网络里，所以由 botmux **主动出站**连平台，建立一条 WebSocket 控制隧道。你在网页上打开某台机器时，平台让它再拨一条数据连接回来，在上面转发本机的 Dashboard。浏览器全程只和平台的 HTTPS 域名通信。
-- 每台机器有两个子域名：Dashboard 是 `https://m-<machineId>.<平台域名>/`，会话终端是 `https://t-<machineId>.<平台域名>/s/<会话 ID>`。登录状态只对这一台机器有效。
+- 机器通常在平台访问不到的网络里，所以由 botmux **主动出站**连平台。每个已绑定平台各有一条独立的 WebSocket 控制隧道，可以同时连接多个平台；你在网页上打开某台机器时，对应平台让它再拨一条数据连接回来，在上面转发本机的 Dashboard。浏览器全程只和平台的 HTTPS 域名通信。
+- 每台机器在每个平台有两个子域名：Dashboard 是 `https://m-<machineId>.<平台域名>/`，会话终端是 `https://t-<machineId>.<平台域名>/s/<会话 ID>`。登录状态只对这一台机器有效；不同平台的 machineId 相互独立。
 - 会话、CLI 和代码都还在你的机器上。平台只保存机器、用户、团队、Issue、凭据这类数据（存在 MongoDB 里）。
 
 ## 把机器接入平台
 
-1. 打开平台网页，用飞书登录，点「绑定新机器」，复制给出的 `botmux bind <绑定凭证>` 命令。
-2. 在**这台机器的终端**里执行。凭证里已经带着平台地址，不用另外配置。
-3. 绑定当场完成。botmux 正在运行的话会立刻连上平台，不用重启。命令输出里会给出这台机器在平台上的 Dashboard 链接，之后 `botmux dashboard` 给出的也是平台链接。
+### URL 登录绑定（推荐）
 
-还没装 botmux 的机器，可以复制平台上「一键安装 Botmux」给出的命令：它会装好 botmux 和常用依赖（Node.js、tmux、Codex、lark-cli 等），最后提示你去绑定。
+在**这台机器的终端**里执行平台根地址：
+
+```bash
+botmux bind https://platform.example.com
+```
+
+终端会显示确认码和完整登录链接。macOS 或有桌面环境的 Linux 会尽力自动打开浏览器；SSH、无头环境或传入 `--no-open` 时，复制链接到自己的浏览器打开即可。核对确认码并批准后，命令会自动完成绑定，并通知正在运行的 botmux 热连平台，无需重启。
+
+```bash
+# 无头服务器：只打印链接，不尝试打开浏览器
+botmux bind https://platform.example.com --no-open
+
+# 自定义机器展示名，并在绑定后设为主平台
+botmux bind https://staging.example.com --name dev-box --primary
+```
+
+如果平台尚未启用 `/api/bind-sessions`，命令会明确提示。此时仍可使用平台网页「绑定新机器」给出的旧版一次性命令，格式完全保留：
+
+```bash
+botmux bind <绑定凭证>
+```
+
+还没装 botmux 的机器，可以复制平台上「一键安装 Botmux」给出的命令：它会装好 botmux 和常用依赖，最后提示你去绑定。
+
+### 多平台与主平台
+
+可以同时绑定多个平台，每条隧道独立运行。第一个绑定的平台自动成为主平台；追加绑定不会改变主平台，除非传入 `--primary`（或等价的 `--default`）。Dashboard、会话终端和 webhook 的默认远程链接跟随主平台。
+
+```bash
+botmux bind list                         # 查看全部平台，标记 [主平台]
+botmux bind list --json                  # 机器可读输出（不包含 machineToken）
+botmux bind default https://staging.example.com
+
+botmux unbind https://platform.example.com  # 只解绑一个平台
+botmux unbind --all                         # 解绑全部平台
+```
+
+绑定多个平台后，无参数 `botmux unbind` 会拒绝猜测并列出当前绑定；请明确给出平台地址或 `--all`。只绑定一个平台时，无参数 `botmux unbind` 仍会解绑该平台，保持旧习惯。主平台被解绑后，首个剩余平台自动顺延为主平台。
 
 几点说明：
 
-- `botmux bind` 只能在宿主终端里执行。在 AI CLI 会话里执行会被拒绝，免得 AI 拿到绑定凭证。
-- 重复绑定是安全的，机器身份（machineId）不变。绑定信息存在 `~/.botmux/platform.json`。
+- `botmux bind` / `botmux unbind` 只能在宿主终端里执行。在 AI CLI 会话里执行会被拒绝，免得 AI 拿到绑定凭证或修改机器归属。
+- 在同一平台重复绑定是安全的，该平台的机器身份（machineId）不变；不同平台各自生成独立的 machineId。绑定信息存在 `~/.botmux/platform.json`，同时保留旧版可读取的主平台字段。
 - 如果你没设置过「远程访问终端」（`remoteAccess`），绑定时会顺带打开它：会话终端、卡片上的终端按钮和 webhook 地址都换成平台链接。想用回本机链接，到 Dashboard「通用设置 → 访问权限」里关掉，见 [全局设置](/global-settings)。
 
 ## 自己部署

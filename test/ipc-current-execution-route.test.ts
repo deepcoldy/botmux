@@ -65,6 +65,26 @@ async function startProvenPlatformTurn() {
   return { ds, turnId, attest, botConfig, dataDir };
 }
 
+function promoteBotOwner(ds: any, botConfig: any): void {
+  ds.managedTurnOrigin.callerOpenId = 'ou_sourcebot';
+  ds.managedTurnOrigin.trustedCaller = {
+    requestUserOpenId: 'ou_sourcebot', requestUserUnionId: 'on_sourcebot',
+    requestLarkAppId: 'cli_execution', senderType: 'bot',
+    botOwner: {
+      openId: 'ou_boundowner', unionId: 'on_boundowner',
+      email: 'bound@example.com', source: 'bot_config',
+    },
+  };
+  botConfig.triggerUserAuth.allowBotActorOwner = true;
+}
+
+async function requestExecutionIdentity(ds: any, fields: Record<string, unknown> = {}) {
+  return fetch(`http://127.0.0.1:${ipc!.port}/api/current-execution-identity`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: ds.session.sessionId, tool: 'bytedcli', ...fields }),
+  });
+}
+
 async function request(body: unknown) {
   return fetch(`http://127.0.0.1:${ipc!.port}/api/current-execution`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
@@ -343,6 +363,75 @@ describe('POST /api/current-execution', () => {
       expect(stale.code).toBe(77); expect(stale.stdout).toBe('');
     } finally { rmSync(dataDir, { recursive: true, force: true }); }
   });
+  it.each([
+    {
+      name: 'promotion opt-in closes',
+      invalidate: async (_ds: any, botConfig: any) => { botConfig.triggerUserAuth.allowBotActorOwner = false; },
+    },
+    {
+      name: 'owner becomes blocked',
+      invalidate: async (ds: any, _botConfig: any) => {
+        const bots = await import('../src/bot-registry.js');
+        (bots.getBot(ds.larkAppId) as any).resolvedBlockedUsers = ['ou_boundowner'];
+      },
+    },
+    {
+      name: 'another human interjects',
+      invalidate: async (ds: any, _botConfig: any) => {
+        ds.managedTurnOrigin.speakers = [{ openId: 'ou_otherhuman', turnId: 'om_interject' }];
+      },
+    },
+    {
+      name: 'provenance becomes incomplete',
+      invalidate: async (ds: any, _botConfig: any) => { ds.managedTurnOrigin.provenanceIncomplete = true; },
+    },
+  ])('revokes and clears published bot-owner identity when $name', async ({ invalidate }) => {
+    const { ds, botConfig, dataDir, turnId } = await startProvenPlatformTurn();
+    promoteBotOwner(ds, botConfig);
+    writeSessionIdentity(dataDir, ds.session.sessionId, {
+      tool: 'bytedcli', cloudJwt: 'owner-secret-jwt', turnId, openId: 'ou_boundowner',
+    }, 'proven');
+    try {
+      const before = await requestExecutionIdentity(ds);
+      expect(before.status).toBe(200);
+      expect(JSON.stringify(await before.json())).toContain('owner-secret-jwt');
+      await invalidate(ds, botConfig);
+      const after = await requestExecutionIdentity(ds);
+      expect(after.status).toBe(403);
+      expect(JSON.stringify(await after.json())).not.toContain('owner-secret-jwt');
+      expect(recallProvenIdentityContent(dataDir, ds.session.sessionId, turnId, 'bytedcli')).toBeUndefined();
+    } finally { rmSync(dataDir, { recursive: true, force: true }); }
+  });
+
+  it('uses the promoted owner for platform renewal without enabling explicit speaker switching', async () => {
+    const { ds, botConfig, dataDir, turnId } = await startProvenPlatformTurn();
+    promoteBotOwner(ds, botConfig);
+    const { publishTurnCliIdentity } = await import('../src/core/turn-cli-identity.js');
+    const { __setPlatformCredentialDepsForTest } = await import('../src/core/platform-credential-source.js');
+    const cloudJwt = `e30.${Buffer.from(JSON.stringify({ region: 'cn', exp: Date.now() / 1000 + 3600 })).toString('base64url')}.fixture`;
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
+      resolveUnionId: async () => 'on_boundowner',
+      requestGrant: async () => ({ ok: true, value: {
+        tool: 'bytedcli', unionId: 'on_boundowner', expiresAt: Date.now() + 3_600_000,
+        variables: { BYTEDCLI_USER_CLOUD_JWT: cloudJwt },
+      } }),
+    });
+    try {
+      await publishTurnCliIdentity({ botConfig, sessionDataDir: dataDir, sessionId: 's-execution',
+        senderOpenId: 'ou_boundowner', turnId, storageModel: 'proven' });
+      const switched = await requestExecutionIdentity(ds, { as: 'ou_boundowner' });
+      expect(switched.status).toBe(403);
+      expect(JSON.stringify(await switched.json())).not.toContain(cloudJwt);
+      const response = await requestExecutionIdentity(ds, { region: 'cn' });
+      expect(response.status).toBe(200);
+      expect(JSON.stringify(await response.json())).toContain(cloudJwt);
+    } finally {
+      __setPlatformCredentialDepsForTest(null);
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it('returns a distinct terminal error when the proven material is gone', async () => {
     const ds = session();
     vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 's-execution' ? ds : undefined);

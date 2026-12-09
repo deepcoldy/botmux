@@ -452,9 +452,13 @@ describe('Antigravity subagent waits in adopt mode', () => {
     expect(drain(true, true)).toEqual([]);
     expect(state).toMatchObject({ hasPendingTask: true, pendingSubagentIds: ['b'] });
     append(reply('b'), final('Command remains'));
-    expect(drain(true, true)).toEqual([]);
+    const afterSubagent = drain(true, true);
+    expect(afterSubagent.filter(e => !e.antigravityBackgroundProgress)).toEqual([]);
+    expect(afterSubagent.filter(e => e.antigravityBackgroundProgress).map(e => e.assistantMessage)).toEqual(['Still waiting']);
     append(reply('parent/task-1'), final('Completed'));
-    expect(drain(true, true)).toEqual([expect.objectContaining({ text: 'Completed' })]);
+    const afterTask = drain(true, true);
+    expect(afterTask.filter(e => e.kind === 'assistant_final')).toEqual([expect.objectContaining({ text: 'Completed' })]);
+    expect(afterTask.filter(e => e.antigravityBackgroundProgress).map(e => e.assistantMessage)).toEqual(['Command remains']);
   });
 
   it('retains the exact adopt input source across foreground tools, notices, errors, replies and kill_all', () => {
@@ -489,7 +493,9 @@ describe('Antigravity subagent waits in adopt mode', () => {
     if (idleFlush) result = drain(true, true);
     else { append({ type: 'CHECKPOINT' }); result = drain(true, true); }
     expect(result).toEqual([expect.objectContaining({ text: 'Completed', sourceTurnId: input.sourceTurnId })]);
-    expect(state).toEqual({});
+    expect(state.sourceTurnId).toBeUndefined();
+    expect(state.provisionalFinal).toBeUndefined();
+    expect(hasAntigravityPendingTasks(state)).toBe(false);
     append(reply('a'), final('Duplicate result narration'));
     expect(drain(true, true)).toEqual([]);
   });

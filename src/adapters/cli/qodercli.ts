@@ -1,7 +1,8 @@
-import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
+import { lstatSync, mkdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
+import { capabilitySlugs, detectModelsViaExec, type DebugModelCapabilities } from './model-catalog-json.js';
 import { resolveCommandEntry } from './registry.js';
 import { buildBotmuxSystemPromptText } from './shared-hints.js';
 import { writeRunnerInput } from './runner-input.js';
@@ -12,57 +13,322 @@ import { assertNoGlobalBotmuxSkills } from '../../skills/zero-injection.js';
 import { whiteboardEnabled } from '../../services/whiteboard-store.js';
 import { GOAL_ENV } from '../../workflows/v3/contract.js';
 import {
+  buildQoderModelCapabilities,
+  findQoderBuiltinModel,
+  parseQoderListModelsOutput,
+  type QoderAcpModelInfo,
+} from '../../services/qoder-models.js';
+import {
+  canonicalizeDeepestExistingPath,
+  canonicalizeParentPreservingLeaf,
+  defaultQoderConfigDir,
+  qoderConfigDir,
+  resolveQoderHome,
+  resolveQoderPathWithTilde,
+} from '../../services/qoder-paths.js';
+import {
+  resolveStoredSandboxPaths,
+  type ProtectedRoots,
+} from '../../services/sandbox-path-guard.js';
+import {
   discoverQoderSessions,
   isValidQoderSessionId,
   qoderResumeTargetExists,
 } from '../../services/qoder-sessions.js';
 import { QoderAcpSession, type QoderAcpObservedState } from '../../services/qoder-acp.js';
-import type { CliAdapter } from './types.js';
+import type { CliAdapter, CliModelDetectionOptions } from './types.js';
 
 const DEFAULT_QODER_FORK_TIMEOUT_MS = 15_000;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
-function resolveHome(env: NodeJS.ProcessEnv = process.env): string {
-  return env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+const BROAD_SYSTEM_EXACT_ROOTS: ReadonlySet<string> = new Set([
+  '/',
+  '/bin',
+  '/sbin',
+  '/usr',
+  '/lib',
+  '/lib64',
+  '/etc',
+  '/var',
+  '/boot',
+  '/root',
+  '/opt',
+  '/tmp',
+  '/var/tmp',
+  '/private',
+  '/private/etc',
+  '/private/var',
+  '/private/tmp',
+  '/private/var/tmp',
+  '/System',
+  '/Library',
+  '/Applications',
+  '/Volumes',
+  '/cores',
+]);
+
+const FORBIDDEN_SYSTEM_SUBTREES: readonly string[] = [
+  '/proc',
+  '/sys',
+  '/dev',
+  '/run',
+  '/var/run',
+  '/private/var/run',
+];
+
+function stripTrailingSlashes(pathValue: string): string {
+  if (pathValue === '/') return '/';
+  const stripped = pathValue.replace(/\/+$/, '');
+  return stripped || '/';
 }
 
-/** Resolve Qoder CLI's user-level config root (`QODER_CONFIG_DIR` or `~/.qoder`),
- *  treating blank env values as unset so they never resolve to cwd. */
-export function qoderConfigDir(env: NodeJS.ProcessEnv = process.env): string {
-  const configured = env.QODER_CONFIG_DIR?.trim();
-  if (configured) {
-    if (configured === '~') return resolveHome(env);
-    if (configured.startsWith('~/')) return resolve(resolveHome(env), configured.slice(2));
-    return resolve(configured);
-  }
-  return join(resolveHome(env), '.qoder');
+function isPathWithin(child: string, parent: string): boolean {
+  const c = stripTrailingSlashes(child);
+  const p = stripTrailingSlashes(parent);
+  if (c === p) return true;
+  if (p === '/') return c.startsWith('/');
+  return c.startsWith(`${p}/`);
 }
 
-function canonicalizePath(path: string): string {
-  const abs = resolve(path);
-  const tail: string[] = [];
-  let cursor = abs;
-  while (true) {
-    try {
-      const real = realpathSync(cursor);
-      return tail.length ? join(real, ...tail.reverse()) : real;
-    } catch {
-      const parent = dirname(cursor);
-      if (parent === cursor) return abs;
-      tail.push(basename(cursor));
-      cursor = parent;
+function isAbsoluteOrHomePrefixed(trimmed: string): boolean {
+  return isAbsolute(trimmed)
+    || trimmed === '~'
+    || trimmed.startsWith('~/')
+    || (process.platform === 'win32' && trimmed.startsWith('~\\'));
+}
+
+function expandPathVariants(rawPath: string, nativeEnv: NodeJS.ProcessEnv): string[] {
+  const expanded = resolveQoderPathWithTilde(rawPath, nativeEnv);
+  const lexical = stripTrailingSlashes(resolve(expanded));
+  const canonical = stripTrailingSlashes(canonicalizeDeepestExistingPath(expanded));
+  return canonical === lexical ? [lexical] : [lexical, canonical];
+}
+
+function extractAddDirsFromExtraArgs(extraArgs?: readonly string[]): string[] {
+  const extracted: string[] = [];
+  if (!extraArgs?.length) return extracted;
+  for (let i = 0; i < extraArgs.length; i++) {
+    const arg = extraArgs[i];
+    if (typeof arg !== 'string') continue;
+    if (arg === '--add-dir') {
+      const next = extraArgs[i + 1];
+      if (typeof next === 'string' && !next.trimStart().startsWith('-')) {
+        extracted.push(next);
+        i += 1;
+      }
+      continue;
+    }
+    if (arg.startsWith('--add-dir=')) {
+      extracted.push(arg.slice('--add-dir='.length));
     }
   }
+  return extracted;
 }
 
-/** Canonicalize only the parent of `<QODER_CONFIG_DIR>`, preserving the leaf
- *  component so symlinked `$HOME` hosts resolve cleanly without dereferencing
- *  a symlinked config directory itself. */
-function canonicalizeConfigDir(path: string): string {
-  const abs = resolve(path);
-  const parent = dirname(abs);
-  if (parent === abs) return abs;
-  return join(canonicalizePath(parent), basename(abs));
+export interface ResolveQoderAdditionalDirsOptions {
+  /** Explicitly supplied additional workspace directories. */
+  additionalDirs?: readonly string[];
+  /** Optional raw CLI extra args; only `--add-dir <dir>` / `--add-dir=<dir>` are consumed. */
+  extraArgs?: readonly string[];
+  /** Primary workspace directory (`--cwd`), excluded when redundant. */
+  workingDir?: string;
+  /** Active Qoder config root for this launch (never exposed via `--add-dir`). */
+  configDir: string;
+  /** Effective child environment used for `~` expansion and home/config root detection. */
+  nativeEnv?: NodeJS.ProcessEnv;
+  /** Sensitive roots that must never overlap an `--add-dir` target in either direction. */
+  sensitiveRoots?: readonly string[];
+  /** Denied subtrees that an `--add-dir` target must not equal or fall inside. */
+  denyPaths?: readonly string[];
+  /** When true, drop entries that do not exist as a directory on disk. */
+  requireExistingDirectory?: boolean;
 }
+
+/**
+ * Sanitize, expand (`~`), canonicalize, security-filter, and deduplicate
+ * multi-directory workspace entries forwarded to Qoder CLI via `--add-dir`.
+ *
+ * Security invariants:
+ * - Rejects empty, control-char/NUL, flag-like (`-...`), relative, or `~other` inputs.
+ * - Rejects dangling symlinks and existing non-directories (files, sockets, FIFOs).
+ * - Never exposes OS system roots, `/proc`/`/sys`/`/dev`/`/run`, `HOME` (or its
+ *   ancestors), host `~/.qoder`, active `QODER_CONFIG_DIR`, `~/.botmux`, or any
+ *   caller-supplied `sensitiveRoots` / `denyPaths`.
+ * - Excludes `workingDir` itself (already passed as `--cwd`) and deduplicates by
+ *   canonical path while preserving deterministic order.
+ */
+export function resolveQoderAdditionalDirs(
+  opts: ResolveQoderAdditionalDirsOptions,
+): string[] {
+  const nativeEnv = opts.nativeEnv ?? process.env;
+  const rawCandidates = [
+    ...(opts.additionalDirs ?? []),
+    ...extractAddDirsFromExtraArgs(opts.extraArgs),
+  ];
+  if (rawCandidates.length === 0) return [];
+
+  const envHome = resolveQoderHome(nativeEnv);
+  const osHome = homedir();
+  const homeRoots = new Set<string>([
+    ...expandPathVariants(envHome, nativeEnv),
+    ...expandPathVariants(osHome, nativeEnv),
+  ]);
+
+  const sensitiveRoots = new Set<string>([
+    ...expandPathVariants(defaultQoderConfigDir(nativeEnv), nativeEnv),
+    ...expandPathVariants(join(osHome, '.qoder'), nativeEnv),
+    ...expandPathVariants(opts.configDir, nativeEnv),
+    ...expandPathVariants(join(envHome, '.botmux'), nativeEnv),
+    ...expandPathVariants(join(osHome, '.botmux'), nativeEnv),
+  ]);
+  for (const raw of opts.sensitiveRoots ?? []) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed || CONTROL_CHAR_RE.test(raw) || !isAbsoluteOrHomePrefixed(trimmed)) continue;
+    for (const variant of expandPathVariants(trimmed, nativeEnv)) {
+      sensitiveRoots.add(variant);
+    }
+  }
+
+  const denyRoots = new Set<string>();
+  for (const raw of opts.denyPaths ?? []) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed || CONTROL_CHAR_RE.test(raw) || !isAbsoluteOrHomePrefixed(trimmed)) continue;
+    for (const variant of expandPathVariants(trimmed, nativeEnv)) {
+      denyRoots.add(variant);
+    }
+  }
+
+  const workingDirVariants = new Set<string>();
+  if (typeof opts.workingDir === 'string') {
+    const trimmedWd = opts.workingDir.trim();
+    if (trimmedWd && !CONTROL_CHAR_RE.test(opts.workingDir) && isAbsoluteOrHomePrefixed(trimmedWd)) {
+      for (const variant of expandPathVariants(trimmedWd, nativeEnv)) {
+        workingDirVariants.add(variant);
+      }
+    }
+  }
+
+  const seen = new Set<string>();
+  const resolved: string[] = [];
+
+  for (const raw of rawCandidates) {
+    if (typeof raw !== 'string') continue;
+    if (CONTROL_CHAR_RE.test(raw)) continue;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('-')) continue;
+    if (!isAbsoluteOrHomePrefixed(trimmed)) continue;
+
+    const expanded = resolveQoderPathWithTilde(trimmed, nativeEnv);
+    if (!isAbsolute(expanded)) continue;
+
+    // Inspect existing filesystem entries without trusting dangling symlinks or files.
+    try {
+      lstatSync(expanded);
+      try {
+        const st = statSync(expanded);
+        if (!st.isDirectory()) continue;
+      } catch {
+        // Dangling symlink or unreadable target: fail closed.
+        continue;
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOENT' || opts.requireExistingDirectory === true) continue;
+    }
+
+    const lexical = stripTrailingSlashes(resolve(expanded));
+    const canonical = stripTrailingSlashes(canonicalizeDeepestExistingPath(expanded));
+    const candidateVariants = canonical === lexical ? [lexical] : [lexical, canonical];
+
+    if (candidateVariants.some(v => BROAD_SYSTEM_EXACT_ROOTS.has(v))) continue;
+    if (candidateVariants.some(v => FORBIDDEN_SYSTEM_SUBTREES.some(root => isPathWithin(v, root)))) continue;
+    if (candidateVariants.some(v => {
+      for (const homeRoot of homeRoots) {
+        if (isPathWithin(homeRoot, v)) return true;
+      }
+      return false;
+    })) continue;
+    if (candidateVariants.some(v => {
+      for (const root of sensitiveRoots) {
+        if (isPathWithin(v, root) || isPathWithin(root, v)) return true;
+      }
+      return false;
+    })) continue;
+    if (candidateVariants.some(v => {
+      for (const deny of denyRoots) {
+        if (isPathWithin(v, deny)) return true;
+      }
+      return false;
+    })) continue;
+    if (candidateVariants.some(v => workingDirVariants.has(v))) continue;
+
+    if (seen.has(canonical)) continue;
+    seen.add(canonical);
+    resolved.push(canonical);
+  }
+
+  return resolved;
+}
+
+export interface ResolveLaunchAdditionalDirsOptions {
+  sandboxPaths?: { readWrite?: string[]; readOnly?: string[]; deny?: string[] };
+  scratchRequested?: boolean;
+  home?: string;
+  protectedRoots?: ProtectedRoots;
+  workingDir?: string;
+  configDir: string;
+  nativeEnv?: NodeJS.ProcessEnv;
+  sensitiveRoots?: readonly string[];
+  denyPaths?: readonly string[];
+}
+
+/**
+ * Derive validated existing extra workspace directories for a worker launch
+ * from `sandboxPaths` (combining `readWrite` and `readOnly` while honoring
+ * `resolveStoredSandboxPaths`, `deny`, `sensitiveRoots`, and scratch semantics).
+ */
+export function resolveLaunchAdditionalDirs(
+  opts: ResolveLaunchAdditionalDirsOptions,
+): string[] {
+  if (opts.scratchRequested === true) return [];
+  if (!opts.sandboxPaths) return [];
+  const home = opts.home ?? resolveQoderHome(opts.nativeEnv ?? process.env);
+  const stored = resolveStoredSandboxPaths(opts.sandboxPaths, {
+    ...(opts.protectedRoots ? { roots: opts.protectedRoots } : {}),
+    home,
+  });
+  const candidates = [
+    ...(stored.lists?.readWrite ?? []),
+    ...(stored.lists?.readOnly ?? []),
+  ];
+  if (candidates.length === 0) return [];
+
+  const denyPaths = [
+    ...(opts.sandboxPaths.deny ?? []),
+    ...(opts.denyPaths ?? []),
+  ];
+  const sensitiveRoots = [
+    ...(opts.protectedRoots?.botmuxHomes ?? []),
+    ...(opts.sensitiveRoots ?? []),
+  ];
+  return resolveQoderAdditionalDirs({
+    additionalDirs: candidates,
+    workingDir: opts.workingDir,
+    configDir: opts.configDir,
+    nativeEnv: opts.nativeEnv,
+    sensitiveRoots,
+    denyPaths,
+    requireExistingDirectory: true,
+  });
+}
+
+// qoderConfigDir 的唯一实现保留在纯叶子模块 services/qoder-paths.ts（同时让
+// Dashboard 浏览器 bundle 通过 services/qoder-model-catalog.ts 不接触 node
+// 内置模块）；这里 re-export 以保持 test/qodercli-adapter.test.ts 等既有
+// `from './qodercli.js'` 导入路径。
+export { qoderConfigDir };
 
 function assertNotSymlinkConfigDir(dirPath: string): void {
   try {
@@ -96,7 +362,7 @@ export function buildQoderSpawnEnv(
 ): Record<string, string> {
   const nativeEnv = effectiveQoderEnv(env, envUnset, baseEnv);
   return {
-    QODER_CONFIG_DIR: canonicalizeConfigDir(qoderConfigDir(nativeEnv)),
+    QODER_CONFIG_DIR: canonicalizeParentPreservingLeaf(qoderConfigDir(nativeEnv)),
   };
 }
 
@@ -107,7 +373,7 @@ export function resolveQoderSkillsDir(
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): string {
   const nativeEnv = effectiveQoderEnv(env, envUnset, baseEnv);
-  return join(canonicalizePath(qoderConfigDir(nativeEnv)), 'skills');
+  return join(canonicalizeDeepestExistingPath(qoderConfigDir(nativeEnv)), 'skills');
 }
 
 export interface ForkQoderSessionOptions {
@@ -144,7 +410,7 @@ export async function forkQoderSession(
   }
   const nativeEnv = effectiveQoderEnv(opts.env, opts.envUnset);
   const explicitConfigDir = opts.configDir?.trim();
-  const resolvedConfigDir = canonicalizePath(
+  const resolvedConfigDir = canonicalizeDeepestExistingPath(
     explicitConfigDir
       ? qoderConfigDir({ ...nativeEnv, QODER_CONFIG_DIR: explicitConfigDir })
       : qoderConfigDir(nativeEnv),
@@ -186,16 +452,53 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
   const rawBin = pathOverride?.trim() || 'qodercli';
   let cachedBin: string | undefined;
   let configuredDataDir: string | undefined;
-  const activeDataDir = (): string => configuredDataDir ?? canonicalizeConfigDir(qoderConfigDir());
+  const activeDataDir = (): string => configuredDataDir ?? canonicalizeParentPreservingLeaf(qoderConfigDir());
   // Spawn/probe target must keep the lexical entry (symlink chain and argv[0]):
   // name-sensitive launchers (Volta shims, multi-hop bin/qodercli -> hop ->
   // dispatcher) key off the entry basename. resolveCommandReal would collapse
   // it to the canonical dispatcher and make those launchers exit 126.
   const nativeBin = () => (cachedBin ??= resolveCommandEntry(rawBin));
+  const detectModelCapabilities = async (
+    options?: { env?: NodeJS.ProcessEnv },
+  ): Promise<readonly DebugModelCapabilities[] | null> => {
+    try {
+      const configEnv = options?.env ?? process.env;
+      const configDir = qoderConfigDir(configEnv);
+      const bin = nativeBin();
+      let dynamicModels: QoderAcpModelInfo[] | undefined;
+      if (isAbsolute(bin)) {
+        const execEnv: NodeJS.ProcessEnv = options?.env
+          ? { ...(options.env.PATH ? {} : { PATH: process.env.PATH }), ...options.env, QODER_CONFIG_DIR: configDir }
+          : { ...process.env, QODER_CONFIG_DIR: configDir };
+        const listed = await detectModelsViaExec(
+          bin,
+          ['--list-models', '--config-dir', configDir],
+          parseQoderListModelsOutput,
+          execEnv,
+        );
+        if (listed && listed.length > 0) {
+          dynamicModels = listed.map(slug => {
+            const builtin = findQoderBuiltinModel(slug);
+            return builtin
+              ? { modelId: builtin.modelId, name: builtin.name, description: builtin.description }
+              : { modelId: slug, name: slug };
+          });
+        }
+      }
+      const capabilities = buildQoderModelCapabilities({
+        configDir,
+        ...(dynamicModels ? { dynamicModels } : {}),
+      });
+      return capabilities.length > 0 ? capabilities : null;
+    } catch {
+      return null;
+    }
+  };
 
   return {
     id: 'qodercli',
     resolvedBin: process.execPath,
+    supportsReadIsolation: true,
     get authPaths() {
       return [activeDataDir()];
     },
@@ -242,10 +545,15 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
       locale,
       model,
       reasoningEffort,
+      qoderReasoningEffort,
+      reasoningEffortOptional,
       disableCliBypass,
       turnTimeoutMs,
       forkSession,
       skillPluginDir,
+      readIsolation,
+      additionalDirs,
+      extraArgs,
       baseEnv,
       env,
       envUnset,
@@ -254,21 +562,26 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
       if (resume && forkSession && !trimmedResumeSessionId) {
         throw new Error('Qoder CLI ACP requires a source session ID to fork.');
       }
-      const nativeEnv = effectiveQoderEnv(env, envUnset, baseEnv);
+      // Under read isolation, QODER_CONFIG_DIR is pinned to <BOT_HOME>/qoder by the
+      // worker and must not be stripped by a per-bot envUnset entry.
+      const effectiveUnset = readIsolation
+        ? envUnset?.filter(key => key !== 'QODER_CONFIG_DIR')
+        : envUnset;
+      const nativeEnv = effectiveQoderEnv(env, effectiveUnset, baseEnv);
       const resolvedDir = qoderConfigDir(nativeEnv);
       // #4360: refuse a symlinked QODER_CONFIG_DIR leaf before creating it.
       assertNotSymlinkConfigDir(resolvedDir);
       // Zero-injection preflight: fail closed if the resolved global skills
       // directory already contains botmux-* skills (review R2 fix boundary).
       if (promptInjection === 'none') {
-        assertNoGlobalBotmuxSkills(join(canonicalizePath(resolvedDir), 'skills'));
+        assertNoGlobalBotmuxSkills(join(canonicalizeDeepestExistingPath(resolvedDir), 'skills'));
       }
       mkdirSync(resolvedDir, { recursive: true });
       assertNotSymlinkConfigDir(resolvedDir);
       // Inside bwrap, authPaths are bound at their canonical realpath. Passing the
       // canonical parent + leaf ensures QODER_CONFIG_DIR resolves on symlinked homes
       // without following a symlinked config directory leaf.
-      configuredDataDir = canonicalizeConfigDir(resolvedDir);
+      configuredDataDir = canonicalizeParentPreservingLeaf(resolvedDir);
 
       const args = [
         runnerArgv0('qoder-runner', resolveRunnerPath('qoder-runner.js', {
@@ -279,12 +592,24 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
         '--config-dir', configuredDataDir,
       ];
       if (workingDir) args.push('--cwd', workingDir);
+      const resolvedAddDirs = resolveQoderAdditionalDirs({
+        additionalDirs,
+        extraArgs,
+        workingDir,
+        configDir: configuredDataDir,
+        nativeEnv,
+      });
+      for (const dir of resolvedAddDirs) args.push('--add-dir', dir);
       if (resume && trimmedResumeSessionId) {
         args.push('--native-session-id', trimmedResumeSessionId);
         if (forkSession) args.push('--fork-session');
       }
       if (model?.trim()) args.push('--model', model.trim());
-      if (reasoningEffort) args.push('--effort', reasoningEffort);
+      const launchEffort = qoderReasoningEffort ?? reasoningEffort;
+      if (launchEffort) {
+        args.push('--effort', launchEffort);
+        if (reasoningEffortOptional === true) args.push('--effort-optional');
+      }
       args.push('--permission-mode', disableCliBypass ? 'default' : 'yolo');
       if (turnTimeoutMs && turnTimeoutMs > 0) args.push('--turn-timeout-ms', String(turnTimeoutMs));
       if (promptInjection !== 'none') {
@@ -303,6 +628,11 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
           builtinSkillBlock: builtinSkillBlockForInjectsSessionContext(larkAppId, locale, {
             asksViaHook: false,
             whiteboardEnabled: whiteboardEnabled(),
+            launch: {
+              cliId: 'qodercli',
+              backendType: 'pty',
+              redirected: readIsolation === true,
+            },
           }),
           cliId: 'qodercli',
         });
@@ -376,5 +706,9 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
     systemHints: [],
     altScreen: false,
     modelChoices: CLI_MODEL_CHOICES.qodercli,
+    detectModelCapabilities,
+    async detectModels(options?: CliModelDetectionOptions): Promise<readonly string[] | null> {
+      return capabilitySlugs(await detectModelCapabilities({ env: options?.env }));
+    },
   };
 }

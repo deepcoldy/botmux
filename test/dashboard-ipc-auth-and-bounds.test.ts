@@ -683,7 +683,7 @@ describe('requireBoundBot guard (unbound daemon)', () => {
     ['GET', '/api/entry-agent-stats'], ['GET', '/api/feishu-mention-agent'], ['PUT', '/api/feishu-mention-agent'],
     ['PUT', '/api/session-group-naming-config'], ['GET', '/api/session-group-naming-config'], ['PUT', '/api/bot-env-policy'],
     ['PUT', '/api/bot-codex-auth-sync'], ['PUT', '/api/bot-trigger-user-auth'], ['GET', '/api/bot-trigger-user-auth-status'],
-    ['DELETE', '/api/bot-trigger-user-auth/users/:openId'], ['PUT', '/api/bot-session-owner-reminder'],
+    ['GET', '/api/bot-trigger-user-auth/users'], ['DELETE', '/api/bot-trigger-user-auth/users/:openId'], ['PUT', '/api/bot-session-owner-reminder'],
     ['PUT', '/api/bot-sandbox'], ['PUT', '/api/bot-sandbox-paths'], ['PUT', '/api/bot-read-isolation'],
     ['PUT', '/api/bot-backend-type'], ['PUT', '/api/bot-working-dir-mode'], ['POST', '/api/groups/create'],
     ['POST', '/api/groups/transfer-owner'],

@@ -4,6 +4,13 @@
 // 类型只从 core 模型 type-import：那个模块会连带拉进 lark-hosts 等服务端代码，
 // 值导入会把它们打进浏览器 bundle。files.js 不依赖任何模块，可以值导入。
 import { boardFileKind, type BoardFileKind } from '../../core/decision-board/files.js';
+import {
+  normalizeBoardSteps,
+  summarizeBoardSteps,
+  type BoardStep,
+  type BoardStepStatus,
+  type BoardStepSummary,
+} from '../../core/decision-board/steps.js';
 // overview.js 同样只 type-import 模型、不引服务端代码，可以值导入。
 import {
   boardCheckStatus,
@@ -53,6 +60,9 @@ export type {
   BoardItem,
   BoardState,
   BoardView,
+  BoardStep,
+  BoardStepStatus,
+  BoardStepSummary,
   StewardConfig,
   StewardGuideMode,
 };
@@ -124,6 +134,77 @@ export interface BoardItemSummary extends BoardItem, ItemTaskFields {
   parent?: BoardItemRef;
   /** 直接子任务的完成情况（按整张看板算）；没有子任务或旧 daemon 不带。 */
   childStats?: ChildStats;
+  /** 直接子任务引用，供自动派生分步骤进度；旧 daemon 不带。 */
+  children?: BoardItemRef[];
+}
+
+// ─── 分步骤进度 ──────────────────────────────────────────────────────────────
+
+export interface BoardStepView extends BoardStep {
+  /** 从直接子任务派生时保留编号，详情页点击可跳到该子任务。 */
+  childSeq?: number;
+}
+
+export interface BoardStepsView {
+  steps: BoardStepView[];
+  summary: BoardStepSummary;
+  derived: boolean;
+}
+
+/** 显式 steps 优先；没有显式步骤时把直接子任务映射为步骤。 */
+export function boardStepsView(
+  item: Pick<BoardItem, 'steps'>,
+  children: readonly BoardItemRef[] | undefined,
+): BoardStepsView {
+  const explicit = normalizeBoardSteps(item.steps ?? null);
+  if (explicit.ok && explicit.value?.length) {
+    const steps = explicit.value.map(step => ({ ...step }));
+    return { steps, summary: summarizeBoardSteps(steps), derived: false };
+  }
+  const statusFor = (state: BoardState): BoardStepStatus => {
+    if (state === 'done') return 'done';
+    if (state === 'closed') return 'skipped';
+    if (state === 'active') return 'active';
+    return 'blocked';
+  };
+  const steps = (children ?? []).map(child => ({
+    label: child.title,
+    status: statusFor(child.state),
+    childSeq: child.seq,
+    ...(child.stage ? { note: child.stage } : {}),
+  }));
+  return { steps, summary: summarizeBoardSteps(steps), derived: true };
+}
+
+/** 确认关闭时显示的直接未结束子任务数；详情有 children 时以实际列表为准。 */
+export function openBoardChildCount(item: {
+  childStats?: ChildStats;
+  children?: readonly BoardItemRef[];
+}): number {
+  if (item.children) return item.children.filter(child => !isBoardItemEnded(child.state)).length;
+  const stats = item.childStats;
+  return stats ? Math.max(0, stats.total - stats.done - stats.closed) : 0;
+}
+
+export const BOARD_STEP_STATUS_LABEL_KEYS: Readonly<Record<BoardStepStatus, string>> = {
+  pending: 'decisionBoard.stepPending',
+  active: 'decisionBoard.stepActive',
+  done: 'decisionBoard.stepDone',
+  blocked: 'decisionBoard.stepBlocked',
+  skipped: 'decisionBoard.stepSkipped',
+};
+
+export function boardStepSummaryText(summary: BoardStepSummary, tr: Translate): string {
+  const base = tr('decisionBoard.stepProgress', { done: summary.completed, total: summary.total });
+  if (summary.blocked) return tr('decisionBoard.stepCurrentBlocked', { label: summary.blocked.label, summary: base });
+  if (summary.current) return tr('decisionBoard.stepCurrent', { label: summary.current.label, summary: base });
+  if (summary.allDone) return tr('decisionBoard.stepAllDone', { summary: base });
+  if (summary.allFinished) return tr('decisionBoard.stepAllFinished', { summary: base });
+  return base;
+}
+
+export function boardStepListTitle(steps: readonly BoardStep[], tr: Translate): string {
+  return steps.map((step, index) => `${index + 1}. ${step.label} — ${tr(BOARD_STEP_STATUS_LABEL_KEYS[step.status])}${step.note ? ` — ${step.note}` : ''}`).join('\n');
 }
 
 // ─── 事项关联的群 ─────────────────────────────────────────────────────────────
@@ -822,6 +903,8 @@ export function boardErrorText(body: unknown, status: number, tr: Translate, loc
 export interface StewardForm {
   enabled: boolean;
   chatId: string;
+  dispatchChatId?: string;
+  workerBot?: string;
   guideMode: StewardGuideMode;
   guideText: string;
   taskBoardCard?: boolean;
@@ -842,6 +925,8 @@ export function stewardFormFrom(cfg: StewardConfig | null | undefined): StewardF
   return {
     enabled: cfg?.enabled === true,
     chatId: cfg?.chatId ?? '',
+    dispatchChatId: cfg?.dispatchChatId ?? '',
+    workerBot: cfg?.workerBot ?? '',
     guideMode: cfg?.guideMode === 'replace' ? 'replace' : 'append',
     guideText: cfg?.guideText ?? '',
     taskBoardCard: cfg?.taskBoardCard === true,
@@ -865,6 +950,8 @@ export function stewardPayload(form: StewardForm): StewardConfig | null {
   const value: StewardConfig = {
     enabled: form.enabled,
     ...(chatId ? { chatId } : {}),
+    ...(form.dispatchChatId?.trim() ? { dispatchChatId: form.dispatchChatId.trim() } : {}),
+    ...(form.workerBot?.trim() ? { workerBot: form.workerBot.trim() } : {}),
     ...(form.guideMode === 'replace' ? { guideMode: 'replace' as const } : {}),
     ...(guideText ? { guideText } : {}),
     ...(form.taskBoardCard ? { taskBoardCard: true } : {}),
@@ -875,7 +962,7 @@ export function stewardPayload(form: StewardForm): StewardConfig | null {
     ...(form.closeHints ? { closeHints: true } : {}),
     ...(form.taskHints ? { taskHints: true } : {}),
   };
-  if (!value.enabled && !value.chatId && !value.guideMode && !value.guideText
+  if (!value.enabled && !value.chatId && !value.dispatchChatId && !value.workerBot && !value.guideMode && !value.guideText
     && value.autoJoinNewGroups !== false && value.autoJoinSoloGroups !== true && value.closeHints !== true
     && value.decisionCards !== false && value.taskHints !== true && value.taskBoardCard !== true && !value.vars) return null;
   return value;

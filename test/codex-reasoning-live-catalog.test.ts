@@ -117,12 +117,18 @@ describe('paths without a catalogue keep what the table cannot refute', () => {
       { larkAppId: 'future-max', larkAppSecret: 's', cliId: 'codex', model: FUTURE, reasoningEffort: 'max' },
       { larkAppId: 'future-ultra-app', larkAppSecret: 's', cliId: 'codex-app', model: FUTURE, reasoningEffort: 'ultra' },
       { larkAppId: 'luna-ultra', larkAppSecret: 's', cliId: 'codex', model: 'gpt-6-luna', reasoningEffort: 'ultra' },
+      { larkAppId: 'prefix-luna-ultra', larkAppSecret: 's', cliId: 'codex', model: 'gateway/gpt-6-luna', reasoningEffort: 'ultra' },
+      { larkAppId: 'prefix-luna-max', larkAppSecret: 's', cliId: 'codex', model: 'custom.gateway/gpt-6-luna', reasoningEffort: 'max' },
       { larkAppId: 'default-max', larkAppSecret: 's', cliId: 'codex', reasoningEffort: 'max' },
     ]));
     const effort = (id: string) => configs.find(config => config.larkAppId === id)?.reasoningEffort;
     expect(effort('future-max')).toBe('max');
     expect(effort('future-ultra-app')).toBe('ultra');
     expect(effort('luna-ultra')).toBeUndefined();
+    // Prefix-mapped names have no direct table row for the full slug: a level
+    // a catalogue-backed save accepted must survive config reload (R2 P2).
+    expect(effort('prefix-luna-ultra')).toBe('ultra');
+    expect(effort('prefix-luna-max')).toBe('max');
     expect(effort('default-max')).toBeUndefined();
   });
 
@@ -390,6 +396,30 @@ describe('Dashboard offers, saves and keeps catalogue levels', () => {
         .resolves.toMatchObject({ status: 200, body: { ok: true } });
       expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({ model: FUTURE, reasoningEffort: 'max' });
       expect(loadBotConfigs()[0]).toMatchObject({ model: FUTURE, reasoningEffort: 'max' });
+    });
+
+    it('keeps a catalogue-verified wider level for a prefixed slug after prefix normalization', async () => {
+      // R2 P2 regression for the provider-prefix fix: the static table query
+      // strips gateway prefixes as a fallback, but the fake runtime catalogue
+      // here answers for the FULL prefixed slug and advertises ultra (the bare
+      // gpt-6-luna row stops at max). The save must stay 200 and the persisted
+      // pair must survive reload instead of being dropped by the keep-rule.
+      writeCatalog([{ slug: 'gateway/gpt-6-luna', levels: SIX }]);
+      await expect(save({ cliId: 'codex', model: 'gateway/gpt-6-luna', reasoningEffort: 'ultra' }))
+        .resolves.toMatchObject({ status: 200, body: { ok: true } });
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0])
+        .toMatchObject({ model: 'gateway/gpt-6-luna', reasoningEffort: 'ultra' });
+      expect(loadBotConfigs()[0])
+        .toMatchObject({ model: 'gateway/gpt-6-luna', reasoningEffort: 'ultra' });
+
+      // The same prefixed name without a catalogue answer still gets the PR's
+      // restored five-level row: max saves, ultra is refused by the static row.
+      writeCatalog([{ slug: FUTURE, levels: SIX }]);
+      clearCodexServiceTierCatalogCache();
+      await expect(save({ cliId: 'codex', model: 'gateway/gpt-6-luna', reasoningEffort: 'max' }))
+        .resolves.toMatchObject({ status: 200, body: { ok: true } });
+      await expect(save({ cliId: 'codex', model: 'gateway/gpt-6-luna', reasoningEffort: 'ultra' }))
+        .resolves.toMatchObject({ status: 400 });
     });
 
     it('/botconfig field writes judge the pair against the same catalogue and keep it on unrelated saves', async () => {

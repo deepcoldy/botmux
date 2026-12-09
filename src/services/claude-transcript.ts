@@ -23,6 +23,7 @@ import { boundSubjectForTransport, subjectFromInputObject } from './cot-subject.
 // provider-retry-hint 同样零依赖（只用语言内建）。
 import { parseProviderRetryAtMs } from './provider-retry-hint.js';
 import { PROMPT_CACHE_KEEPALIVE_TAG } from './prompt-cache-policy.js';
+import { unwrapClaudePastedContent } from '../utils/prompt-display-strip.js';
 
 /** Read the session identity published by one live Claude Code process. */
 export function readClaudeSessionMeta(
@@ -644,10 +645,35 @@ export type ClaudeTerminalOutcome =
      *  request may be retried (gateway "available at", Retry-After, "try
      *  again in 30s"). Absent when it names no usable time. */
     retryAtMs?: number;
+    /** The failure is Claude Code's API safety-refusal frame
+     *  ({@link isClaudeRefusalErrorEvent}). The error code stays the generic
+     *  one; only an opt-in quota fallback chain reads this. */
+    safetyRefusal?: true;
   }
   | { status: 'ambiguous'; errorCode: string; retryable: false }
   | { status: 'cancelled'; errorCode: 'user_interrupted'; retryable: false }
   | { status: 'rate_limited'; errorCode: 'provider_rate_limited'; retryable: false };
+
+/**
+ * Claude Code's own structured record of a turn ending on an API safety
+ * refusal: the assistant error frame it writes when the stream stops with
+ * `stop_reason: "refusal"` and no fallback retry runs, either because none is
+ * configured or because its own fallback model refused too. Same predicate
+ * Claude Code applies to its turn result:
+ *
+ *     {"type":"assistant","isApiErrorMessage":true,"error":"invalid_request",
+ *      "message":{"stop_reason":"refusal","stop_details":{"category":"cyber",…},…}}
+ *
+ * A refusal its fallback retried leaves a `system/model_refusal_fallback`
+ * record instead, and a model answering "I can't help with that" in text is an
+ * ordinary reply; neither matches. A gateway that rewrites the refusal into a
+ * plain API error drops `stop_reason` and does not match either.
+ */
+export function isClaudeRefusalErrorEvent(ev: TranscriptEvent | null | undefined): boolean {
+  if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev) || ev.isSidechain === true) return false;
+  return ev.isApiErrorMessage === true && hasTranscriptRole(ev, 'assistant')
+    && ev.message?.stop_reason === 'refusal';
+}
 
 function normalizedApiErrorCode(ev: TranscriptEvent): string {
   return String(ev.error ?? '').trim().toLowerCase();
@@ -716,6 +742,11 @@ export function classifyClaudeTerminalEvent(
     };
   }
   if (ev.isApiErrorMessage === true) {
+    // Before the generic 4xx branch, with the code that branch gives the
+    // frame's `invalid_request`: callers that predate the flag see no change.
+    if (isClaudeRefusalErrorEvent(ev)) {
+      return { status: 'failed', errorCode: 'provider_invalid_request', retryable: false, safetyRefusal: true };
+    }
     const code = normalizedApiErrorCode(ev);
     const status = ev.apiErrorStatus;
     if (code.includes('auth') || status === 401 || status === 407) {
@@ -2695,20 +2726,40 @@ export function normaliseForFingerprint(s: string): string {
 
 /**
  * Normalisation candidates for input read back from a CLI transcript.
- * The first candidate is always the legacy identity above. The second drops
- * at most one backslash immediately before each LF/CRLF, tolerating the
- * soft-newline markers that CLIs can leave behind (e.g. Ink paste bursts).
+ * The first two candidates preserve the original raw-text contract: legacy
+ * identity, then at most one backslash dropped before each LF/CRLF. Consumers
+ * such as Cursor rely on those exact positions for soft-newline attribution.
  *
- * The second candidate is comparison-only: never use it to create a mark, a
- * persisted hash, or full-content consumption evidence. In particular, a
- * genuine line-ending backslash remains significant in the first candidate,
- * while N genuine backslashes plus one residual marker still normalise back
- * to N in the second.
+ * Claude's real pasted_content transport shell adds unwrapped legacy/residue
+ * variants only after those raw candidates. Residue variants are comparison-only:
+ * never use them to create a mark, a persisted hash, or consumption evidence.
+ * Exact-consumption roles are exposed separately by the candidate-set view below,
+ * rather than inferred from an appended candidate's array position. A genuine
+ * line-ending backslash remains significant in the raw first candidate throughout.
  */
-export function normaliseTranscriptFingerprintCandidates(s: string): string[] {
+export function normaliseTranscriptFingerprintCandidateSet(s: string): {
+  candidates: string[];
+  /** Complete values that may prove exact consumption (never residue variants). */
+  exactCandidates: string[];
+} {
   const legacy = normaliseForFingerprint(s);
   const withoutSoftNewlineResidue = normaliseForFingerprint(s.replace(/\\(?=\r?\n)/g, ''));
-  return withoutSoftNewlineResidue === legacy ? [legacy] : [legacy, withoutSoftNewlineResidue];
+  const candidates = withoutSoftNewlineResidue === legacy ? [legacy] : [legacy, withoutSoftNewlineResidue];
+  const exactCandidates = [legacy];
+  const unwrapped = unwrapClaudePastedContent(s);
+  if (unwrapped !== s) {
+    const unwrappedLegacy = normaliseForFingerprint(unwrapped);
+    const unwrappedWithoutResidue = normaliseForFingerprint(unwrapped.replace(/\\(?=\r?\n)/g, ''));
+    for (const candidate of [unwrappedLegacy, unwrappedWithoutResidue]) {
+      if (!candidates.includes(candidate)) candidates.push(candidate);
+    }
+    if (!exactCandidates.includes(unwrappedLegacy)) exactCandidates.push(unwrappedLegacy);
+  }
+  return { candidates, exactCandidates };
+}
+
+export function normaliseTranscriptFingerprintCandidates(s: string): string[] {
+  return normaliseTranscriptFingerprintCandidateSet(s).candidates;
 }
 
 /**

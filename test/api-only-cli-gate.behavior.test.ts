@@ -190,4 +190,25 @@ d('root-dispatch transport gate — behavioral, tamper-resistant (built CLI)', (
     expect(out).not.toMatch(/this managed turn has no Feishu transport/);
     writeAncestryMarker(VIRTUAL_SID);
   });
+
+  it('native WeCom send path refuses an ancestry/env session conflict before dispatching (cross-session guard)', () => {
+    // The native-gateway send branch intentionally bypasses the Feishu transport
+    // gate (a WeCom core session is apiOnly/virtual by design), but it must
+    // still honor the tamper-resistant ancestry-vs-env conflict verdict. The
+    // marker at THIS test process names session A; the spawned CLI's ppid is
+    // this process, while BOTMUX_SESSION_ID names a different session B.
+    writeAncestryMarker(VIRTUAL_SID);
+    const nativeDataDir = join(DATA_DIR, 'native-gateway-core-mark');
+    mkdirSync(nativeDataDir, { recursive: true });
+    writeFileSync(join(nativeDataDir, '.native-gateway-core'), '{"schemaVersion":1}\n');
+    const envSessionB = 'sess_behavior_conflict_B_4851';
+    const { code, out } = runCli(['send', 'hello'], {
+      BOTMUX_CORE_ONLY_DATA_DIR: nativeDataDir,
+      BOTMUX_SESSION_ID: envSessionB,
+    });
+    expect(code, `conflict send exit code, output: ${out}`).toBe(2);
+    expect(out).toMatch(/ancestor process marker names session/);
+    expect(out).toContain(VIRTUAL_SID);
+    expect(out).toContain(envSessionB);
+  });
 });

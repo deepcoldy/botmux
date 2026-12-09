@@ -395,6 +395,12 @@ export interface CliAdapter {
      *  others ignore. Note the accepted set is per-CLI: `ultra` is codex/traex
      *  only — Claude Code rejects it with a warning, so its adapter filters. */
     reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+    /** Qoder-only persisted intent; takes precedence over the legacy Codex
+     * field only in the qodercli adapter. Other adapters ignore this field. */
+    qoderReasoningEffort?: import('../../services/qoder-model-catalog.js').QoderReasoningEffort;
+    /** Qoder only: true when an inherited preference may be omitted on an
+     * incompatible model; explicit topic pin effort must fail observably. */
+    reasoningEffortOptional?: boolean;
     /** Codex App only: whether its runner may use the bare local
      * `codex debug models` catalogue when a missing-thread resume falls back to
      * a fresh thread/start. False for wrappers, Codex profiles and remote
@@ -490,6 +496,11 @@ export interface CliAdapter {
     envUnset?: readonly string[];
     /** Extra arguments passed to the CLI via CLI_EXTRA_ARGS or configuration. */
     extraArgs?: string[];
+    /** Additional workspace directories explicitly allowed for this session
+     *  (e.g. validated directory entries from `sandboxPaths.readWrite` /
+     *  `readOnly`). Adapters whose CLI supports multi-directory workspace flags
+     *  (such as Qoder CLI `--add-dir`) forward sanitized entries; others ignore it. */
+    additionalDirs?: readonly string[];
     /** Explicit project trust override passed down to adapters with trust policies. */
     trustOverride?: boolean;
     /** Project trust state from session context if resolved. */
@@ -1545,6 +1556,9 @@ export interface StructuredBridgeDrainResult {
   /** Driver-owned incremental state. The worker hands it back verbatim as
    *  {@link StructuredBridgeDrainContext.state} and never looks inside. */
   state?: unknown;
+  /** Driver re-anchored into a new byte coordinate system (Antigravity).
+   *  Recovery must discard old-generation byte-floor comparisons. */
+  reanchored?: boolean;
   /** Background tasks started / stopped in this byte range (Grok). */
   backgroundTasks?: BackgroundTaskSignals;
 }

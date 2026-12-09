@@ -19,6 +19,7 @@ import { BotMultiSelect } from './bot-multi-select.js';
 import { confirm } from './confirm-modal.js';
 import { toast } from './toast.js';
 import {
+  catalogModelLabels,
   createRefreshGate,
   cliSearchTerms,
   fallbackCliOptionsState,
@@ -30,6 +31,7 @@ import {
   selectedCliOption,
   type BotDefaultsRow,
   type CliOptionsState,
+  type ModelCapabilities,
 } from './bot-defaults.js';
 import { lookupCliSelection } from '../../setup/cli-selection.js';
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
@@ -149,7 +151,8 @@ function diffValue(tr: Translate, cliState: CliOptionsState, field: AgentDiffFie
     case 'workspaceMode': return workspaceModeLabel(tr, value);
     case 'sandboxMode': return sandboxModeLabel(tr, value);
     case 'backendType': return backendLabel(tr, value);
-    case 'autoWorktree': return value === 'true' ? tr('agents.valueOn') : tr('agents.valueOff');
+    case 'autoWorktree':
+    case 'autoWorktreeNotify': return value === 'true' ? tr('agents.valueOn') : tr('agents.valueOff');
     case 'startupCommands': return value ? value.split('\n').join(' / ') : tr('agents.valueNone');
     case 'promptInjection': return value === 'none' ? tr('agents.valueOn') : tr('agents.valueOff');
     default: return value || tr('agents.valueDefault');
@@ -199,6 +202,7 @@ export function summarizeSync(tr: Translate, results: readonly BotSyncResult[], 
     const reason = error === 'offline' ? tr('agents.stateOffline')
       : error === 'zero_prompt_unsupported' ? tr('agents.syncZeroPromptUnsupported')
         : error === 'reply_delivery_unsupported' ? tr('botDefaults.replyDeliverySaveUnsupported')
+          : error === 'auto_worktree_notify_unconfirmed' ? tr('botDefaults.autoWorktreeNotifyUnconfirmed')
           : error;
     parts.push(tr('agents.syncSomeFailed', { failed: failed.length, total: results.length, name, reason }));
   }
@@ -699,7 +703,7 @@ type Draft = {
   name: string;
   description: string;
   exec: { on: boolean; cliId: string; model: string; reasoningEffort: string; configDir: string };
-  workspace: { on: boolean; mode: AgentWorkspaceMode; workingDir: string; autoWorktree: boolean };
+  workspace: { on: boolean; mode: AgentWorkspaceMode; workingDir: string; autoWorktree: boolean; autoWorktreeNotify?: boolean };
   sandbox: { on: boolean; mode: (typeof AGENT_SANDBOX_MODES)[number] };
   backend: { on: boolean; backendType: string };
   startup: { on: boolean; text: string };
@@ -722,6 +726,7 @@ function draftFromAgent(agent: AgentProfile): Draft {
       mode: agent.workspace?.mode ?? 'default',
       workingDir: agent.workspace?.workingDir ?? '',
       autoWorktree: agent.workspace?.autoWorktree ?? false,
+      autoWorktreeNotify: agent.workspace ? agent.workspace.autoWorktreeNotify : true,
     },
     sandbox: { on: !!agent.sandbox, mode: agent.sandbox?.mode ?? 'off' },
     backend: { on: !!agent.backend, backendType: agent.backend?.backendType ?? '' },
@@ -747,6 +752,7 @@ function inputFromDraft(draft: Draft): AgentInput {
         mode: draft.workspace.mode,
         workingDir: draft.workspace.mode === 'off' ? '' : draft.workspace.workingDir.trim(),
         autoWorktree: draft.workspace.mode === 'default' && draft.workspace.autoWorktree,
+        ...(draft.workspace.autoWorktreeNotify !== undefined ? { autoWorktreeNotify: draft.workspace.autoWorktreeNotify } : {}),
       },
     } : {}),
     ...(draft.sandbox.on ? { sandbox: { mode: draft.sandbox.mode } } : {}),
@@ -904,6 +910,7 @@ function AgentEditor(props: {
               mode={draft.workspace.mode}
               workingDir={draft.workspace.workingDir}
               autoWorktree={draft.workspace.autoWorktree}
+              autoWorktreeNotify={draft.workspace.autoWorktreeNotify}
               disabled={disabled}
               onChange={value => patch('workspace', value)}
             />
@@ -1077,11 +1084,25 @@ export function ExecFields(props: {
 }) {
   const tr = useT();
   const { draft, cliState } = props;
-  const [detected, setDetected] = useState<{ key: string; models: string[]; live: number; replace: boolean } | null>(null);
+  const [detected, setDetected] = useState<{
+    key: string;
+    models: string[];
+    modelCapabilities?: ModelCapabilities[];
+    live: number;
+    replace: boolean;
+  } | null>(null);
   useEffect(() => {
     let stale = false;
     void fetchDetectedModels(draft.cliId).then(result => {
-      if (!stale) setDetected({ key: draft.cliId, models: result?.models ?? [], live: result?.source === 'live' ? result.models.length : 0, replace: result?.claudePickerReplace === true });
+      if (!stale) {
+        setDetected({
+          key: draft.cliId,
+          models: result?.models ?? [],
+          modelCapabilities: result?.modelCapabilities,
+          live: result?.source === 'live' ? result.models.length : 0,
+          replace: result?.claudePickerReplace === true,
+        });
+      }
     });
     return () => { stale = true; };
   }, [draft.cliId]);
@@ -1133,6 +1154,11 @@ export function ExecFields(props: {
             key={draft.cliId}
             value={draft.model}
             options={candidates}
+            modelLabels={catalogModelLabels(
+              candidates,
+              detected?.key === draft.cliId ? detected.modelCapabilities : undefined,
+              draft.cliId,
+            )}
             disabled={props.disabled || (option?.gateway === 'ttadk' && option.acceptsModel === false)}
             busy={detected?.key !== draft.cliId}
             dataInput="agentExecModel"

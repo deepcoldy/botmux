@@ -20,8 +20,13 @@ vi.mock('../src/core/cost-calculator.js', () => ({
   })),
 }));
 
+vi.mock('../src/services/todo-state.js', () => ({
+  readSessionOpenTodos: vi.fn(() => null),
+}));
+
+import { readSessionOpenTodos } from '../src/services/todo-state.js';
 import { getSessionUsageWithContext } from '../src/core/cost-calculator.js';
-import { composeRowFromActive, composeRowFromClosed, composeRowFromPersistedActive } from '../src/core/dashboard-rows.js';
+import { bulkDashboardRowOptions, composeRowFromActive, composeRowFromClosed, composeRowFromPersistedActive } from '../src/core/dashboard-rows.js';
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -129,21 +134,29 @@ describe('dashboard SessionRow token usage', () => {
     });
   });
 
-  it('can skip expensive token scans for bulk session list snapshots', () => {
-    const active = composeRowFromActive(makeDs(), { includeTokenUsage: false });
+  it('skips both transcript TODO and token reads for bulk session list snapshots', () => {
+    const active = composeRowFromActive(makeDs(), bulkDashboardRowOptions);
     const persisted = composeRowFromPersistedActive({
       ...makeDs().session,
       status: 'active',
-    }, { includeTokenUsage: false });
+    }, bulkDashboardRowOptions);
     const closed = composeRowFromClosed({
       ...makeDs().session,
       status: 'closed',
-    }, { includeTokenUsage: false });
+    }, bulkDashboardRowOptions);
 
     expect(active.tokenUsage).toBeNull();
     expect(persisted.tokenUsage).toBeNull();
     expect(closed.tokenUsage).toBeNull();
     expect(getSessionUsageWithContext).not.toHaveBeenCalled();
+    expect(readSessionOpenTodos).not.toHaveBeenCalled();
+    const ds = makeDs();
+    const todos = { total: 1, done: 0, remaining: 1, hasInProgress: true, items: [] };
+    vi.mocked(readSessionOpenTodos).mockReturnValueOnce(todos);
+    expect(composeRowFromActive(ds).openTodos).toEqual(todos);
+    expect(composeRowFromActive(ds, bulkDashboardRowOptions).openTodos).toEqual(todos);
+    expect(readSessionOpenTodos).toHaveBeenCalledTimes(1);
+    expect(getSessionUsageWithContext).toHaveBeenCalledTimes(1);
   });
 
   it('keeps closed token usage visible even when bulk scans are disabled', () => {

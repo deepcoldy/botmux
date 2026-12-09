@@ -1,7 +1,9 @@
 import { existsSync, statSync, openSync, readSync, closeSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { assertNoGlobalBotmuxSkills } from '../../skills/zero-injection.js';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { normalizeCliConfigDir } from '../../core/cli-config-dir.js';
+import { expandHomePath } from '../../utils/working-dir.js';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { resolveCommand } from './registry.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
@@ -9,7 +11,7 @@ import { wrapBracketedPaste } from './tui-input.js';
 import { capabilitySlugs, type DebugModelCapabilities } from './model-catalog-json.js';
 import { loadCodexServiceTierCatalog } from '../../services/codex-service-tier-catalog.js';
 import type { CliAdapter, PtyHandle, StructuredBridgeSpec, WriteInputContext } from './types.js';
-import { codexHistoryPath, codexHome, codexSessionsRoot } from '../../services/codex-paths.js';
+import { codexHome } from '../../services/codex-paths.js';
 import { watchNativeSessionIndex } from '../../services/native-session-index.js';
 import {
   drainCodexRollout,
@@ -234,12 +236,13 @@ async function waitForHistoryAppend(
   return { found: false };
 }
 
-function latestCodexSessionForBotmuxSession(botmuxSessionId: string): string | undefined {
+function latestCodexSessionForBotmuxSession(botmuxSessionId: string, home?: string): string | undefined {
   // Resume must find the mapping however old it is, so no tail cap; the lookup
   // is a bounded-memory newest-first scan that stops at the first hit, and a
   // mention without a session_id falls through to an older one.
   return findCodexSessionIdByBotmuxSessionId(botmuxSessionId, {
     maxTailBytes: Number.POSITIVE_INFINITY,
+    codexHome: home,
     skipUnmapped: true,
   });
 }
@@ -257,7 +260,10 @@ export const codexBridgeSpec: StructuredBridgeSpec = {
   spawn: { sessionId: 'cli', baseline: 'resume-aware', appServerShare: true },
 };
 
-export function createCodexAdapter(pathOverride?: string): CliAdapter {
+export function createCodexAdapter(pathOverride?: string, configDir?: string): CliAdapter {
+  const normalizedDir = normalizeCliConfigDir(configDir);
+  const explicitHome = normalizedDir ? resolve(expandHomePath(normalizedDir)) : undefined;
+  const dataHome = () => explicitHome ?? codexHome();
   // resolvedBin is lazy: setup constructs adapters only to read static
   // modelChoices and must not shell out (see resolveCommand); the binary path
   // is a spawn-time concern.
@@ -269,7 +275,7 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
     try {
       return await loadCodexServiceTierCatalog({
         cliBin: (cachedBin ??= resolveCommand(rawBin)),
-        env: options?.env,
+        env: explicitHome ? { ...(options?.env ?? process.env), CODEX_HOME: explicitHome } : options?.env,
       });
     } catch {
       return null;
@@ -277,11 +283,15 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
   };
   return {
     id: 'codex',
-    bridgeSpec: codexBridgeSpec,
+    bridgeSpec: explicitHome ? {
+      ...codexBridgeSpec,
+      locate: { ...codexBridgeSpec.locate, bySessionId: sessionId => findCodexRolloutBySessionId(sessionId, { codexHome: explicitHome }) },
+    } : codexBridgeSpec,
+    ...(explicitHome ? { spawnEnv: { CODEX_HOME: explicitHome } } : {}),
     // codex_core renders the hook-review flow classifyStuckPage recognises.
     stuckPageFamily: 'codex-family',
     mcpGateway: {
-      get configPath(): string { return join(codexHome(), 'config.toml'); },
+      get configPath(): string { return join(dataHome(), 'config.toml'); },
       format: 'codex-toml',
     },
     // codex 0.137's own filesystem profile can't express a read blocklist, so
@@ -306,12 +316,12 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
     // drops this host authPath (authPathsSurvivingCliDataRedirect) — codex then
     // reads/writes its DBs under CODEX_HOME=BOT_HOME/codex instead, and exposing
     // the host ~/.codex would only leak history/sessions it never touches.
-    authPaths: ['~/.codex'],
+    authPaths: [explicitHome ?? '~/.codex'],
     get resolvedBin(): string { return (cachedBin ??= resolveCommand(rawBin)); },
 
     buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, quietResume, forkSession, workingDir, model, modelProviderBaseUrlOverride, reasoningEffort, serviceTier, codexProfile, disableCliBypass, bypassHookTrust, hideRateLimitModelNudge, readIsolation, remoteWsUrl, remoteThreadId, shellSubprocessEnv, promptInjection }) {
       if (promptInjection === 'none') {
-        assertNoGlobalBotmuxSkills(join(codexHome(), 'skills'));
+        assertNoGlobalBotmuxSkills(join(dataHome(), 'skills'));
       }
       // Hybrid RPC input mode: attach this TUI to the botmux-owned app-server
       // thread. User input is delivered out-of-band via JSON-RPC (turn/start,
@@ -459,7 +469,7 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
         ? [...baseArgs, ...cwdTrustArgs, '-C', workingDir]
         : baseArgs;
       const codexSessionId = resume
-        ? resumeSessionId ?? latestCodexSessionForBotmuxSession(sessionId)
+        ? resumeSessionId ?? latestCodexSessionForBotmuxSession(sessionId, dataHome())
         : undefined;
       // Session fork: `codex fork <id>` copies the source rollout up to its tip
       // into a NEW rollout + session id (session_meta records forked_from_id),
@@ -489,15 +499,17 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
       // UUID, not the botmux sessionId. Prefer the persisted cliSessionId;
       // fall back to scanning ~/.codex/history.jsonl for the most recent
       // codex session id that referenced this botmux session.
-      const sid = cliSessionId ?? latestCodexSessionForBotmuxSession(sessionId);
+      const sid = cliSessionId ?? latestCodexSessionForBotmuxSession(sessionId, dataHome());
       if (!sid) return null;
       return `codex resume ${sid}`;
     },
 
+    buildResumeCommandEnv: () => explicitHome ? { CODEX_HOME: explicitHome } : undefined,
+
     /** Import path: scan the rollout files under `<CODEX_HOME>/sessions` for
      *  resumable sessions (session_meta carries the resume id + cwd). */
     listResumableSessions({ limit, exclude }) {
-      return discoverRolloutSessions(codexSessionsRoot(), limit, exclude);
+      return discoverRolloutSessions(join(dataHome(), 'sessions'), limit, exclude);
     },
 
     writeInputDefersPreparation: true,
@@ -510,7 +522,7 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
       // human can submit/replace the draft or open backtrack before a delayed
       // Enter. Receipt checks below are read-only, including after an
       // ambiguous transport result.
-      const historyPath = codexHistoryPath();
+      const historyPath = join(dataHome(), 'history.jsonl');
       const baseByte = currentFileSize(historyPath);
 
       // Ownership filter for the shared global history.jsonl. An external App
@@ -637,7 +649,7 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
     buildSessionRenameCommand: (title) => `/rename ${title}`,
     sessionRenameSurface: codexSessionRenameSurface,
     watchSessionRename: (command, { getCliSessionId, fromByte }) => watchNativeSessionIndex(
-      join(codexHome(), 'session_index.jsonl'), command.replace(/^\/rename /, ''), getCliSessionId, fromByte,
+      join(dataHome(), 'session_index.jsonl'), command.replace(/^\/rename /, ''), getCliSessionId, fromByte,
     ),
     systemHints: BOTMUX_SHELL_HINTS,
     // Codex 0.134.0+ accepts a message while the current turn is still running:
@@ -700,7 +712,7 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
     // scans). This is visible to a standalone `codex` too, but every botmux-*
     // skill's description is tightly bound to "当前飞书话题", so implicit
     // mis-fire risk is negligible.
-    get skillsDir(): string { return join(codexHome(), 'skills'); },
+    get skillsDir(): string { return join(dataHome(), 'skills'); },
     // 静态列表是 `codex debug models` visibility=list 的快照（2026-08）；
     // live 探测成功时只使用 live 目录；live 不可用时以此快照兜底。
     modelChoices: CLI_MODEL_CHOICES['codex'],

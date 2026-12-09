@@ -24,6 +24,7 @@ import { normalizeSessionTagConfig } from '../services/session-tag-config-valida
 import { normalizeEnvPolicy, type EnvPolicy } from '../core/env-policy.js';
 import type { TraexAutoModelConfig } from '../services/traex-auto-model.js';
 import { readGlobalConfig } from '../global-config.js';
+import { resolveBotToBotSerialInput } from '../core/bot-to-bot-serial-input.js';
 import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
 import { normalizeBotTaskRoutingConfig } from '../core/task-routing/model.js';
 import { normalizeSessionOwnerReminderConfig } from '../core/session-owner-reminder.js';
@@ -214,6 +215,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     // 克隆弹窗要用它判断源 Bot 是哪种目录形态，才能预填出与克隆结果一致的表单。
     workingDir: typeof j?.workingDir === 'string' ? j.workingDir : null,
     defaultWorkingDirAutoWorktree: j?.defaultWorkingDirAutoWorktree === true,
+    defaultWorkingDirAutoWorktreeNotify: j?.defaultWorkingDirAutoWorktreeNotify !== false,
     // Older daemons omit these fields: preserve unknown so modified-only can fail open.
     commandTriggersConfigured: typeof j?.commandTriggersConfigured === 'boolean' ? j.commandTriggersConfigured : undefined,
     blockedUsersConfigured: typeof j?.blockedUsersConfigured === 'boolean' ? j.blockedUsersConfigured : undefined,
@@ -316,6 +318,11 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
       ? Math.round(j.taskProgressMinSteps)
       : null,
     taskProgressMinStepsDefault: readGlobalConfig().dashboard?.taskProgressMinSteps ?? 3,
+    // Tri-state bot-to-bot serial queue: explicit per-bot boolean or null
+    // (inherit); the default shown in the inherit option is the resolved
+    // global effective value (global key absent ⇒ ON).
+    botToBotSerialInput: typeof j?.botToBotSerialInput === 'boolean' ? j.botToBotSerialInput : null,
+    botToBotSerialInputDefault: resolveBotToBotSerialInput(undefined, readGlobalConfig()),
     cotEnabled: normalizeCotEnabled(j),
     replyCardShowTools: j?.replyCardShowTools !== false,
     replyCardNativeCot: j?.replyCardNativeCot === true,
@@ -452,6 +459,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
  * `false` dropped here renders a disabled binding back as enabled.
  */
 export function sparseOverridesFromRawBotConfig(rawEntry: any): {
+  defaultWorkingDirAutoWorktreeNotify: boolean;
   quotaFallbackBot: any;
   autoInviteOwnerOnGroupAdd: any;
   apiOnly: boolean;
@@ -476,12 +484,14 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   archiveCodex: boolean | undefined;
   taskProgressInCard: boolean | undefined;
   taskProgressMinSteps: number | undefined;
+  botToBotSerialInput: boolean | undefined;
   taskRouting: unknown;
   oncallSelfImprovement: OncallSelfImprovementConfig | null;
   sessionOwnerReminder: SessionOwnerReminderConfig | null;
   sessionTag: ReturnType<typeof normalizeSessionTagConfig> | null;
 } {
   return {
+    defaultWorkingDirAutoWorktreeNotify: rawEntry?.defaultWorkingDirAutoWorktreeNotify !== false,
     quotaFallbackBot: rawEntry?.quotaFallbackBot,
     autoInviteOwnerOnGroupAdd: rawEntry?.autoInviteOwnerOnGroupAdd,
     apiOnly: rawEntry?.apiOnly === true,
@@ -526,6 +536,10 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
       && Number.isFinite(rawEntry.taskProgressMinSteps)
       && rawEntry.taskProgressMinSteps >= 2 && rawEntry.taskProgressMinSteps <= 10
       ? Math.round(rawEntry.taskProgressMinSteps)
+      : undefined,
+    // 离线 bot 也原样带回显式三态值（true/false）；缺省/非法不带，按跟随全局显示。
+    botToBotSerialInput: typeof rawEntry?.botToBotSerialInput === 'boolean'
+      ? rawEntry.botToBotSerialInput
       : undefined,
     // 离线 bot 也带回已保存的任务分配画像，避免 daemon 离线时 Bot 配置页把画像显示为空。
     taskRouting: rawEntry?.taskRouting,

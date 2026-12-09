@@ -111,6 +111,10 @@ export function enumerateScratchSecretPaths(input: ScratchSecretInput): ScratchS
   const readOnlyCarve = new Set<string>();
   const nativeReadWriteCarve = new Set<string>();
   const homeDir = input.homeDir || osHomedir();
+  // Bind numeric revocation metadata from the live host read-only, so a COW
+  // snapshot or another daemon cannot retain or rewrite an earlier epoch.
+  const epochDir = join(homeDir, '.botmux', 'data', 'cli-auth-epoch');
+  if (input.sessionId && isDir(epochDir)) readOnlyCarve.add(epochDir);
   const addFile = (p: string | undefined): void => {
     if (p && isFileOrLink(p)) out.add(p);
   };

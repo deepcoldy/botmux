@@ -78,6 +78,31 @@ export function contentSearchForQuery(
   return normalized && snapshot?.query === normalized ? snapshot : undefined;
 }
 
+/** Merge a `session.update` patch onto a cached row, removing optional live
+ *  fields (`credits`, `contextUsage`, `runtimeMode`, `qoderAvailableCommands`)
+ *  cleanly when a patch sends explicit clear markers (`null`/`undefined`) so
+ *  stale values never linger across a session switch/reset. */
+export function mergeSessionUpdatePatch(
+  cur: Session,
+  patch: Record<string, unknown> | null | undefined,
+): Session {
+  if (!patch || typeof patch !== 'object') return cur;
+  const next: Session = { ...cur, ...patch };
+  if (Object.prototype.hasOwnProperty.call(patch, 'credits') && (patch.credits === null || patch.credits === undefined)) {
+    delete next.credits;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'contextUsage') && (patch.contextUsage === null || patch.contextUsage === undefined)) {
+    delete next.contextUsage;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'runtimeMode') && (patch.runtimeMode === null || patch.runtimeMode === undefined)) {
+    delete next.runtimeMode;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'qoderAvailableCommands') && (patch.qoderAvailableCommands === null || patch.qoderAvailableCommands === undefined)) {
+    delete next.qoderAvailableCommands;
+  }
+  return next;
+}
+
 export class Store {
   constructor(private readonly request: (path: string) => Promise<Response> = path => fetch(path)) {}
   sessions = new Map<string, Session>();
@@ -378,16 +403,17 @@ export class Store {
       this.sessions.set(body.session.sessionId, body.session);
     } else if (type === 'session.update') {
       const cur = this.sessions.get(body.sessionId);
-      if (cur) this.sessions.set(body.sessionId, { ...cur, ...body.patch });
+      if (cur) this.sessions.set(body.sessionId, mergeSessionUpdatePatch(cur, body.patch));
     } else if (type === 'session.exited') {
       const cur = this.sessions.get(body.sessionId);
       if (cur) {
-        this.sessions.set(body.sessionId, {
-          ...cur,
+        this.sessions.set(body.sessionId, mergeSessionUpdatePatch(cur, {
           status: 'closed',
           queuedActivationPending: null,
           queuedActivationTailCount: null,
-        });
+          runtimeMode: null,
+          qoderAvailableCommands: null,
+        }));
       }
     } else if (type === 'schedule.created') {
       this.schedules.set(body.schedule.id, body.schedule);

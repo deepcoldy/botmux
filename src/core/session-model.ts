@@ -1,6 +1,7 @@
 import { modelPinView, cliMatchesBot, modelPinMatchesCli, type ModelPin } from './model-pin.js';
 import { isPinSuspendedForAdopt } from './shared-adopt.js';
 import { cliModelMayKeepReasoningEffort, reasoningEffortsForCliModel, type CodexReasoningEffort } from '../services/codex-reasoning-effort.js';
+import { isQoderReasoningEffort, type QoderReasoningEffort } from '../services/qoder-model-catalog.js';
 import { isGroupModelCliId, groupModelSettings, type GroupDefaultModels, type GroupModelSettings } from './group-default-models.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { supportsCodexModelSelection } from '../services/codex-model-selection.js';
@@ -20,6 +21,7 @@ export type LaunchModelSession = {
     model?: string;
     codexModelSelection?: import('../services/codex-model-selection.js').CodexModelSelection;
     modelPin?: ModelPin;
+    qoderEffortIntent?: { effort: import('../services/qoder-model-catalog.js').QoderReasoningEffort; model?: string };
     cliSessionId?: string;
     traexAutoModelRuntime?: TraexAutoModelRuntimeState;
     quotaFallback?: QuotaFallbackSessionState;
@@ -186,6 +188,20 @@ export function resolveSessionLaunchModel(
   return resolveSessionLaunchModelChoice(ds, botCfg).model;
 }
 
+/** Latest explicit Qoder-only intent outranks legacy Codex fields, but only for
+ * the same model and a managed (non-adopted) Qoder launch. */
+export function resolveQoderEffortIntent(
+  ds: LaunchModelSession,
+  botCfg: LaunchModelBotConfig | undefined,
+  model: string | undefined,
+): QoderReasoningEffort | undefined {
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg?.cliId;
+  const intent = ds.session.qoderEffortIntent;
+  if (cliId !== 'qodercli' || !intent || !isQoderReasoningEffort(intent.effort) || isPinSuspendedForAdopt(ds)) return;
+  if (intent.model?.trim() && intent.model.trim().toLowerCase() !== model?.trim().toLowerCase()) return;
+  return intent.effort;
+}
+
 /** A topic override is used only for the model it was chosen for. */
 export function resolveTopicReasoningEffort(
   session: { topicReasoningEffort?: { model: string; effort: CodexReasoningEffort } },
@@ -204,9 +220,10 @@ export function resolveSessionLaunchEffort(
   fallback: CodexReasoningEffort | undefined,
 ): CodexReasoningEffort | undefined {
   const cliId = ds.session.cliId ?? botCfg?.cliId ?? '';
-  // A saved Claude preference survives an incompatible launch model. Cold
-  // resume and in-worker restart both omit it until the model supports it.
-  const compatible = cliId === 'claude-code' && fallback && !cliModelMayKeepReasoningEffort(cliId, model, fallback)
+  if (resolveQoderEffortIntent(ds, botCfg, model)) return undefined;
+  // A saved Claude / Qoder preference survives an incompatible launch model.
+  // Cold resume and in-worker restart omit it until the model supports it.
+  const compatible = (cliId === 'claude-code' || cliId === 'qodercli') && fallback && !cliModelMayKeepReasoningEffort(cliId, model, fallback)
     ? undefined : fallback;
   const prior = resolveTopicReasoningEffort(ds.session, cliId, model, compatible);
   const pin = ds.session.modelPin;
@@ -227,9 +244,10 @@ export function resolveSessionModelPinView(
   botCfg?: LaunchModelBotConfig,
 ) {
   const model = resolveSessionLaunchModel(ds, botCfg);
-  const effort = resolveSessionLaunchEffort(ds, botCfg, model, ds.session.reasoningEffort);
+  const effort = resolveQoderEffortIntent(ds, botCfg, model)
+    ?? resolveSessionLaunchEffort(ds, botCfg, model, ds.session.reasoningEffort);
   const cliId = ds.session.cliId ?? botCfg?.cliId ?? '';
-  const currentEffort = cliId === 'claude-code' ? ds.activeReasoningEffort
+  const currentEffort = (cliId === 'claude-code' || cliId === 'qodercli') ? ds.activeReasoningEffort
     : resolveTopicReasoningEffort(ds.session, cliId, ds.activeModel, undefined) ?? ds.session.reasoningEffort ?? ds.activeReasoningEffort;
   return modelPinView(ds.session, botCfg, { spawnModelOverride: ds.spawnModelOverride, model, effort,
     currentModel: ds.activeModel, currentEffort, adopted: isPinSuspendedForAdopt(ds) });

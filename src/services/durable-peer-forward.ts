@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isIP } from 'node:net';
-import type { EntryAgent } from '../core/entry-agent.js';
+import type { ConnectorAgent } from '../core/agent-template-selector.js';
 import { isTcpPort, requestLiteralIp } from '../core/loopback-target.js';
 import type { TriggerDispatchLogContext } from '../dashboard/trigger-api.js';
 import {
@@ -310,18 +310,18 @@ export async function verifyPeerTriggerForwardRequest(
 }
 
 export interface PeerTriggerForwardPayload {
-  version: 1;
+  version: 1 | 2;
   type: 'botmux.peer.trigger';
   request: TriggerRequest;
   allowOwnerActor: boolean;
   webhookUser?: { email: string; credentialProof?: string };
-  connectorAgent?: EntryAgent;
+  connectorAgent?: ConnectorAgent;
   logContext?: TriggerDispatchLogContext;
 }
 
 export function parsePeerTriggerForwardPayload(raw: unknown): PeerTriggerForwardPayload | undefined {
   if (!isRecord(raw)) return undefined;
-  if (raw.version !== 1 || raw.type !== 'botmux.peer.trigger') return undefined;
+  if ((raw.version !== 1 && raw.version !== 2) || raw.type !== 'botmux.peer.trigger') return undefined;
   if (typeof raw.allowOwnerActor !== 'boolean') return undefined;
   if (!isRecord(raw.request)) return undefined;
 
@@ -346,12 +346,12 @@ export function parsePeerTriggerForwardPayload(raw: unknown): PeerTriggerForward
   }
 
   return {
-    version: 1,
+    version: raw.version,
     type: 'botmux.peer.trigger',
     request: raw.request as unknown as TriggerRequest,
     allowOwnerActor: raw.allowOwnerActor,
     ...(webhookUser ? { webhookUser } : {}),
-    ...(raw.connectorAgent !== undefined ? { connectorAgent: raw.connectorAgent as EntryAgent } : {}),
+    ...(raw.connectorAgent !== undefined ? { connectorAgent: raw.connectorAgent as ConnectorAgent } : {}),
     ...(logContext ? { logContext } : {}),
   };
 }
@@ -716,6 +716,10 @@ export async function forwardTriggerToPeer(input: {
       error: `malformed peer response (${res.status})`,
     };
   }
+  if (input.payload.version === 2 && res.status === 400 && parsed.error === 'invalid peer forward payload') {
+    return { kind: 'responded', status: 502, targetReplicaId: res.targetReplicaId,
+      body: { ok: false, errorCode: 'daemon_upgrade_required', error: 'Upgrade the target peer to use explicit Agent templates' } };
+  }
   return {
     kind: 'responded',
     status: res.status,
@@ -786,7 +790,7 @@ export interface PeerTriggerForwardHandlerDeps {
     request: TriggerRequest,
     logContext?: TriggerDispatchLogContext,
     webhookUser?: { email: string; credentialProof?: string },
-    connectorAgent?: EntryAgent,
+    connectorAgent?: ConnectorAgent,
   ) => Promise<{ status: number; body: TriggerResponse }>;
   queryLocalTriggerResult?: (input: {
     sessionId: string;

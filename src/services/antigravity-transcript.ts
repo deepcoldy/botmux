@@ -409,11 +409,44 @@ interface AntigravityWakeupSignal {
  *  later record proves continuation (it gets dropped) or the quiet-tick/next
  *  user turn confirms it (it gets emitted). */
 export interface AntigravityTranscriptState {
+  /** Incremental file coordinates, deliberately independent of turn state so
+   *  flushing/abandoning a reply cannot erase the anti-replay watermark. All
+   *  fields are optional for journals and driver states written by older builds. */
+  transcriptPath?: string;
+  /** `${dev}:${ino}` of the file that supplied the consumed records. */
+  transcriptFileIdentity?: string;
+  /** Highest observed logical step, retained as diagnostic/recovery metadata.
+   *  It is NOT a contiguous consumed floor: physically late lower steps are
+   *  represented explicitly by the ranges below. */
+  transcriptMaxStepIndex?: number;
+  /** Consumed `step_index` ranges partitioned by record type. Antigravity has
+   *  one logical record per step/type; ranges compact the ordinary dense case
+   *  while retaining holes for physically late records. */
+  transcriptConsumedSteps?: { type: string; ranges: { start: number; end: number }[] }[];
+  /** Occurrence counts for records without a usable step/type identity. Raw
+   *  record hashes distinguish identical text at different times, while counts
+   *  preserve genuinely repeated identical legacy records. */
+  transcriptConsumedRecordIds?: Record<string, number>;
+  /** Last up-to-4-KiB consumed byte frontier. Checked at its own offset on the
+   *  next drain, so a same-inode truncate+regrow between polls cannot masquerade
+   *  as append-only growth merely because EOF is again beyond the old cursor. */
+  transcriptTail?: { start: number; endOffset: number; sha256: string; mtimeMs?: number; ctimeMs?: number };
+  /** False when a bounded legacy identity table overflowed. Normal appends may
+   *  continue, but re-anchoring must fail closed rather than risk replay. */
+  transcriptCursorComplete?: boolean;
+  /** Number of proven re-anchors. Non-zero values generation-qualify event
+   *  UUIDs because byte offsets restart at zero after truncation/replacement. */
+  transcriptGeneration?: number;
   /** 最近一次已确认的后台完成/显式放弃记录。保留原生记录身份，使屏幕等待不依赖 ticker
    *  恰好采样到 RUNNING；同一次 drain 内启动并完成的任务也能解除旧屏幕证据。 */
   backgroundWorkSettledUuid?: string;
   provisionalFinal?: CodexBridgeEvent;
   sourceTurnId?: string;
+  /** Logical step of the current explicit USER_INPUT. A physically late planner
+   *  record below this floor belongs to an earlier input and must not become
+   *  user-facing progress for the new collecting turn. Step-less legacy records
+   *  retain their historical best-effort behavior. */
+  currentUserInputStep?: number;
   /** Legacy command wait, separate from subagent waits: foreground work can
    *  clear this even when an agy build omitted the command callback. */
   hasPendingTask?: boolean;
@@ -585,6 +618,9 @@ export interface AntigravityDrainResult {
   /** Byte offset of the last fully-parsed line + its trailing \n. The next
    *  drain should pass this back as fromOffset. */
   newOffset: number;
+  /** True when `newOffset` belongs to a new file coordinate system. Recovery
+   *  must not compare these offsets with journal byte floors from the old one. */
+  reanchored?: boolean;
   /** A line written without its terminating \n yet — informational; only
    *  complete lines produce events. */
   pendingTail: string;
@@ -614,12 +650,408 @@ function cloneState(state: AntigravityTranscriptState | undefined): AntigravityT
     ...(candidate ? { provisionalFinal: { ...candidate } } : {}),
     ...pendingState(state),
     ...daemonHintState(state),
+    ...transcriptCursorState(state),
     ...(state?.sourceTurnId ? { sourceTurnId: state.sourceTurnId } : {}),
+    ...(state?.currentUserInputStep !== undefined ? { currentUserInputStep: state.currentUserInputStep } : {}),
     ...(state?.endedWithError ? { endedWithError: true } : {}),
     ...(state?.endedWithError && !state.errorLatchMixed
       && typeof state.errorStep === 'number' && Number.isInteger(state.errorStep)
       ? { errorStep: state.errorStep } : {}),
     ...(state?.endedWithError && state.errorLatchMixed ? { errorLatchMixed: true } : {}),
+  };
+}
+
+function transcriptCursorState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
+  const maxStep = state?.transcriptMaxStepIndex;
+  const generation = state?.transcriptGeneration;
+  const consumedSteps = state?.transcriptConsumedSteps?.flatMap(entry =>
+    typeof entry?.type === 'string' && Array.isArray(entry.ranges)
+      ? [{
+        type: entry.type,
+        ranges: entry.ranges.flatMap(range =>
+          Number.isSafeInteger(range?.start) && Number.isSafeInteger(range?.end)
+            && range.start >= 0 && range.end >= range.start
+            ? [{ start: range.start, end: range.end }] : []),
+      }]
+      : []);
+  const consumedRecordIds = Object.fromEntries(
+    Object.entries(state?.transcriptConsumedRecordIds ?? {}).flatMap(([id, count]) =>
+      /^[a-f0-9]{64}$/.test(id) && Number.isSafeInteger(count) && count > 0 ? [[id, count]] : []),
+  );
+  const tail = state?.transcriptTail;
+  return {
+    ...(typeof state?.transcriptPath === 'string' ? { transcriptPath: state.transcriptPath } : {}),
+    ...(typeof state?.transcriptFileIdentity === 'string'
+      ? { transcriptFileIdentity: state.transcriptFileIdentity } : {}),
+    ...(typeof maxStep === 'number' && Number.isSafeInteger(maxStep)
+      ? { transcriptMaxStepIndex: maxStep } : {}),
+    ...(consumedSteps?.length ? { transcriptConsumedSteps: consumedSteps } : {}),
+    ...(Object.keys(consumedRecordIds).length > 0 ? { transcriptConsumedRecordIds: consumedRecordIds } : {}),
+    ...(tail && Number.isSafeInteger(tail.start) && Number.isSafeInteger(tail.endOffset)
+      && tail.start >= 0 && tail.endOffset >= tail.start && /^[a-f0-9]{64}$/.test(tail.sha256)
+      ? { transcriptTail: {
+        start: tail.start, endOffset: tail.endOffset, sha256: tail.sha256,
+        ...(typeof tail.mtimeMs === 'number' && Number.isFinite(tail.mtimeMs) ? { mtimeMs: tail.mtimeMs } : {}),
+        ...(typeof tail.ctimeMs === 'number' && Number.isFinite(tail.ctimeMs) ? { ctimeMs: tail.ctimeMs } : {}),
+      } } : {}),
+    ...(typeof state?.transcriptCursorComplete === 'boolean'
+      ? { transcriptCursorComplete: state.transcriptCursorComplete } : {}),
+    ...(typeof generation === 'number' && Number.isSafeInteger(generation) && generation >= 0
+      ? { transcriptGeneration: generation } : {}),
+  };
+}
+
+/** Clear only turn-scoped state. Cursor identity/consumed records survive a
+ *  quiet flush or an interrupted owner, otherwise the next shrink could replay
+ *  the very history that the just-finished turn consumed. */
+export function clearAntigravityTranscriptTurnState(
+  state: AntigravityTranscriptState | undefined,
+): AntigravityTranscriptState {
+  return { ...ignoredDaemonTaskState(state), ...transcriptCursorState(state) };
+}
+
+const MAX_CURSOR_STEP_RANGES = 4096;
+const MAX_CURSOR_LEGACY_RECORDS = 4096;
+const CURSOR_TAIL_BYTES = 4096;
+
+function antigravityRecordHash(line: string): string {
+  return createHash('sha256').update(line, 'utf8').digest('hex');
+}
+
+function recordStepType(obj: any): { step: number; type: string } | undefined {
+  const step = recordStepIndex(obj);
+  return step !== undefined && step >= 0 && typeof obj?.type === 'string' && obj.type
+    ? { step, type: obj.type } : undefined;
+}
+
+function hasConsumedStep(state: AntigravityTranscriptState, identity: { step: number; type: string }): boolean {
+  return state.transcriptConsumedSteps?.some(entry => entry.type === identity.type
+    && entry.ranges.some(range => identity.step >= range.start && identity.step <= range.end)) === true;
+}
+
+function withConsumedStep(
+  state: AntigravityTranscriptState,
+  identity: { step: number; type: string },
+): AntigravityTranscriptState {
+  const maxStep = state.transcriptMaxStepIndex !== undefined
+    ? Math.max(state.transcriptMaxStepIndex, identity.step) : identity.step;
+  if (hasConsumedStep(state, identity)) {
+    return state.transcriptMaxStepIndex === maxStep ? state : { ...state, transcriptMaxStepIndex: maxStep };
+  }
+  const entries = (state.transcriptConsumedSteps ?? []).map(entry => ({
+    type: entry.type, ranges: entry.ranges.map(range => ({ ...range })),
+  }));
+  const existing = entries.find(entry => entry.type === identity.type);
+  const ranges = [...(existing?.ranges ?? []), { start: identity.step, end: identity.step }]
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: { start: number; end: number }[] = [];
+  for (const range of ranges) {
+    const last = merged.at(-1);
+    if (last && range.start <= last.end + 1) last.end = Math.max(last.end, range.end);
+    else merged.push({ ...range });
+  }
+  const totalRanges = entries.reduce((sum, entry) => sum + entry.ranges.length, 0)
+    - (existing?.ranges.length ?? 0) + merged.length;
+  if (totalRanges > MAX_CURSOR_STEP_RANGES) {
+    return { ...state, transcriptMaxStepIndex: maxStep, transcriptCursorComplete: false };
+  }
+  const nextEntries = existing
+    ? entries.map(entry => entry.type === identity.type ? { type: entry.type, ranges: merged } : entry)
+    : [...entries, { type: identity.type, ranges: merged }];
+  return { ...state, transcriptMaxStepIndex: maxStep, transcriptConsumedSteps: nextEntries };
+}
+
+function withConsumedRecord(
+  state: AntigravityTranscriptState,
+  line: string,
+  obj: any,
+): AntigravityTranscriptState {
+  const identity = recordStepType(obj);
+  if (identity) return withConsumedStep(state, identity);
+  const id = antigravityRecordHash(line);
+  const ids = { ...(state.transcriptConsumedRecordIds ?? {}) };
+  if (ids[id] === undefined && Object.keys(ids).length >= MAX_CURSOR_LEGACY_RECORDS) {
+    return { ...state, transcriptCursorComplete: false };
+  }
+  ids[id] = (ids[id] ?? 0) + 1;
+  return { ...state, transcriptConsumedRecordIds: ids };
+}
+
+/** Fixed consumed-prefix view plus per-occurrence legacy counters. The cursor
+ *  used for decisions never mutates while a re-anchor window is folded, so two
+ *  identical NEW legacy records are both admitted when neither existed before. */
+function createAntigravityReplayFilter(consumed: AntigravityTranscriptState) {
+  const seenLegacy = new Map<string, number>();
+  return (line: string, obj: any): boolean => {
+    const identity = recordStepType(obj);
+    if (identity) return hasConsumedStep(consumed, identity);
+    const id = antigravityRecordHash(line);
+    const seen = (seenLegacy.get(id) ?? 0) + 1;
+    seenLegacy.set(id, seen);
+    return seen <= (consumed.transcriptConsumedRecordIds?.[id] ?? 0);
+  };
+}
+
+function captureAntigravityTail(
+  path: string,
+  endOffset: number,
+  fileIdentity: string,
+): AntigravityTranscriptState['transcriptTail'] | undefined {
+  if (!Number.isSafeInteger(endOffset) || endOffset < 0) return undefined;
+  if (endOffset === 0) {
+    try {
+      const stat = statSync(path);
+      if (`${stat.dev}:${stat.ino}` !== fileIdentity) return undefined;
+      return {
+        start: 0, endOffset: 0, sha256: createHash('sha256').update('').digest('hex'),
+        mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs,
+      };
+    } catch { return undefined; }
+  }
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, 'r');
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || `${stat.dev}:${stat.ino}` !== fileIdentity || stat.size < endOffset) return undefined;
+    const start = Math.max(0, endOffset - CURSOR_TAIL_BYTES);
+    const buf = Buffer.alloc(endOffset - start);
+    let read = 0;
+    while (read < buf.length) {
+      const count = readSync(fd, buf, read, buf.length - read, start + read);
+      if (count <= 0) return undefined;
+      read += count;
+    }
+    return {
+      start, endOffset, sha256: createHash('sha256').update(buf).digest('hex'),
+      mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs,
+    };
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function antigravityTailMatches(
+  path: string,
+  state: AntigravityTranscriptState,
+  fileIdentity: string,
+): boolean {
+  const tail = state.transcriptTail;
+  if (!tail) return false;
+  const current = captureAntigravityTail(path, tail.endOffset, fileIdentity);
+  return current?.start === tail.start && current.sha256 === tail.sha256;
+}
+
+/** Detect an observable equal-size idle rewrite. This is intentionally an
+ * auxiliary signal, not a claim of full-prefix verification: if an in-place
+ * rewrite preserves dev/ino, size, the sampled tail AND all stat timestamps,
+ * a poll-only reader has no evidence that any write occurred. Covering that
+ * invisible shape would require a watcher dirty bit or a full-history scan. */
+function antigravityIdleFileWasRewritten(
+  path: string,
+  fromOffset: number,
+  state: AntigravityTranscriptState,
+  fileIdentity: string,
+  step: ReturnType<typeof beginJsonlDrain>,
+): boolean {
+  const tail = state.transcriptTail;
+  if (step.kind !== 'idle' || !tail || tail.endOffset !== fromOffset
+    || (tail.mtimeMs === undefined && tail.ctimeMs === undefined)) return false;
+  try {
+    const stat = statSync(path);
+    if (`${stat.dev}:${stat.ino}` !== fileIdentity) return false;
+    // With neither append nor EOF movement, content/metadata mutation is not a
+    // normal append. This catches an equal-size rewrite even when it preserves
+    // the sampled tail byte-for-byte. Hash-only append windows remain valid.
+    return (tail.mtimeMs !== undefined && stat.mtimeMs !== tail.mtimeMs)
+      || (tail.ctimeMs !== undefined && stat.ctimeMs !== tail.ctimeMs);
+  } catch {
+    return false;
+  }
+}
+
+/** Reconstruct exact consumed identities for a pre-upgrade LIVE driver state.
+ *  The prefix is scanned with the chunked reader and never folded into events.
+ *  Restart-only scans deliberately skip this one-time live upgrade cost. */
+function backfillAntigravityCursorState(
+  path: string,
+  fromOffset: number,
+  size: number,
+  fileIdentity: string,
+  state: AntigravityTranscriptState,
+): AntigravityTranscriptState | undefined {
+  if (!Number.isSafeInteger(fromOffset) || fromOffset <= 0) return undefined;
+  try {
+    const expected = statSync(path);
+    if (`${expected.dev}:${expected.ino}` !== fileIdentity || expected.size !== size) return undefined;
+    let cursor: AntigravityTranscriptState = {
+      ...state,
+      transcriptPath: path,
+      transcriptFileIdentity: fileIdentity,
+      transcriptCursorComplete: true,
+    };
+    const observe = (line: string): void => {
+      if (!line) return;
+      try { cursor = withConsumedRecord(cursor, line, JSON.parse(line)); } catch { /* partial historical line */ }
+    };
+    const scanned = scanJsonlFromOffset(path, 0, {
+      endOffset: fromOffset,
+      expectedStat: expected,
+      onLine: observe,
+    });
+    if (!scanned
+      || scanned.newOffset + Buffer.byteLength(scanned.pendingTail, 'utf8') !== fromOffset) {
+      return undefined;
+    }
+    if (scanned.pendingTail.trim()) observe(scanned.pendingTail);
+    const transcriptTail = captureAntigravityTail(path, fromOffset, fileIdentity);
+    if (!transcriptTail) return undefined;
+    return { ...cursor, transcriptTail };
+  } catch {
+    return undefined;
+  }
+}
+
+interface AntigravityDrainPreambleReady {
+  kind: 'ready';
+  step: ReturnType<typeof beginJsonlDrain>;
+  state: AntigravityTranscriptState;
+  start: number;
+  reanchored: boolean;
+  eventGeneration?: number;
+}
+interface AntigravityDrainPreambleHold {
+  kind: 'hold';
+  step: ReturnType<typeof beginJsonlDrain>;
+  state: AntigravityTranscriptState;
+}
+type AntigravityDrainPreamble = AntigravityDrainPreambleReady | AntigravityDrainPreambleHold;
+
+function forEachWindowRecord(
+  step: ReturnType<typeof beginJsonlDrain>,
+  consume: (line: string, obj: any) => boolean | void,
+): boolean {
+  if (step.kind === 'skip') return false;
+  for (const { line } of iterateJsonlLines(step.window.completeText, 0)) {
+    try { if (consume(line, JSON.parse(line)) === true) return true; } catch { /* malformed complete line */ }
+  }
+  if (step.window.pendingTail.trim()) {
+    try { if (consume(step.window.pendingTail, JSON.parse(step.window.pendingTail)) === true) return true; }
+    catch { /* torn tail is not generation evidence */ }
+  }
+  return false;
+}
+
+function windowHasUnconsumedRecord(
+  step: ReturnType<typeof beginJsonlDrain>,
+  consumed: AntigravityTranscriptState,
+): boolean {
+  const replayed = createAntigravityReplayFilter(consumed);
+  return forEachWindowRecord(step, (line, obj) => !replayed(line, obj));
+}
+
+function windowHasSteplessRecord(step: ReturnType<typeof beginJsonlDrain>): boolean {
+  return forEachWindowRecord(step, (_line, obj) => recordStepType(obj) === undefined);
+}
+
+function windowHasIncompleteTail(step: ReturnType<typeof beginJsonlDrain>): boolean {
+  if (step.kind === 'skip' || !step.window.pendingTail.trim()) return false;
+  try { JSON.parse(step.window.pendingTail); return false; } catch { return true; }
+}
+
+/** Antigravity-specific replacement policy around the shared JSONL preamble.
+ * Normal appends must retain both inode and byte-frontier continuity. Re-anchor
+ * windows filter exact consumed step/type ranges (including holes) and legacy
+ * raw-record occurrence counts, never a simple highest-step floor. */
+function beginAntigravityDrain(
+  path: string,
+  fromOffset: number,
+  incomingState: AntigravityTranscriptState,
+  opts: { allowLegacyBackfill?: boolean } = {},
+): AntigravityDrainPreamble {
+  const hold = (step: ReturnType<typeof beginJsonlDrain>): AntigravityDrainPreambleHold => ({
+    kind: 'hold', step, state: cloneState(incomingState),
+  });
+  const step = beginJsonlDrain(path, fromOffset, {
+    onShrink: 'hold', missingOffset: 'keep', trackFileIdentity: true,
+  });
+  if (step.kind === 'skip' && step.reason !== 'shrunk') return hold(step);
+  const fileIdentity = step.kind === 'skip' ? step.fileIdentity : step.window.fileIdentity;
+  const previousIdentity = incomingState.transcriptFileIdentity;
+  const previousPath = incomingState.transcriptPath;
+  const siblingView = previousPath !== undefined && previousPath !== path
+    && isSameAntigravityConversation(previousPath, path);
+  const tailVerified = !!previousIdentity && !!fileIdentity && !siblingView
+    && antigravityTailMatches(path, incomingState, fileIdentity);
+  const tailChanged = !!previousIdentity && !!incomingState.transcriptTail && !siblingView && !tailVerified;
+  const identityChanged = !!previousIdentity && !!fileIdentity
+    && previousIdentity !== fileIdentity && !siblingView;
+  const shrunk = step.kind === 'skip' && step.reason === 'shrunk';
+  const idleFileRewritten = !!fileIdentity && antigravityIdleFileWasRewritten(
+    path, fromOffset, incomingState, fileIdentity, step,
+  );
+
+  if (!shrunk && !identityChanged && !tailChanged && !siblingView && !idleFileRewritten) {
+    if (step.kind === 'skip' || !fileIdentity) return hold(step);
+    let state = cloneState(incomingState);
+    if (!previousIdentity && fromOffset > 0 && opts.allowLegacyBackfill !== false) {
+      const backfilled = backfillAntigravityCursorState(
+        path, fromOffset, step.window.size, fileIdentity, state,
+      );
+      if (!backfilled) return hold(step);
+      state = backfilled;
+    }
+    return {
+      kind: 'ready', step, start: fromOffset, reanchored: false,
+      eventGeneration: state.transcriptGeneration,
+      state: {
+        ...state,
+        transcriptPath: path,
+        transcriptFileIdentity: fileIdentity,
+        transcriptCursorComplete: state.transcriptCursorComplete === true
+          || (!previousIdentity && fromOffset === 0 && opts.allowLegacyBackfill !== false),
+        ...(!state.transcriptTail && fromOffset === 0
+          ? { transcriptTail: captureAntigravityTail(path, 0, fileIdentity) } : {}),
+      },
+    };
+  }
+
+  // An already-shrunk legacy file with no exact consumed identities remains
+  // unknowable. Overflowed identity tables also fail closed rather than replay.
+  if (!previousIdentity || !fileIdentity || incomingState.transcriptCursorComplete !== true) return hold(step);
+  const reset = beginJsonlDrain(path, 0, { missingOffset: 'keep', trackFileIdentity: true });
+  if (reset.kind === 'skip') return hold(step);
+  const hasUnconsumed = windowHasUnconsumedRecord(reset, incomingState);
+  const completeIdleRewrite = step.kind === 'idle' && tailVerified && !windowHasIncompleteTail(reset);
+  if (!siblingView && !hasUnconsumed && !completeIdleRewrite) return hold(step);
+  // A compact→full move is already record-count mapped by the worker, but raw
+  // legacy hashes are view-specific. Only fully indexed pairs can use this
+  // generation filter; a torn/all-old empty target keeps the old binding.
+  if (siblingView && (reset.kind !== 'read' || windowHasIncompleteTail(reset)
+    || windowHasSteplessRecord(reset))) return hold(step);
+  const eventGeneration = (incomingState.transcriptGeneration ?? 0) + 1;
+  return {
+    kind: 'ready', step: reset, start: 0, reanchored: true, eventGeneration,
+    state: {
+      ...cloneState(incomingState),
+      transcriptPath: path,
+      transcriptFileIdentity: reset.window.fileIdentity ?? fileIdentity,
+      transcriptGeneration: eventGeneration,
+    },
+  };
+}
+
+function antigravityRecordLocation(
+  path: string,
+  lineStart: number,
+  generation: number | undefined,
+): Pick<CodexBridgeEvent, 'uuid' | 'rolloutPath' | 'rolloutOffset'> {
+  if (generation === undefined) return { uuid: `${path}:${lineStart}` };
+  return {
+    uuid: `${path}#antigravity-generation-${generation}:${lineStart}`,
+    rolloutPath: path,
+    rolloutOffset: lineStart,
   };
 }
 
@@ -681,6 +1113,15 @@ function latchErrorState(
         ? { errorStep: nextErrorStep }
         : {}),
   };
+}
+
+/** Tool-call narration and content-only candidates share the same recovery
+ *  boundary: an unrecovered error is cleared only by a strictly newer step,
+ *  apart from the established pure step-less legacy recovery fallback. */
+function plannerContentBlockedByError(state: AntigravityTranscriptState, step: number | undefined): boolean {
+  const legacySteplessRecovery = !state.errorLatchMixed
+    && state.errorStep === undefined && step === undefined;
+  return errorLatchState(state, step).endedWithError === true && !legacySteplessRecovery;
 }
 
 /** Shared by the worker's quiet latch and both drainer flush paths. */
@@ -1459,8 +1900,10 @@ function createdSubagentIds(content: string): string[] {
 
 /** Only the notification header supplies provenance; a report body may quote
  *  other agents' sender= strings. */
-function systemMessageHeader(content: string): string {
-  return systemMessagePayload(content).match(/^\[Message\] ([^\n]*)/)?.[1] ?? '';
+export function parseAntigravitySystemMessage(content: string): { header: string; sender?: string } {
+  const header = systemMessagePayload(content).match(/^\[Message\] ([^\n]*)/)?.[1] ?? '';
+  const sender = systemMessageHeaderMeta(header).match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
+  return { header, sender };
 }
 
 /** Strip only agy's system envelope, so legacy unheaded task results can be
@@ -1572,17 +2015,23 @@ function foldRecord(
   events: CodexBridgeEvent[],
   state: AntigravityTranscriptState,
   adoptMode: boolean,
+  eventGeneration?: number,
 ): AntigravityTranscriptState {
   const type = obj?.type;
   const step = recordStepIndex(obj);
-  const turn = state.sourceTurnId ? { sourceTurnId: state.sourceTurnId } : {};
+  const location = antigravityRecordLocation(path, lineStart, eventGeneration);
+  const eventTurn = state.sourceTurnId ? { sourceTurnId: state.sourceTurnId } : {};
+  const turn = {
+    ...eventTurn,
+    ...(state.currentUserInputStep !== undefined ? { currentUserInputStep: state.currentUserInputStep } : {}),
+  };
   if (type === 'USER_INPUT') {
     // Only agy's own explicit submits start bridge turns. Any other source is
     // ignored entirely (and neither confirms nor cancels a candidate).
     if (obj.source !== undefined && obj.source !== 'USER_EXPLICIT') return state;
     // A new explicit input ends the previous loop. Pending work disproves
     // completion, so discard its waiting narration and close the old owner.
-    const uuid = `${path}:${lineStart}`;
+    const uuid = location.uuid;
     const pending = hasAntigravityPendingTasks(state);
     if (state.provisionalFinal && !pending) {
       events.push(state.provisionalFinal);
@@ -1602,12 +2051,13 @@ function foldRecord(
       // from a clean folded/superseded follow-up (and is never silently
       // HOL-dropped even after ERROR cleared command waits).
       events.push({
+        ...location,
         uuid: `${uuid}:abort`,
         timestampMs,
         kind: 'turn_aborted',
         text: '',
         ...(state.endedWithError ? {} : { terminalErrorCode: ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE }),
-        ...turn,
+        ...eventTurn,
       });
     }
     const raw = typeof obj.content === 'string' ? obj.content : '';
@@ -1617,20 +2067,42 @@ function foldRecord(
     // anonymous ordinary wait.
     const carriedDaemonIds = ignoredDaemonTaskState(state);
     if (text) {
-      const next = adoptMode ? { sourceTurnId: uuid } : {};
-      events.push({ uuid, timestampMs, kind: 'user', text, ...next,
+      const nextEventTurn = adoptMode ? { sourceTurnId: uuid } : {};
+      const nextState = {
+        ...nextEventTurn,
+        ...(step !== undefined ? { currentUserInputStep: step } : {}),
+      };
+      events.push({ ...location, uuid, timestampMs, kind: 'user', text, ...nextEventTurn,
         ...(adoptMode ? { inputTextAliases: [] } : {}),
       });
-      return { ...next, ...carriedDaemonIds };
+      return { ...nextState, ...carriedDaemonIds };
     }
     return carriedDaemonIds;
   }
 
   if (type === 'PLANNER_RESPONSE') {
+    // Physical append order is not logical ownership. Once a newer explicit
+    // input has opened a turn, an older planner record is wholly foreign to it:
+    // do not emit its text OR let its tool/error state clear the new turn's
+    // candidate, background waits, or error latch.
+    const beforeCurrentInput = step !== undefined && state.currentUserInputStep !== undefined
+      && step < state.currentUserInputStep;
+    if (beforeCurrentInput) return state;
     if (obj.status === 'ERROR' || obj.status === 'FAILED') {
       return latchErrorState(state, step, turn);
     }
     if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
+      const progressText = typeof obj.content === 'string' ? obj.content.trim() : '';
+      if (progressText && (obj.status === undefined || obj.status === 'DONE')
+        && (!adoptMode || state.sourceTurnId)
+        && !plannerContentBlockedByError(state, step)) {
+        events.push({
+          ...location, timestampMs, kind: 'cot', text: '', ...eventTurn,
+          assistantMessage: hasTruncatedContent(obj)
+            ? `${progressText}\n\n${ANTIGRAVITY_TRUNCATED_REPLY_NOTICE}` : progressText,
+          antigravityProgress: true,
+        });
+      }
       // Provenance decides whether the wait is over:
       //  - EVERY call is a task launch/poll tool → the background-wait
       //    mechanism is still operating; this neither confirms nor cancels.
@@ -1733,7 +2205,7 @@ function foldRecord(
     // candidate is created; mixed/indexed errors retain the strict newer-step
     // requirement, and an error still discards any older candidate outright.
     const acceptedErrorLatch = legacySteplessContent ? {} : nextErrorLatch;
-    if (nextErrorLatch.endedWithError && !legacySteplessContent) {
+    if (plannerContentBlockedByError(state, step)) {
       // An active error latch blocks content-only candidates unless logical
       // recovery is proven (`step > errorStep`) or both records are pure
       // legacy step-less entries (never mixed with an indexed error). Ignore
@@ -1749,7 +2221,7 @@ function foldRecord(
     return {
       ...turn,
       provisionalFinal: {
-        uuid: `${path}:${lineStart}`, timestampMs, kind: 'assistant_final', text: finalText, ...turn,
+        ...location, timestampMs, kind: 'assistant_final', text: finalText, ...eventTurn,
         ...(model && !model.endsWith('-worker-agy') ? { replyModel: model } : {}),
       },
       ...pendingState(state),
@@ -1933,9 +2405,7 @@ function foldRecord(
 
   if (type === 'SYSTEM_MESSAGE') {
     const content = typeof obj.content === 'string' ? obj.content : '';
-    const header = systemMessageHeader(content);
-    const headerMeta = systemMessageHeaderMeta(header);
-    const sender = headerMeta.match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
+    const { header, sender } = parseAntigravitySystemMessage(content);
     // Sender provenance is sufficient for command/timer wakeups: schedule
     // delivers arbitrary user-defined prompts, not a fixed completion phrase.
     // Exclude NotificationTimeoutSeconds progress reminders ("Background
@@ -1999,6 +2469,12 @@ function foldRecord(
       if (preempted.settledCount === 0) {
         return recordPendingWakeupSignal(state, wakingSender, step);
       }
+      if (state.provisionalFinal && !state.endedWithError) {
+        events.push({
+          ...state.provisionalFinal, kind: 'cot', text: '',
+          assistantMessage: state.provisionalFinal.text, antigravityBackgroundProgress: true,
+        });
+      }
       const nextDaemonState = recordPendingWakeupSignal(preempted.state, wakingSender, step);
       return {
         ...turn,
@@ -2008,6 +2484,19 @@ function foldRecord(
         ...daemonHintState(state),
         ...(adoptMode ? errorLatchState(state, step) : errorLatchState(state)),
       };
+    }
+    // A waking callback clears `provisionalFinal` so the post-wakeup reply can
+    // close the turn cleanly. Preserve a non-errored held answer as a
+    // background-progress event first (same uuid as the quiet-tick preview, so
+    // AntigravityBackgroundReplyPreview deduplicates when the preview already
+    // sent it): when the model already delivered its full conclusion before a
+    // stale/parallel background task finished, the post-wakeup step is often a
+    // one-line cleanup note and would otherwise swallow the substantive answer.
+    if (state.provisionalFinal && !state.endedWithError) {
+      events.push({
+        ...state.provisionalFinal, kind: 'cot', text: '',
+        assistantMessage: state.provisionalFinal.text, antigravityBackgroundProgress: true,
+      });
     }
     let nextState = taskCompletion || legacyTaskResult
       ? removePendingTaskId(state, terminalTaskId)
@@ -2050,10 +2539,10 @@ function foldRecord(
  * is a byte offset in THAT file — moving between the two goes through
  * mapAntigravityCompactOffsetToFull.
  *
- * The log is append-only for the life of a conversation; a size that shrank
- * past `fromOffset` (rotation/replace race) is ignored rather than replayed
- * from zero — wait for it to grow past the consumed byte, exactly like the
- * cursor drainer.
+ * Normal append windows keep their original byte-offset semantics. A shrunk or
+ * replaced file is re-anchored only after {@link beginAntigravityDrain} proves
+ * unconsumed content or a mapped sibling view. Exact consumed step/type ranges
+ * and legacy raw-record occurrence counts suppress history in that window.
  */
 export function drainAntigravityTranscript(
   path: string,
@@ -2066,21 +2555,29 @@ export function drainAntigravityTranscript(
     && (options.expectedTrailingFinal === undefined
       || (offset === options.expectedTrailingFinal.offset
         && state.provisionalFinal.uuid === options.expectedTrailingFinal.uuid));
-  const step = beginJsonlDrain(path, fromOffset, { onShrink: 'hold', missingOffset: 'keep' });
-  if (step.kind === 'skip') {
-    return { events: [], newOffset: step.newOffset, pendingTail: '', state: cloneState(incomingState) };
+  const preamble = beginAntigravityDrain(path, fromOffset, incomingState);
+  if (preamble.kind === 'hold') {
+    return {
+      events: [], newOffset: fromOffset, pendingTail: '', state: preamble.state,
+    };
   }
+  const { step } = preamble;
   if (step.kind === 'idle') {
     // Nothing new on disk, but the caller may be releasing a held candidate.
     // Refuse while a background task is still outstanding: its completion
     // result notification has not arrived, so a quiet
     // screen cannot prove the turn is done.
-    if (incomingState.provisionalFinal && canFlush(incomingState, fromOffset)) {
-      const events = [incomingState.provisionalFinal];
-      const nextState = ignoredDaemonTaskState(incomingState);
-      return { events, newOffset: fromOffset, pendingTail: '', state: nextState };
+    if (preamble.state.provisionalFinal && canFlush(preamble.state, fromOffset)) {
+      const events = [preamble.state.provisionalFinal];
+      return {
+        events, newOffset: fromOffset, pendingTail: '',
+        state: clearAntigravityTranscriptTurnState(preamble.state),
+      };
     }
-    return { events: [], newOffset: fromOffset, pendingTail: '', state: cloneState(incomingState) };
+    return { events: [], newOffset: fromOffset, pendingTail: '', state: preamble.state };
+  }
+  if (step.kind === 'skip') {
+    return { events: [], newOffset: fromOffset, pendingTail: '', state: preamble.state };
   }
 
   const { size, completeText } = step.window;
@@ -2088,22 +2585,35 @@ export function drainAntigravityTranscript(
   let newOffset = step.window.newOffset;
 
   const events: CodexBridgeEvent[] = [];
-  let state = cloneState(incomingState);
-  const fold = (obj: any, lineStart: number) => {
+  let state = preamble.state;
+  const replayed = createAntigravityReplayFilter(incomingState);
+  const fold = (obj: any, lineStart: number, rawLine: string) => {
+    if (preamble.reanchored && replayed(rawLine, obj)) return;
     const wasPending = hasAntigravityPendingTasks(state);
     const previousSettlement = state.backgroundWorkSettledUuid;
     const explicitlyAbandoned = isExplicitBackgroundKillRecord(state, obj);
-    const next = foldRecord(path, lineStart, obj, recordTimestampMs(obj), events, state, options.adoptMode === true);
+    const cursor = transcriptCursorState(state);
+    const folded = foldRecord(
+      path, lineStart, obj, recordTimestampMs(obj), events, state,
+      options.adoptMode === true, preamble.eventGeneration,
+    );
+    const next = { ...folded, ...cursor };
     const explicitUser = obj?.type === 'USER_INPUT' && (obj.source === undefined || obj.source === 'USER_EXPLICIT');
     const settled = !explicitUser && (obj?.type === 'SYSTEM_MESSAGE' || explicitlyAbandoned)
       && wasPending && !hasAntigravityPendingTasks(next);
-    const settlement = explicitUser ? undefined : settled ? `${path}:${lineStart}` : previousSettlement;
-    state = settlement ? { ...next, backgroundWorkSettledUuid: settlement } : next;
+    const settlement = explicitUser ? undefined : settled
+      ? antigravityRecordLocation(path, lineStart, preamble.eventGeneration).uuid
+      : previousSettlement;
+    state = withConsumedRecord(
+      settlement ? { ...next, backgroundWorkSettledUuid: settlement } : next,
+      rawLine,
+      obj,
+    );
   };
-  for (const { line, lineStart } of iterateJsonlLines(completeText, fromOffset)) {
+  for (const { line, lineStart } of iterateJsonlLines(completeText, preamble.start)) {
     let obj: any;
     try { obj = JSON.parse(line); } catch { continue; }
-    fold(obj, lineStart);
+    fold(obj, lineStart, line);
   }
 
   // The final object may sit at EOF without a trailing \n until the next turn.
@@ -2111,7 +2621,7 @@ export function drainAntigravityTranscript(
   if (pendingTail.length > 0) {
     try {
       const obj = JSON.parse(pendingTail);
-      fold(obj, newOffset);
+      fold(obj, newOffset, pendingTail);
       newOffset = size;
       pendingTail = '';
     } catch {
@@ -2126,9 +2636,16 @@ export function drainAntigravityTranscript(
     events.push(state.provisionalFinal);
     // The turn is now delivered and no wait remains. Turn-scoped journals must
     // not leak into the next turn; daemon identity deliberately survives.
-    state = ignoredDaemonTaskState(state);
+    state = clearAntigravityTranscriptTurnState(state);
   }
-  return { events, newOffset, pendingTail, state };
+  const transcriptTail = captureAntigravityTail(path, newOffset, state.transcriptFileIdentity ?? '');
+  state = transcriptTail
+    ? { ...state, transcriptTail }
+    : { ...state, transcriptCursorComplete: false };
+  return {
+    events, newOffset, pendingTail, state,
+    ...(preamble.reanchored ? { reanchored: true } : {}),
+  };
 }
 
 export interface AntigravityRestartScanResult {
@@ -2163,10 +2680,21 @@ export function drainAntigravityTranscriptForRestartScan(
   path: string,
   fromOffset: number,
   beforeMs: number,
+  cursorState: AntigravityTranscriptState = {},
 ): AntigravityRestartScanResult {
-  const step = beginJsonlDrain(path, fromOffset, { onShrink: 'hold', missingOffset: 'keep' });
+  const preamble = beginAntigravityDrain(path, fromOffset, cursorState, { allowLegacyBackfill: false });
+  if (preamble.kind === 'hold') {
+    return {
+      events: [], hasUnclosedTailActivity: false,
+      state: transcriptCursorState(preamble.state),
+    };
+  }
+  const { step } = preamble;
   if (step.kind !== 'read') {
-    return { events: [], hasUnclosedTailActivity: false, state: {} };
+    return {
+      events: [], hasUnclosedTailActivity: false,
+      state: transcriptCursorState(preamble.state),
+    };
   }
 
   const { size, completeText } = step.window;
@@ -2174,7 +2702,10 @@ export function drainAntigravityTranscriptForRestartScan(
   let newOffset = step.window.newOffset;
 
   const events: CodexBridgeEvent[] = [];
-  let state: AntigravityTranscriptState = {};
+  // Restart folding is read-only and starts with no live turn/candidate. Only
+  // the optional exact consumed identities cross from the incremental driver.
+  let state: AntigravityTranscriptState = transcriptCursorState(preamble.state);
+  const replayed = createAntigravityReplayFilter(cursorState);
   let sawPostRestartRecord = false;
   let sawUnclosedActivitySinceLastClose = false;
   // Concrete non-daemon background tasks and subagents launched before a folded
@@ -2304,9 +2835,7 @@ export function drainAntigravityTranscriptForRestartScan(
       crossTurnTimerHints = retainedStepHints;
     } else if (type === 'SYSTEM_MESSAGE') {
       const content = typeof obj.content === 'string' ? obj.content : '';
-      const header = systemMessageHeader(content);
-      const headerMeta = systemMessageHeaderMeta(header);
-      const sender = headerMeta.match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
+      const { header, sender } = parseAntigravitySystemMessage(content);
       const taskSender = sender !== undefined && TASK_NOTIFICATION_ID_RE.test(sender);
       const payload = header
         ? (header.match(/(?:^|\s)content=(.*)/)?.[1] ?? header)
@@ -2351,7 +2880,11 @@ export function drainAntigravityTranscriptForRestartScan(
       }
     }
 
-    state = foldRecord(path, lineStart, obj, foldTs, events, state, false);
+    const cursor = transcriptCursorState(state);
+    state = {
+      ...foldRecord(path, lineStart, obj, foldTs, events, state, false, preamble.eventGeneration),
+      ...cursor,
+    };
 
     // If a non-USER_INPUT step legitimately settled a legacy command task via
     // foreground recovery (not merely reset by a folded USER_INPUT), retire its
@@ -2378,16 +2911,21 @@ export function drainAntigravityTranscriptForRestartScan(
     }
   };
 
-  for (const { line, lineStart } of iterateJsonlLines(completeText, fromOffset)) {
+  for (const { line, lineStart } of iterateJsonlLines(completeText, preamble.start)) {
     let obj: any;
     try { obj = JSON.parse(line); } catch { continue; }
+    if (preamble.reanchored && replayed(line, obj)) continue;
     consumeRecord(lineStart, obj);
+    state = withConsumedRecord(state, line, obj);
   }
 
   if (pendingTail.length > 0) {
     try {
       const obj = JSON.parse(pendingTail);
-      consumeRecord(newOffset, obj);
+      if (!preamble.reanchored || !replayed(pendingTail, obj)) {
+        consumeRecord(newOffset, obj);
+        state = withConsumedRecord(state, pendingTail, obj);
+      }
       newOffset = size;
       pendingTail = '';
     } catch {
@@ -2410,7 +2948,7 @@ export function drainAntigravityTranscriptForRestartScan(
   ) {
     flushedTrailingFinal = { uuid: state.provisionalFinal.uuid, offset: newOffset };
     events.push(state.provisionalFinal);
-    state = ignoredDaemonTaskState(state);
+    state = clearAntigravityTranscriptTurnState(state);
     sawUnclosedActivitySinceLastClose = false;
   }
 
@@ -2420,6 +2958,10 @@ export function drainAntigravityTranscriptForRestartScan(
     || hasOldProcessPendingTail
     || sawUnclosedActivitySinceLastClose;
 
+  const transcriptTail = captureAntigravityTail(path, newOffset, state.transcriptFileIdentity ?? '');
+  state = transcriptTail
+    ? { ...state, transcriptTail }
+    : { ...state, transcriptCursorComplete: false };
   return {
     events,
     hasUnclosedTailActivity,
@@ -2450,8 +2992,7 @@ function isExplicitUserInput(rec: any): boolean {
 function isTaskResultRecord(rec: any): boolean {
   if (rec?.type !== 'SYSTEM_MESSAGE' || typeof rec.content !== 'string') return false;
   const content = rec.content;
-  const header = systemMessageHeader(content);
-  const sender = systemMessageHeaderMeta(header).match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
+  const { header, sender } = parseAntigravitySystemMessage(content);
   if (sender !== undefined && /\/task-[A-Za-z0-9._-]+$/.test(sender)) return true;
   const payload = header
     ? (header.match(/(?:^|\s)content=(.*)/)?.[1] ?? header)

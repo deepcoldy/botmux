@@ -1,3 +1,4 @@
+import { TRAEX_CAPACITY_ERROR_CODE } from '../src/services/traex-transcript.js';
 import { InputDeliveryEvidenceTracker } from '../src/services/input-delivery-evidence.js';
 import { describe, expect, it, vi } from 'vitest';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
@@ -26,7 +27,7 @@ function fixture(extra: Record<string, unknown> = {}) {
     inflightInputs: tracker, pendingMessages: [],
     traexAutoModelRuntimeEligible: () => true, traexAutoModelController: controller,
     activeTurnAuthority: authority, currentBotmuxTurnId: 'turn', cliSpawnGeneration: 1,
-    lastInitConfig: { cliSessionId: 'native', model: 'first' }, TRAEX_QUOTA_ERROR_CODE,
+    lastInitConfig: { cliSessionId: 'native', model: 'first' }, TRAEX_QUOTA_ERROR_CODE, TRAEX_CAPACITY_ERROR_CODE,
     currentTraexQuotas: vi.fn(() => catalog), executeTraexAutoModelSwitch: vi.fn(() => true),
     // handleTermAction calls the shared doubao retirement hook on a delivered
     // ctrlc; this fixture is a traex scope, so the hook must inertly no-op.

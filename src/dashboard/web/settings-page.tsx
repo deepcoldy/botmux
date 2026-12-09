@@ -47,9 +47,13 @@ interface MaintenanceCfg { autoUpdate?: MaintenanceTaskCfg; autoRestart?: Mainte
 interface DashboardSettings {
   groupNamePrefix: string;
   groupOwnerNotice: boolean;
+  /** Machine-wide default for the #4583 bot-to-bot serial queue (default ON). */
+  botToBotSerialInput: boolean;
   worktreeRoot: string;
   larkOpenApiBaseUrls: { feishu: string; lark: string };
   publicReadOnly: boolean;
+  /** Default-OFF: local TCP peers (loopback / host NIC addresses) auto-owner. */
+  trustLocalPeer: boolean;
   openTerminalInFeishu: boolean;
   taskProgressInCard?: boolean;
   taskProgressMinSteps?: number;
@@ -245,12 +249,15 @@ export function parseSettings(s: any): DashboardSettings {
     groupNamePrefix: typeof s?.groupNamePrefix === 'string' ? s.groupNamePrefix : '',
     // default ON — only an explicit persisted false disables (server snapshot)
     groupOwnerNotice: s?.groupOwnerNotice !== false,
+    // default ON — only an explicit persisted false disables (server snapshot)
+    botToBotSerialInput: s?.botToBotSerialInput !== false,
     worktreeRoot: typeof s?.worktreeRoot === 'string' ? s.worktreeRoot : '',
     larkOpenApiBaseUrls: {
       feishu: typeof s?.larkOpenApiBaseUrls?.feishu === 'string' ? s.larkOpenApiBaseUrls.feishu : '',
       lark: typeof s?.larkOpenApiBaseUrls?.lark === 'string' ? s.larkOpenApiBaseUrls.lark : '',
     },
     publicReadOnly: s?.publicReadOnly === true,
+    trustLocalPeer: s?.trustLocalPeer === true,
     openTerminalInFeishu: s?.openTerminalInFeishu === true,
     taskProgressInCard: s?.taskProgressInCard === true,
     taskProgressMinSteps: typeof s?.taskProgressMinSteps === 'number'
@@ -989,7 +996,7 @@ export function SettingsBody(props: {
   const autoUpdateDisabled = !canWrite || settings.localDevInstall || !settings.autoUpdateSupported;
   const autoRestartDisabled = !canWrite || settings.maintenance.autoUpdate?.enabled !== true;
 
-  const saveBoolean = (key: 'groupOwnerNotice' | 'publicReadOnly' | 'openTerminalInFeishu' | 'taskProgressInCard' | 'enableLocalCliOpen' | 'chatBotDiscovery' | 'codexRpcInput' | 'autoUpgradeCodexSessions' | 'terminalEffortWriteback' | 'reapOrphanTmuxServers' | 'tmuxOrphanSessionSweep' | 'tmuxOrphanSessionBareWrapperKill' | 'bypassCodexHookTrust' | 'hideCodexRateLimitModelNudge' | 'cardBrandLabel' | 'modelQueueNotify' | 'stuckCardInitiatorKeys' | 'noVisibleOutputHint' | 'crossPrincipalInterruption' | 'remoteAccess', value: boolean) => {
+  const saveBoolean = (key: 'groupOwnerNotice' | 'botToBotSerialInput' | 'publicReadOnly' | 'trustLocalPeer' | 'openTerminalInFeishu' | 'taskProgressInCard' | 'enableLocalCliOpen' | 'chatBotDiscovery' | 'codexRpcInput' | 'autoUpgradeCodexSessions' | 'terminalEffortWriteback' | 'reapOrphanTmuxServers' | 'tmuxOrphanSessionSweep' | 'tmuxOrphanSessionBareWrapperKill' | 'bypassCodexHookTrust' | 'hideCodexRateLimitModelNudge' | 'cardBrandLabel' | 'modelQueueNotify' | 'stuckCardInitiatorKeys' | 'noVisibleOutputHint' | 'crossPrincipalInterruption' | 'remoteAccess', value: boolean) => {
     void props.onSave(key, { [key]: value }, s => ({ ...s, [key]: value }));
   };
   const saveHerdrTraexPlugin = (patch: Partial<Pick<DashboardSettings['herdrTraexPlugin'], 'enabled' | 'source' | 'ref'>>) => {
@@ -1054,6 +1061,14 @@ export function SettingsBody(props: {
             checked={settings.publicReadOnly}
             disabled={dis || savingKey === 'publicReadOnly'}
             onChange={value => saveBoolean('publicReadOnly', value)}
+          />
+          <ToggleRow
+            title={tr('settings.trustLocalPeer')}
+            help={tr('settings.trustLocalPeerHelp')}
+            checked={settings.trustLocalPeer}
+            disabled={dis || savingKey === 'trustLocalPeer'}
+            dataAction="toggle-trust-local-peer"
+            onChange={value => saveBoolean('trustLocalPeer', value)}
           />
           {bound ? (
             <ToggleRow
@@ -1198,6 +1213,16 @@ export function SettingsBody(props: {
             disabled={dis || savingKey === 'groupOwnerNotice'}
             dataAction="toggle-group-owner-notice"
             onChange={value => saveBoolean('groupOwnerNotice', value)}
+          />
+        </SettingsBlock>
+        <SettingsBlock id="settings-bot-to-bot" title={tr('settings.sectionBotToBot')}>
+          <ToggleRow
+            title={tr('settings.botToBotSerialInput')}
+            help={tr('settings.botToBotSerialInputHelp')}
+            checked={settings.botToBotSerialInput}
+            disabled={dis || savingKey === 'botToBotSerialInput'}
+            dataAction="toggle-bot-to-bot-serial-input"
+            onChange={value => saveBoolean('botToBotSerialInput', value)}
           />
         </SettingsBlock>
         <SettingsBlock id="settings-experimental" title={tr('settings.sectionExperimental')}>

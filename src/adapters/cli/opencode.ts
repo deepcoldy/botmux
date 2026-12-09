@@ -324,6 +324,26 @@ export function isOpenCodeSessionBusy(
       // 即可自愈，故保留严格大于（不用 >=）以免把刚闭合回合的收尾行重新判忙。
       const turnCutoff = lastIdle?.t ?? 0;
 
+      // V1 导入记录没有 idle。仅在全部消息可追溯到已完成的旧回合时放行；原生 V2 回合继续等待 idle。
+      if (!turnCutoff && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message'").get()) {
+        const nativeV2 = db.prepare(
+          "SELECT 1 FROM session_message m WHERE m.session_id=? AND m.type IN ('user','assistant') " +
+          "AND NOT EXISTS (SELECT 1 FROM message v1 WHERE v1.id=m.id AND v1.session_id=m.session_id) LIMIT 1"
+        ).get(cliSessionId);
+        const invalidLegacy = db.prepare('SELECT 1 FROM message WHERE session_id=? AND NOT json_valid(data) LIMIT 1').get(cliSessionId);
+        if (!nativeV2 && !invalidLegacy) {
+          const user = db.prepare("SELECT id FROM message WHERE session_id=? AND CASE WHEN json_valid(data) THEN json_extract(data,'$.role') END='user' ORDER BY time_created DESC, rowid DESC LIMIT 1").get(cliSessionId) as { id: string } | undefined;
+          const last = db.prepare("SELECT data FROM message WHERE session_id=? AND CASE WHEN json_valid(data) THEN json_extract(data,'$.role') END='assistant' ORDER BY time_created DESC, rowid DESC LIMIT 1").get(cliSessionId) as { data: string } | undefined;
+          const newest = db.prepare('SELECT MAX(time_updated) AS t FROM message WHERE session_id=?').get(cliSessionId) as { t?: number } | undefined;
+          if (user && last && (newest?.t ?? Date.now()) < freshBaseline) {
+            const terminal = JSON.parse(last.data);
+            if (terminal && typeof terminal === 'object' && terminal.parentID === user.id
+              && typeof terminal.time?.completed === 'number'
+              && (terminal.finish === 'stop' || terminal.error)) return false;
+          }
+        }
+      }
+
       // 第一步：纯结构性地判断回合是否尚未闭合，**不做任何时效筛选**。
       // 「回合是否结束」与「进程是否还活着」必须分开：前台长工具期间 DB 可以
       // 数分钟零写入（实测 opencode 2.0.32 前台 sleep 150：工具 running 期间
@@ -692,11 +712,9 @@ export function createOpenCodeLikeAdapter(pathOverride: string | undefined, runt
 
       try {
         if (pty.sendText && pty.sendSpecialKeys) {
-          if (needsPaste && pty.pasteText) {
-            pty.pasteText(content);
-          } else {
-            pty.sendText(content);
-          }
+          const written = needsPaste && pty.pasteText ? pty.pasteText(content) : pty.sendText(content);
+          // A rejected (possibly partial) write must not be submitted.
+          if (written === false) throw new Error('opencode input write rejected');
           await delay(200);
           pty.sendSpecialKeys('Enter');
         } else {

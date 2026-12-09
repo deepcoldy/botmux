@@ -74,6 +74,7 @@ export const CAPABILITY_CATALOG: readonly CapabilityDescriptor[] = [
   capability('extensions', 'customization', ['提示词', '命令', 'prompt', 'slash command']),
   capability('extensions', 'plugins', ['插件', '扩展', 'plugin', 'extension']),
   capability('extensions', 'terminal', ['命令行', '宿主', 'shell', 'tmux', 'command line']),
+  capability('extensions', 'authorizations', ['授权人员', '授权', '撤权', '凭据', 'bytedcli', 'lark-cli', 'credential', 'authorization', 'revoke', 'auth users']),
   capability('observability', 'monitoring', ['告警', '值班', '健康', 'alert', 'health', 'on-call', 'status'], '#/monitor-room'),
   capability('observability', 'insights', ['趋势', '数据', '报表', 'analytics', 'trend', 'report']),
   capability('observability', 'usage', ['消耗', '成本', '账单', 'token', 'cost', 'billing']),

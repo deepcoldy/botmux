@@ -1,6 +1,17 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, promises as fs, readdirSync, readSync, realpathSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  promises as fs,
+  readdirSync,
+  readSync,
+  realpathSync,
+  type BigIntStats,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import type { ResumableSession } from '../adapters/cli/types.js';
 import { atomcodeDataDir } from './atomcode-models.js';
 import { isBotmuxInjectedPrompt } from './resumable-session-discovery.js';
@@ -21,6 +32,251 @@ const MAX_ATOMCODE_EVENTS_SCAN_LINES = 5_000;
 const MIN_READ_CHUNK_BYTES = 4 * 1024;
 const TITLE_MAX = 80;
 const NATIVE_SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+/** Bounded LRU cache ceilings for parsed `.index` metadata and `.events` inspections. */
+const INDEX_META_CACHE_MAX_ENTRIES = 1024;
+const EVENTS_INSPECT_CACHE_MAX_ENTRIES = 512;
+/** Minimum mtime age before a file stat signature is eligible for cache reuse.
+ *  Prevents caching brand-new writes within coarse filesystem mtime granularity
+ *  windows (e.g. 1s/2s FAT/HFS+/ext3/NFS ticks) where a same-timestamp overwrite
+ *  could otherwise serve stale cached results. */
+const STABILITY_HORIZON_MS = 2_050;
+/** Max retained chars for a cached native session id (the wire/filename grammar caps at 128). */
+const CACHED_INDEX_ID_MAX_CHARS = 128;
+
+// Compute open(2) flags lazily with optional chaining so test suites that
+// partially mock `node:fs` without `constants` can safely import and invoke
+// this module.
+function openNoFollowFlags(): number {
+  return (constants?.O_RDONLY ?? 0) | (constants?.O_NOFOLLOW ?? 0) | (constants?.O_NONBLOCK ?? 0);
+}
+
+interface FileStatSignature {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+}
+
+interface ValidAtomcodeIndexSummary {
+  readonly kind: 'valid';
+  readonly id: string;
+  readonly workingDir: string;
+  readonly isAdoptableOwner: boolean;
+  readonly isAdoptableOrigin: boolean;
+  readonly isEmptyMessageCount: boolean;
+  readonly nativeTitle: string;
+  readonly activityMs: number | null;
+}
+
+type CachedAtomcodeIndexSummary =
+  | ValidAtomcodeIndexSummary
+  | { readonly kind: 'invalid' };
+
+interface IndexMetaCacheEntry {
+  readonly sig: FileStatSignature;
+  readonly summary: CachedAtomcodeIndexSummary;
+}
+
+type EventsHeaderStatus = 'valid' | 'invalid' | 'inconclusive';
+
+type EventsAdoptInspection =
+  | { readonly kind: 'ok'; readonly firstUserPrompt: string }
+  | { readonly kind: 'botmux' }
+  | { readonly kind: 'skip' };
+
+interface EventsInspectCacheEntry {
+  readonly sig: FileStatSignature;
+  readonly headerStatus?: EventsHeaderStatus;
+  readonly adoptResult?: EventsAdoptInspection;
+}
+
+export type AtomcodeSessionsReadHookKind =
+  | 'index-sync'
+  | 'index-async'
+  | 'events-sync'
+  | 'events-async';
+
+export type AtomcodeSessionsReadHook = (
+  kind: AtomcodeSessionsReadHookKind,
+  filePath: string,
+) => void | Promise<void>;
+
+const indexMetaCache = new Map<string, IndexMetaCacheEntry>();
+const eventsInspectCache = new Map<string, EventsInspectCacheEntry>();
+let indexCacheHits = 0;
+let indexCacheMisses = 0;
+let eventsCacheHits = 0;
+let eventsCacheMisses = 0;
+let atomcodeSessionsReadHookForTest: AtomcodeSessionsReadHook | undefined;
+let wallClockNowMs: () => number = () => Date.now();
+
+function fileStatSignature(st: BigIntStats): FileStatSignature {
+  return {
+    dev: st.dev,
+    ino: st.ino,
+    size: st.size,
+    mtimeNs: st.mtimeNs,
+    ctimeNs: st.ctimeNs,
+  };
+}
+
+function sameFileStatSignature(a: FileStatSignature, b: FileStatSignature): boolean {
+  return (
+    a.dev === b.dev
+    && a.ino === b.ino
+    && a.size === b.size
+    && a.mtimeNs === b.mtimeNs
+    && a.ctimeNs === b.ctimeNs
+  );
+}
+
+function bigintNsToMs(ns: bigint): number {
+  return Number(ns / 1_000_000n) + Number(ns % 1_000_000n) / 1e6;
+}
+
+function isStatPastStabilityHorizon(st: BigIntStats, nowMs: number = wallClockNowMs()): boolean {
+  // Both clocks must be past the coarse-granularity window. mtime can be moved
+  // backward with utimes(), but ctime records the last content/metadata change
+  // and cannot be restored; checking mtime alone lets a same-size rewrite with a
+  // restored mtime reuse a stale summary on filesystems with coarse ctime ticks.
+  return nowMs - bigintNsToMs(st.mtimeNs) >= STABILITY_HORIZON_MS
+    && nowMs - bigintNsToMs(st.ctimeNs) >= STABILITY_HORIZON_MS;
+}
+
+/**
+ * Whether a stat's timestamps sit on a coarse quantum that makes
+ * stat-signature-only reuse unsafe. Mirrors the conservative check in
+ * `atomcode-usage.ts`: sub-second residues aligned to whole milliseconds
+ * indicate ms / 10ms / 1s / 2s timestamp quanta (exFAT/FAT/HFS+/ext3/NFS),
+ * where a same-size rewrite with a re-pinned mtime can keep the signature
+ * unchanged. On such stamps the cache is bypassed (every call re-reads); a
+ * false positive only costs the cache hit, never correctness.
+ *
+ * Equality of mtimeNs and ctimeNs is NOT itself a coarse signal: on ordinary
+ * ext4 the kernel stamps both from the same write clock with equal
+ * fine-grained (non-millisecond-aligned) values, and blocking those would
+ * disable the cache on the production filesystem.
+ */
+function hasCoarseTimestampQuantum(st: BigIntStats): boolean {
+  const mSubNs = st.mtimeNs % 1_000_000_000n;
+  const cSubNs = st.ctimeNs % 1_000_000_000n;
+  return mSubNs % 1_000_000n === 0n && cSubNs % 1_000_000n === 0n;
+}
+
+/** Cache-eligibility threshold for a retained working directory. Oversized
+ *  values are still kept in full for cwd matching and `/adopt` results, but the
+ *  summary is not cached: truncating the string would both change matching
+ *  semantics and, via V8 sliced-string backing stores, fail to release memory. */
+const CACHED_WORKING_DIR_MAX_CHARS = 4096;
+
+function isIndexSummaryCacheable(summary: CachedAtomcodeIndexSummary): boolean {
+  // `invalid` entries carry no retained strings (negative cache); valid
+  // summaries already have id length bounded by the parser.
+  return summary.kind === 'invalid' || summary.workingDir.length <= CACHED_WORKING_DIR_MAX_CHARS;
+}
+
+function setBoundedCacheEntry<K, V>(map: Map<K, V>, maxEntries: number, key: K, entry: V): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else {
+    while (map.size >= maxEntries) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+  map.set(key, entry);
+}
+
+function touchCacheEntry<K, V>(map: Map<K, V>, key: K, entry: V): void {
+  map.delete(key);
+  map.set(key, entry);
+}
+
+function evictCacheEntriesUnderDir(dirPath: string): void {
+  const resolvedDir = resolve(dirPath);
+  const prefix = resolvedDir.endsWith(sep) ? resolvedDir : `${resolvedDir}${sep}`;
+  for (const key of indexMetaCache.keys()) {
+    if (key.startsWith(prefix)) indexMetaCache.delete(key);
+  }
+  for (const key of eventsInspectCache.keys()) {
+    if (key.startsWith(prefix)) eventsInspectCache.delete(key);
+  }
+}
+
+/** Clear all in-memory AtomCode `.index` and `.events` stat-caches and reset counters (intended for tests). */
+export function resetAtomcodeSessionsCacheForTests(): void {
+  indexMetaCache.clear();
+  eventsInspectCache.clear();
+  indexCacheHits = 0;
+  indexCacheMisses = 0;
+  eventsCacheHits = 0;
+  eventsCacheMisses = 0;
+}
+
+/** Register or clear a test-only hook invoked between pre-read and post-read fstat checks. */
+export function __setAtomcodeSessionsReadHookForTest(
+  hook: AtomcodeSessionsReadHook | undefined,
+): void {
+  atomcodeSessionsReadHookForTest = hook;
+}
+
+/** Override or restore the wall-clock source used for stability-horizon evaluation (intended for tests). */
+export function __setAtomcodeSessionsNowForTest(
+  clock: (() => number) | undefined,
+): void {
+  wallClockNowMs = clock ?? (() => Date.now());
+}
+
+/** Inspect bounded stat-cache sizes, hit/miss counters, and ceilings (intended for tests). */
+export function __getAtomcodeSessionsCacheStatsForTest(): {
+  indexSize: number;
+  indexHits: number;
+  indexMisses: number;
+  eventsSize: number;
+  eventsHits: number;
+  eventsMisses: number;
+  maxIndexEntries: number;
+  maxEventsEntries: number;
+  stabilityHorizonMs: number;
+} {
+  return {
+    indexSize: indexMetaCache.size,
+    indexHits: indexCacheHits,
+    indexMisses: indexCacheMisses,
+    eventsSize: eventsInspectCache.size,
+    eventsHits: eventsCacheHits,
+    eventsMisses: eventsCacheMisses,
+    maxIndexEntries: INDEX_META_CACHE_MAX_ENTRIES,
+    maxEventsEntries: EVENTS_INSPECT_CACHE_MAX_ENTRIES,
+    stabilityHorizonMs: STABILITY_HORIZON_MS,
+  };
+}
+
+/** Test-only: maximum retained character lengths of cached strings, proving the
+ *  count-bounded LRU is also byte-bounded (prompts/paths/ids are capped). */
+export function __getAtomcodeSessionsCacheRetentionForTest(): {
+  indexIdMaxChars: number;
+  indexWorkingDirMaxChars: number;
+  eventsPromptMaxChars: number;
+} {
+  let indexIdMaxChars = 0;
+  let indexWorkingDirMaxChars = 0;
+  let eventsPromptMaxChars = 0;
+  for (const entry of indexMetaCache.values()) {
+    if (entry.summary.kind === 'valid') {
+      indexIdMaxChars = Math.max(indexIdMaxChars, entry.summary.id.length);
+      indexWorkingDirMaxChars = Math.max(indexWorkingDirMaxChars, entry.summary.workingDir.length);
+    }
+  }
+  for (const entry of eventsInspectCache.values()) {
+    if (entry.adoptResult?.kind === 'ok') {
+      eventsPromptMaxChars = Math.max(eventsPromptMaxChars, entry.adoptResult.firstUserPrompt.length);
+    }
+  }
+  return { indexIdMaxChars, indexWorkingDirMaxChars, eventsPromptMaxChars };
+}
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -31,6 +287,19 @@ const isNonNegativeInt = (value: unknown): value is number =>
 function isMissingFsError(err: unknown): boolean {
   const code = (err as NodeJS.ErrnoException | undefined)?.code;
   return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+/** Errors that deterministically prove the path cannot be a readable session
+ *  file (missing path component or symlink loop). Other open/stat failures —
+ *  e.g. EMLINK/ENXIO/EOPNOTSUPP on FUSE/network/special filesystems — are
+ *  environment uncertainty and must stay `inconclusive` so the Tier-1
+ *  preflight returns undefined and the worker's Tier-2 real resume attempt runs;
+ *  treating them as definitive `invalid` can make a valid session bypass resume.
+ *  Symlink/FIFO/non-regular rejections are handled earlier by lstat/fstat type
+ *  checks, not by this error classification. */
+function isNonRegularOrMissingFsError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP';
 }
 
 function normalizePath(value: string): string {
@@ -62,14 +331,16 @@ function isValidBucketName(name: string): boolean {
   return name !== '.' && name !== '..' && name !== 'harness' && !/[\\/\0]/.test(name);
 }
 
-/** True when Tier-1 host-side resume preflight must be skipped because an AtomCode
- *  session runs in `scratch` mode (its `.index`/`.events` live inside the COW
- *  overlay mounted later in spawnCli, not the real host ATOMCODE_HOME). */
-export function shouldSkipAtomcodeScratchResumeProbe(
+/** True when Tier-1 host-side resume preflight must be skipped because an ACP
+ *  session runs in `scratch` mode (its native transcript lives inside the COW
+ *  overlay mounted later in spawnCli, not the real host CLI home). Applies to
+ *  both AtomCode and Qoder; probing the lower host tree can falsely demote a
+ *  valid overlay-only conversation to fresh. */
+export function shouldSkipScratchResumeProbe(
   cliId: string | undefined,
   scratchRequested: boolean,
 ): boolean {
-  return scratchRequested && cliId === 'atomcode';
+  return scratchRequested && (cliId === 'atomcode' || cliId === 'qodercli');
 }
 
 /** Strict validator for AtomCode ACP wire session IDs (`acp-<nativeId>`).
@@ -119,7 +390,7 @@ export function atomcodeWorkingDirsMatch(
 }
 
 type ReadIndexSyncResult =
-  | { kind: 'ok'; data: Record<string, unknown> }
+  | { kind: 'ok'; summary: ValidAtomcodeIndexSummary }
   | { kind: 'invalid' }
   | { kind: 'inconclusive' };
 
@@ -133,63 +404,169 @@ function isRealDirectorySync(path: string): 'dir' | 'missing' | 'symlink' | 'not
   }
 }
 
-function parseAtomcodeIndexRecord(
-  raw: string,
-  expectedNativeId: string,
-): Record<string, unknown> | null {
+function parseAtomcodeIndexSummary(raw: string): CachedAtomcodeIndexSummary {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return null;
+    return { kind: 'invalid' };
   }
-  if (!isRecord(parsed) || parsed.id !== expectedNativeId) return null;
+  if (
+    !isRecord(parsed)
+    || typeof parsed.id !== 'string'
+    || parsed.id.length === 0
+    || parsed.id.length > CACHED_INDEX_ID_MAX_CHARS
+  ) {
+    return { kind: 'invalid' };
+  }
   if (parsed.v !== undefined && (!isNonNegativeInt(parsed.v) || parsed.v > MAX_ATOMCODE_META_VERSION)) {
-    return null;
+    return { kind: 'invalid' };
   }
-  if (typeof parsed.working_dir !== 'string') return null;
-  return parsed;
+  if (typeof parsed.working_dir !== 'string') {
+    return { kind: 'invalid' };
+  }
+  const nativeTitle = (parsed.user_renamed === true || parsed.ai_named === true)
+    && typeof parsed.name === 'string'
+    ? truncateTitle(parsed.name)
+    : '';
+  let activityMs: number | null = null;
+  for (const field of [parsed.updated_at, parsed.created_at]) {
+    if (typeof field === 'number' && Number.isFinite(field) && field > 0) {
+      activityMs = Math.round(field);
+      break;
+    }
+  }
+  return Object.freeze({
+    kind: 'valid' as const,
+    id: parsed.id,
+    workingDir: parsed.working_dir,
+    isAdoptableOwner: parsed.owner === undefined || parsed.owner === 'native',
+    isAdoptableOrigin: parsed.origin === undefined || parsed.origin === 'manual',
+    isEmptyMessageCount: parsed.message_count === 0,
+    nativeTitle,
+    activityMs,
+  });
 }
 
-function resumableWorkingDir(parsed: Record<string, unknown>): string | null {
-  if (typeof parsed.working_dir !== 'string') return null;
-  const wd = parsed.working_dir.trim();
+function matchExpectedIndexSummary(
+  summary: CachedAtomcodeIndexSummary,
+  expectedNativeId: string,
+): ValidAtomcodeIndexSummary | null {
+  return summary.kind === 'valid' && summary.id === expectedNativeId ? summary : null;
+}
+
+function resumableWorkingDir(workingDirRaw: string): string | null {
+  const wd = workingDirRaw.trim();
   return wd && isAbsolute(wd) ? wd : null;
 }
 
 function readAtomcodeIndexSync(indexPath: string, expectedNativeId: string): ReadIndexSyncResult {
-  let fd: number | undefined;
+  const cacheKey = resolve(indexPath);
+  const bucketDir = dirname(indexPath);
+  const sessionsDir = dirname(bucketDir);
+  const sessionsKind = isRealDirectorySync(sessionsDir);
+  const bucketKind = isRealDirectorySync(bucketDir);
+  if (sessionsKind === 'error' || bucketKind === 'error') return { kind: 'inconclusive' };
+  if (sessionsKind !== 'dir' || bucketKind !== 'dir') {
+    indexMetaCache.delete(cacheKey);
+    return { kind: 'invalid' };
+  }
+
+  let lst: BigIntStats;
   try {
-    const bucketDir = dirname(indexPath);
-    const sessionsDir = dirname(bucketDir);
-    const sessionsKind = isRealDirectorySync(sessionsDir);
-    const bucketKind = isRealDirectorySync(bucketDir);
-    if (sessionsKind === 'error' || bucketKind === 'error') return { kind: 'inconclusive' };
-    if (sessionsKind !== 'dir' || bucketKind !== 'dir') return { kind: 'invalid' };
-    fd = openSync(
-      indexPath,
-      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
-    );
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_ATOMCODE_INDEX_BYTES) {
+    lst = lstatSync(indexPath, { bigint: true });
+  } catch (err) {
+    if (isNonRegularOrMissingFsError(err)) {
+      indexMetaCache.delete(cacheKey);
       return { kind: 'invalid' };
     }
+    return { kind: 'inconclusive' };
+  }
+
+  if (
+    lst.isSymbolicLink()
+    || !lst.isFile()
+    || lst.size <= 0n
+    || lst.size > BigInt(MAX_ATOMCODE_INDEX_BYTES)
+  ) {
+    indexMetaCache.delete(cacheKey);
+    return { kind: 'invalid' };
+  }
+
+  const lstatSig = fileStatSignature(lst);
+  const cached = indexMetaCache.get(cacheKey);
+  if (
+    cached
+    && sameFileStatSignature(cached.sig, lstatSig)
+    && isStatPastStabilityHorizon(lst)
+    && !hasCoarseTimestampQuantum(lst)
+  ) {
+    touchCacheEntry(indexMetaCache, cacheKey, cached);
+    indexCacheHits += 1;
+    const matched = matchExpectedIndexSummary(cached.summary, expectedNativeId);
+    return matched ? { kind: 'ok', summary: matched } : { kind: 'invalid' };
+  }
+
+  indexCacheMisses += 1;
+  let fd: number | undefined;
+  try {
+    fd = openSync(indexPath, openNoFollowFlags());
+    const stBefore = fstatSync(fd, { bigint: true });
+    if (
+      !stBefore.isFile()
+      || stBefore.size <= 0n
+      || stBefore.size > BigInt(MAX_ATOMCODE_INDEX_BYTES)
+    ) {
+      indexMetaCache.delete(cacheKey);
+      return { kind: 'invalid' };
+    }
+    const fileSize = Number(stBefore.size);
     const chunks: Buffer[] = [];
     let total = 0;
-    const buf = Buffer.allocUnsafe(Math.min(Math.max(stat.size, MIN_READ_CHUNK_BYTES), 64 * 1024));
+    const buf = Buffer.allocUnsafe(Math.min(Math.max(fileSize, MIN_READ_CHUNK_BYTES), 64 * 1024));
     while (true) {
       const read = readSync(fd, buf, 0, buf.length, null);
       if (read <= 0) break;
       total += read;
-      if (total > MAX_ATOMCODE_INDEX_BYTES) return { kind: 'invalid' };
+      if (total > MAX_ATOMCODE_INDEX_BYTES) {
+        indexMetaCache.delete(cacheKey);
+        return { kind: 'invalid' };
+      }
       chunks.push(Buffer.from(buf.subarray(0, read)));
     }
-    if (total <= 0) return { kind: 'invalid' };
-    const parsed = parseAtomcodeIndexRecord(Buffer.concat(chunks, total).toString('utf8'), expectedNativeId);
-    return parsed ? { kind: 'ok', data: parsed } : { kind: 'invalid' };
+    if (total <= 0) {
+      indexMetaCache.delete(cacheKey);
+      return { kind: 'invalid' };
+    }
+
+    const summary = parseAtomcodeIndexSummary(Buffer.concat(chunks, total).toString('utf8'));
+    if (atomcodeSessionsReadHookForTest) {
+      atomcodeSessionsReadHookForTest('index-sync', indexPath);
+    }
+
+    const stAfter = fstatSync(fd, { bigint: true });
+    const sigBefore = fileStatSignature(stBefore);
+    const sigAfter = fileStatSignature(stAfter);
+    if (
+      stAfter.isFile()
+      && sameFileStatSignature(sigBefore, sigAfter)
+      && isStatPastStabilityHorizon(stAfter)
+      && !hasCoarseTimestampQuantum(stAfter)
+      && isIndexSummaryCacheable(summary)
+    ) {
+      setBoundedCacheEntry(indexMetaCache, INDEX_META_CACHE_MAX_ENTRIES, cacheKey, {
+        sig: sigAfter,
+        summary,
+      });
+    } else {
+      indexMetaCache.delete(cacheKey);
+    }
+
+    const matched = matchExpectedIndexSummary(summary, expectedNativeId);
+    return matched ? { kind: 'ok', summary: matched } : { kind: 'invalid' };
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP') return { kind: 'invalid' };
+    indexMetaCache.delete(cacheKey);
+    if (isNonRegularOrMissingFsError(err)) return { kind: 'invalid' };
     return { kind: 'inconclusive' };
   } finally {
     if (fd !== undefined) {
@@ -233,26 +610,63 @@ function parseEventsHeaderLine(rawLine: string): boolean {
 /** Verify synchronously that `<nativeId>.events` is a non-empty regular file
  *  whose newline-terminated first NDJSON line contains a valid AtomCode `header`
  *  object without a leading UTF-8 BOM (matching AtomCode 5.2.9 empirically). */
-function checkAtomcodeEventsHeaderSync(eventsPath: string): 'valid' | 'invalid' | 'inconclusive' {
+function checkAtomcodeEventsHeaderSync(eventsPath: string): EventsHeaderStatus {
+  const cacheKey = resolve(eventsPath);
+  const bucketDir = dirname(eventsPath);
+  const sessionsDir = dirname(bucketDir);
+  const sessionsKind = isRealDirectorySync(sessionsDir);
+  const bucketKind = isRealDirectorySync(bucketDir);
+  if (sessionsKind === 'error' || bucketKind === 'error') return 'inconclusive';
+  if (sessionsKind !== 'dir' || bucketKind !== 'dir') {
+    eventsInspectCache.delete(cacheKey);
+    return 'invalid';
+  }
+
+  let lst: BigIntStats;
+  try {
+    lst = lstatSync(eventsPath, { bigint: true });
+  } catch (err) {
+    if (isNonRegularOrMissingFsError(err)) {
+      eventsInspectCache.delete(cacheKey);
+      return 'invalid';
+    }
+    return 'inconclusive';
+  }
+
+  if (lst.isSymbolicLink() || !lst.isFile() || lst.size <= 0n) {
+    eventsInspectCache.delete(cacheKey);
+    return 'invalid';
+  }
+
+  const lstatSig = fileStatSignature(lst);
+  const cached = eventsInspectCache.get(cacheKey);
+  if (
+    cached
+    && cached.headerStatus !== undefined
+    && sameFileStatSignature(cached.sig, lstatSig)
+    && isStatPastStabilityHorizon(lst)
+    && !hasCoarseTimestampQuantum(lst)
+  ) {
+    touchCacheEntry(eventsInspectCache, cacheKey, cached);
+    eventsCacheHits += 1;
+    return cached.headerStatus;
+  }
+
+  eventsCacheMisses += 1;
   let fd: number | undefined;
   try {
-    const bucketDir = dirname(eventsPath);
-    const sessionsDir = dirname(bucketDir);
-    const sessionsKind = isRealDirectorySync(sessionsDir);
-    const bucketKind = isRealDirectorySync(bucketDir);
-    if (sessionsKind === 'error' || bucketKind === 'error') return 'inconclusive';
-    if (sessionsKind !== 'dir' || bucketKind !== 'dir') return 'invalid';
-    fd = openSync(
-      eventsPath,
-      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
-    );
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size <= 0) return 'invalid';
+    fd = openSync(eventsPath, openNoFollowFlags());
+    const stBefore = fstatSync(fd, { bigint: true });
+    if (!stBefore.isFile() || stBefore.size <= 0n) {
+      eventsInspectCache.delete(cacheKey);
+      return 'invalid';
+    }
 
+    const sizeHint = stBefore.size > 16_384n ? 16_384 : Number(stBefore.size);
     const chunks: Buffer[] = [];
     let total = 0;
     let foundNewline = false;
-    const buf = Buffer.allocUnsafe(Math.min(Math.max(stat.size, MIN_READ_CHUNK_BYTES), 16 * 1024));
+    const buf = Buffer.allocUnsafe(Math.min(Math.max(sizeHint, MIN_READ_CHUNK_BYTES), 16 * 1024));
     while (total < MAX_ATOMCODE_EVENTS_HEADER_BYTES) {
       const remaining = MAX_ATOMCODE_EVENTS_HEADER_BYTES - total;
       const toRead = Math.min(buf.length, remaining);
@@ -270,16 +684,47 @@ function checkAtomcodeEventsHeaderSync(eventsPath: string): 'valid' | 'invalid' 
       total += read;
     }
 
+    let status: EventsHeaderStatus;
     if (!foundNewline) {
       // Header line reached bounded probe budget without newline: stay conservative.
       // Otherwise EOF without '\n' on line 1 is rejected by AtomCode 5.2.9 (`no header`).
-      return total >= MAX_ATOMCODE_EVENTS_HEADER_BYTES ? 'inconclusive' : 'invalid';
+      status = total >= MAX_ATOMCODE_EVENTS_HEADER_BYTES ? 'inconclusive' : 'invalid';
+    } else {
+      const rawLine = Buffer.concat(chunks, total).toString('utf8');
+      status = parseEventsHeaderLine(rawLine) ? 'valid' : 'invalid';
     }
-    const rawLine = Buffer.concat(chunks, total).toString('utf8');
-    return parseEventsHeaderLine(rawLine) ? 'valid' : 'invalid';
+
+    if (atomcodeSessionsReadHookForTest) {
+      atomcodeSessionsReadHookForTest('events-sync', eventsPath);
+    }
+
+    const stAfter = fstatSync(fd, { bigint: true });
+    const sigBefore = fileStatSignature(stBefore);
+    const sigAfter = fileStatSignature(stAfter);
+    if (
+      stAfter.isFile()
+      && sameFileStatSignature(sigBefore, sigAfter)
+      && isStatPastStabilityHorizon(stAfter)
+      && !hasCoarseTimestampQuantum(stAfter)
+    ) {
+      const prev = eventsInspectCache.get(cacheKey);
+      const nextEntry: EventsInspectCacheEntry =
+        prev && sameFileStatSignature(prev.sig, sigAfter)
+          ? {
+            sig: sigAfter,
+            headerStatus: status,
+            ...(prev.adoptResult !== undefined ? { adoptResult: prev.adoptResult } : {}),
+          }
+          : { sig: sigAfter, headerStatus: status };
+      setBoundedCacheEntry(eventsInspectCache, EVENTS_INSPECT_CACHE_MAX_ENTRIES, cacheKey, nextEntry);
+    } else {
+      eventsInspectCache.delete(cacheKey);
+    }
+
+    return status;
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP') return 'invalid';
+    eventsInspectCache.delete(cacheKey);
+    if (isNonRegularOrMissingFsError(err)) return 'invalid';
     return 'inconclusive';
   } finally {
     if (fd !== undefined) {
@@ -314,8 +759,15 @@ export function atomcodeResumeTargetExists(opts: {
   const sessionsRoot = join(effectiveDataDir, 'sessions');
 
   const rootKind = isRealDirectorySync(sessionsRoot);
-  if (rootKind === 'missing' || rootKind === 'not_dir') return false;
-  if (rootKind === 'symlink' || rootKind === 'error') return undefined;
+  if (rootKind === 'missing' || rootKind === 'not_dir') {
+    evictCacheEntriesUnderDir(sessionsRoot);
+    return false;
+  }
+  if (rootKind === 'symlink') {
+    evictCacheEntriesUnderDir(sessionsRoot);
+    return undefined;
+  }
+  if (rootKind === 'error') return undefined;
 
   let entries;
   try {
@@ -332,19 +784,14 @@ export function atomcodeResumeTargetExists(opts: {
 
   for (const entry of entries) {
     // Dirent.isDirectory() returns false for symlinks, blocking bucket escapes.
-    if (!entry.isDirectory() || !isValidBucketName(entry.name)) continue;
-    const bucketDir = join(sessionsRoot, entry.name);
-    const indexPath = join(bucketDir, indexFilename);
-
-    try {
-      const st = lstatSync(indexPath);
-      if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > MAX_ATOMCODE_INDEX_BYTES) {
-        continue;
+    if (!entry.isDirectory() || !isValidBucketName(entry.name)) {
+      if (isValidBucketName(entry.name)) {
+        evictCacheEntriesUnderDir(join(sessionsRoot, entry.name));
       }
-    } catch (err) {
-      if (!isMissingFsError(err)) sawInconclusive = true;
       continue;
     }
+    const bucketDir = join(sessionsRoot, entry.name);
+    const indexPath = join(bucketDir, indexFilename);
 
     const indexRes = readAtomcodeIndexSync(indexPath, nativeId);
     if (indexRes.kind === 'inconclusive') {
@@ -355,7 +802,7 @@ export function atomcodeResumeTargetExists(opts: {
 
     validIndexes.push({
       bucketDir,
-      workingDir: (indexRes.data.working_dir as string).trim(),
+      workingDir: indexRes.summary.workingDir.trim(),
     });
     // AtomCode 5.2.9 rejects any session ID present as a valid `.index` in >= 2
     // project buckets with `-32603: session query "<id>" is ambiguous across N locations`.
@@ -406,48 +853,117 @@ async function isRealDirectoryAsync(path: string): Promise<boolean> {
   }
 }
 
-async function readRegularFileBoundedAsync(
-  path: string,
-  maxBytes: number,
-): Promise<string | null> {
+async function readAtomcodeIndexAsync(
+  indexPath: string,
+  expectedNativeId: string,
+): Promise<ValidAtomcodeIndexSummary | null> {
+  const cacheKey = resolve(indexPath);
+  // Re-validate the path's directory components immediately before cache lookup
+  // or open on EVERY read: a bucket directory swapped to a symlink after an
+  // earlier check must not be trusted (O_NOFOLLOW only guards the final file component).
+  const bucketDir = dirname(indexPath);
+  const sessionsDir = dirname(bucketDir);
+  if (!(await isRealDirectoryAsync(sessionsDir)) || !(await isRealDirectoryAsync(bucketDir))) {
+    indexMetaCache.delete(cacheKey);
+    return null;
+  }
+
+  // Symlink-safe lstat pre-check BEFORE consulting the cache: replacing a
+  // previously cached regular file with a symlink, FIFO, dir, empty/oversized
+  // file, or deleting it immediately evicts the stale entry and fails closed.
+  let lst: BigIntStats;
+  try {
+    lst = await fs.lstat(indexPath, { bigint: true });
+  } catch {
+    indexMetaCache.delete(cacheKey);
+    return null;
+  }
+  if (
+    lst.isSymbolicLink()
+    || !lst.isFile()
+    || lst.size <= 0n
+    || lst.size > BigInt(MAX_ATOMCODE_INDEX_BYTES)
+  ) {
+    indexMetaCache.delete(cacheKey);
+    return null;
+  }
+
+  const lstatSig = fileStatSignature(lst);
+  const cached = indexMetaCache.get(cacheKey);
+  if (
+    cached
+    && sameFileStatSignature(cached.sig, lstatSig)
+    && isStatPastStabilityHorizon(lst)
+    && !hasCoarseTimestampQuantum(lst)
+  ) {
+    touchCacheEntry(indexMetaCache, cacheKey, cached);
+    indexCacheHits += 1;
+    return matchExpectedIndexSummary(cached.summary, expectedNativeId);
+  }
+
+  indexCacheMisses += 1;
   let handle: fs.FileHandle | undefined;
   try {
-    // Re-validate the path's directory components immediately before open on
-    // EVERY read: a bucket directory swapped to a symlink after an earlier check
-    // must not be trusted (O_NOFOLLOW only guards the final file component).
-    const bucketDir = dirname(path);
-    const sessionsDir = dirname(bucketDir);
-    if (!(await isRealDirectoryAsync(sessionsDir)) || !(await isRealDirectoryAsync(bucketDir))) {
+    handle = await fs.open(indexPath, openNoFollowFlags());
+    const stBefore = await handle.stat({ bigint: true });
+    if (
+      !stBefore.isFile()
+      || stBefore.size <= 0n
+      || stBefore.size > BigInt(MAX_ATOMCODE_INDEX_BYTES)
+    ) {
+      indexMetaCache.delete(cacheKey);
       return null;
     }
-    handle = await fs.open(
-      path,
-      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
-    );
-    const st = await handle.stat();
-    if (!st.isFile() || st.size <= 0 || st.size > maxBytes) return null;
+    const fileSize = Number(stBefore.size);
     const chunks: Buffer[] = [];
     let total = 0;
-    const buf = Buffer.allocUnsafe(Math.min(Math.max(st.size, MIN_READ_CHUNK_BYTES), 64 * 1024));
+    const buf = Buffer.allocUnsafe(Math.min(Math.max(fileSize, MIN_READ_CHUNK_BYTES), 64 * 1024));
     while (true) {
       const { bytesRead } = await handle.read(buf, 0, buf.length, null);
       if (bytesRead <= 0) break;
       total += bytesRead;
-      if (total > maxBytes) return null;
+      if (total > MAX_ATOMCODE_INDEX_BYTES) {
+        indexMetaCache.delete(cacheKey);
+        return null;
+      }
       chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
     }
-    return total > 0 ? Buffer.concat(chunks, total).toString('utf8') : null;
+    if (total <= 0) {
+      indexMetaCache.delete(cacheKey);
+      return null;
+    }
+
+    const summary = parseAtomcodeIndexSummary(Buffer.concat(chunks, total).toString('utf8'));
+    if (atomcodeSessionsReadHookForTest) {
+      await atomcodeSessionsReadHookForTest('index-async', indexPath);
+    }
+
+    const stAfter = await handle.stat({ bigint: true });
+    const sigBefore = fileStatSignature(stBefore);
+    const sigAfter = fileStatSignature(stAfter);
+    if (
+      stAfter.isFile()
+      && sameFileStatSignature(sigBefore, sigAfter)
+      && isStatPastStabilityHorizon(stAfter)
+      && !hasCoarseTimestampQuantum(stAfter)
+      && isIndexSummaryCacheable(summary)
+    ) {
+      setBoundedCacheEntry(indexMetaCache, INDEX_META_CACHE_MAX_ENTRIES, cacheKey, {
+        sig: sigAfter,
+        summary,
+      });
+    } else {
+      indexMetaCache.delete(cacheKey);
+    }
+
+    return matchExpectedIndexSummary(summary, expectedNativeId);
   } catch {
+    indexMetaCache.delete(cacheKey);
     return null;
   } finally {
     await handle?.close().catch(() => {});
   }
 }
-
-type EventsAdoptInspection =
-  | { kind: 'ok'; firstUserPrompt: string }
-  | { kind: 'botmux' }
-  | { kind: 'skip' };
 
 /** Stream bounded NDJSON lines from `<nativeId>.events` via an `O_NOFOLLOW | O_NONBLOCK`
  *  descriptor. Validates newline-terminated line 1 `header` (rejecting UTF-8 BOM),
@@ -456,40 +972,81 @@ type EventsAdoptInspection =
 async function inspectAtomcodeEventsForAdopt(
   eventsPath: string,
 ): Promise<EventsAdoptInspection> {
+  const cacheKey = resolve(eventsPath);
+  // Re-validate the directory components immediately before cache lookup or
+  // open on EVERY events read, so a bucket swapped to a parent symlink after
+  // the index read is rejected instead of escaping the sessions tree.
+  const bucketDir = dirname(eventsPath);
+  const sessionsDir = dirname(bucketDir);
+  if (!(await isRealDirectoryAsync(sessionsDir)) || !(await isRealDirectoryAsync(bucketDir))) {
+    eventsInspectCache.delete(cacheKey);
+    return { kind: 'skip' };
+  }
+
+  let lst: BigIntStats;
+  try {
+    lst = await fs.lstat(eventsPath, { bigint: true });
+  } catch {
+    eventsInspectCache.delete(cacheKey);
+    return { kind: 'skip' };
+  }
+  if (lst.isSymbolicLink() || !lst.isFile() || lst.size <= 0n) {
+    eventsInspectCache.delete(cacheKey);
+    return { kind: 'skip' };
+  }
+
+  const lstatSig = fileStatSignature(lst);
+  const cached = eventsInspectCache.get(cacheKey);
+  if (
+    cached
+    && cached.adoptResult !== undefined
+    && sameFileStatSignature(cached.sig, lstatSig)
+    && isStatPastStabilityHorizon(lst)
+    && !hasCoarseTimestampQuantum(lst)
+  ) {
+    touchCacheEntry(eventsInspectCache, cacheKey, cached);
+    eventsCacheHits += 1;
+    return cached.adoptResult;
+  }
+
+  eventsCacheMisses += 1;
   let handle: fs.FileHandle | undefined;
   try {
-    // Re-validate the directory components immediately before open on EVERY
-    // events read, so a bucket swapped to a parent symlink after the index
-    // read is rejected instead of escaping the sessions tree.
-    const bucketDir = dirname(eventsPath);
-    const sessionsDir = dirname(bucketDir);
-    if (!(await isRealDirectoryAsync(sessionsDir)) || !(await isRealDirectoryAsync(bucketDir))) {
+    handle = await fs.open(eventsPath, openNoFollowFlags());
+    const stBefore = await handle.stat({ bigint: true });
+    if (!stBefore.isFile() || stBefore.size <= 0n) {
+      eventsInspectCache.delete(cacheKey);
       return { kind: 'skip' };
     }
-    handle = await fs.open(
-      eventsPath,
-      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
-    );
-    const st = await handle.stat();
-    if (!st.isFile() || st.size <= 0) return { kind: 'skip' };
 
+    const fileSizeHint = stBefore.size > 65_536n ? 65_536 : Number(stBefore.size);
     // Header + first user_message nearly always fit in the first 4 KB; start
     // small to avoid over-reading 64 KB on every `.events` file, and grow to
     // 64 KB only if the first chunk does not yield a verdict.
-    let buf = Buffer.allocUnsafe(Math.min(st.size, MIN_READ_CHUNK_BYTES));
+    let buf = Buffer.allocUnsafe(Math.min(fileSizeHint, MIN_READ_CHUNK_BYTES));
     let totalBytes = 0;
     let lineCount = 0;
     let reachedEof = false;
     let headerChecked = false;
+    let headerStatus: EventsHeaderStatus | undefined;
     let lineParts: Buffer[] = [];
     let lineBytes = 0;
+    let adoptResult: EventsAdoptInspection | null = null;
 
-    const processLine = (rawLine: string, terminatedByNewline: boolean): EventsAdoptInspection | null => {
+    const processLine = (
+      rawLine: string,
+      terminatedByNewline: boolean,
+      rawLineBytes: number,
+    ): EventsAdoptInspection | null => {
       lineCount += 1;
       if (!headerChecked) {
         headerChecked = true;
         // AtomCode 5.2.9 rejects an unterminated line-1 header or a leading BOM.
-        if (!terminatedByNewline || !parseEventsHeaderLine(rawLine)) return { kind: 'skip' };
+        const validHeader = terminatedByNewline && parseEventsHeaderLine(rawLine);
+        headerStatus = rawLineBytes < MAX_ATOMCODE_EVENTS_HEADER_BYTES
+          ? (validHeader ? 'valid' : 'invalid')
+          : 'inconclusive';
+        if (!validHeader) return { kind: 'skip' };
         return null;
       }
       const trimmed = rawLine.trim();
@@ -506,10 +1063,17 @@ async function inspectAtomcodeEventsForAdopt(
       }
       const cleaned = stripBotmuxDisplayBlocks(rawText).trim();
       if (!cleaned) return null;
-      return { kind: 'ok', firstUserPrompt: cleaned };
+      // Only the 80-char title is ever consumed from this result (see the
+      // `nativeTitle || truncateTitle(firstUserPrompt)` fallback), so store the
+      // bounded title rather than a multi-MB prompt in the 512-entry cache.
+      return { kind: 'ok', firstUserPrompt: truncateTitle(cleaned) };
     };
 
-    while (totalBytes < MAX_ATOMCODE_EVENTS_SCAN_BYTES && lineCount < MAX_ATOMCODE_EVENTS_SCAN_LINES) {
+    while (
+      adoptResult === null
+      && totalBytes < MAX_ATOMCODE_EVENTS_SCAN_BYTES
+      && lineCount < MAX_ATOMCODE_EVENTS_SCAN_LINES
+    ) {
       const remaining = MAX_ATOMCODE_EVENTS_SCAN_BYTES - totalBytes;
       const { bytesRead } = await handle.read(buf, 0, Math.min(buf.length, remaining), null);
       if (bytesRead <= 0) {
@@ -532,18 +1096,28 @@ async function inspectAtomcodeEventsForAdopt(
           lineParts.push(Buffer.from(piece));
           lineBytes += piece.length;
         }
-        const line = Buffer.concat(lineParts, lineBytes).toString('utf8');
+        const currentLineBytes = lineBytes;
+        const line = Buffer.concat(lineParts, currentLineBytes).toString('utf8');
         lineParts = [];
         lineBytes = 0;
         offset = nl + 1;
 
-        const verdict = processLine(line, true);
-        if (verdict) return verdict;
+        const verdict = processLine(line, true, currentLineBytes);
+        if (verdict) {
+          adoptResult = verdict;
+          break;
+        }
       }
 
-      if (buf.length < 64 * 1024 && totalBytes !== st.size) {
-        const nextSize = totalBytes < st.size
-          ? Math.min(Math.max(st.size - totalBytes, MIN_READ_CHUNK_BYTES), 64 * 1024)
+      if (adoptResult !== null) break;
+
+      if (buf.length < 64 * 1024 && BigInt(totalBytes) !== stBefore.size) {
+        const remainingBig = stBefore.size - BigInt(totalBytes);
+        const nextSize = remainingBig > 0n
+          ? Math.min(
+            Math.max(remainingBig > 65_536n ? 65_536 : Number(remainingBig), MIN_READ_CHUNK_BYTES),
+            64 * 1024,
+          )
           : 64 * 1024;
         if (nextSize > buf.length) {
           buf = Buffer.allocUnsafe(nextSize);
@@ -552,13 +1126,60 @@ async function inspectAtomcodeEventsForAdopt(
     }
 
     // Handle a complete trailing non-header line without a final newline when EOF was reached.
-    if (reachedEof && headerChecked && lineBytes > 0 && lineCount < MAX_ATOMCODE_EVENTS_SCAN_LINES) {
-      const verdict = processLine(Buffer.concat(lineParts, lineBytes).toString('utf8'), false);
-      if (verdict) return verdict;
+    if (
+      adoptResult === null
+      && reachedEof
+      && headerChecked
+      && lineBytes > 0
+      && lineCount < MAX_ATOMCODE_EVENTS_SCAN_LINES
+    ) {
+      adoptResult = processLine(Buffer.concat(lineParts, lineBytes).toString('utf8'), false, lineBytes);
     }
 
-    return { kind: 'skip' };
+    if (!headerChecked) {
+      headerStatus = totalBytes >= MAX_ATOMCODE_EVENTS_HEADER_BYTES ? 'inconclusive' : 'invalid';
+    }
+
+    const finalResult: EventsAdoptInspection = Object.freeze(adoptResult ?? { kind: 'skip' });
+
+    if (atomcodeSessionsReadHookForTest) {
+      await atomcodeSessionsReadHookForTest('events-async', eventsPath);
+    }
+
+    const stAfter = await handle.stat({ bigint: true });
+    const sigBefore = fileStatSignature(stBefore);
+    const sigAfter = fileStatSignature(stAfter);
+    if (
+      stAfter.isFile()
+      && sameFileStatSignature(sigBefore, sigAfter)
+      && isStatPastStabilityHorizon(stAfter)
+      && !hasCoarseTimestampQuantum(stAfter)
+    ) {
+      const prev = eventsInspectCache.get(cacheKey);
+      const nextEntry: EventsInspectCacheEntry =
+        prev && sameFileStatSignature(prev.sig, sigAfter)
+          ? {
+            sig: sigAfter,
+            adoptResult: finalResult,
+            ...(headerStatus !== undefined
+              ? { headerStatus }
+              : prev.headerStatus !== undefined
+                ? { headerStatus: prev.headerStatus }
+                : {}),
+          }
+          : {
+            sig: sigAfter,
+            adoptResult: finalResult,
+            ...(headerStatus !== undefined ? { headerStatus } : {}),
+          };
+      setBoundedCacheEntry(eventsInspectCache, EVENTS_INSPECT_CACHE_MAX_ENTRIES, cacheKey, nextEntry);
+    } else {
+      eventsInspectCache.delete(cacheKey);
+    }
+
+    return finalResult;
   } catch {
+    eventsInspectCache.delete(cacheKey);
     return { kind: 'skip' };
   } finally {
     await handle?.close().catch(() => {});
@@ -571,15 +1192,6 @@ async function directoryExists(dirPath: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-function resolveActivityMs(parsed: Record<string, unknown>, fallbackMtimeMs: number): number {
-  for (const field of [parsed.updated_at, parsed.created_at]) {
-    if (typeof field === 'number' && Number.isFinite(field) && field > 0) {
-      return Math.round(field);
-    }
-  }
-  return Math.round(fallbackMtimeMs);
 }
 
 /** Discover standalone AtomCode sessions on disk for `/adopt` resume-import.
@@ -643,7 +1255,10 @@ export async function discoverAtomcodeSessions(opts: {
     : atomcodeDataDir(effectiveEnv);
   const sessionsRoot = join(effectiveDataDir, 'sessions');
 
-  if (!(await isRealDirectoryAsync(sessionsRoot))) return [];
+  if (!(await isRealDirectoryAsync(sessionsRoot))) {
+    evictCacheEntriesUnderDir(sessionsRoot);
+    return [];
+  }
 
   let bucketDirents;
   try {
@@ -653,7 +1268,14 @@ export async function discoverAtomcodeSessions(opts: {
   }
 
   // Phase 1: parallel stat-only sweep across buckets (zero JSON reads yet).
-  const validBuckets = bucketDirents.filter(b => b.isDirectory() && isValidBucketName(b.name));
+  const validBuckets: typeof bucketDirents = [];
+  for (const b of bucketDirents) {
+    if (b.isDirectory() && isValidBucketName(b.name)) {
+      validBuckets.push(b);
+    } else if (isValidBucketName(b.name)) {
+      evictCacheEntriesUnderDir(join(sessionsRoot, b.name));
+    }
+  }
 
   type OrderedRawGroup = { entries: RawIndexEntry[]; maxMtimeMs: number; key: string };
   // Order unique native IDs by their newest `.index` mtime so Phase 2 inspects
@@ -684,13 +1306,21 @@ export async function discoverAtomcodeSessions(opts: {
     await Promise.all(validBuckets.map(async (bucket) => {
       const bucketDir = join(sessionsRoot, bucket.name);
       const indexPath = join(bucketDir, targetIndexName);
-      let indexStat;
+      const indexCacheKey = resolve(indexPath);
+      let indexStat: BigIntStats;
       try {
-        indexStat = await fs.lstat(indexPath);
+        indexStat = await fs.lstat(indexPath, { bigint: true });
       } catch {
+        indexMetaCache.delete(indexCacheKey);
         return;
       }
-      if (indexStat.isSymbolicLink() || !indexStat.isFile() || indexStat.size <= 0 || indexStat.size > MAX_ATOMCODE_INDEX_BYTES) {
+      if (
+        indexStat.isSymbolicLink()
+        || !indexStat.isFile()
+        || indexStat.size <= 0n
+        || indexStat.size > BigInt(MAX_ATOMCODE_INDEX_BYTES)
+      ) {
+        indexMetaCache.delete(indexCacheKey);
         return;
       }
       const entry: RawIndexEntry = {
@@ -699,7 +1329,7 @@ export async function discoverAtomcodeSessions(opts: {
         bucketDir,
         indexPath,
         eventsPath: join(bucketDir, targetEventsName),
-        mtimeMs: indexStat.mtimeMs,
+        mtimeMs: bigintNsToMs(indexStat.mtimeNs),
       };
       const group = map.get(nativeId);
       if (group) group.push(entry);
@@ -728,27 +1358,25 @@ export async function discoverAtomcodeSessions(opts: {
   const inspectCandidateGroup = async (
     entries: RawIndexEntry[],
   ): Promise<{ inspectedEvents: boolean; session: ResumableSession | null }> => {
-    const parsedValid: Array<{ entry: RawIndexEntry; data: Record<string, unknown> }> = [];
+    const parsedValid: Array<{ entry: RawIndexEntry; summary: ValidAtomcodeIndexSummary }> = [];
     for (const entry of entries) {
-      const raw = await readRegularFileBoundedAsync(entry.indexPath, MAX_ATOMCODE_INDEX_BYTES);
-      if (!raw) continue;
-      const parsed = parseAtomcodeIndexRecord(raw, entry.nativeId);
-      if (!parsed) continue;
-      parsedValid.push({ entry, data: parsed });
+      const summary = await readAtomcodeIndexAsync(entry.indexPath, entry.nativeId);
+      if (!summary) continue;
+      parsedValid.push({ entry, summary });
       // AtomCode 5.2.9 rejects any native ID with >= 2 deserializable `.index`
       // locations as ambiguous, so drop it unconditionally.
       if (parsedValid.length >= 2) break;
     }
     if (parsedValid.length !== 1) return { inspectedEvents: false, session: null };
 
-    const { entry, data } = parsedValid[0]!;
+    const { entry, summary } = parsedValid[0]!;
     // Restrict /adopt to native interactive user sessions (skip subagent/scheduled/internal).
-    if (data.owner !== undefined && data.owner !== 'native') return { inspectedEvents: false, session: null };
-    if (data.origin !== undefined && data.origin !== 'manual') return { inspectedEvents: false, session: null };
+    if (!summary.isAdoptableOwner) return { inspectedEvents: false, session: null };
+    if (!summary.isAdoptableOrigin) return { inspectedEvents: false, session: null };
     // Fast-skip empty sessions that never recorded any messages.
-    if (data.message_count === 0) return { inspectedEvents: false, session: null };
+    if (summary.isEmptyMessageCount) return { inspectedEvents: false, session: null };
 
-    const workingDir = resumableWorkingDir(data);
+    const workingDir = resumableWorkingDir(summary.workingDir);
     if (!workingDir) return { inspectedEvents: false, session: null };
 
     const eventsResult = await inspectAtomcodeEventsForAdopt(entry.eventsPath);
@@ -756,11 +1384,7 @@ export async function discoverAtomcodeSessions(opts: {
 
     if (!(await directoryExists(workingDir))) return { inspectedEvents: true, session: null };
 
-    const nativeTitle = (data.user_renamed === true || data.ai_named === true)
-      && typeof data.name === 'string'
-      ? truncateTitle(data.name)
-      : '';
-    const title = nativeTitle || truncateTitle(eventsResult.firstUserPrompt);
+    const title = summary.nativeTitle || truncateTitle(eventsResult.firstUserPrompt);
     if (!title) return { inspectedEvents: true, session: null };
 
     return {
@@ -769,7 +1393,7 @@ export async function discoverAtomcodeSessions(opts: {
         cliSessionId: entry.wireId,
         cwd: workingDir,
         title,
-        lastActivityAt: resolveActivityMs(data, entry.mtimeMs),
+        lastActivityAt: summary.activityMs ?? Math.round(entry.mtimeMs),
       },
     };
   };
@@ -843,21 +1467,38 @@ export async function discoverAtomcodeSessions(opts: {
     }
 
     await Promise.all(fileDirents.map(async (file) => {
-      // Dirent.isFile() returns false for symlinks.
-      if (!file.isFile() || !file.name.endsWith('.index')) return;
+      // Dirent.isFile() returns false for symlinks. Eagerly evict any stale
+      // cache entry if a previously regular file was swapped to a symlink, FIFO, or dir.
+      if (!file.isFile()) {
+        if (file.name.endsWith('.index')) {
+          indexMetaCache.delete(resolve(join(bucketDir, file.name)));
+        } else if (file.name.endsWith('.events')) {
+          eventsInspectCache.delete(resolve(join(bucketDir, file.name)));
+        }
+        return;
+      }
+      if (!file.name.endsWith('.index')) return;
       const nativeId = file.name.slice(0, -'.index'.length);
       if (!NATIVE_SESSION_ID_RE.test(nativeId)) return;
       const wireId = `acp-${nativeId}`;
       if (opts.exclude?.has(wireId) || opts.exclude?.has(nativeId)) return;
 
       const indexPath = join(bucketDir, file.name);
-      let indexStat;
+      const indexCacheKey = resolve(indexPath);
+      let indexStat: BigIntStats;
       try {
-        indexStat = await fs.lstat(indexPath);
+        indexStat = await fs.lstat(indexPath, { bigint: true });
       } catch {
+        indexMetaCache.delete(indexCacheKey);
         return;
       }
-      if (indexStat.isSymbolicLink() || !indexStat.isFile() || indexStat.size <= 0 || indexStat.size > MAX_ATOMCODE_INDEX_BYTES) {
+      if (
+        indexStat.isSymbolicLink()
+        || !indexStat.isFile()
+        || indexStat.size <= 0n
+        || indexStat.size > BigInt(MAX_ATOMCODE_INDEX_BYTES)
+      ) {
+        indexMetaCache.delete(indexCacheKey);
         return;
       }
       const entry: RawIndexEntry = {
@@ -866,7 +1507,7 @@ export async function discoverAtomcodeSessions(opts: {
         bucketDir,
         indexPath,
         eventsPath: join(bucketDir, `${nativeId}.events`),
-        mtimeMs: indexStat.mtimeMs,
+        mtimeMs: bigintNsToMs(indexStat.mtimeNs),
       };
       const group = rawByNativeId.get(nativeId);
       if (group) group.push(entry);

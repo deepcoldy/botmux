@@ -166,7 +166,7 @@ export function getBotDefaultOncall(larkAppId: string): {
  */
 export async function updateBotDefaultOncall(
   larkAppId: string,
-  patch: { enabled: boolean; workingDir: string },
+  patch: { enabled: boolean; workingDir: string; traceDir?: string },
 ): Promise<{ ok: true; defaultOncall: BotDefaultOncall } | { ok: false; reason: string }> {
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
@@ -183,17 +183,18 @@ export async function updateBotDefaultOncall(
       // Disabled + empty input → keep the prior path so the toggle is round-
       // trippable. Disabled + explicit non-empty → user is replacing it.
       : (trimmed || prior?.workingDir || '');
+    const traceDir = (patch.enabled ? patch.traceDir ?? prior?.traceDir : prior?.traceDir)?.trim();
     next = {
       enabled: !!patch.enabled,
       workingDir: resolvedWorkingDir,
       since: nextSince,
+      ...(traceDir ? { traceDir } : {}),
     };
     entry.defaultOncall = next;
     return { write: true, result: next };
-  });
+  }, { onCommitted: () => { bot.config.defaultOncall = next!; } });
   if (!r.ok) return { ok: false, reason: r.reason };
 
-  bot.config.defaultOncall = next!;
   logger.info(
     `[oncall:${larkAppId}] defaultOncall ${next!.enabled ? 'enabled' : 'disabled'} ` +
     `(workingDir=${next!.workingDir || '∅'}, since=${next!.since})`,
@@ -226,22 +227,31 @@ export async function setWorkingDirMode(
   mode: 'off' | 'default' | 'oncall',
   workingDir: string,
   autoWorktree = false,
+  autoWorktreeNotify?: boolean,
+  traceDir?: string,
 ): Promise<
-  | { ok: true; defaultOncall: BotDefaultOncall; defaultWorkingDir: string | null; defaultWorkingDirAutoWorktree: boolean }
+  | { ok: true; defaultOncall: BotDefaultOncall; defaultWorkingDir: string | null; defaultWorkingDirAutoWorktree: boolean; defaultWorkingDirAutoWorktreeNotify: boolean }
   | { ok: false; reason: string }
 > {
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
+
+  if (autoWorktreeNotify !== undefined && typeof autoWorktreeNotify !== 'boolean') {
+    return { ok: false, reason: 'invalid_auto_worktree_notify' };
+  }
 
   const dir = (workingDir ?? '').trim();
   // The toggle only rides along with 'default' mode; force it off otherwise.
   const nextAutoWorktree = mode === 'default' && autoWorktree === true;
   let nextOncall: BotDefaultOncall | null = null;
   let nextWorkingDir: string | null = null;
+  let nextAutoWorktreeNotify = true;
+  let removedAutoboundChats: string[] = [];
 
   const r = await rmwBotEntry<{
     nextOncall: BotDefaultOncall;
     nextWorkingDir: string | null;
+    nextAutoWorktreeNotify: boolean;
     removedAutoboundChats: string[];
   }>(larkAppId, (entry) => {
     const prior: BotDefaultOncall | undefined = entry.defaultOncall;
@@ -253,6 +263,8 @@ export async function setWorkingDirMode(
       nextOncall = { enabled: false, workingDir: prior?.workingDir ?? '', since: prior?.since ?? 0 };
       nextWorkingDir = mode === 'default' ? dir : null;
     }
+    const nextTraceDir = (mode === 'oncall' ? traceDir ?? prior?.traceDir : prior?.traceDir)?.trim();
+    if (nextTraceDir) nextOncall.traceDir = nextTraceDir;
 
     // Leaving an ENABLED oncall mode: chats that were auto-bound by the
     // defaultOncall flow must be released so they fall back to the bot-level
@@ -265,7 +277,7 @@ export async function setWorkingDirMode(
     // to a different dir is the user's explicit choice and is kept.
     const autobound: string[] = Array.isArray(entry.defaultOncallAutoboundChats)
       ? entry.defaultOncallAutoboundChats : [];
-    let removedAutoboundChats: string[] = [];
+    removedAutoboundChats = [];
     if (mode !== 'oncall' && prior?.enabled === true && autobound.length > 0) {
       const cur: OncallChat[] = Array.isArray(entry.oncallChats) ? entry.oncallChats : [];
       const kept: OncallChat[] = [];
@@ -284,29 +296,38 @@ export async function setWorkingDirMode(
     else entry.defaultWorkingDir = nextWorkingDir;
     if (nextAutoWorktree) entry.defaultWorkingDirAutoWorktree = true;
     else delete entry.defaultWorkingDirAutoWorktree;
-    return { write: true, result: { nextOncall, nextWorkingDir, removedAutoboundChats } };
+    // Missing field (older clients/Agent templates) preserves the freshest saved
+    // preference. Keep it across modes and auto-worktree toggles for round-trip.
+    if (autoWorktreeNotify === false) entry.defaultWorkingDirAutoWorktreeNotify = false;
+    else if (autoWorktreeNotify === true) delete entry.defaultWorkingDirAutoWorktreeNotify;
+    nextAutoWorktreeNotify = entry.defaultWorkingDirAutoWorktreeNotify !== false;
+    return { write: true, result: { nextOncall, nextWorkingDir, nextAutoWorktreeNotify, removedAutoboundChats } };
+  }, {
+    onCommitted: () => {
+      // Publish after rename while still holding the write lock. Lock teardown
+      // can await a slow close after releasing the lock; publishing on return
+      // would let that older request overwrite a newer committed generation.
+      bot.config.defaultOncall = nextOncall!;
+      bot.config.defaultWorkingDir = nextWorkingDir ?? undefined;
+      bot.config.defaultWorkingDirAutoWorktree = nextAutoWorktree || undefined;
+      bot.config.defaultWorkingDirAutoWorktreeNotify = nextAutoWorktreeNotify ? undefined : false;
+      if (removedAutoboundChats.length > 0 && bot.config.oncallChats) {
+        bot.config.oncallChats = bot.config.oncallChats.filter(
+          c => !removedAutoboundChats.includes(c.chatId),
+        );
+      }
+    },
   });
   if (!r.ok) return { ok: false, reason: r.reason };
-
-  // Sync in-memory config (runtime reads bot.config directly — no restart needed).
-  bot.config.defaultOncall = nextOncall!;
-  bot.config.defaultWorkingDir = nextWorkingDir ?? undefined;
-  bot.config.defaultWorkingDirAutoWorktree = nextAutoWorktree || undefined;
-  const removedAutoboundChats = r.result.removedAutoboundChats;
-  if (removedAutoboundChats.length > 0 && bot.config.oncallChats) {
-    bot.config.oncallChats = bot.config.oncallChats.filter(
-      c => !removedAutoboundChats.includes(c.chatId),
-    );
-  }
   logger.info(
     `[oncall:${larkAppId}] working-dir mode=${mode} ` +
-    `(defaultWorkingDir=${nextWorkingDir ?? '∅'}, autoWorktree=${nextAutoWorktree}, ` +
+    `(defaultWorkingDir=${nextWorkingDir ?? '∅'}, autoWorktree=${nextAutoWorktree}, autoWorktreeNotify=${r.result.nextAutoWorktreeNotify}, ` +
     `oncall.enabled=${nextOncall!.enabled}, oncall.dir=${nextOncall!.workingDir || '∅'}` +
     (removedAutoboundChats.length > 0
       ? `, released autobound chats=[${removedAutoboundChats.join(', ')}]`
       : ''),
   );
-  return { ok: true, defaultOncall: nextOncall!, defaultWorkingDir: nextWorkingDir, defaultWorkingDirAutoWorktree: nextAutoWorktree };
+  return { ok: true, defaultOncall: nextOncall!, defaultWorkingDir: nextWorkingDir, defaultWorkingDirAutoWorktree: nextAutoWorktree, defaultWorkingDirAutoWorktreeNotify: r.result.nextAutoWorktreeNotify };
 }
 
 /**

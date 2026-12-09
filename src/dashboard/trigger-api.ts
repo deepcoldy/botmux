@@ -1,5 +1,6 @@
+import { requiresTemplateProtocol } from '../core/agent-template-selector.js';
 import { webhookCredentialProofHeader } from '../platform/webhook-user.js';
-import type { EntryAgent } from '../core/entry-agent.js';
+import type { ConnectorAgent } from '../core/agent-template-selector.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import type { TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
@@ -61,7 +62,8 @@ export async function queryTriggerResult(
   const suffix = triggerId ? `?triggerId=${encodeURIComponent(triggerId)}` : '';
   let upstream: Response;
   try {
-    upstream = await deps.proxyToDaemon(botId, `/api/sessions/${encodeURIComponent(sessionId)}/trigger-result${suffix}`, {
+    const remote = await deps.peerRouter?.queryTriggerResult({ sessionId, triggerId, expectedBotId: botId });
+    upstream = remote ? new Response(remote.bodyText, { status: remote.status }) : await deps.proxyToDaemon(botId, `/api/sessions/${encodeURIComponent(sessionId)}/trigger-result${suffix}`, {
       method: 'GET',
     });
   } catch (error: any) {
@@ -112,7 +114,7 @@ export async function dispatchTriggerRequest(
   deps: TriggerApiDeps,
   logContext?: TriggerDispatchLogContext,
   webhookUser?: { email: string; credentialProof?: string },
-  connectorAgent?: EntryAgent,
+  connectorAgent?: ConnectorAgent,
 ): Promise<{ status: number; body: TriggerResponse }> {
   // Both turn and workflow are proxied by botId to the owning daemon. Requests
   // carrying host-only fields use /api/trigger/host, and requests carrying
@@ -135,6 +137,7 @@ export async function dispatchTriggerRequest(
   else if (hostFields) daemonPath = '/api/trigger/host';
   else if (body.actor === 'owner') daemonPath = '/api/trigger/owner';
   if (connectorAgent) daemonPath = webhookUser ? '/api/trigger/webhook-user-agent' : '/api/trigger/webhook-agent';
+  if (requiresTemplateProtocol(connectorAgent)) daemonPath = webhookUser ? '/api/trigger/webhook-user-template' : '/api/trigger/webhook-template';
   const trigger = webhookUser ? { ...body, runAs: webhookUser.email, payloadTrusted: undefined } : body;
   let upstream: Response;
   try {

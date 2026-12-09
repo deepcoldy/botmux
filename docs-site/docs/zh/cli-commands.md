@@ -322,6 +322,7 @@ botmux autostart status   # 查看状态
 | `botmux history --with-card-json` | 给每张卡片附上原始结构化 JSON |
 | `botmux quoted <message_id>` | 读被引用的那一条消息，附件会下载到本地 |
 | `botmux bots list` | 列出当前群里的机器人（含 open_id，供 `--mention` 使用） |
+| `botmux bots list --chat-id <oc_xxx>` | 以当前 bot 身份查询它所在的另一个群；仍要求当前会话有飞书传输身份，open_id 保持当前 app 视角 |
 | `botmux bots list --scope team` | 跨机器发现同团队、已主动公开的机器人（按专长），用来拉群或补人 |
 | `botmux bots invite --chat <chatId> --team <id> --agent <appId>...` | 把同团队的机器人连同各自主人一起拉进已有的群，详见 `botmux bots invite --help` |
 

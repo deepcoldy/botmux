@@ -140,6 +140,10 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   taskProgressInCard: boolean | null;
   /** Per-bot step threshold override (2..10): null = inherit global. */
   taskProgressMinSteps: number | null;
+  /** Per-bot tri-state override for the #4583 bot-to-bot serial queue:
+   *  null = inherit global config (default ON), true = force serial,
+   *  false = allow foreign-bot messages into the busy-input/steer path. */
+  botToBotSerialInput: boolean | null;
   /** In-card activity in unified replies, native CoT in legacy replies.
    *  Default TRUE (absent = on; only explicit false persists). Per-chat
    *  opt-out lives in noCotChats (`/cot off`), not here. */
@@ -246,6 +250,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
         && c.taskProgressMinSteps >= 2 && c.taskProgressMinSteps <= 10
         ? Math.round(c.taskProgressMinSteps)
         : null,
+      botToBotSerialInput: typeof c.botToBotSerialInput === 'boolean' ? c.botToBotSerialInput : null,
       cotEnabled: c.cotEnabled !== false,
       senderTag: c.senderTag !== false,
       senderTagHideEmail: c.senderTagHideEmail === true,
@@ -306,6 +311,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardRecap: false,
       taskProgressInCard: null,
       taskProgressMinSteps: null,
+      botToBotSerialInput: null,
       cotEnabled: true,
       senderTag: true,
       senderTagHideEmail: false,
@@ -497,6 +503,16 @@ async function updateBotCardPrefsInternal(
         delete entry.taskProgressMinSteps;
       }
     }
+    // Tri-state bot-to-bot serial queue: explicit true/false persists as-is
+    // (both are meaningful overrides of the global default-ON); null/undefined
+    // clears the key so the bot follows the global config.
+    if (patch.botToBotSerialInput !== undefined) {
+      if (typeof patch.botToBotSerialInput === 'boolean') {
+        entry.botToBotSerialInput = patch.botToBotSerialInput;
+      } else {
+        delete entry.botToBotSerialInput;
+      }
+    }
     // [legacy-thinkingCard] 显式拨开关时清旧名（懒迁移）；随 normalizeCotEnabled 一并移除（不早于 v3.33.0）。
     if (patch.cotEnabled !== undefined) delete entry.thinkingCard;
     applyDefaultTrue(entry, 'cotEnabled', patch.cotEnabled);
@@ -572,6 +588,9 @@ async function updateBotCardPrefsInternal(
           && Number.isFinite(entry.taskProgressMinSteps)
           && entry.taskProgressMinSteps >= 2 && entry.taskProgressMinSteps <= 10
           ? Math.round(entry.taskProgressMinSteps)
+          : null,
+        botToBotSerialInput: typeof entry.botToBotSerialInput === 'boolean'
+          ? entry.botToBotSerialInput
           : null,
         cotEnabled: normalizeCotEnabled(entry),
         senderTag: entry.senderTag !== false,
@@ -701,6 +720,13 @@ async function updateBotCardPrefsInternal(
       ? Math.round(patch.taskProgressMinSteps)
       : undefined;
   }
+  if (patch.botToBotSerialInput !== undefined) {
+    // Mirror the persisted tri-state exactly: boolean override or undefined
+    // (follow global). The ingress paths resolve the effective value live.
+    bot.config.botToBotSerialInput = typeof patch.botToBotSerialInput === 'boolean'
+      ? patch.botToBotSerialInput
+      : undefined;
+  }
   if (patch.thinkingCardToolResult !== undefined) {
     bot.config.thinkingCardToolResult = patch.thinkingCardToolResult === false ? false : undefined;
   }
@@ -817,6 +843,7 @@ async function updateBotCardPrefsInternal(
     `groupJoinCommandEnabled=${r.result.groupJoinCommandEnabled} groupJoinCommand.len=${r.result.groupJoinCommand.length} ` +
     `regularGroupReplyMode=${r.result.regularGroupReplyMode} regularGroupMentionMode=${r.result.regularGroupMentionMode} ` +
     `botToBotSameDir=${r.result.botToBotSameDir} autoInviteOwnerOnGroupAdd=${r.result.autoInviteOwnerOnGroupAdd} docSubscribeDefaultMode=${r.result.docSubscribeDefaultMode} ` +
+    `botToBotSerialInput=${r.result.botToBotSerialInput ?? 'inherit'} ` +
     `summaryMemory=${r.result.summaryMemory} summaryMemoryPath=${r.result.summaryMemoryPath} ` +
     `autoStartOnGroupJoinPrompt.len=${r.result.autoStartOnGroupJoinPrompt.length} ` +
     `autoStartOnGroupJoinSeed.len=${r.result.autoStartOnGroupJoinSeed.length}`,

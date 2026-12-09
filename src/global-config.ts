@@ -39,6 +39,7 @@ import type { LinkRefConfig } from './services/link-ref-types.js';
 import { applyEnvOps, envLayerWithinBudget, globalEnvLayer, isEmptyEnvLayer, type EnvLayer, type EnvOp } from './core/session-env.js';
 import { readPromptCacheConfig, type PromptCacheConfig } from './services/prompt-cache-policy.js';
 import { readProviderRecoveryConfig, type ProviderRecoveryConfig } from './services/provider-recovery-policy.js';
+import { readIdleAutoCompactConfig, type IdleAutoCompactConfig } from './services/idle-auto-compact-policy.js';
 import { normalizeMcpGatewayMaxToolTimeoutMs } from './core/plugins/mcp/runtime-options.js';
 import { canonicalScheduleBotGrant, isScheduleBotGrant } from './core/schedule-bot-grant.js';
 import {
@@ -407,6 +408,11 @@ export interface GlobalConfig {
    *  `providerRecovery` in bots.json overrides it field by field
    *  (services/provider-recovery-policy.ts). */
   providerRecovery?: ProviderRecoveryConfig;
+  /** Default `/idlecompact` for sessions that set none themselves, and which
+   *  idle-compact notices reach the topic. Machine-level, default OFF (and
+   *  every notice sent); a bot's own `idleAutoCompact` in bots.json overrides
+   *  it field by field (services/idle-auto-compact-policy.ts). */
+  idleAutoCompact?: IdleAutoCompactConfig;
   /** Machine-wide meeting listener kill-switch. Missing / enabled !== false
    *  preserves legacy behavior; set false to stop accepting new VC meetings
    *  and skip restore/readiness for this host. */
@@ -462,6 +468,19 @@ export interface GlobalConfig {
    *  inherited baseline and before each bot's own layer (core/session-env.ts).
    *  Managed from Dashboard「设置 → 会话环境变量」. Values may be credentials. */
   sessionEnv?: EnvLayer;
+  /** Machine-wide default for serializing messages from OTHER bots behind the
+   *  active CLI turn (#4583 bot-to-bot Queue). Missing / `true` keeps the
+   *  legacy behaviour: ordinary peer-bot messages wait for the current turn
+   *  (only a first-line `@steer` cuts in). An explicit `false` lets foreign-bot
+   *  messages enter the normal busy-input/steer path exactly like human
+   *  messages on steer-capable CLIs (Claude Code, Codex, Codex App, Remote
+   *  Runner). Each bot's `bots.json` `botToBotSerialInput` tri-state
+   *  (`true`/`false`/absent=inherit) overrides this; the unified resolver is
+   *  `resolveBotToBotSerialInput(botCfg, globalCfg)` in
+   *  core/bot-to-bot-serial-input.ts. Read live on every ingress decision (2s
+   *  config cache), so a Dashboard flip needs no restart. The Dashboard write
+   *  follows the default-on convention and stores only an explicit `false`. */
+  botToBotSerialInput?: boolean;
 }
 
 export interface GlobalSkillConfig {
@@ -525,6 +544,21 @@ export interface DashboardGlobalConfig {
   /** When true, dashboard GET/HEAD pages and JSON APIs are public read-only;
    *  mutations still require the active dashboard token. */
   publicReadOnly?: boolean;
+  /**
+   * Default-OFF trust expansion for local direct access. When true, Dashboard
+   * requests whose TCP peer is this host itself (the whole 127/8 loopback
+   * range, `::1`, or one of the host's own interface addresses) are resolved
+   * as the legacy owner without the management cookie/token — including the
+   * host-terminal WebSocket upgrade, which shares the identity seam. Read live
+   * per request by dashboard.ts; flipped from the Dashboard Settings access
+   * section. The static default is `BOTMUX_DASHBOARD_TRUST_LOCAL_PEER=false`.
+   * Caveat: admission requires BOTH a local TCP peer and a raw Host authority
+   * containing an explicit local literal (loopback, localhost, or a current
+   * interface address). Public/forwarded hostnames and BOTMUX_PUBLIC_URL do
+   * not qualify. A local reverse proxy/tunnel is admitted only if it also
+   * rewrites Host to such a local literal; otherwise cookie/token auth applies.
+   */
+  trustLocalPeer?: boolean;
   /** When true, terminal buttons on Feishu cards use Feishu's sidebar web_url
    *  wrapper. Default false opens the terminal URL directly. */
   openTerminalInFeishu?: boolean;
@@ -817,6 +851,7 @@ function readDashboard(raw: unknown): DashboardGlobalConfig | undefined {
   const d = raw as Record<string, unknown>;
   const out: DashboardGlobalConfig = {};
   if (typeof d.publicReadOnly === 'boolean') out.publicReadOnly = d.publicReadOnly;
+  if (typeof d.trustLocalPeer === 'boolean') out.trustLocalPeer = d.trustLocalPeer;
   if (typeof d.openTerminalInFeishu === 'boolean') out.openTerminalInFeishu = d.openTerminalInFeishu;
   if (typeof d.taskProgressInCard === 'boolean') out.taskProgressInCard = d.taskProgressInCard;
   if (typeof d.taskProgressMinSteps === 'number'
@@ -1321,6 +1356,8 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   if (promptCache) out.promptCache = promptCache;
   const providerRecovery = readProviderRecoveryConfig(raw.providerRecovery);
   if (providerRecovery) out.providerRecovery = providerRecovery;
+  const idleAutoCompact = readIdleAutoCompactConfig(raw.idleAutoCompact);
+  if (idleAutoCompact) out.idleAutoCompact = idleAutoCompact;
   const vcMeetingAgent = readVcMeetingAgent(raw.vcMeetingAgent);
   if (vcMeetingAgent) out.vcMeetingAgent = vcMeetingAgent;
   const workflow = readWorkflowFeature(raw.workflow);
@@ -1353,6 +1390,12 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   if (scheduleDelegation) out.scheduleDelegation = scheduleDelegation;
   const sessionEnv = globalEnvLayer(raw.sessionEnv);
   if (!isEmptyEnvLayer(sessionEnv)) out.sessionEnv = sessionEnv;
+  // Top-level bot-to-bot serial queue switch (default ON when absent). Keep an
+  // explicit boolean either way so a stored `false` round-trips and the
+  // resolver's `?? true` default only applies to missing/garbage values.
+  if (typeof raw.botToBotSerialInput === 'boolean') {
+    out.botToBotSerialInput = raw.botToBotSerialInput;
+  }
   return out;
 }
 

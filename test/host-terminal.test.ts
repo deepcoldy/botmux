@@ -18,9 +18,10 @@ vi.mock('../src/platform/secure-host-file.js', () => ({
 import { createHostTerminalManager, hostLoginEnv, resolveLoginShell, type HostTerminalManager } from '../src/dashboard/host-terminal.js';
 import { HOST_TERMINAL_HIGH_WATER } from '../src/dashboard/host-terminal-protocol.js';
 import { classifyManagementUpgrade, managementUpgradeOrigin } from '../src/dashboard/control-csrf.js';
-import { readPlatformBinding } from '../src/platform/binding.js';
+import { PLATFORM_BINDING_PATH, readPlatformBinding } from '../src/platform/binding.js';
 import { resolveDashboardIdentity } from '../src/dashboard/request-identity.js';
 import { parseCookie } from '../src/dashboard/auth.js';
+import { localPeerRequestAllowed } from '../src/dashboard/local-peer.js';
 
 // 宿主网页终端（管理 → 终端）：owner-only 可写 shell 的鉴权、干净登录环境、二进制线协议、
 // 背压与 tmux attach。node-pty 起真实 shell，Node（vitest）与 Bun（bun test）两条腿都跑。
@@ -33,25 +34,41 @@ const COOKIE = `botmux_dashboard_token=${TOKEN}`;
 const SHELL = '/bin/sh';
 
 function bindPlatform(): void {
-  readSecureHostFileSync.mockReturnValue(JSON.stringify({
-    platformUrl: `https://${PLATFORM_HOST}`,
-    machineId: MACHINE_ID,
-    machineToken: 'tkn',
-  }));
+  // 本套件把整个 secure-host-file 模块打桩；绑定状态只在 platform.json 一个叶子上。
+  // 绑定代际墓碑（platform-binding-revision）与待删除记录（platform-pending-removals.json）
+  // 是后续新增的兄弟叶子，粗粒度 mock 若对所有路径返回平台 JSON，会让代际解析失败、
+  // readPlatformBindings 兜底为空，CSRF 候选 authority 丢掉 m- 子域而误拒正例。
+  readSecureHostFileSync.mockImplementation((filePath: unknown) =>
+    filePath === PLATFORM_BINDING_PATH
+      ? JSON.stringify({
+          platformUrl: `https://${PLATFORM_HOST}`,
+          machineId: MACHINE_ID,
+          machineToken: 'tkn',
+        })
+      : null);
 }
 function unbindPlatform(): void {
-  readSecureHostFileSync.mockReturnValue(null);
+  readSecureHostFileSync.mockImplementation(() => null);
 }
 
 type Harness = { server: Server; base: string; wsBase: string; mgr: HostTerminalManager };
 
 /** 与 dashboard.ts 的 `server.on('upgrade')` 同一条判定链：先按 path 分流 authority 档位，
- *  再跑同源门禁，最后才交给 manager。 */
-function startHarness(extra: { tmuxArgs?: string[]; describeManagedTmuxSession?: (n: string) => string | undefined } = {}): Promise<Harness> {
+ *  再跑同源门禁，最后才交给 manager。
+ *
+ *  `localPeerIdentity` 模拟生产接线里的 trustLocalPeer 开关；实际 admission
+ *  仍由生产 localPeerRequestAllowed 同时校验 TCP 对端与原始 Host。
+ *  默认不传 = 开关关闭（与 master 行为一致，cookie 是唯一凭据）。 */
+function startHarness(extra: {
+  tmuxArgs?: string[];
+  describeManagedTmuxSession?: (n: string) => string | undefined;
+  localPeerIdentity?: boolean;
+} = {}): Promise<Harness> {
+  const { localPeerIdentity, ...mgrExtra } = extra;
   const mgr = createHostTerminalManager({
     getActiveToken: () => TOKEN,
     loginShell: SHELL,
-    ...extra,
+    ...mgrExtra,
     isLegacyManagementRequest: (req) => resolveDashboardIdentity({
       legacyCookie: parseCookie(req.headers.cookie),
       activeToken: TOKEN,
@@ -62,6 +79,7 @@ function startHarness(extra: { tmuxArgs?: string[]; describeManagedTmuxSession?:
       platformActorScope: (machineId) => `scope-${machineId}`,
       legacyAuthSessionId: () => 'legacy-auth-session',
       h5: null,
+      localPeer: localPeerRequestAllowed(localPeerIdentity, req.socket.remoteAddress, req.headers.host),
     })?.kind === 'legacy-dashboard',
   });
   const server = createServer((req, res) => {
@@ -221,6 +239,29 @@ describe('host-terminal WebSocket auth', () => {
     const id = await createShell(harness);
     expect(await wsOutcome(wsUrl(harness, id), {})).not.toBe('open');
     expect(await wsOutcome(wsUrl(harness, id), { cookie: COOKIE })).toBe('open');
+  });
+
+  it('accepts a cookie-less local-peer upgrade when the trustLocalPeer switch is on (shared identity seam)', async () => {
+    harness = await startHarness({ localPeerIdentity: true });
+    const id = await createShell(harness);
+    // 无管理 cookie：身份 seam 按本机 TCP 对端合成 legacy owner，WS 升级与 HTTP 门禁同口径放行。
+    expect(await wsOutcome(wsUrl(harness, id), { origin: harness.base })).toBe('open');
+  });
+
+  it('rejects a DNS-rebinding Host even when its Origin matches and the TCP peer is loopback', async () => {
+    harness = await startHarness({ localPeerIdentity: true });
+    const id = await createShell(harness);
+    expect(await wsOutcome(wsUrl(harness, id), {
+      host: 'attacker.example:7891',
+      origin: 'http://attacker.example:7891',
+    })).not.toBe('open');
+  });
+
+  it('keeps rejecting a cookie-less loopback upgrade when the switch is off', async () => {
+    harness = await startHarness();
+    const id = await createShell(harness);
+    // 同源 Origin 已过，但开关关闭时身份不合成、cookie 缺席 → 仍拒。
+    expect(await wsOutcome(wsUrl(harness, id), { origin: harness.base })).not.toBe('open');
   });
 
   it('P0: refuses an opaque-origin (Origin: null) handshake even with the management cookie', async () => {

@@ -9,7 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { readRequestBodyJson } from './helpers/read-request-body.js';
 import { isBunRuntime, resolveNodeExecutable, spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
-import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
+import { useWorkerTestModulesCleanup, workerTestModules, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
 import { RELAY_ORIGIN_CAPABILITY_BASENAME } from '../src/core/managed-origin-capability.js';
 import {
   describeReportRelayFallback,
@@ -39,7 +39,7 @@ beforeAll(() => {
     compiledModules = workerTestModules();
     nodeExecutable = resolveNodeExecutable();
   }
-}, 60_000);
+}, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
 
 // Batch concurrent tests into pairs behind an afterAll hook barrier so bare
 // `bun test` (default --max-concurrency=20) never starts later batches'

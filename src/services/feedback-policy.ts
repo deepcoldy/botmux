@@ -28,6 +28,12 @@ export interface FeedbackButton {
 
 export interface FeedbackReason { key: string; label: string }
 
+/** Advisory result of resolving reviewers after a Dashboard save. */
+export interface FeedbackReviewerWarnings {
+  unresolved: string[];
+  transient: string[];
+}
+
 export interface FeedbackPolicy {
   enabled: true;
   audience: FeedbackAudience;
@@ -232,8 +238,8 @@ export function normalizeFeedbackPolicy(raw: unknown): FeedbackPolicy {
   };
 }
 
-/** Whether an entry needs a send-time contact lookup to become a matchable id. */
-function isResolvableReviewerEntry(entry: string): boolean {
+/** Whether a reviewer entry needs a contact lookup to become a matchable id. */
+export function isResolvableReviewerEntry(entry: string): boolean {
   return !entry.startsWith('ou_') && !entry.startsWith('on_');
 }
 

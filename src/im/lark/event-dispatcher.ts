@@ -1,3 +1,4 @@
+import { agentCommand } from './mention-entry-agent.js';
 import { redactProtectedLarkEvent } from './protected-event.js';
 import { OwnerGroupFollowStore } from '../../services/owner-group-follow-store.js';
 import { canInviterTalkToMeeting } from '../../services/vc-meeting-inviter-access.js';
@@ -12,10 +13,11 @@ import { logCardActionDiagnostics } from './card-action-diagnostics.js';
 import { createHash } from 'node:crypto';
 import { startLarkConnection, type LarkConnection } from './transport/connection.js';
 import type { LarkClientAssertionConfig } from './client-assertion.js';
-import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, getBotClient, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
+import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, getBotClient, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
 import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage } from './client.js';
+import { rememberVisibleThreadMessage } from './visible-thread-fallback.js';
 import * as larkClient from './client.js';
 import type { SubtopicMentionlessHandoff } from '../../services/subtopic-mentionless-handoff.js';
 import { listChats, type ChatBrief } from '../../services/groups-store.js';
@@ -44,7 +46,7 @@ import { commandPrecedesMentions, isCommandTargetOnly } from './mention-targets.
 import { recordObservedBots, listObservedBots } from '../../services/observed-bots-store.js';
 import { isTeamBot, recordTeamBot } from '../../services/team-bots-store.js';
 import { isPlatformTeamBotTrustedBy, isPlatformHallChat, isPlatformTeamMember, isTeamGroupChatFor, isLegacyTeamGroupChat } from '../../services/platform-team-store.js';
-import { getBotUnionId, recordBotUnionId, recordBotUnionIdFromMentions } from '../../services/bot-union-ids-store.js';
+import { getBotUnionId, recordBotUnionIdSafely, recordBotUnionIdFromMentions } from '../../services/bot-union-ids-store.js';
 import { readBotAdminUnions } from '../../services/bot-admin-unions-store.js';
 import { trustsFederatedSameOwnerBot } from '../../services/federated-bot-trust.js';
 import { isStewardSilentJoin } from '../../services/steward-auto-join.js';
@@ -54,7 +56,7 @@ import { clearRequiredScopeNotice, recordRequiredScopeNoticeDelivered, requiredS
 import { beginVcScopeObservation, notifyVcMissingScopesOnce } from '../../services/vc-scope-notify-store.js';
 import { getDocComment, isBotAuthoredReply, hasBotSentinel, commentTriggerAllowed, fetchDocTitle, BOT_REPLY_SENTINEL, addCommentReactionChecked } from './doc-comment.js';
 import {
-  BOTMUX_REQUIRED_SCOPES,
+  requiredScopesForBotConfig,
   DOC_FEATURE_SCOPES,
   DOC_WATCH_SCOPES,
   DOC_COMMENT_EVENT,
@@ -93,6 +95,7 @@ import {
   globalQuotaKey,
   removeExpiredGrant,
 } from '../../services/grant-store.js';
+import { claimTopicLeaseMessage, isTopicLeaseActive, readTopicLeaseMessageClaim, readTopicLeaseRootActivity } from '../../services/topic-lease-store.js';
 import { ForwardFollowupBuffer, type ForwardFollowupSeed } from './forward-followup-buffer.js';
 import { listForwardFollowups, putForwardFollowup, removeForwardFollowup } from './forward-followup-store.js';
 import {
@@ -343,6 +346,31 @@ function getAdminOpenId(bot: BotState): string | undefined {
 }
 
 /**
+ * Scope-repair DM routing only. A static setup-time owner is never an authorization
+ * result; it is only a last-resort recipient when contact resolution yielded nobody.
+ */
+function getScopeRepairAdminOpenId(larkAppId: string, bot: BotState): string | undefined {
+  const resolved = getAdminOpenId(bot);
+  if (resolved) return resolved;
+  return getScopeRepairStaticFallbackOpenId(larkAppId, bot);
+}
+
+/** Static recipient only while no resolved admin exists; never an authorization input. */
+function getScopeRepairStaticFallbackOpenId(larkAppId: string, bot: BotState): string | undefined {
+  if (getAdminOpenId(bot)) return undefined;
+  const configured = getConfiguredOwnerOpenId(larkAppId);
+  return configured?.startsWith('ou_') ? configured : undefined;
+}
+
+/** Preserve explicit-owner priority for the confirmation flow, then use the same DM-only fallback. */
+function getScopeRepairOwnerOpenId(larkAppId: string): string | undefined {
+  const resolved = getOwnerOpenId(larkAppId);
+  if (resolved) return resolved;
+  const configured = getConfiguredOwnerOpenId(larkAppId);
+  return configured?.startsWith('ou_') ? configured : undefined;
+}
+
+/**
  * 给管理员发一条提醒。**返回是否真的发出去了。**
  *
  * 为什么要返回值：多数调用点是 best-effort、不关心成败（所以这里吞掉异常而不是抛，
@@ -414,9 +442,11 @@ async function persistDiscoveredApprovalDeferrals(
   larkAppId: string,
   bot: BotState,
   deferred: readonly DeferredApprovalScope[] | undefined,
+  isCurrent: () => boolean = () => true,
 ): Promise<string | undefined> {
   if (!deferred?.length) return undefined;
   const persisted = await persistNewApprovalDeferredScopes(larkAppId, deferred, {
+    isCurrent,
     onCommitted: buckets => {
       bot.config.approvalDeferredScopes = mergeApprovalDeferredScopeBuckets(
         bot.config.approvalDeferredScopes,
@@ -424,7 +454,7 @@ async function persistDiscoveredApprovalDeferrals(
       );
     },
   });
-  if (persisted.ok) return undefined;
+  if (persisted.ok || persisted.reason === 'stale_generation') return undefined;
   const warning = `未能把本次 ${deferred.length} 项审批暂缓权限写入 bots.json（${persisted.reason}）；下次启动仍会重试，且这些权限当前未开通`;
   logger.warn(`[${larkAppId}] ${warning}`);
   return warning;
@@ -436,9 +466,20 @@ async function tryWebAutoFixScopes(
   brand: Brand,
   missingCritical: { name: string; desc: string }[],
   missingOptional: { name: string; desc: string }[],
-  opts?: { disableQrLogin?: boolean; silent?: boolean; grantedScopeNames?: { tenant: string[]; user: string[] } },
+  opts?: {
+    disableQrLogin?: boolean;
+    silent?: boolean;
+    grantedScopeNames?: { tenant: string[]; user: string[] };
+    isCurrent?: () => boolean;
+    signal?: AbortSignal;
+  },
 ): Promise<AutoFixOutcome> {
   if (brand !== 'feishu') return { kind: 'failed' };
+  const isCurrent = () => !opts?.signal?.aborted && (opts?.isCurrent?.() ?? true);
+  const assertCurrent = () => {
+    if (!isCurrent()) throw new Error('scope_repair_owner_changed');
+  };
+  if (!isCurrent()) return { kind: 'failed' };
 
   try {
     const totalMissing = missingCritical.length + missingOptional.length;
@@ -450,6 +491,9 @@ async function tryWebAutoFixScopes(
     const wantedScopeNames = [...missingCritical, ...missingOptional].map(s => s.name);
     const scopeManifest = filterScopeManifest(readDefaultScopeManifest(), wantedScopeNames);
     const { result, deferredPersistWarning } = await withOpenPlatformAppLock(larkAppId, async () => {
+      // Waiting for the per-app lock is itself a generation window: do not start
+      // scope imports or version publication for a superseded identity config.
+      assertCurrent();
       const result = await automateOpenPlatformSetup({
         appId: bot.config.larkAppId,
         brand,
@@ -458,6 +502,7 @@ async function tryWebAutoFixScopes(
         scopeManifest,
         ...approvalAutomationOptionsForBot(bot.config),
         grantedScopeNames: opts?.grantedScopeNames,
+        signal: opts?.signal,
         onStatus: (msg) => logger.info(`[${larkAppId}] auto-fix: ${msg}`),
         onQrCode: (info) => {
           logger.warn(
@@ -467,11 +512,14 @@ async function tryWebAutoFixScopes(
           );
         },
       });
+      // Do not persist deferrals discovered by a superseded attempt into the new config.
+      assertCurrent();
       const deferredPersistWarning = result.approvalDeferredScopes?.length
-        ? await persistDiscoveredApprovalDeferrals(larkAppId, bot, result.approvalDeferredScopes)
+        ? await persistDiscoveredApprovalDeferrals(larkAppId, bot, result.approvalDeferredScopes, isCurrent)
         : undefined;
       return { result, deferredPersistWarning };
     });
+    if (!isCurrent()) return { kind: 'failed' };
 
     if (result.ok) {
       const deferredScopes = result.approvalDeferredScopes ?? [];
@@ -541,7 +589,7 @@ async function tryWebAutoFixScopes(
       // scope was topped up in the background). The log line above is the record.
       if (opts?.silent) return { kind: hasDeferred ? 'deferred' : 'fixed' };
       if (hasDeferred) {
-        const adminOpenId = getAdminOpenId(bot);
+        const adminOpenId = getScopeRepairAdminOpenId(larkAppId, bot);
         if (adminOpenId) {
           const deferredList = deferredScopes.map(scope =>
             `• ${scope.desc ? `${scope.desc} ` : ''}(\`${scope.name}\`, ${scope.bucket})`,
@@ -560,13 +608,14 @@ async function tryWebAutoFixScopes(
             + `后续无需重复自动补齐；若已手动开通，可运行 \`botmux setup configure ${larkAppId}\` 刷新记录。`
             + (deferredPersistWarning ? `\n\n⚠️ ${deferredPersistWarning}。` : ''),
             `approval-deferred ${deferredScopes.length} scopes`,
+            assertCurrent,
           );
         }
         return { kind: 'deferred' };
       }
       // Notify admin that auto-fix worked — even if im:message was missing before,
       // the newly published version should now have it.
-      const adminOpenId = getAdminOpenId(bot);
+      const adminOpenId = getScopeRepairAdminOpenId(larkAppId, bot);
       if (adminOpenId) {
         const fixedList = [...missingCritical, ...missingOptional];
         const missingList = fixedList.map(s => `• ${s.desc} (\`${s.name}\`)`).join('\n');
@@ -610,6 +659,7 @@ async function tryWebAutoFixScopes(
             ? (autoFixEffective ? '审核通过后权限即生效。' : '')
             : `权限变更可能需要 1-2 分钟生效。如仍有问题执行 \`botmux restart\`。`),
           autoFixEffective ? `auto-fixed ${fixedList.length} scopes` : `auto-fix could not apply ${fixedList.length} scopes`,
+          assertCurrent,
         );
       }
       return { kind: 'fixed' };
@@ -655,26 +705,33 @@ async function tryWebAutoFixScopes(
     );
     return { kind: 'failed' };
   } catch (err: any) {
+    if (!isCurrent()) return { kind: 'failed' };
     logger.warn(`[${larkAppId}] auto-fix error: ${err?.message ?? err}` +
       (opts?.silent ? ' — leaving opt-in scope ungranted (no DM)' : ' — falling back to manual DM'));
     return { kind: 'failed' };
   }
 }
 
-const activeScopeRepairs = new Map<string, { owner: string; cancel: AbortController }>();
+const activeScopeRepairs = new Map<string, { recipient: string; cancel: AbortController }>();
 
 async function tryAutoFixScopes(
   larkAppId: string,
   bot: BotState,
   brand: Brand,
   names: string[],
-  options: { granted?: { tenant: string[]; user: string[] }; startupSelfCheckBlocked?: true },
+  options: {
+    granted?: { tenant: string[]; user: string[] };
+    startupSelfCheckBlocked?: true;
+    isCurrent?: () => boolean;
+    signal?: AbortSignal;
+  },
 ): Promise<boolean> {
-  const owner = getOwnerOpenId(larkAppId);
+  if (options.isCurrent && !options.isCurrent()) return false;
+  const recipient = getScopeRepairOwnerOpenId(larkAppId);
   const active = activeScopeRepairs.get(larkAppId);
-  if (active && active.owner === owner && !active.cancel.signal.aborted) return true;
+  if (active && active.recipient === recipient && !active.cancel.signal.aborted) return true;
   active?.cancel.abort();
-  if (!owner) return false;
+  if (!recipient) return false;
   const requested = registrationScopeBuckets(filterScopeManifest(readDefaultScopeManifest(), names));
   const { granted } = options;
   const rawMissing = granted ? diffScopeBuckets(requested, granted) : requested;
@@ -688,44 +745,51 @@ async function tryAutoFixScopes(
   if (scopeBucketCount(missing) === 0) return false;
 
   const cancel = new AbortController();
-  const repair = { owner, cancel };
+  const repair = { recipient, cancel };
   activeScopeRepairs.set(larkAppId, repair);
-  const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(10 * 60_000)]);
-  const isCurrentOwner = () => getOwnerOpenId(larkAppId) === owner;
-  const assertCurrentOwner = () => {
-    if (signal.aborted || !isCurrentOwner()) throw new Error('scope_repair_owner_changed');
+  const signal = AbortSignal.any([
+    cancel.signal,
+    AbortSignal.timeout(10 * 60_000),
+    ...(options.signal ? [options.signal] : []),
+  ]);
+  const isCurrentRecipient = () => !signal.aborted
+    && (options.isCurrent?.() ?? true)
+    && getScopeRepairOwnerOpenId(larkAppId) === recipient;
+  const assertCurrentRecipient = () => {
+    if (!isCurrentRecipient()) throw new Error('scope_repair_owner_changed');
   };
   let delivered: Promise<boolean> | undefined;
   try {
+    assertCurrentRecipient();
     const result = await tryRegisterApp({
       appId: larkAppId,
       addons: { preset: false, scopes: missing },
       signal,
       onStatusChange: () => {},
       onQRCodeReady: ({ url }) => {
-        if (signal.aborted || !isCurrentOwner()) {
+        if (!isCurrentRecipient()) {
           cancel.abort();
           return;
         }
-        delivered = dmAdmin(larkAppId, owner,
+        delivered = dmAdmin(larkAppId, recipient,
           `机器人「${bot.botName ?? larkAppId}」需要补齐以下权限。请打开飞书确认链接（10 分钟内），确认后 botmux 会再次回读：\n\n`
           + `${describeMissingScopes(missing)}\n\n${url}`,
           'scope repair confirmation',
-          assertCurrentOwner,
+          assertCurrentRecipient,
         ).then(ok => {
           if (!ok) cancel.abort();
           return ok;
         });
       },
     });
-    if (!await delivered) return !isCurrentOwner() || activeScopeRepairs.get(larkAppId) !== repair;
+    if (!await delivered) return !isCurrentRecipient() || activeScopeRepairs.get(larkAppId) !== repair;
     if (!result.ok || result.brand !== brand) {
       logger.info(`[${larkAppId}] scope repair confirmation did not complete`);
       return true;
     }
 
     // 使用当前配置的应用凭证回读，确认页的凭证不写入配置。
-    if (signal.aborted || !isCurrentOwner()) return true;
+    if (!isCurrentRecipient()) return true;
     const currentBot = getBot(larkAppId);
     const readback = await readRegistrationScopes({
       appId: larkAppId, appSecret: currentBot.config.larkAppSecret, brand,
@@ -740,8 +804,8 @@ async function tryAutoFixScopes(
       : scopeBucketCount(readback.missing) === 0
         ? `已回读确认 ${readback.grantedCount} 项缺失权限全部补齐。${nextCheck}`
         : `授权回读仍缺失：${describeMissingScopes(readback.missing)}。请在开放平台检查租户可授权范围。`;
-    if (isCurrentOwner()) {
-      await dmAdmin(larkAppId, owner, detail, 'scope repair readback', assertCurrentOwner);
+    if (isCurrentRecipient()) {
+      await dmAdmin(larkAppId, recipient, detail, 'scope repair readback', assertCurrentRecipient);
     }
     return true;
   } finally {
@@ -810,25 +874,74 @@ export function filterDeferredRequiredScopes(
   };
 }
 
-const activeScopeChecks = new Map<string, { owner: string | undefined }>();
+function scopeIdentityConfigKey(cfg: Pick<BotConfig, 'allowedUsers' | 'blockedUsers'>): string {
+  return JSON.stringify([cfg.allowedUsers ?? [], cfg.blockedUsers ?? []]);
+}
+
+function currentScopeIdentityConfigKey(larkAppId: string): string | undefined {
+  try {
+    return scopeIdentityConfigKey(getBot(larkAppId).config);
+  } catch {
+    return undefined;
+  }
+}
+
+function currentScopeNotificationRecipient(larkAppId: string): string | undefined {
+  try {
+    return getScopeRepairAdminOpenId(larkAppId, getBot(larkAppId));
+  } catch {
+    return undefined;
+  }
+}
+
+function currentScopeNotificationFallback(larkAppId: string): string | undefined {
+  try {
+    return getScopeRepairStaticFallbackOpenId(larkAppId, getBot(larkAppId));
+  } catch {
+    return undefined;
+  }
+}
+
+const activeScopeChecks = new Map<string, {
+  owner: string | undefined;
+  identityKey: string;
+  notificationFallback: string | undefined;
+  cancel: AbortController;
+}>();
 
 export async function checkRequiredScopes(larkAppId: string): Promise<void> {
+  const bot = getBot(larkAppId);
   const owner = getOwnerOpenId(larkAppId);
+  const identityKey = scopeIdentityConfigKey(bot.config);
+  const notificationFallback = getScopeRepairStaticFallbackOpenId(larkAppId, bot);
   const active = activeScopeChecks.get(larkAppId);
-  if (active && active.owner === owner) return;
+  if (active && active.owner === owner && active.identityKey === identityKey
+    && active.notificationFallback === notificationFallback && !active.cancel.signal.aborted) return;
+  active?.cancel.abort();
   activeScopeRepairs.get(larkAppId)?.cancel.abort();
-  const check = { owner };
+  const check = { owner, identityKey, notificationFallback, cancel: new AbortController() };
   activeScopeChecks.set(larkAppId, check);
-  const isCurrent = () => activeScopeChecks.get(larkAppId) === check && getOwnerOpenId(larkAppId) === owner;
+  const isCurrent = () => !check.cancel.signal.aborted
+    && activeScopeChecks.get(larkAppId) === check
+    && getOwnerOpenId(larkAppId) === owner
+    && currentScopeIdentityConfigKey(larkAppId) === identityKey
+    && currentScopeNotificationFallback(larkAppId) === notificationFallback;
   try {
-    await checkRequiredScopesOnce(larkAppId, isCurrent);
+    await checkRequiredScopesOnce(larkAppId, isCurrent, check.cancel.signal);
   } finally {
     if (activeScopeChecks.get(larkAppId) === check) activeScopeChecks.delete(larkAppId);
   }
 }
 
-async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boolean): Promise<void> {
+async function checkRequiredScopesOnce(
+  larkAppId: string,
+  isCurrent: () => boolean,
+  signal: AbortSignal,
+): Promise<void> {
   const bot = getBot(larkAppId);
+  // 默认必需清单 + 由身份配置推导的条件项（allowedUsers/blockedUsers 含邮箱或手机号时
+  // 需要 batch_get_id 的 contact:user.id:readonly）。只用 ou_/on_ 的 bot 与默认清单相同。
+  const requiredScopes = requiredScopesForBotConfig(bot.config);
   const vcObservationId = beginVcScopeObservation();
   const brand = normalizeBrand(bot.config.brand);
   const openApi = larkHosts(brand, bot.config.openApiBaseUrl).openApi;
@@ -840,7 +953,7 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
     }
     const infoRes = await fetch(
       `${openApi}/open-apis/application/v6/applications/${bot.config.larkAppId}?lang=zh_cn`,
-      { headers: { Authorization: `Bearer ${tenantAccessToken}` }, signal: AbortSignal.timeout(10_000) },
+      { headers: { Authorization: `Bearer ${tenantAccessToken}` }, signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) },
     );
     const infoData = await infoRes.json() as any;
     if (!isCurrent()) return;
@@ -860,21 +973,23 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
       }
       // 有有效网页登录态时静默补齐全部必需权限，用户无需操作；审核中同样直接返回。
       if (brand === 'feishu') {
-        const requiredNow = BOTMUX_REQUIRED_SCOPES.map(s => ({ name: s.name, desc: s.desc }));
-        const fixed = await tryWebAutoFixScopes(larkAppId, bot, brand, requiredNow, [], { disableQrLogin: true });
+        if (!isCurrent()) return;
+        const requiredNow = requiredScopes.map(s => ({ name: s.name, desc: s.desc }));
+        const fixed = await tryWebAutoFixScopes(larkAppId, bot, brand, requiredNow, [], { disableQrLogin: true, isCurrent, signal });
         if (fixed.kind !== 'failed' || !isCurrent()) return;
       }
       // 自查被拒时无法证明其他权限缺失，先只申请用于自查的权限。
-      if (await tryAutoFixScopes(larkAppId, bot, brand, [SELF_MANAGE_SCOPE], { startupSelfCheckBlocked: true }) || !isCurrent()) return;
+      if (!isCurrent()) return;
+      if (await tryAutoFixScopes(larkAppId, bot, brand, [SELF_MANAGE_SCOPE], { startupSelfCheckBlocked: true, isCurrent, signal }) || !isCurrent()) return;
       const selfManageAuthUrl = buildScopeDeepLink(bot.config.larkAppId, SELF_MANAGE_SCOPE, brand);
       const targetAuthUrl = buildScopeDeepLink(bot.config.larkAppId, REQUIRED_BOT_AT_SCOPE, brand);
       logger.warn(
         `[${larkAppId}] scope 自检 API 被拒（99991672）：应用缺少 ${SELF_MANAGE_SCOPE}（免审批）。` +
         `开通后下次 daemon 重启即可自动核验跨 bot @ 必需权限 ${REQUIRED_BOT_AT_SCOPE}。申请链接：${selfManageAuthUrl}`,
       );
-      const adminOpenId = getAdminOpenId(bot);
+      const adminOpenId = getScopeRepairAdminOpenId(larkAppId, bot);
       if (!adminOpenId) {
-        logger.warn(`[${larkAppId}] 没有 resolved 的 admin open_id，self_manage 提示仅出现在 daemon 日志`);
+        logger.warn(`[${larkAppId}] 没有 resolved 或静态配置的 admin open_id，self_manage 提示与上述权限申请深链仅出现在 daemon 日志`);
         return;
       }
       const dm =
@@ -884,7 +999,9 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
         `2. 顺便确认/开通真正的目标权限 ${REQUIRED_BOT_AT_SCOPE}（"获取群组中其他机器人和用户@当前机器人的消息"，免审批，自动通过）：\n   ${targetAuthUrl}\n\n` +
         `3. \`botmux restart\`，启动后 botmux 会自动复核，结果会再次发到这里。\n\n` +
         `**为什么需要**：botmux 多机器人协作（A 机器人 @ B 机器人）依赖目标权限把跨 bot 事件推送过来；不开通则跨 bot @ 完全失效。`;
-      await dmAdmin(larkAppId, adminOpenId, dm, 'self_manage scope (auto-approved) missing');
+      await dmAdmin(larkAppId, adminOpenId, dm, 'self_manage scope (auto-approved) missing', () => {
+        if (!isCurrent()) throw new Error('scope_repair_owner_changed');
+      });
       return;
     }
 
@@ -1026,23 +1143,23 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
 
     if (!isCurrent()) return;
     const required = registrationScopeBuckets(filterScopeManifest(
-      readDefaultScopeManifest(), BOTMUX_REQUIRED_SCOPES.map(scope => scope.name),
+      readDefaultScopeManifest(), requiredScopes.map(scope => scope.name),
     ));
     const missingBuckets = diffScopeBuckets(required, grantedScopeBuckets);
     const missingNames = new Set([...missingBuckets.tenant, ...missingBuckets.user]);
-    const rawMissingCritical = BOTMUX_REQUIRED_SCOPES.filter(scope =>
+    const rawMissingCritical = requiredScopes.filter(scope =>
       scope.critical && (!grantedScopes.has(scope.name) || missingBuckets.tenant.includes(scope.name)),
     );
     if (rawMissingCritical.length === 0) {
       clearRequiredScopeNotice(config.session.dataDir, larkAppId);
     }
     const criticalNames = new Set(rawMissingCritical.map(scope => scope.name));
-    const rawMissingOptional = BOTMUX_REQUIRED_SCOPES.filter(scope => !criticalNames.has(scope.name)
+    const rawMissingOptional = requiredScopes.filter(scope => !criticalNames.has(scope.name)
       && (missingNames.has(scope.name) || (!scope.critical && !grantedScopes.has(scope.name))),
     );
     // 网页静默补齐沿用 master 的判定：只补名字整项缺失的可选权限。只缺用户身份那一份的
     // 不在此列，否则这类存量应用每次重启都会被静默提交一个新版本。
-    const rawWholeMissingOptional = BOTMUX_REQUIRED_SCOPES.filter(scope => !scope.critical && !grantedScopes.has(scope.name));
+    const rawWholeMissingOptional = requiredScopes.filter(scope => !scope.critical && !grantedScopes.has(scope.name));
     const filteredRequired = filterDeferredRequiredScopes(
       rawMissingCritical,
       rawMissingOptional,
@@ -1064,8 +1181,9 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
     if (!underReview && missingCritical.length > 0) {
       // 先用本机有效网页登录态静默补齐，用户无需操作；没有登录态时快速失败，不在 daemon 里弹码。
       if (brand === 'feishu') {
+        if (!isCurrent()) return;
         const fixed = await tryWebAutoFixScopes(larkAppId, bot, brand, missingCritical, wholeMissingOptional,
-          { disableQrLogin: true, grantedScopeNames: grantedScopeBuckets });
+          { disableQrLogin: true, grantedScopeNames: grantedScopeBuckets, isCurrent, signal });
         if (fixed.kind === 'fixed' || fixed.kind === 'deferred' || !isCurrent()) return;
         if (fixed.kind === 'under_review') {
           underReview = true;
@@ -1073,8 +1191,9 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
         }
       }
       if (!underReview) {
+        if (!isCurrent()) return;
         const confirmed = await tryAutoFixScopes(larkAppId, bot, brand,
-          [...missingCritical, ...missingOptional].map(scope => scope.name), { granted: grantedScopeBuckets });
+          [...missingCritical, ...missingOptional].map(scope => scope.name), { granted: grantedScopeBuckets, isCurrent, signal });
         if (confirmed || !isCurrent()) return;
       }
     }
@@ -1083,7 +1202,7 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
         // 只缺可选权限：有有效网页登录态时静默补上整项缺失的那些（不发私信），否则只记日志。
         if (brand === 'feishu' && wholeMissingOptional.length > 0) {
           const toppedUp = await tryWebAutoFixScopes(larkAppId, bot, brand, [], wholeMissingOptional,
-            { disableQrLogin: true, silent: true, grantedScopeNames: grantedScopeBuckets });
+            { disableQrLogin: true, silent: true, grantedScopeNames: grantedScopeBuckets, isCurrent, signal });
           if (toppedUp.kind === 'fixed') {
             logger.info(`[${larkAppId}] auto-topped-up ${wholeMissingOptional.length} optional scope(s): ${wholeMissingOptional.map(s => s.name).join('、')}`);
             return;
@@ -1096,7 +1215,7 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
         }
         logger.debug(`[${larkAppId}] optional scopes missing: ${missingOptional.map(scope => scope.name).join(', ')}`);
       }
-      logger.info(`[${larkAppId}] all critical scopes granted (${BOTMUX_REQUIRED_SCOPES.filter(s => s.critical).length} checked)`);
+      logger.info(`[${larkAppId}] all critical scopes granted (${requiredScopes.filter(s => s.critical).length} checked)`);
       return;
     }
     if (underReview) {
@@ -1105,7 +1224,7 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
         `[${larkAppId}] 缺少 ${missingCritical.length} 项必需权限（${summary}），` +
         '但应用有一个版本在等待企业管理员审核、配置暂时不可写；若审批被驳回或长期没有进展，需人工修配置后撤回重提，botmux 不会自动撤回。',
       );
-      const reviewAdmin = getAdminOpenId(bot);
+      const reviewAdmin = getScopeRepairAdminOpenId(larkAppId, bot);
       // 🔴 同一个待审版本只打扰一次。不做节流的话，卡在审核中是个持续数天的状态
       //（线上实测 18 天 / 23 天），而本函数每次 daemon 启动都跑一遍 ⟹ 卡 N 天就发 N 条
       // 一模一样的 DM，等于把这次要消灭的刷屏换个文案请回来。
@@ -1133,10 +1252,13 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
           + `⚠️ 不改配置直接撤回重提**不管用**：同一条规则会再拦一次。\n`
           + `⚠️ 此时去权限管理页手动点开通也**无效**：审核期间飞书连「申请权限」都拒绝。`,
           `app under review, ${missingCritical.length} scopes deferred`,
+          () => {
+            if (!isCurrent()) throw new Error('scope_repair_owner_changed');
+          },
         );
         // ⚠️ **发送成功才记账**。反了的话一次网络失败就把这个 versionId 永久节流掉，
         // 管理员再也收不到提醒，而且是零信号的静默丢失，比刷屏更难发现。
-        if (delivered) {
+        if (delivered && isCurrent() && currentScopeNotificationRecipient(larkAppId) === reviewAdmin) {
           markPendingReviewNotified(config.session.dataDir, larkAppId, inReviewVersionId);
         }
       } else if (alreadyNotified) {
@@ -1153,9 +1275,14 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
       `[${larkAppId}] 缺少 ${missingCritical.length} 项必需权限：${summaryLine}。` +
       `botmux 核心功能（消息收发、附件下载、用户名解析等）会受影响。请到飞书开放平台 → 应用 → 权限管理里申请，开通后 \`botmux restart\`。`,
     );
-    const adminOpenId = getAdminOpenId(bot);
+    const adminOpenId = getScopeRepairAdminOpenId(larkAppId, bot);
     if (!adminOpenId) {
-      logger.warn(`[${larkAppId}] no resolved admin open_id in allowedUsers; missing-scope warning visible only in daemon log`);
+      const deepLinks = missingCritical.map(scope =>
+        `${scope.name}: ${buildScopeDeepLink(bot.config.larkAppId, scope.name, brand)}`,
+      ).join('；');
+      logger.warn(
+        `[${larkAppId}] no resolved or configured admin open_id; missing-scope warning and repair deep links visible only in daemon log: ${deepLinks}`,
+      );
       return;
     }
     const dataDir = config.session.dataDir;
@@ -1173,7 +1300,7 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
       `**操作步骤（点链接 → 申请开通 → 重启 daemon）**：\n\n` +
       `${criticalLines}\n\n` +
       `开通完成后执行 \`botmux restart\`，botmux 会再次自检。${optionalBlock}`;
-    const ownsNotice = () => isCurrent() && getAdminOpenId(getBot(larkAppId)) === adminOpenId;
+    const ownsNotice = () => isCurrent() && getScopeRepairAdminOpenId(larkAppId, getBot(larkAppId)) === adminOpenId;
     const delivered = await dmAdmin(larkAppId, adminOpenId, dm, `missing scopes: ${missingCriticalNames.join(',')}`, () => {
       if (!ownsNotice()) throw new Error('scope_repair_owner_changed');
     });
@@ -3916,6 +4043,14 @@ export interface RoutingContext {
   cascadeBodyReentry?: true;
   /** An already-authorized effort command re-enters ordinary task admission. */
   effortTaskReentry?: true;
+  /**
+   * Topic-lease message-claim candidacy finalized in the group gate. The atomic
+   * claim is taken only inside dispatchHumanMessageViaHandlers AFTER
+   * external-authorization admission and immediately before handler dispatch, so
+   * a message parked for external authorization (and its later replay) has not
+   * already left a claim that would make the replay hit the early claimed-drop.
+   */
+  topicLeaseClaim?: { eligible: boolean; candidate: boolean };
   /** Host-accepted structured input; never populated from message metadata. */
   acceptedInput?: AcceptedCommandInput;
   /** Set by the session-group birth flow (p2pMode='group') after it has
@@ -4724,6 +4859,44 @@ function canRecoverListenerPreflightFromHistory(larkAppId: string, messageId: st
     && (!hasClaimedMessage(larkAppId, messageId) || hasPendingListenerPreflight(larkAppId, messageId));
 }
 
+/**
+ * Take the cross-daemon atomic topic-lease message claim at the single point
+ * that is AFTER external-authorization admission and immediately before handler
+ * dispatch. The candidacy was computed in processMessageEvent's group gate and
+ * carried on RoutingContext. Deferring the write here is what keeps a message
+ * parked for #4653 external actor authorization (and its later authorized
+ * replay) from being swallowed by the early priorClaim==='claimed' drop.
+ *
+ * Returns true when dispatch may proceed; false when this dispatch must be
+ * skipped because another bot/daemon already won the claim or the claim store
+ * is unreadable (fail-closed). Messages that were never lease candidates are
+ * untouched and always proceed (legacy behavior).
+ */
+function claimTopicLeaseForDispatch(payload: PendingForwardTopicPayload, appId: string): boolean {
+  const candidacy = payload.ctx.topicLeaseClaim;
+  if (!candidacy?.eligible || !candidacy.candidate) return true;
+  const messageId = payload.ctx.messageId;
+  const rootId = (payload.data as { message?: { root_id?: unknown } } | undefined)?.message?.root_id;
+  if (!messageId || typeof rootId !== 'string' || rootId.length === 0) return true;
+  const result = claimTopicLeaseMessage(appId, payload.ctx.chatId, rootId, messageId);
+  if (result === 'claimed') return true;
+  if (result === 'already_claimed') {
+    logger.debug(`[topic-lease:${appId}] message already claimed post-admission; yielding msg=${messageId.substring(0, 12)}`);
+    return false;
+  }
+  if (result === 'unavailable') {
+    // The claim subsystem is disabled by design: BOTMUX_COORDINATION_MODE=primary
+    // (leases explicitly 501/off) or the store is not initialized. The lease
+    // feature is inactive there, so fall back to ordinary mention-policy /
+    // managed-subtopic dispatch rather than silently switching legacy routing
+    // off. Only 'unknown' (a real SQLite read/write failure) fails closed.
+    logger.debug(`[topic-lease:${appId}] claim subsystem unavailable (${result}); legacy dispatch proceeds msg=${messageId.substring(0, 12)}`);
+    return true;
+  }
+  logger.warn(`[topic-lease:${appId}] post-admission claim write failed (${result}); yielding msg=${messageId.substring(0, 12)}`);
+  return false;
+}
+
 async function dispatchHumanMessageViaHandlers(
   larkAppId: string,
   handlers: EventHandlers,
@@ -4822,6 +4995,7 @@ async function dispatchHumanMessageViaHandlers(
     };
     if (payload.ctx.crossChatThreadFollowUp) {
       if (!await authorizeExternalActor()) return;
+      if (!claimTopicLeaseForDispatch(payload, appId)) return;
       const targetAnchor = payload.ctx.runtimeRoutingAnchor ?? payload.ctx.anchor;
       await serializeByAnchor(targetAnchor, async () => {
         if (!claimScreenedDispatch()) return;
@@ -4833,6 +5007,7 @@ async function dispatchHumanMessageViaHandlers(
     const primaryOwner = payload.ensurePrimaryOwner ? await payload.ensurePrimaryOwner() : undefined;
     if (primaryOwner === 'retry' || (stillCurrent && !stillCurrent())) return;
     if (!await authorizeExternalActor()) return;
+    if (!claimTopicLeaseForDispatch(payload, appId)) return;
     const ownsSession = () => primaryOwner === 'owned' || (handlers.isSessionOwner?.(payload.ctx.anchor, larkAppId) ?? payload.ownsSession);
     if (!preflight && !payload.ctx.oncallPrivateIntake && handlers.handlePrincipalLaneMessage
         && await handlers.handlePrincipalLaneMessage(payload.data, payload.ctx, ownsSession())) {
@@ -6878,6 +7053,9 @@ export function createLarkEventDispatcherRuntime(
       const chatId = message.chat_id;
       const chatType = (message.chat_type === 'p2p' ? 'p2p' : 'group') as 'group' | 'p2p';
       const messageId = message.message_id;
+      if (message.root_id && message.thread_id) {
+        rememberVisibleThreadMessage(larkAppId, message.root_id, messageId);
+      }
 
       // 个人助理模式且不允许多人群：真人 ≥2 的群里什么都不做（不旁听、不路由、不认领），被真人 @ 时回一句。
       if (chatType === 'group') {
@@ -7107,7 +7285,7 @@ export function createLarkEventDispatcherRuntime(
         // on heartbeat for the team roster), then only echoed `/close` matters.
         if (isSelfMessage) {
           const selfUnionId = sender.sender_id?.union_id as string | undefined;
-          if (selfUnionId && recordBotUnionId(config.session.dataDir, larkAppId, selfUnionId)) {
+          if (selfUnionId && recordBotUnionIdSafely(config.session.dataDir, larkAppId, selfUnionId)) {
             logger.info(`[${larkAppId}] learned own bot union_id from self-message echo`);
           }
           try {
@@ -7943,9 +8121,25 @@ export function createLarkEventDispatcherRuntime(
       }
 
       const mentionModeForAlias = resolveGroupMentionMode(larkAppId, chatId);
+      // A root lease makes this bot a mentionless participant for arbitration,
+      // not just at the final @ gate. The final gate below re-checks ownership,
+      // anchor equality and expiry before admitting the turn.
+      const topicLeaseRootForAlias = routing.scope === 'thread'
+        && typeof message.root_id === 'string'
+        && message.root_id.length > 0
+        && !!message.thread_id
+        && chatType === 'group'
+        ? message.root_id
+        : undefined;
+      const ownsTopicLeaseRootForAlias = !!topicLeaseRootForAlias
+        && (handlers.isSessionOwner?.(topicLeaseRootForAlias, larkAppId) ?? false);
+      const topicLeaseForAlias = isAllowed
+        && !!topicLeaseRootForAlias
+        && ownsTopicLeaseRootForAlias
+        && isTopicLeaseActive(larkAppId, chatId, topicLeaseRootForAlias);
       // Un-@ human reply inside a managed subtopic (`imported` / `dispatch` /
       // `workstream`). Only bots that answer un-@ messages in groups at all
-      // (own mention mode ≠ 'always' or `chatManagerEnabled`) consult the
+      // (own mention mode ≠ 'always', an active root lease, or `chatManagerEnabled`) consult the
       // cross-bot lookup, so ordinary 'always' workers keep their regular
       // routing and stay quiet without extra lookups.
       //   • A live免@ worker owns the subtopic → every other bot yields
@@ -7963,10 +8157,16 @@ export function createLarkEventDispatcherRuntime(
       // Lookup errors fail open to the regular routing.
       let yieldToImportedTopicHandler = false;
       let importedTopicCoordinatorFolded = false;
+      let topicLeaseMessageClaimEligible = false;
+      let topicLeaseMessageClaimCandidate = false;
+      // Finalized in the late gate; carried on RoutingContext so the atomic claim
+      // write happens post external-authorization in dispatchHumanMessageViaHandlers.
+      let topicLeaseClaimCandidacy: RoutingContext['topicLeaseClaim'];
       let aliasForRoot: { chatId: string; sessionId: string; anchor?: string } | null | undefined;
       const inboundMessageType = message.message_type ?? message.msg_type;
       const canAnswerGroupUnmentioned = mentionModeForAlias !== 'always'
-        || getBot(larkAppId).config.chatManagerEnabled === true;
+        || getBot(larkAppId).config.chatManagerEnabled === true
+        || topicLeaseForAlias;
       if (isAllowed
           && sender?.sender_type === 'user'
           && !!senderOpenId
@@ -7980,6 +8180,19 @@ export function createLarkEventDispatcherRuntime(
           && message.thread_id
           && chatType === 'group') {
         const rootId: string = message.root_id;
+        const priorClaim = readTopicLeaseMessageClaim(messageId);
+        if (priorClaim === 'claimed') return;
+        if (priorClaim === 'unknown') {
+          logger.warn(`[topic-lease:${larkAppId}] message-claim state unavailable; yielding msg=${messageId.substring(0, 12)}`);
+          return;
+        }
+        topicLeaseMessageClaimEligible = true;
+        const rootLeaseActivity = readTopicLeaseRootActivity(chatId, rootId);
+        if (rootLeaseActivity === 'unknown') {
+          logger.warn(`[topic-lease:${larkAppId}] root lease state unavailable; yielding msg=${messageId.substring(0, 12)}`);
+          return;
+        }
+        topicLeaseMessageClaimCandidate = topicLeaseForAlias || rootLeaseActivity === 'active';
         let handoff: SubtopicMentionlessHandoff | null = null;
         try {
           if (!mentionsAnotherMember(larkAppId, message) || !(await mentionsOtherInChat())) {
@@ -7994,7 +8207,7 @@ export function createLarkEventDispatcherRuntime(
         if (handoff?.sourceAnswersWithoutMention === true) {
           yieldToImportedTopicHandler = true;
         } else if (handoff) {
-          let continuesRoot = mentionModeForAlias !== 'always'
+          let continuesRoot = (mentionModeForAlias !== 'always' || topicLeaseForAlias)
             && (handlers.isSessionOwner?.(rootId, larkAppId) ?? false);
           if (!continuesRoot && mentionModeForAlias !== 'always') {
             aliasForRoot = handlers.resolveReplyThreadAlias?.(rootId, chatId, larkAppId) ?? null;
@@ -8021,6 +8234,7 @@ export function createLarkEventDispatcherRuntime(
             yieldToImportedTopicHandler = true;
           }
         }
+        topicLeaseMessageClaimCandidate ||= !!handoff;
       }
 
       // Shared-mode follow-up: a non-@ message inside a Lark thread can belong
@@ -8365,12 +8579,25 @@ export function createLarkEventDispatcherRuntime(
         if (soloGroupMentionBypass && ownsSession && !replyRootId && mentionMode !== 'never') {
           stats = await getGroupStats(larkAppId, chatId, { requireFresh: !!primary, revalidateSolo: mentionsOtherSyntactic });
         }
-        // ambient / 已拥有话题的 topic 条款要用 mentionsOther：@ 的对象都不在本群时不算点名让路，
-        // 按群内成员核验。免@ 命令的让路判定（commandYieldsToMention）只在候选命令真的命中后
-        // 才核验——默认 always 的 bot 收到「@别的 bot /status」时用不上这个结果，不为它拉名单。
+        // ambient / 已拥有话题的 topic 条款及单话题限时租约要用 mentionsOther：
+        // @ 的对象都不在本群时不算点名让路，按群内成员核验。免@ 命令的让路判定
+        // （commandYieldsToMention）只在候选命令真的命中后才核验——默认 always 的
+        // bot 收到「@别的 bot /status」时用不上这个结果，不为它拉名单。
+        const leasedRootId = routing.scope === 'thread'
+          && typeof message.root_id === 'string'
+          && message.root_id.length > 0
+          && routing.anchor === message.root_id
+          ? message.root_id
+          : undefined;
+        const topicLeaseActive = isAllowed
+          && ownsSession
+          && !!message.thread_id
+          && !!leasedRootId
+          && isTopicLeaseActive(larkAppId, chatId, leasedRootId);
         const mentionsOther = isAllowed && mentionsOtherSyntactic && (
           mentionMode === 'ambient'
           || (mentionMode === 'topic' && ownsSession && !!message.thread_id)
+          || topicLeaseActive
         )
           ? await mentionsOtherInChat()
           : mentionsOtherSyntactic;
@@ -8392,10 +8619,16 @@ export function createLarkEventDispatcherRuntime(
         //     冲本 bot 来的，所以用 commandLeadsMessage 放行（见其定义处）。
         //   • 只认普通群顶层（regular-group-*）：话题群（topic-chat）与话题内回复
         //     （real-thread）各有自己的续话规则，不该被一条裸命令另开一路。
+        const aliasBot = getBot(larkAppId);
+        const aliasCommand = isAllowed && isControlCommand && aliasBot.config.agentAliases?.length && data.sender?.sender_type === 'user'
+          ? agentCommand(data, larkAppId, aliasBot.botOpenId) : undefined;
+        const boundAlias = aliasCommand && aliasBot.config.agentAliases?.some(item => item.alias === aliasCommand.alias)
+          ? '/agent_' + aliasCommand.alias : undefined;
+        const triggerToken = boundAlias ?? triggeredCommand;
         const commandTriggerCandidate = !crossChatFollowUp && isAllowed
-          && (routingSource === 'regular-group-chat' || routingSource === 'regular-group-thread')
-          && triggeredCommand
-          ? matchCommandTrigger(larkAppId, chatId, triggeredCommand, resolvePassthroughCommands(larkAppId))
+          && (boundAlias || routingSource === 'regular-group-chat' || routingSource === 'regular-group-thread')
+          && triggerToken
+          ? matchCommandTrigger(larkAppId, chatId, triggerToken, resolvePassthroughCommands(larkAppId))
           : undefined;
         const commandTriggerEntry = commandTriggerCandidate && !(await commandYieldsToMention())
           ? commandTriggerCandidate
@@ -8474,6 +8707,7 @@ export function createLarkEventDispatcherRuntime(
           );
           return;
         }
+        const topicLeaseRelax = topicLeaseActive && !mentionsOther;
         const relax = !!crossChatFollowUp
           || (!!replyRootId && isAllowed)
           || (!!substituteTrigger && isAllowed)
@@ -8481,6 +8715,7 @@ export function createLarkEventDispatcherRuntime(
           || (isAllowed && mentionMode === 'never')
           || (isAllowed && mentionMode === 'ambient' && !mentionsOther)
           || (isAllowed && mentionMode === 'topic' && ownsSession && !!message.thread_id && !mentionsOther)
+          || topicLeaseRelax
           // A clarification paired with a held auto-start seed (#3784) or an
           // already-admitted chat-scope forward seed: the seed already passed
           // group admission, and pairing itself required isAllowed + non-redirect.
@@ -8488,6 +8723,34 @@ export function createLarkEventDispatcherRuntime(
           || commandTriggerRelax
           || !!builtinMentionlessCommand
           || (soloGroupMentionBypass && ownsSession && isAllowed && !!stats && stats.userCount <= 1 && stats.botCount <= 1);
+        if (relax && topicLeaseMessageClaimEligible && message.root_id) {
+          // Re-check root participation late as well: a peer grant/revoke may
+          // race the earlier handoff, but every potential responder must either
+          // join the same claim or preserve the no-lease legacy behavior.
+          if (!topicLeaseMessageClaimCandidate) {
+            const lateRootLeaseActivity = readTopicLeaseRootActivity(chatId, message.root_id);
+            if (lateRootLeaseActivity === 'unknown') {
+              logger.warn(`[topic-lease:${larkAppId}] late root lease state unavailable; yielding msg=${messageId.substring(0, 12)}`);
+              return;
+            }
+            topicLeaseMessageClaimCandidate = lateRootLeaseActivity === 'active';
+          }
+          topicLeaseMessageClaimCandidate ||= topicLeaseActive;
+          // The atomic claim write is deliberately deferred to
+          // dispatchHumanMessageViaHandlers, AFTER external-authorization
+          // admission and immediately before handler dispatch. Writing it here
+          // would mark a message that is about to be parked for external actor
+          // authorization, so its later authorized replay hits the early
+          // priorClaim==='claimed' drop and the turn is silently swallowed.
+          topicLeaseClaimCandidacy = { eligible: true, candidate: topicLeaseMessageClaimCandidate };
+        }
+        if (topicLeaseRelax && mentionMode === 'always') {
+          logger.info(
+            `[topic-lease:${larkAppId}] 单话题免@ 命中 chat=${chatId.substring(0, 12)} ` +
+            `root=${leasedRootId!.substring(0, 12)} msg=${messageId.substring(0, 12)} ` +
+            `sender=${senderOpenId?.substring(0, 12) ?? '-'}`,
+          );
+        }
         if (commandTriggerRelax) {
           logger.info(
             `[command-trigger:${larkAppId}] ${commandTrigger?.cmd} 免@ 命中` +
@@ -8671,6 +8934,7 @@ export function createLarkEventDispatcherRuntime(
           : undefined,
         substituteTrigger,
         externalAuthorizationExempt: externalAuthorizationCommandExempt(strippedRoutingText),
+        topicLeaseClaim: topicLeaseClaimCandidacy,
         messageListener,
         forwardSeedData: pairedForwardSeed?.payload.data,
         ...(

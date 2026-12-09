@@ -220,6 +220,7 @@ describe('ask-hook/types — 3-option permission predicates', () => {
     const explicit = { ...expanded, originKind: 'explicit' };
 
     expect(isHookPermissionAsk(legacy)).toBe(true);
+    expect(isHookPermissionAsk({ ...legacy, permissionRequest: false })).toBe(false);
     expect(isHookPermissionAskWithAutoApprove(legacy)).toBe(false);
 
     expect(isHookPermissionAsk(expanded)).toBe(true);

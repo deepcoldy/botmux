@@ -4,7 +4,7 @@
  * 校验失败、成功写盘与响应形状。期望值来自重构前基线的逐字对比（重构前后 4085 次请求的
  * 响应与 bots.json 落盘内容完全一致）。
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,6 +13,13 @@ import { setLarkAppId, setDecisionBoardService, startIpcServer, type IpcServerHa
 import type { DecisionBoardService } from '../src/core/decision-board/service.js';
 import { config } from '../src/config.js';
 import { codexCleanupArchiveEnabled } from '../src/services/codex-cleanup-archive.js';
+import { resolveAllowedUsersWithMap } from '../src/im/lark/client.js';
+import type { FeedbackPolicyLayer } from '../src/services/feedback-policy-resolver.js';
+
+vi.mock('../src/im/lark/client.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/im/lark/client.js')>(),
+  resolveAllowedUsersWithMap: vi.fn(),
+}));
 
 const APP_ID = 'cli_config_routes_test';
 
@@ -243,6 +250,122 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  describe.each([
+    { path: '/api/bot-feedback', chat: false },
+    { path: '/api/chat-feedback/oc_fixture', chat: true },
+  ])('reviewer checks on $path', ({ path, chat }) => {
+    const resolve = vi.mocked(resolveAllowedUsersWithMap);
+    const save = (feedback: FeedbackPolicyLayer) => put(path, JSON.stringify({ feedback: chat ? feedback : JSON.stringify(feedback) }));
+    const saved = () => {
+      const bot = persistedBot();
+      return chat ? (bot.chatFeedbackPolicies as Record<string, unknown>)?.oc_fixture : bot.feedback;
+    };
+
+    afterEach(() => resolve.mockReset());
+
+    it('returns both lookup outcomes on a successful save and only sends emails to contacts', async () => {
+      const reviewers = ['ou_direct', 'ok@example.test', 'missing@example.test', 'busy@example.test'];
+      resolve.mockImplementation(async () => {
+        expect(saved()).toMatchObject({ enabled: true, audience: 'reviewers', reviewers });
+        return {
+          resolved: ['ou_resolved'],
+          map: new Map([['ok@example.test', 'ou_resolved']]),
+          definitiveMisses: ['missing@example.test'],
+          entryStatus: new Map([['ok@example.test', 'resolved'], ['busy@example.test', 'transient']]),
+        };
+      });
+      const response = await save({ enabled: true, audience: 'reviewers', reviewers });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        ok: true, feedback: { reviewers },
+        reviewerWarnings: { unresolved: ['missing@example.test'], transient: ['busy@example.test'] },
+      });
+      expect(resolve).toHaveBeenCalledExactlyOnceWith(APP_ID, reviewers.slice(1));
+    });
+
+    it('skips disabled policies and direct IDs and omits empty warnings', async () => {
+      for (const feedback of [
+        { enabled: false, audience: 'reviewers', reviewers: ['skip@example.test'] },
+        { enabled: true, audience: 'everyone', reviewers: [] },
+        { enabled: true, audience: 'reviewers', reviewers: ['ou_direct', 'on_direct'] },
+      ] as const) {
+        const response = await save({ ...feedback, reviewers: [...feedback.reviewers] });
+        expect(response.status).toBe(200);
+        expect(await response.json()).not.toHaveProperty('reviewerWarnings');
+      }
+      expect(resolve).not.toHaveBeenCalled();
+      resolve.mockResolvedValue({
+        resolved: ['ou_resolved'], map: new Map([['ok@example.test', 'ou_resolved']]),
+        definitiveMisses: [], entryStatus: new Map([['ok@example.test', 'resolved']]),
+      });
+      const response = await save({ enabled: true, audience: 'reviewers', reviewers: ['ok@example.test'] });
+      expect(response.status).toBe(200);
+      expect(await response.json()).not.toHaveProperty('reviewerWarnings');
+    });
+
+    it('keeps the saved config on lookup failure and reports unverified email as transient', async () => {
+      resolve.mockRejectedValueOnce(new Error('directory unavailable'));
+      const feedback = { enabled: true, audience: 'reviewers', reviewers: ['on_direct', 'busy@example.test'] } as const;
+      const response = await save({ ...feedback, reviewers: [...feedback.reviewers] });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        ok: true, feedback, reviewerWarnings: { unresolved: [], transient: ['busy@example.test'] },
+      });
+      expect(saved()).toMatchObject(feedback);
+    });
+  });
+
+  it('checks a chat reviewer-only override using the inherited audience and enablement', async () => {
+    const resolve = vi.mocked(resolveAllowedUsersWithMap);
+    const botFeedback = { enabled: true, audience: 'reviewers', reviewers: ['base@example.test'] };
+    resolve.mockResolvedValueOnce({
+      resolved: ['ou_base'], map: new Map([['base@example.test', 'ou_base']]),
+      definitiveMisses: [], entryStatus: new Map([['base@example.test', 'resolved']]),
+    });
+    const botResponse = await put('/api/bot-feedback', JSON.stringify({ feedback: JSON.stringify(botFeedback) }));
+    expect(botResponse.status).toBe(200);
+    expect(await botResponse.json()).not.toHaveProperty('reviewerWarnings');
+    const path = '/api/chat-feedback/oc_fixture';
+    const save = (feedback: FeedbackPolicyLayer) => put(path, JSON.stringify({ feedback }));
+
+    // Unrelated partial edits continue to inherit the default reviewers.
+    const unrelated = await save({ allowReselect: true });
+    expect(unrelated.status).toBe(200);
+    expect(await unrelated.json()).not.toHaveProperty('reviewerWarnings');
+    expect(resolve).toHaveBeenCalledExactlyOnceWith(APP_ID, ['base@example.test']);
+
+    resolve.mockResolvedValueOnce({
+      resolved: [], map: new Map(), definitiveMisses: ['missing@example.test'],
+      entryStatus: new Map([['missing@example.test', 'definitive']]),
+    });
+    const feedback = { reviewers: ['missing@example.test', 'on_direct'] };
+    const chatResponse = await save(feedback);
+    expect(chatResponse.status).toBe(200);
+    expect(await chatResponse.json()).toEqual({
+      ok: true, feedback, reviewerWarnings: { unresolved: ['missing@example.test'], transient: [] },
+    });
+    expect(resolve).toHaveBeenLastCalledWith(APP_ID, ['missing@example.test']);
+    const effective = await fetch(`http://127.0.0.1:${handle!.port}/api/feedback-effective?chatId=oc_fixture`);
+    expect(await effective.json()).toMatchObject({ trace: { effective: { ...botFeedback, ...feedback } } });
+
+    const disabled = await save({ ...feedback, enabled: false });
+    expect(disabled.status).toBe(200);
+    expect(await disabled.json()).not.toHaveProperty('reviewerWarnings');
+    expect(resolve).toHaveBeenCalledTimes(2);
+  });
+
+  it('returns a successful bot save when the advisory contact lookup times out', async () => {
+    const resolve = vi.mocked(resolveAllowedUsersWithMap);
+    resolve.mockImplementationOnce(() => new Promise(() => {}));
+    const feedback = { enabled: true, audience: 'reviewers', reviewers: ['slow@example.test'] };
+    const response = await put('/api/bot-feedback', JSON.stringify({ feedback: JSON.stringify(feedback) }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: true, reviewerWarnings: { unresolved: [], transient: ['slow@example.test'] },
+    });
+    expect(persistedBot().feedback).toMatchObject(feedback);
+  });
+
   it('applies mention permission changes to the running bot and persists them for the next start', async () => {
     const live = getBot(APP_ID).config;
     const route = '/api/bot-grant-prefs';
@@ -256,6 +379,66 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     }
     expect((await put(route, '{"allowArbitraryMention":"true"}')).status).toBe(400);
     expect(live.allowArbitraryMention).toBeUndefined();
+  });
+
+  it('saves and echoes automatic worktree notices, preserves missing fields, and rejects invalid values without writes', async () => {
+    const path = '/api/bot-working-dir-mode';
+    const save = (extra: object) => put(path, JSON.stringify({ mode: 'default', workingDir: dir, autoWorktree: true, ...extra }));
+    const initial = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+    expect(await initial.json()).toMatchObject({ defaultWorkingDirAutoWorktreeNotify: true });
+    for (const extra of [{ autoWorktreeNotify: false }, {}]) {
+      const response = await save(extra);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ defaultWorkingDirAutoWorktreeNotify: false });
+      expect(persistedBot().defaultWorkingDirAutoWorktreeNotify).toBe(false);
+      expect(getBot(APP_ID).config.defaultWorkingDirAutoWorktreeNotify).toBe(false);
+    }
+    const defaults = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+    expect(await defaults.json()).toMatchObject({ defaultWorkingDirAutoWorktreeNotify: false });
+    for (const invalid of ['false', null, 0, {}]) {
+      const before = readFileSync(configPath, 'utf8');
+      const response = await save({ autoWorktreeNotify: invalid });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: 'invalid_auto_worktree_notify' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+    }
+    const enabled = await save({ autoWorktreeNotify: true });
+    expect(await enabled.json()).toMatchObject({ defaultWorkingDirAutoWorktreeNotify: true });
+    expect(persistedBot()).not.toHaveProperty('defaultWorkingDirAutoWorktreeNotify');
+  });
+
+  it('validates, creates, echoes, preserves and clears the Oncall trace directory through IPC', async () => {
+    const route = '/api/bot-working-dir-mode';
+    const traceDir = join(dir, 'new-trace');
+    const save = (extra: object) => put(route, JSON.stringify({ mode: 'oncall', workingDir: dir, ...extra }));
+    const before = readFileSync(configPath, 'utf8');
+    for (const [extra, error] of [
+      [{ traceDir: null }, 'invalid_trace_dir'],
+      [{ traceDir, createTraceDir: 'true' }, 'invalid_create_trace_dir'],
+      [{ traceDir: '/' }, 'invalid_trace_dir'],
+      [{ traceDir }, 'traceDir_not_found'],
+    ] as const) {
+      const response = await save(extra);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ ok: false, error });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+    }
+    expect(existsSync(traceDir)).toBe(false);
+    const created = await save({ traceDir: ` ${traceDir} `, createTraceDir: true });
+    expect(created.status).toBe(200);
+    expect(await created.json()).toMatchObject({ ok: true, resolvedTraceDir: realpathSync(traceDir), defaultOncall: { traceDir } });
+    expect(statSync(traceDir).mode & 0o777).toBe(0o700);
+    const defaults = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+    expect(await defaults.json()).toMatchObject({ defaultOncall: { traceDir } });
+    for (const extra of [{ mode: 'off' }, { mode: 'default', traceDir: 'ignored' }, {}]) {
+      expect(await (await save(extra)).json()).toMatchObject({ ok: true, defaultOncall: { traceDir } });
+      expect(persistedBot().defaultOncall.traceDir).toBe(traceDir);
+    }
+    const cleared = await (await save({ traceDir: '  ', createTraceDir: true })).json();
+    expect(cleared.ok).toBe(true);
+    expect(cleared.defaultOncall).not.toHaveProperty('traceDir');
+    expect(persistedBot().defaultOncall).not.toHaveProperty('traceDir');
+    expect(existsSync(traceDir)).toBe(true);
   });
 
   it('triggers a task board card refresh after a successful steward config PUT', async () => {
@@ -532,6 +715,49 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(persistedBot()).not.toHaveProperty('suppressResumeSuccessNotice');
     expect(getBot(APP_ID).config.suppressResumeSuccessNotice).toBeUndefined();
     expect(await shown()).toBe(false);
+  });
+
+  it('/api/bot-card-prefs botToBotSerialInput tri-state round-trips through PUT, disk and the defaults GET', async () => {
+    // 三态开关的在线投影必须与写路径一致：Dashboard 刷新后聚合行取自
+    // GET /api/bot-default-oncall 的显式字段枚举；漏投影会让已保存的
+    // true/false 弹回「跟随全局」。这里钉住真实 PUT → 落盘 → GET 读回。
+    const shown = async (): Promise<unknown> => {
+      const res = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      expect(res.status).toBe(200);
+      return (await res.json()).botToBotSerialInput;
+    };
+    // 缺省 = 跟随全局，投影为 null。
+    expect(await shown()).toBeNull();
+
+    const off = await put('/api/bot-card-prefs', '{"botToBotSerialInput":false}');
+    expect(off.status).toBe(200);
+    expect(await off.json()).toMatchObject({ ok: true, botToBotSerialInput: false });
+    expect(persistedBot().botToBotSerialInput).toBe(false);
+    expect(getBot(APP_ID).config.botToBotSerialInput).toBe(false);
+    expect(await shown()).toBe(false);
+
+    const on = await put('/api/bot-card-prefs', '{"botToBotSerialInput":true}');
+    expect(on.status).toBe(200);
+    expect(await on.json()).toMatchObject({ ok: true, botToBotSerialInput: true });
+    expect(persistedBot().botToBotSerialInput).toBe(true);
+    expect(getBot(APP_ID).config.botToBotSerialInput).toBe(true);
+    expect(await shown()).toBe(true);
+
+    // 非法类型被拒且不落盘。
+    const beforeInvalid = readFileSync(configPath, 'utf8');
+    const bad = await put('/api/bot-card-prefs', '{"botToBotSerialInput":"off"}');
+    expect(bad.status).toBe(400);
+    expect(await bad.json()).toMatchObject({ ok: false, error: 'invalid_botToBotSerialInput' });
+    expect(readFileSync(configPath, 'utf8')).toBe(beforeInvalid);
+    expect(await shown()).toBe(true);
+
+    // null = 跟随全局：删键，投影回到 null。
+    const inherit = await put('/api/bot-card-prefs', '{"botToBotSerialInput":null}');
+    expect(inherit.status).toBe(200);
+    expect(await inherit.json()).toMatchObject({ ok: true, botToBotSerialInput: null });
+    expect(persistedBot()).not.toHaveProperty('botToBotSerialInput');
+    expect(getBot(APP_ID).config.botToBotSerialInput).toBeUndefined();
+    expect(await shown()).toBeNull();
   });
 
   it('/api/bot-env merges and removes keys, then clears an empty merge result', async () => {

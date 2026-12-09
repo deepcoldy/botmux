@@ -172,3 +172,32 @@ describe('owned Codex input when rollout fds are unavailable', () => {
     expect(readFileSync(join(home, 'history.jsonl'), 'utf8')).not.toContain('botmux_input_id');
   });
 });
+
+
+describe('explicit Codex homes on the same host', () => {
+  it('confirms each bot only from its own directory without changing the parent env', async () => {
+    const otherHome = join(home, 'bot-b'); mkdirSync(otherHome);
+    const first = createCodexAdapter(undefined, home);
+    const second = createCodexAdapter(undefined, otherHome);
+    // Both panes submit identical logical text. Only their own receipt counts.
+    const a = pane(text => history(SID, text));
+    const b = pane(text => appendFileSync(join(otherHome, 'history.jsonl'),
+      `${JSON.stringify({ session_id: FOREIGN_SID, text })}\n`));
+    const results = await Promise.all([
+      first.writeInput(a, INPUT, { correlateTranscript: true }),
+      second.writeInput(b, INPUT, { correlateTranscript: true }),
+    ]);
+    expect(results[0]).toMatchObject({ submitted: true, cliSessionId: SID, ownershipProven: true });
+    expect(results[1]).toMatchObject({ submitted: true, cliSessionId: FOREIGN_SID, ownershipProven: true });
+    expect(process.env.CODEX_HOME).toBe(home);
+    expect(first.spawnEnv?.CODEX_HOME).toBe(home);
+    expect(second.spawnEnv?.CODEX_HOME).toBe(otherHome);
+  });
+
+  it('does not accept a receipt written only in the other bot home', async () => {
+    const targetHome = join(home, 'target'); mkdirSync(targetHome);
+    const target = pane(text => history(FOREIGN_SID, text));
+    const result = await createCodexAdapter(undefined, targetHome).writeInput(target, INPUT, { correlateTranscript: true });
+    expect(result.submitted).toBe(false);
+  });
+});

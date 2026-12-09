@@ -461,7 +461,9 @@ describe('activity-triggered refresh boundaries', () => {
       await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
       const resumed = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
       expect(resumed.elements.some((element: any) => element.element_id === 'botmux_stream_waiting')).toBe(false);
-      if (cliId === 'codex' && usageDisplay !== 'streaming') expect(ds.usageRefreshTimer).toBeUndefined();
+      // The shared 12s timer now also publishes Dashboard SSE. Non-streaming
+      // card modes suppress only the extra Feishu PATCH, not live row usage.
+      if (cliId === 'codex' && usageDisplay !== 'streaming') expect(ds.usageRefreshTimer).toBeDefined();
     });
   });
 
@@ -630,14 +632,14 @@ describe('activity-triggered refresh boundaries', () => {
     });
   });
 
-  it.each(['footer', 'off'] as const)('does not arm a %s timer for backgroundTasks alone', async usageDisplay => {
+  it.each(['footer', 'off'] as const)('does not PATCH for backgroundTasks alone with usage %s; the shared timer serves only Dashboard SSE', async usageDisplay => {
     await withActivityClock(async () => {
       await beginActivity('traex', usageDisplay);
       ds.backgroundTaskCount = 2;
       expect(streamCardLabel(ds)).toEqual({ backgroundTasks: 2 });
       expect(usageRefreshShouldRun(ds)).toBe(false);
       syncUsageRefreshTimer(ds);
-      expect(ds.usageRefreshTimer).toBeUndefined();
+      expect(ds.usageRefreshTimer).toBeDefined();
       await vi.advanceTimersByTimeAsync(36_000);
       expect(mocks.patch).not.toHaveBeenCalled();
     });
@@ -1419,7 +1421,7 @@ describe('activeTurnSilentSchedule projection and SSE updates', () => {
       expect(ds.pendingRequiredReplyMissingReceipts).toBeUndefined();
       expect(publishMissing).toHaveBeenCalledOnce();
       expect(patches.at(-1)).toEqual({
-        status: 'dormant', activeTurnSilentSchedule: false, backgroundTaskCount: null,
+        status: 'dormant', activeTurnSilentSchedule: false, backgroundTaskCount: null, backgroundOnly: null,
       });
     } finally {
       unsubscribe();

@@ -38,7 +38,7 @@ vi.mock('../src/bot-registry.js', async importOriginal => {
 
 const mockIsInChat = vi.fn(async () => true);
 vi.mock('../src/services/groups-store.js', () => ({
-  isInChat: (...args: any[]) => mockIsInChat(...args),
+  botInChat: (...args: any[]) => mockIsInChat(...args),
 }));
 
 vi.mock('../src/services/oncall-store.js', () => ({
@@ -290,6 +290,22 @@ describe('triggerSessionTurn rootMessageId target', () => {
     })).toMatchObject({ ok: true });
     expect(mockCreateSession).toHaveBeenCalledTimes(1);
     expect(mockBuildFollowUpCliInput.mock.calls.at(-1)?.[2]).toMatchObject({ cliId: 'codex', cliPathOverride: undefined });
+  });
+
+  it.each([false, true])('checks the original template ID when targeting an existing thread (dryRun %s)', async dryRun => {
+    const ds = existingDs();
+    ds.session.entryAgentHit = { source: 'feishu-mention', groupChatId: CHAT,
+      agent: { kind: 'template', agentId: 'ag_original' }, cliId: 'codex', model: null };
+    const activeSessions = new Map([[sessionKey(ROOT, APP), ds]]);
+    const req = { ...request(), options: { dryRun } };
+    const deps = { larkAppId: APP, activeSessions, connectorAgent: {
+      kind: 'explicit-template' as const, alias: 'review', agentId: 'ag_other',
+    } };
+    expect(await triggerSessionTurn(req, deps)).toMatchObject({ ok: false, errorCode: 'agent_template_conflict' });
+    expect(mockForkWorker).not.toHaveBeenCalled();
+    deps.connectorAgent.agentId = 'ag_original';
+    expect(await triggerSessionTurn(req, deps)).toMatchObject({ ok: true });
+    expect(mockCreateSession).not.toHaveBeenCalled();
   });
 
   it('fails before creating a topic or session if its configured agent template is gone', async () => {

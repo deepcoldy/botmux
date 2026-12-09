@@ -51,6 +51,7 @@ import {
 import { renderBotmuxSendSkill } from './reply-style-guide.js';
 import { isNativeGatewayCoreProcess } from '../core/runtime-mode.js';
 import { atomcodeCliDataRedirectedForLaunch } from '../services/atomcode-launch-home.js';
+import { qoderCliDataRedirectedForLaunch } from '../services/qoder-launch-home.js';
 
 /**
  * Whether this process offers botmux's built-in skills at all — through any
@@ -153,27 +154,39 @@ export function resolveSkillInjectionMode(botOverride?: string): SkillInjectionM
 /** Prompt-side resolution for the effective session launch. */
 export function resolveSkillInjectionModeForApp(
   larkAppId?: string,
-  launch?: { cliId?: string; backendType?: string; wrapperCli?: string | null },
+  launch?: { cliId?: string; backendType?: string; wrapperCli?: string | null; redirected?: boolean },
 ): SkillInjectionMode {
   if (larkAppId) {
     try {
       const bot = loadBotConfigs().find((b) => b.larkAppId === larkAppId);
       if (bot) {
         const mode = resolveSkillInjectionMode(bot.skillInjection);
-        // A redirected AtomCode reads only BOT_HOME/atomcode. Its global host
-        // skills directory is neither visible nor a valid delivery target, so
-        // preserve skill availability through the session-scoped prompt instead.
-        // Explicit off stays off; non-redirected/other-CLI launches are unchanged.
-        if (mode === 'global' && atomcodeCliDataRedirectedForLaunch({
-          cliId: launch?.cliId ?? bot.cliId,
-          backendType: launch?.backendType ?? bot.backendType ?? 'pty',
-          mojoConfig: bot.mojo,
-          sandbox: bot.sandbox,
-          readIsolation: bot.readIsolation,
-          assistantMode: bot.assistantMode,
-          wrapperCli: launch?.wrapperCli === null ? undefined : launch?.wrapperCli ?? bot.wrapperCli,
-          sessionDataDir: process.env.SESSION_DATA_DIR,
-        })) return 'prompt';
+        // A redirected AtomCode or Qoder CLI reads only BOT_HOME/{atomcode,qoder}.
+        // Its global host skills directory is neither visible nor a valid delivery
+        // target, so preserve skill availability through the session-scoped prompt
+        // instead. Explicit off stays off; non-redirected/other-CLI launches are
+        // unchanged.
+        if (mode === 'global') {
+          // The worker knows whether THIS spawn redirected CLI data. That result is
+          // authoritative: session-frozen sandbox/wrapper facts may deliberately
+          // differ from the live bot config, and the selected CLI may differ from
+          // the bot's default. Only launches without that fact use the predicates.
+          if (launch?.redirected === true) return 'prompt';
+          if (launch?.redirected === false) return mode;
+          const redirectInput = {
+            cliId: launch?.cliId ?? bot.cliId,
+            backendType: launch?.backendType ?? bot.backendType ?? 'pty',
+            mojoConfig: bot.mojo,
+            sandbox: bot.sandbox,
+            readIsolation: bot.readIsolation,
+            assistantMode: bot.assistantMode,
+            wrapperCli: launch?.wrapperCli === null ? undefined : launch?.wrapperCli ?? bot.wrapperCli,
+            sessionDataDir: process.env.SESSION_DATA_DIR,
+          };
+          if (atomcodeCliDataRedirectedForLaunch(redirectInput) || qoderCliDataRedirectedForLaunch(redirectInput)) {
+            return 'prompt';
+          }
+        }
         return mode;
       }
     } catch { /* fall through to machine default */ }
@@ -514,10 +527,15 @@ export function builtinSkillHelpPointer(
 export function builtinSkillBlockForInjectsSessionContext(
   larkAppId: string | undefined,
   locale: Locale | undefined,
-  opts: { asksViaHook?: boolean; whiteboardEnabled?: boolean; hasRoutingBlock?: boolean } = {},
+  opts: {
+    asksViaHook?: boolean;
+    whiteboardEnabled?: boolean;
+    hasRoutingBlock?: boolean;
+    launch?: { cliId?: string; backendType?: string; wrapperCli?: string | null; redirected?: boolean };
+  } = {},
 ): string {
   if (!builtinSkillsOffered()) return opts.asksViaHook ? '' : nativeGatewayAskHintBlock(locale);
-  const mode = resolveSkillInjectionModeForApp(larkAppId);
+  const mode = resolveSkillInjectionModeForApp(larkAppId, opts.launch);
   const hasRoutingBlock = opts.hasRoutingBlock !== false;
   if (mode === 'prompt') {
     return buildBuiltinSkillCatalogBlock(

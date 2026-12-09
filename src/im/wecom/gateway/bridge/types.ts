@@ -4,7 +4,13 @@
  * results and the live policy snapshot.
  */
 import type { NativeAskState } from '../native-ask.js';
-import type { NativeGatewayAskSnapshot, NativeGatewayAskCallback } from '../../../../core/native-gateway-contract.js';
+import type {
+  NativeGatewayAskSnapshot,
+  NativeGatewayAskCallback,
+  NativeGatewaySendKind,
+  NativeGatewaySendSettlement,
+  NativeGatewaySendSnapshot,
+} from '../../../../core/native-gateway-contract.js';
 import type { NativeFeedbackState } from '../native-feedback.js';
 import type { WecomPlatformState } from '../native-platform.js';
 import type { WecomNativePlatformConfig } from '../../config/native-platform-config.js';
@@ -40,6 +46,9 @@ export interface WecomCore {
   interrupt(sessionId: string, triggerId: string): Promise<void>;
   slash?(sessionId: string, command: string): Promise<void>;
   progress?(sessionId: string, triggerId: string): Promise<WecomProgress | undefined>;
+  /** The model's `botmux send` messages of a live turn (bridge/model-sends.ts). */
+  sends?(sessionId: string, triggerId: string): Promise<NativeGatewaySendSnapshot[]>;
+  settleSend?(sessionId: string, settlement: NativeGatewaySendSettlement): Promise<boolean>;
   reminderState?(sessionId: string, triggerId: string): Promise<CoreOnlyReminderState | undefined>;
   close?(sessionId: string): Promise<{ ok: boolean }>;
 }
@@ -126,6 +135,44 @@ export interface Task {
    *  whose clicker was told so; a redelivered copy that fails again stays quiet. */
   terminalMintRejections?: Record<string, true>;
   longReminder?: LongReminderCycle;
+  /**
+   * What the model sent itself this turn with `botmux send`
+   * (bridge/model-sends.ts): every message by its core id and how it was
+   * settled, the progress written into the stream card, and whether the
+   * turn's final answer is out — the end of the turn reads it (answer-delivery.ts).
+   */
+  modelSends?: ModelSends;
+}
+
+/** A task's own record of the messages its model sent (Task.modelSends). */
+export interface ModelSends {
+  /**
+   * By core message id. `attempted` is saved before the platform is asked and
+   * never asked again: after a restart it is reported as uncertain.
+   */
+  settled: Record<string, {
+    kind: NativeGatewaySendKind;
+    state: 'attempted' | 'delivered' | 'rejected' | 'uncertain';
+    via?: 'card' | 'message';
+    reason?: 'rate_limited' | 'send_failed' | 'not_allowed';
+  }>;
+  /** The progress written into the stream card, in order. */
+  card: string[];
+  /** When each separate progress / auxiliary message was sent (epoch ms). */
+  separate: number[];
+  /** When the last stream frame of a model message was written (epoch ms). */
+  lastCardAt?: number;
+  /** The turn's final answer is out (`delivered`) or may be (`uncertain`). */
+  final?: 'delivered' | 'uncertain';
+  /** The final answer closed the stream card itself (a finish frame). */
+  finalInCard?: boolean;
+  /** The final answer was too long for one card frame and went out as separate
+   *  messages after the card was closed on its progress frame. */
+  cardClosed?: boolean;
+  /** The model's raw final-answer text when the final was confirmed delivered
+   *  (not the rendered card/message form). Adopted into `task.result` at turn
+   *  settlement so summary / history / output-summary see the answer. */
+  finalText?: string;
 }
 
 /**

@@ -118,7 +118,7 @@ function makeDs(overrides: Record<string, any> = {}, session: Record<string, any
   };
 }
 
-function trigger(ds: any, kind: 'usage' | 'rate' = 'rate', transient = false) {
+function trigger(ds: any, kind: 'usage' | 'rate' | 'refusal' = 'rate', transient = false) {
   const reply = vi.fn(async (_text: string) => 'om_notice');
   const fallThrough = vi.fn();
   return { reply, fallThrough, args: { kind, transient, sourceTurnId: TURN, worker: ds.worker, reply, fallThrough } };
@@ -155,6 +155,12 @@ describe('quota fallback chain switch', () => {
     const ds = makeDs({}, {
       pendingSharedResumeImport: 'claude-native-1',
       pendingSharedResumeImportGeneration: 7,
+      pendingSharedResumeImportPrevious: {
+        workingDir: '/old/repo',
+        hasHistory: true,
+        pendingSharedResumeImport: 'claude-native-1',
+        projectRouteRevision: 7,
+      },
     });
     activeDs = ds;
     const { reply, fallThrough, args } = trigger(ds);
@@ -178,6 +184,10 @@ describe('quota fallback chain switch', () => {
     expect(ds.session.cliSessionId).toBeUndefined();
     expect(ds.session.pendingSharedResumeImport).toBeUndefined();
     expect(ds.session.pendingSharedResumeImportGeneration).toBeUndefined();
+    // The pre-import lineage snapshot belongs to the abandoned CLI conversation;
+    // a fresh-CLI switch must drop it so a later callback-less fork cannot
+    // mis-settle the stale snapshot (spurious success / corrupting rollback).
+    expect(ds.session.pendingSharedResumeImportPrevious).toBeUndefined();
     expect(ds.hasHistory).toBe(false);
     expect(ds.session.replyTargets[opts.turnId]).toMatchObject({ rootMessageId: 'om_root', senderOpenId: HUMAN });
     expect(ds.session.failedTurnRecovery).toMatchObject({ originalTurnId: TURN, turnId: opts.turnId });
@@ -193,6 +203,22 @@ describe('quota fallback chain switch', () => {
     const transcriptPath = '/tmp/claude/native-session.jsonl';
     resolveTranscriptMock.mockReturnValue({ path: transcriptPath, kind: 'claude' });
     const ds = makeDs();
+    activeDs = ds;
+    expect(startQuotaFallbackChainSwitch(ds, trigger(ds).args)).toBe(true);
+    await settle();
+
+    const [, input] = forkWorkerMock.mock.calls[0]!;
+    expect(input.content).toContain(transcriptPath);
+  });
+
+  it('includes qoder-jsonl native transcript path on cross-CLI quota fallback from qodercli', async () => {
+    registerBot({
+      larkAppId: APP, larkAppSecret: 'secret', cliId: 'qodercli', model: 'smodel', allowedUsers: ['ou_owner'],
+      quotaFallbackChain: { enabled: true, kinds: ['usage', 'rate'], steps: [{ cliId: 'traex', model: 'GPT-6.1-Sol' }] },
+    } as any);
+    const transcriptPath = '/tmp/qoder/projects/demo/qoder-native-1.jsonl';
+    resolveTranscriptMock.mockReturnValue({ path: transcriptPath, kind: 'qoder-jsonl' });
+    const ds = makeDs({}, { cliId: 'qodercli', model: 'smodel', cliSessionId: 'qoder-native-1' });
     activeDs = ds;
     expect(startQuotaFallbackChainSwitch(ds, trigger(ds).args)).toBe(true);
     await settle();
@@ -846,6 +872,245 @@ describe('quota fallback chain switch', () => {
       expect(reply).toHaveBeenCalledTimes(1);
       expect(reply.mock.calls[0]![0]).toMatch(/^<at id=ou_owner><\/at> /);
       expect(notifyOwner).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('API safety refusal', () => {
+    const CONT = `${QUOTA_FALLBACK_TURN_PREFIX}continuation`;
+
+    function registerRefusalChain(kinds: string[] = ['usage', 'rate', 'refusal'], steps?: any[], notice?: string): void {
+      registerBot({
+        larkAppId: APP,
+        larkAppSecret: 'secret',
+        cliId: 'claude-code',
+        model: 'claude-opus-5-5',
+        allowedUsers: ['ou_owner'],
+        env: { ANTHROPIC_BASE_URL: 'https://relay.example' },
+        quotaFallbackChain: {
+          enabled: true,
+          kinds,
+          steps: steps ?? [{ cliId: 'claude-code', model: 'gateway-model-a' }, { cliId: 'claude-code', model: 'gateway-model-b' }],
+          ...(notice ? { notice } : {}),
+        },
+      } as any);
+    }
+
+    function refusal(ds: any, sourceTurnId = TURN) {
+      const reply = vi.fn(async (_text: string) => 'om_notice');
+      return { reply, args: { kind: 'refusal' as const, sourceTurnId, worker: ds.worker, reply } };
+    }
+
+    /** The session after a refusal switch: on gateway-model-a, running its continuation. */
+    function continuationDs(refusalTurnId: string | undefined): any {
+      const ds = makeDs({
+        lastCliInputTurnId: CONT,
+        activeInteractiveTurn: {
+          turnId: CONT,
+          caller: { requestUserOpenId: HUMAN, requestLarkAppId: APP, senderType: 'user', source: 'failed_turn_recovery' },
+          userPrompt: '把登录页的报错修掉',
+        },
+      }, {
+        model: 'claude-opus-5-5',
+        quotaFallback: { step: 1, cliId: 'claude-code', model: 'gateway-model-a', ...(refusalTurnId ? { refusalTurnId } : {}) },
+        failedTurnRecovery: { originalTurnId: TURN, turnId: CONT, caller: { requestUserOpenId: HUMAN, requestLarkAppId: APP, senderType: 'user' } },
+      });
+      ds.session.replyTargets[CONT] = { ...ds.session.replyTargets[TURN] };
+      return ds;
+    }
+
+    it('resumes the native conversation on the next model of the same CLI and says why', async () => {
+      registerRefusalChain();
+      const ds = makeDs();
+      activeDs = ds;
+      const { reply, args } = refusal(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+
+      const [, input, opts] = forkWorkerMock.mock.calls[0]!;
+      expect(opts.resume).toBe(true);
+      expect(input.content).toMatch(/^<follow-up>/);
+      expect(input.content).toContain('安全拦截');
+      expect(ds.session.quotaFallback).toEqual({ step: 1, cliId: 'claude-code', model: 'gateway-model-a', refusalTurnId: TURN });
+      expect(ds.session.cliSessionId).toBe('claude-native-1');
+      expect(ds.session.failedTurnRecovery).toMatchObject({ originalTurnId: TURN, turnId: opts.turnId });
+      expect(reply).toHaveBeenCalledTimes(1);
+      expect(reply.mock.calls[0]![0]).toContain('安全拦截');
+      expect(reply.mock.calls[0]![0]).toContain('Claude · claude-opus-5-5');
+      expect(reply.mock.calls[0]![0]).toContain('Claude · gateway-model-a');
+    });
+
+    it.each([
+      ['refusal is not listed (the default kinds)', () => registerRefusalChain(['usage', 'rate'])],
+      ['the next step is another CLI', () => registerRefusalChain(['usage', 'rate', 'refusal'], [{ cliId: 'traex', model: 'GPT-6.1-Sol' }])],
+    ])('keeps the refusal with the user when %s', (_name, configure) => {
+      configure();
+      const ds = makeDs();
+      activeDs = ds;
+      expect(startQuotaFallbackChainSwitch(ds, refusal(ds).args)).toBe(false);
+      expect(killWorkerMock).not.toHaveBeenCalled();
+      expect(ds.session.quotaFallback).toBeUndefined();
+    });
+
+    it('does not switch again when the new model refuses the same turn', async () => {
+      registerRefusalChain();
+      // Control: without the mark the same continuation would move on.
+      const unmarked = continuationDs(undefined);
+      activeDs = unmarked;
+      expect(startQuotaFallbackChainSwitch(unmarked, refusal(unmarked, CONT).args)).toBe(true);
+      await settle();
+      expect(unmarked.session.quotaFallback).toMatchObject({ step: 2, model: 'gateway-model-b' });
+
+      vi.clearAllMocks();
+      const ds = continuationDs(TURN);
+      activeDs = ds;
+      expect(startQuotaFallbackChainSwitch(ds, refusal(ds, CONT).args)).toBe(false);
+      expect(killWorkerMock).not.toHaveBeenCalled();
+      expect(ds.session.quotaFallback).toEqual({ step: 1, cliId: 'claude-code', model: 'gateway-model-a', refusalTurnId: TURN });
+    });
+
+    it('keeps the once-per-turn mark through a quota switch of the same turn', async () => {
+      registerRefusalChain(['usage', 'rate', 'refusal'], [
+        { cliId: 'claude-code', model: 'gateway-model-a' },
+        { cliId: 'claude-code', model: 'gateway-model-b' },
+        { cliId: 'claude-code', model: 'gateway-model-c' },
+      ]);
+      const ds = continuationDs(TURN);
+      activeDs = ds;
+      const { args } = trigger(ds, 'usage');
+      expect(startQuotaFallbackChainSwitch(ds, { ...args, sourceTurnId: CONT })).toBe(true);
+      await settle();
+      expect(ds.session.quotaFallback).toEqual({ step: 2, cliId: 'claude-code', model: 'gateway-model-b', refusalTurnId: TURN });
+    });
+
+    it('a later user turn may switch for a refusal again', async () => {
+      registerRefusalChain();
+      const ds = makeDs({}, { quotaFallback: { step: 1, cliId: 'claude-code', model: 'gateway-model-a', refusalTurnId: 'om_earlier' } });
+      activeDs = ds;
+      expect(startQuotaFallbackChainSwitch(ds, refusal(ds).args)).toBe(true);
+      await settle();
+      expect(ds.session.quotaFallback).toEqual({ step: 2, cliId: 'claude-code', model: 'gateway-model-b', refusalTurnId: TURN });
+    });
+
+    it('settles the held turn as switched before retiring the old CLI', async () => {
+      registerRefusalChain();
+      const ds = makeDs();
+      activeDs = ds;
+      const order: string[] = [];
+      killWorkerMock.mockImplementationOnce(() => order.push('kill'));
+      const settleRefusedTurn = vi.fn(async (resolution: string) => { order.push(`settle:${resolution}`); });
+      expect(startQuotaFallbackChainSwitch(ds, { ...refusal(ds).args, settleRefusedTurn })).toBe(true);
+      await settle();
+      expect(order).toEqual(['settle:switched', 'kill']);
+      expect(settleRefusedTurn).toHaveBeenCalledTimes(1);
+      expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('hands the held turn back as failed when the switch declines before retiring anything', async () => {
+      registerRefusalChain();
+      prepareMock.mockImplementation(async () => { throw new Error('identity_material_unavailable'); });
+      const ds = makeDs();
+      activeDs = ds;
+      const settleRefusedTurn = vi.fn(async (_resolution: string) => {});
+      const { reply, args } = refusal(ds);
+      expect(startQuotaFallbackChainSwitch(ds, { ...args, settleRefusedTurn })).toBe(true);
+      await settle();
+      expect(settleRefusedTurn.mock.calls).toEqual([['failed']]);
+      expect(killWorkerMock).not.toHaveBeenCalled();
+      expect(reply).not.toHaveBeenCalled();
+    });
+
+    it('says in the topic that a refused turn was overtaken by a newer message, without @', async () => {
+      registerRefusalChain();
+      let finishExit!: (value: boolean) => void;
+      waitExitMock.mockImplementationOnce(() => new Promise(resolve => { finishExit = resolve; }));
+      const ds = makeDs();
+      activeDs = ds;
+      const settleRefusedTurn = vi.fn(async (_resolution: string) => {});
+      const { reply, args } = refusal(ds);
+      expect(startQuotaFallbackChainSwitch(ds, { ...args, settleRefusedTurn })).toBe(true);
+      await settle();
+      ds.worker = fakeWorker();
+      ds.lastCliInputTurnId = 'om_newer';
+      finishExit(true);
+      await settle();
+      expect(settleRefusedTurn.mock.calls).toEqual([['switched']]);
+      expect(forkWorkerMock).not.toHaveBeenCalled();
+      expect(reply).toHaveBeenCalledTimes(1);
+      expect(reply.mock.calls[0]![0]).toContain('新消息');
+      expect(reply.mock.calls[0]![0]).not.toContain('<at ');
+    });
+
+    it.each([
+      ['the bot did not opt in', ['usage', 'rate']],
+      ['the bot opted in', ['usage', 'rate', 'refusal']],
+    ])('never lets a refusal ride on an in-flight switch when %s', async (_name, kinds) => {
+      registerRefusalChain(kinds);
+      const ds = makeDs();
+      activeDs = ds;
+      const quota = trigger(ds, 'usage');
+      expect(startQuotaFallbackChainSwitch(ds, quota.args)).toBe(true);
+      expect(ds.quotaFallbackChainSwitching).toBe(true);
+      expect(startQuotaFallbackChainSwitch(ds, refusal(ds).args)).toBe(false);
+      expect(ds.quotaFallbackChainSwitchFallThrough).toBe(quota.fallThrough);
+      await settle();
+    });
+
+    it('follows notice=off for the refusal switch notice, like a quota switch', async () => {
+      registerRefusalChain(undefined, undefined, 'off');
+      const ds = makeDs();
+      activeDs = ds;
+      const notifyOwner = vi.fn(async (_text: string) => 'om_dm');
+      const { reply, args } = refusal(ds);
+      expect(startQuotaFallbackChainSwitch(ds, { ...args, notifyOwner })).toBe(true);
+      await settle();
+      expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+      expect(ds.session.quotaFallback).toMatchObject({ model: 'gateway-model-a', refusalTurnId: TURN });
+      expect(reply).not.toHaveBeenCalled();
+      expect(notifyOwner).not.toHaveBeenCalled();
+    });
+
+    it('sends the refusal switch notice to the owner only with notice=owner-dm', async () => {
+      registerRefusalChain(undefined, undefined, 'owner-dm');
+      const ds = makeDs();
+      activeDs = ds;
+      const notifyOwner = vi.fn(async (_text: string) => 'om_dm');
+      const { reply, args } = refusal(ds);
+      expect(startQuotaFallbackChainSwitch(ds, { ...args, notifyOwner })).toBe(true);
+      await settle();
+      expect(reply).not.toHaveBeenCalled();
+      expect(notifyOwner).toHaveBeenCalledTimes(1);
+      expect(String(notifyOwner.mock.calls[0]![0])).toContain('安全拦截');
+    });
+
+    it.each(['owner-dm', 'off'])('still asks in the topic when a newer message overtook the refused turn (%s)', async notice => {
+      registerRefusalChain(undefined, undefined, notice);
+      let finishExit!: (value: boolean) => void;
+      waitExitMock.mockImplementationOnce(() => new Promise(resolve => { finishExit = resolve; }));
+      const ds = makeDs();
+      activeDs = ds;
+      const notifyOwner = vi.fn(async (_text: string) => 'om_dm');
+      const { reply, args } = refusal(ds);
+      expect(startQuotaFallbackChainSwitch(ds, { ...args, notifyOwner, settleRefusedTurn: async () => {} })).toBe(true);
+      await settle();
+      ds.worker = fakeWorker();
+      ds.lastCliInputTurnId = 'om_newer';
+      finishExit(true);
+      await settle();
+      expect(reply).toHaveBeenCalledTimes(1);
+      expect(reply.mock.calls[0]![0]).toContain('新消息');
+      expect(notifyOwner).not.toHaveBeenCalled();
+    });
+
+    it('reports a resume that cannot start to the owner, worded for the refusal', async () => {
+      registerRefusalChain();
+      forkWorkerMock.mockImplementation(() => false);
+      const ds = makeDs();
+      activeDs = ds;
+      const { reply, args } = refusal(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+      expect(ds.session.quotaFallback).toBeUndefined();
+      expect(reply.mock.calls.at(-1)![0]).toMatch(/^<at id=ou_owner><\/at> .*安全拦截/);
     });
   });
 });

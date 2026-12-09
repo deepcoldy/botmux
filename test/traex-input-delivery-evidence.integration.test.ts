@@ -9,7 +9,7 @@ import { createBracketedPasteCollector } from './helpers/bracketed-paste-collect
 import { fenceHomeRootedEnv } from './helpers/fence-home-env.js';
 import { cleanupPrivateTmuxRoot } from './helpers/private-tmux-cleanup.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
-import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
+import { useWorkerTestModulesCleanup, workerTestModules, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
 import { normaliseTraexInputNewlines, stripTraexInputCorrelation } from '../src/services/traex-skill-input.js';
 
 const delay = (ms: number) => new Promise<void>(done => setTimeout(done, ms));
@@ -20,7 +20,7 @@ type Submission = { text: string; nativeTurnId: string };
 
 beforeAll(() => {
   workerTestModules({ forceSource: !!process.env.BOTMUX_TEST_WORKER_BINARY });
-}, 120_000);
+}, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
 useWorkerTestModulesCleanup();
 const activeCleanups = new Set<() => Promise<void>>();
 afterEach(async () => {

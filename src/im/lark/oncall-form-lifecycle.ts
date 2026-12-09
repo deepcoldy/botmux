@@ -68,7 +68,6 @@ export async function openOncallForm(source: OncallGroupSource, operator: NonNul
     source,
     choices,
     region,
-    typeId: choices.regions[region]?.[0]?.id,
     priority: 'P2',
     description,
     oncallUsername: username,
@@ -456,10 +455,9 @@ export async function handleOncallFormAction(data: CardActionData, appId: string
       let skipPrepareOnPriority = false;
       if (action === 'oncall_group_form_region') {
         if (typeof option !== 'string' || !Object.hasOwn(draft.choices.regions, option)) throw new Error('问题区域已失效，请重新加载');
-        const nextTypeId = draft.choices.regions[option][0]?.id;
-        selectionChanged = draft.region !== option || draft.typeId !== nextTypeId;
+        selectionChanged = draft.region !== option;
         draft.region = option;
-        draft.typeId = nextTypeId;
+        if (selectionChanged) delete draft.typeId;
         delete draft.submitError;
       } else if (action === 'oncall_group_form_category') {
         const category = draft.choices.regions[draft.region]?.find(item => String(item.id) === option);

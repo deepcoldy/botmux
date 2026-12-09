@@ -23,7 +23,7 @@ export type SessionCapability = typeof SESSION_CAPABILITIES[number];
 export type SessionCapabilitySet = Readonly<Record<SessionCapability, boolean>>;
 
 /** Bot 配置页的页签（与 `BotDefaultsTab` 相同，这里不引 bot-defaults 以免把整页模块拖进注册表）。 */
-export type BotProfileTab = 'common' | 'sessions' | 'security' | 'cards' | 'advanced';
+export type BotProfileTab = 'common' | 'oncall' | 'sessions' | 'security' | 'cards' | 'advanced';
 
 /** 部署级入口：只看「部署里有哪些平台的机器人」，与具体某一行无关。 */
 export interface ProviderDeploymentCapabilities {
@@ -40,7 +40,7 @@ export interface ProviderDeploymentCapabilities {
 export type CardBehaviorField =
   | 'replyCardMode' | 'disableStreamingCard' | 'silentTurnReactions' | 'receivedReactionEmoji' | 'doneReactionEmoji' | 'suppressResumeSuccessNotice' | 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand' | 'goalStatusCard'
   | 'cotEnabled' | 'replyCardShowTools' | 'replyCardNativeCot' | 'pinStreamingCard'
-  | 'replyFooterEnabled' | 'replyFooterBrand' | 'replyFooterModel' | 'replyFooterUsage'
+  | 'replyFooterEnabled' | 'replyFooterBrand' | 'replyFooterModel' | 'replyFooterEffortSource' | 'replyFooterUsage'
   | 'replyFooterRecipients' | 'replyFooterVoice' | 'showReplyTiming' | 'usageDisplay'
   | 'writableTerminalLinkInCard' | 'replyCardActions' | 'privateCard' | 'taskProgressInCard';
 

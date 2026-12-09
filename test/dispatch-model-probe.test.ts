@@ -3,6 +3,8 @@ import type { BotConfig } from '../src/bot-registry.js';
 import type { CliAdapter, CliModelDetectionOptions } from '../src/adapters/cli/types.js';
 import { createDispatchModelDetector } from '../src/cli/dispatch-model-probe.js';
 import { detectClaudeModels } from '../src/adapters/cli/claude-model-catalog.js';
+import { createModelCatalog } from '../src/services/model-catalog.js';
+import { QODER_STATIC_FALLBACK_MARKER } from '../src/services/qoder-model-catalog.js';
 
 function adapter(detect: (options?: CliModelDetectionOptions) => Promise<readonly string[] | null>): CliAdapter {
   return { detectModels: detect } as CliAdapter;
@@ -120,8 +122,46 @@ describe('dispatch target model detector', () => {
         seen = options;
         return ['codex-model'];
       }),
+      catalog: createModelCatalog(),
     });
     await expect(detector()).resolves.toEqual(['codex-model']);
     expect(seen?.env?.CODEX_HOME).toBe('/caller/codex');
+  });
+
+  it('非 Claude CLI 经缓存模型目录探测：live 结果命中缓存，静态回退 fail-closed 且不污染缓存', async () => {
+    const catalog = createModelCatalog();
+    let probeCount = 0;
+    let online = false;
+    const qoderAdapter = {
+      detectModelCapabilities: async () => {
+        probeCount += 1;
+        if (!online) {
+          const fallback = [{ slug: 'smodel', displayName: 'Sonus', serviceTiers: [] }];
+          Object.defineProperty(fallback, QODER_STATIC_FALLBACK_MARKER, { value: true, enumerable: false });
+          return fallback;
+        }
+        return [{ slug: 'smodel', displayName: 'Sonus', serviceTiers: [] }, { slug: 'gmodel_latest', displayName: 'GLM-5.4', serviceTiers: [] }];
+      },
+    } as unknown as CliAdapter;
+
+    const detector = createDispatchModelDetector({
+      target: target({ larkAppId: 'cli_dispatch_qoder', cliId: 'qodercli' }),
+      callerEnv: { PATH: '/bin' },
+      adapter: qoderAdapter,
+      catalog,
+    });
+
+    // 离线静态回退：fail-closed 返回 null，且不写缓存。
+    await expect(detector()).resolves.toBeNull();
+    expect(probeCount).toBe(1);
+
+    // 恢复在线后下一次调用重新探测，并写入缓存。
+    online = true;
+    await expect(detector()).resolves.toEqual(['smodel', 'gmodel_latest']);
+    expect(probeCount).toBe(2);
+
+    // live 结果命中 10 分钟缓存，不再重复探测。
+    await expect(detector()).resolves.toEqual(['smodel', 'gmodel_latest']);
+    expect(probeCount).toBe(2);
   });
 });

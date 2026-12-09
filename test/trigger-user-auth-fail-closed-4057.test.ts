@@ -39,6 +39,7 @@ import {
   type FsPolicyContext,
 } from '../src/adapters/cli/fs-policy.js';
 import { enumerateScratchSecretPaths } from '../src/adapters/backend/scratch-credentials.js';
+import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 let root: string;
 beforeEach(() => {
@@ -575,13 +576,20 @@ describe('Layer 3: sandbox masking of host ~/.local/share/bytedcli/data', () => 
       { canonicalPaths: true },
     );
     const aliceHome = join(scratchDir, 'identity-home', 'bytedcli', 'alice');
-    writeSessionIdentity(dataDir, sessionId, {
+    const identity = {
       tool: 'bytedcli',
       cloudJwt: 'alice-scoped-jwt',
       home: aliceHome,
       turnId: 'turn-1',
       openId: 'ou_alice',
-    }, 'single');
+    };
+    // Capture host authority after HOME is set, as the real daemon does. The
+    // sandbox and the published epoch must refer to the same isolated host.
+    const published = spawnSyncTsEvalWithRepoImports(`
+      import { writeSessionIdentity } from './src/core/cli-identity.js';
+      writeSessionIdentity(${JSON.stringify(dataDir)}, ${JSON.stringify(sessionId)}, ${JSON.stringify(identity)}, 'single');
+    `, { env: { ...process.env, HOME: fakeHome }, encoding: 'utf8', timeout: 30_000 });
+    expect(published.status, published.stderr).toBe(0);
     publishActiveTurn(dataDir, sessionId, 'turn-1', undefined, 'ou_alice');
 
     const policy = buildFsPolicy({

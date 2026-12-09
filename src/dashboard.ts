@@ -53,11 +53,14 @@ import {
 } from './dashboard/auth.js';
 import {
   isPlatformDashboardAuthSessionId,
+  isPlatformDashboardAuthSessionLiveForBindings,
   platformAuthSessionsToRevoke,
   resolveDashboardIdentity,
   resolveDashboardRequestGate,
+  resolvePlatformRequestBinding,
   type DashboardRequestIdentity,
 } from './dashboard/request-identity.js';
+import { localPeerRequestAllowed } from './dashboard/local-peer.js';
 import { AuthSessionConnectionRegistry } from './dashboard/auth-session-connections.js';
 import { createDashboardEventsStream, type DashboardEventAudience } from './dashboard/events-sse.js';
 import {
@@ -140,6 +143,7 @@ import {
   resolveApiTokensPath,
 } from './dashboard/api-tokens.js';
 import { BOT_PROXY_ROUTES, handleDaemonProxyRoute, handleOncallImprovementProxy, type DaemonProxyDeps } from './dashboard/daemon-proxy-routes.js';
+import { handleTriggerUserAuthProxy } from './dashboard/trigger-user-auth-api.js';
 import { handleSessionEnvRoute } from './dashboard/session-env-api.js';
 import { handleNativeSlashCommandsProxy } from './dashboard/native-slash-commands-proxy.js';
 import { handleConnectorApi } from './dashboard/connector-api.js';
@@ -156,6 +160,7 @@ import {
   redactSettingsForPublic,
   sessionBoardAudienceFor,
 } from './dashboard/public-redact.js';
+import { attachSessionTaskStatus, includesSessionTaskStatus } from './dashboard/session-task-status-include.js';
 import { handleWebhookRoute } from './dashboard/webhook-routes.js';
 import { handleUsageAnalyticsApi } from './dashboard/usage-analytics-api.js';
 import { handleSubstituteRoutesApi } from './dashboard/substitute-routes-api.js';
@@ -431,15 +436,30 @@ import {
 import { isValidRoleProfileId } from './services/role-profile-store.js';
 import { mergeSafeInsightOverviews } from './services/insight/report.js';
 import type { SafeInsightOverview } from './services/insight/types.js';
-import { readPlatformBinding } from './platform/binding.js';
+import {
+  readPlatformBinding,
+  readPlatformBindings,
+  addPendingPlatformRemoval,
+  removePendingPlatformRemoval,
+  readPendingPlatformRemovals,
+  removePlatformBinding,
+  type PlatformBinding,
+} from './platform/binding.js';
 import { startPlatformTunnelClient, type PlatformBotInfo, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
+import { PlatformTunnelSupervisor } from './platform/tunnel-supervisor.js';
+import { platformTunnelIdentityForPeer } from './platform/tunnel-peers.js';
 import { onPlatformClientDefaultsChange } from './platform/client-defaults.js';
 import { dashboardScheduleWriteHeaders } from './core/dashboard-schedule-creator.js';
 import { handleWorkflowInitiatorApi, workflowInitiatorPreGateDenial } from './dashboard/workflow-initiator-api.js';
 import { handleWorkflowDraftsApi, handleWorkflowOrchestratorBotsApi, handleWorkflowProjectsApi, workflowOrchestratorBotOptions } from './dashboard/workflow-drafts-api.js';
 import { recentModelFailures } from './workflows/v3/draft-store.js';
 import { handleWorkflowLibraryApi } from './dashboard/workflow-library-api.js';
-import { applyPlatformTeamSync, getPlatformTeamSyncRev } from './services/platform-team-store.js';
+import {
+  applyPlatformTeamSync,
+  clearPlatformTeamSync,
+  getPlatformTeamSyncOwner,
+  getPlatformTeamSyncRev,
+} from './services/platform-team-store.js';
 import { getBotUnionId } from './services/bot-union-ids-store.js';
 import { getBotSpecialties } from './services/bot-profile-store.js';
 import { cleanupIdleSessions, parseIdleCleanupHours } from './dashboard/session-cleanup.js';
@@ -454,7 +474,7 @@ import { automateOpenPlatformSetup, withOpenPlatformAppLock, vcListenerEventGate
 import { approvalAutomationOptionsForBot, mergeApprovalDeferredScopeBuckets, persistNewApprovalDeferredScopes } from './services/approval-deferred-scopes-store.js';
 import { buildApprovalConsoleUrl } from './setup/approval-scope-resolver.js';
 import { repairOpenPlatformRedirects } from './setup/open-platform-redirect-repair.js';
-import { VC_MEETING_FEATURE_SCOPES, VC_MEETING_REALTIME_VOICE_SCOPES } from './setup/verify-permissions.js';
+import { checkVcMeetingPreflightScopes } from './setup/verify-permissions.js';
 import { maybeInstallTraexPluginOnSettingsChange, TRAEX_RECOMMENDED_SOURCE, TRAEX_RECOMMENDED_REF } from './setup/ensure-herdr-integrations.js';
 import { deriveCreateGroupName, selectCreateSessionTargets } from './core/session-create.js';
 import { DASHBOARD_IMAGE_JSON_LIMIT, parseDashboardImageUploads } from './core/dashboard-images.js';
@@ -657,11 +677,17 @@ function legacyDashboardAuthSessionId(token: string): string {
 /** Stable per-machine scope for platform-dashboard actors. Shared between
  * identity resolution and the read-capability liveness check so the two can
  * never drift apart on the authSessionId format. */
-function platformDashboardActorScope(machineId: string): string {
-  return createHmac('sha256', SECRET)
+function platformDashboardActorScope(machineId: string, platformUrl?: string): string {
+  const hmac = createHmac('sha256', SECRET)
     .update('botmux-platform-dashboard-actor-v1\0')
-    .update(machineId)
-    .digest('base64url');
+    .update(machineId);
+  if (platformUrl) hmac.update('\0').update(platformUrl);
+  return hmac.digest('base64url');
+}
+
+/** Null is an explicit untrusted-store state, never an empty revocation set. */
+function readPendingRemovalsForIdentity(): ReturnType<typeof readPendingPlatformRemovals> | null {
+  try { return readPendingPlatformRemovals(); } catch { return null; }
 }
 
 /**
@@ -670,24 +696,22 @@ function platformDashboardActorScope(machineId: string): string {
  * rotation, platform unbind), so the front proxy refuses the capability even
  * though its signature/expiry would still verify at the worker.
  */
+const revokedLegacyPlatformAuthSessions = new Set<string>();
+
 function terminalAuthSessionLive(authSessionId: string): boolean {
   if (dashboardSessions.isRevoked(authSessionId)) return false;
+  if (revokedLegacyPlatformAuthSessions.has(authSessionId)) return false;
   const apiTokenId = parseApiTokenAuthSessionId(authSessionId);
   if (apiTokenId) return isApiTokenLive(apiTokenId, { tokensPath: API_TOKENS_PATH });
   if (dashboardSessions.liveAuthSession(authSessionId)) return true;
   const activeToken = currentDashboardToken();
   if (activeToken && authSessionId === legacyDashboardAuthSessionId(activeToken)) return true;
-  const binding = readPlatformBinding();
-  if (binding) {
-    // ⚠️ 不要在这里硬枚举 `${scope}:owner|teammate|guest`：平台注入
-    // `X-Botmux-Actor` 后，协管者的 authSessionId 多出一段 actor
-    // （`<scope>:<actor>:<role>`），三个字面量会全部落空 → 协管者的终端只读链接
-    // 被判成「认证已结束」而 403。识别交给 request-identity 的同一份格式定义。
-    if (isPlatformDashboardAuthSessionId(authSessionId, platformDashboardActorScope(binding.machineId))) {
-      return true;
-    }
-  }
-  return false;
+  return isPlatformDashboardAuthSessionLiveForBindings({
+    authSessionId,
+    bindings: readPlatformBindings(),
+    pendingRemovals: readPendingRemovalsForIdentity(),
+    platformActorScope: platformDashboardActorScope,
+  });
 }
 
 /** P1-8：预览内容凭据所属的认证会话（校验失败 → null，不予绑定）。 */
@@ -696,8 +720,49 @@ function previewContentCapabilityAuthSession(capability: string, sessionId: stri
   return verified.ok ? verified.claims.authSessionId : null;
 }
 
+/**
+ * 「本机直连免 token」开关（`dashboard.trustLocalPeer`，默认关）。
+ * `~/.botmux/config.json` 里由 Dashboard 设置页写入的值优先；缺省回落到
+ * config.ts 的环境变量默认（`BOTMUX_DASHBOARD_TRUST_LOCAL_PEER`，默认 false）。
+ * 每次请求现读全局配置，设置页翻转后无需重启 dashboard。
+ */
+function dashboardTrustLocalPeerEnabled(): boolean {
+  return readGlobalConfig().dashboard?.trustLocalPeer ?? config.dashboard.trustLocalPeer;
+}
+
+/**
+ * The single passwordless-local admission decision for HTTP and WS. Only the
+ * raw socket peer and raw Host participate; forwarded/public hostnames are not
+ * part of this trust signal. Main HTTP requests compute this once and pass the
+ * same boolean to identity resolution and the request gate.
+ */
+function dashboardLocalPeerRequestAllowed(req: IncomingMessage): boolean {
+  return localPeerRequestAllowed(
+    dashboardTrustLocalPeerEnabled(),
+    req.socket.remoteAddress,
+    req.headers.host,
+  );
+}
+
 /** P1-7：身份判定只此一处（legacy > 平台角色 > H5），门禁选择也只读它的结论。 */
-function dashboardRequestIdentity(req: IncomingMessage): DashboardRequestIdentity | null {
+function dashboardRequestIdentity(
+  req: IncomingMessage,
+  localPeer = dashboardLocalPeerRequestAllowed(req),
+): DashboardRequestIdentity | null {
+  const peer = platformTunnelIdentityForPeer(req.socket);
+  const bindings = readPlatformBindings();
+  // A data stream may outlive its control socket, and a remote-unbound delete
+  // may keep failing while the row (and the durable pending record) remains.
+  // The extracted resolver fails closed for a bridge whose binding is gone or
+  // whose exact identity is pending revocation; the decision is unit-tested.
+  const resolution = resolvePlatformRequestBinding({
+    peer,
+    bindings,
+    pendingRemovals: readPendingRemovalsForIdentity(),
+    primary: readPlatformBinding(),
+  });
+  if (!resolution.trusted) return null;
+  const platformBinding = resolution.binding;
   return resolveDashboardIdentity({
     legacyCookie: parseCookie(req.headers.cookie),
     // The persisted file is the active-token authority (currentDashboardToken);
@@ -706,10 +771,15 @@ function dashboardRequestIdentity(req: IncomingMessage): DashboardRequestIdentit
     roleHeader: req.headers['x-botmux-role'],
     actorHeader: req.headers['x-botmux-actor'],
     scopesHeader: req.headers['x-botmux-scopes'],
-    platformMachineId: readPlatformBinding()?.machineId ?? null,
+    platformMachineId: platformBinding?.machineId ?? null,
+    platformUrl: platformBinding?.platformUrl ?? null,
     platformActorScope: platformDashboardActorScope,
     legacyAuthSessionId: legacyDashboardAuthSessionId,
     h5: dashboardH5Auth.resolve(req),
+    // 本机直连免 token 是默认关的信任面扩张：只有开关显式开启、TCP 对端与
+    // 原始 Host 都明确指向本机时，才合成 legacy owner。主 HTTP 入口把同一份
+    // 判定结果同时交给身份与 gate；其它 HTTP/WS 调用方由默认参数现算。
+    localPeer,
   });
 }
 
@@ -732,36 +802,29 @@ function endDashboardAuthSession(authSessionId: string): void {
   controlCsrfTokens.revokeAuthSession(authSessionId);
 }
 
-/**
- * P1-8 平台解绑/改绑：`botmux bind|unbind` 先写 platform.json 再捅
- * `/__cli/reload-binding`，所以进入 handler 时磁盘上已经是**新**值——想知道刚
- * 才被吊销的是谁，只能由本进程自己记住上一次认可的 machineId。
- */
-let observedPlatformMachineId: string | null = readPlatformBinding()?.machineId ?? null;
-
-function syncPlatformBindingRevocation(): void {
-  const current = readPlatformBinding()?.machineId ?? null;
-  if (observedPlatformMachineId && observedPlatformMachineId !== current) {
-    const scope = platformDashboardActorScope(observedPlatformMachineId);
-    // ⚠️ 不要硬枚举 `${scope}:owner|teammate|guest`：平台注入 `X-Botmux-Actor`
-    // 后协管者的 authSessionId 里含 union_id（`<scope>:<actor>:<role>`），而「有
-    // 哪些人」本进程不可能预先知道 —— 硬枚举扫不到他们，解绑后协管者**已建立的
-    // 写连接不会被断开**，正是本函数要堵的那扇后窗。
-    // 所以反过来做：把四个注册表里在册的认证会话取并集，按本机 scope 筛出平台
-    // 身份逐个吊销。取并集是因为一个会话可能只在其中一个表里有状态（例如只开了
-    // SSE、还没拿写租约）。
-    // 实现抽在 request-identity 的 platformAuthSessionsToRevoke（纯函数），
-    // 这样测试能直接调生产实现，而不是各自复刻一份「四表并集 + 筛选」。
+/** Revoke exactly the removed machine scope; sibling platform sessions stay live. */
+function revokeRemovedPlatformBinding(binding: PlatformBinding): void {
+  const legacyScope = platformDashboardActorScope(binding.machineId);
+  const scopes = new Set([
+    platformDashboardActorScope(binding.machineId, binding.platformUrl),
+    legacyScope, // unattributable pre-multi-platform sessions always fail closed
+  ]);
+  // 反向枚举四个注册表，覆盖带 actor 的协管者与只持有一种状态的会话。
+  for (const scope of scopes) {
     for (const authSessionId of platformAuthSessionsToRevoke(scope, [
       terminalControl,
       previewInteraction,
       authSessionConnections,
       controlCsrfTokens,
     ])) {
+      if (isPlatformDashboardAuthSessionId(authSessionId, legacyScope)) {
+        // A same-machine sibling must not make this old session live again.
+        revokedLegacyPlatformAuthSessions.add(authSessionId);
+      }
       endDashboardAuthSession(authSessionId);
     }
   }
-  observedPlatformMachineId = current;
+  void broadcastOpenApiTransportReload();
 }
 
 dashboardSessions.onEnd(identity => {
@@ -1539,10 +1602,16 @@ interface ResolvedDashboardSettings {
   groupNamePrefix: string;
   /** Machine-wide "group is ready" @-owner notice on every creation path. Default ON. */
   groupOwnerNotice: boolean;
+  /** Machine-wide default for the #4583 bot-to-bot serial queue. Default ON;
+   *  only an explicit stored false shows the switch off. Per-bot tri-state
+   *  `botToBotSerialInput` overrides it. */
+  botToBotSerialInput: boolean;
   /** Machine-wide directory for new botmux-created worktrees; '' = next to the repo. */
   worktreeRoot: string;
   larkOpenApiBaseUrls: { feishu: string; lark: string };
   publicReadOnly: boolean;
+  /** Default-OFF switch: local TCP peers (loopback / host NIC addresses) auto-owner. */
+  trustLocalPeer: boolean;
   openTerminalInFeishu: boolean;
   taskProgressInCard: boolean;
   taskProgressMinSteps: number;
@@ -2092,21 +2161,20 @@ async function fetchGrantedScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'lark
 
 /**
  * Validate that a bot has the required VC meeting scopes granted.
- * Checks both VC_MEETING_FEATURE_SCOPES and (if realtimeVoice is enabled)
- * VC_MEETING_REALTIME_VOICE_SCOPES.
+ * Checks both VC_MEETING_FEATURE_SCOPES and (if realtime voice is on under the
+ * brand/default rules, and the vcMeetingAgent master switch is not explicitly off)
+ * VC_MEETING_REALTIME_VOICE_SCOPES. On Lark, scopes its developer console does not
+ * offer are reported as a platform limit (`larkUnavailable`), not as missing.
  */
-async function validateVcMeetingScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'apiOnly' | 'clientAssertion' | 'vcMeetingAgent'>): Promise<{ ok: true } | { ok: false; error: string }> {
+async function validateVcMeetingScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'apiOnly' | 'clientAssertion' | 'vcMeetingAgent'>): Promise<{ ok: true } | { ok: false; error: string; larkUnavailable?: true }> {
   const result = await fetchGrantedScopesForBot(bot);
   if (!result.ok) return { ok: false, error: result.error };
-  const needsRealtime = bot.vcMeetingAgent?.realtimeVoice?.enabled === true;
-  const required = needsRealtime
-    ? [...VC_MEETING_FEATURE_SCOPES, ...VC_MEETING_REALTIME_VOICE_SCOPES]
-    : VC_MEETING_FEATURE_SCOPES;
-  const missing = required.filter(s => !result.granted.has(s.name));
-  if (missing.length > 0) {
-    return { ok: false, error: `缺少权限: ${missing.map(s => s.name).join(', ')}` };
-  }
-  return { ok: true };
+  return checkVcMeetingPreflightScopes(
+    bot.brand === 'lark' ? 'lark' : 'feishu',
+    bot.vcMeetingAgent?.realtimeVoice?.enabled,
+    result.granted,
+    bot.vcMeetingAgent?.enabled,
+  );
 }
 
 /**
@@ -2178,7 +2246,8 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
     logger.info(`[vc-agent] skipping open-platform automation for lark-brand bot ${targetAppId} (feishu.cn only)`);
     const scopeCheck = await validateVcMeetingScopesForBot(bot);
     if (!scopeCheck.ok) {
-      return { ok: false, error: `vcMeetingBot_preflight_missing_scopes: ${scopeCheck.error}` };
+      const code = scopeCheck.larkUnavailable ? 'vcMeetingBot_preflight_lark_scope_unavailable' : 'vcMeetingBot_preflight_missing_scopes';
+      return { ok: false, error: `${code}: ${scopeCheck.error}` };
     }
   } else {
     try {
@@ -2333,12 +2402,16 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
   const larkCli = checkLarkCliVersion();
   return {
     ...resolveGroupCreationSettings(global),
+    // Default ON — only an explicit stored false disables (matches the resolver
+    // core/bot-to-bot-serial-input.ts and the settings-write storage convention).
+    botToBotSerialInput: global.botToBotSerialInput !== false,
     worktreeRoot: global.worktreeRoot ?? '',
     larkOpenApiBaseUrls: {
       feishu: global.larkOpenApiBaseUrls?.feishu ?? '',
       lark: global.larkOpenApiBaseUrls?.lark ?? '',
     },
     publicReadOnly: dashboard.publicReadOnly ?? config.dashboard.publicReadOnly,
+    trustLocalPeer: dashboard.trustLocalPeer ?? config.dashboard.trustLocalPeer,
     openTerminalInFeishu: dashboard.openTerminalInFeishu === true,
     taskProgressInCard: dashboard.taskProgressInCard === true,
     taskProgressMinSteps: dashboard.taskProgressMinSteps ?? 3,
@@ -3863,6 +3936,7 @@ async function configuredBotDefaultsRecoveryRows(
         }, {
           displayName: bot.displayName ?? null,
           larkBotName: persistedNames.get(bot.larkAppId) ?? null,
+          defaultOncall: bot.defaultOncall,
           commandTriggersConfigured: Boolean(bot.commandTriggers?.commands.length),
           blockedUsersConfigured: Boolean(bot.blockedUsers?.length),
           // 离线行也要带上磁盘里的保存值（如竖放排版、默认关的 larkToolBinding），
@@ -4872,6 +4946,7 @@ const server = createServer(async (req, res) => {
 
     if (await handleWebhookRoute(req, res, url, {
       proxyToDaemon,
+      ...(triggerPeerRouter ? { peerRouter: triggerPeerRouter } : {}),
       createLifecycleGroup: createLifecycleGroupForWebhook,
       ...(durableWebhookIdempotency ? { durableIdempotency: durableWebhookIdempotency } : {}),
     })) {
@@ -5026,23 +5101,12 @@ const server = createServer(async (req, res) => {
 
     // CLI 通知绑定变化（HMAC + loopback）——`botmux bind` 写完绑定后捅一下，立即重连平台，
     // 无需重启 daemon，也不依赖 fs.watch。
-    if (req.method === 'POST' && url.pathname === '/__cli/reload-binding') {
+    if (req.method === 'POST' && (url.pathname === '/__cli/reload-binding' || url.pathname === '/__cli/platform-rebind')) {
       const gate = verifyCliRequest(req, url.pathname);
       if (!gate.ok) return jsonRes(res, gate.status, gate.body);
-      // `botmux bind` wrote platform.json + (default-on) remoteAccess in the CLI
-      // process; this dashboard process holds a short-TTL config cache that may
-      // still read the pre-bind value. Drop it so the immediately-following
-      // /__cli/current (and live card links) resolve the platform dashboard URL.
+      // The CLI already committed platform.json and possibly remoteAccess.
+      // Reconcile only the added/changed/removed tunnels; siblings stay connected.
       invalidateGlobalConfigCache();
-      try {
-        platformTunnel?.stop();
-      } catch {
-        /* ignore */
-      }
-      platformTunnel = null;
-      // P1-8：解绑/改绑之后旧平台身份的短请求立刻 401，但它建立的 SSE / Preview
-      // 长连接不会自己断，三个角色作用域在这里一起收口。
-      syncPlatformBindingRevocation();
       startPlatformTunnelIfBound();
       await broadcastOpenApiTransportReload();
       return jsonRes(res, 200, { ok: true });
@@ -5090,7 +5154,8 @@ const server = createServer(async (req, res) => {
 
     const isApiTokenRequest = apiTokenGate.kind === 'allow';
     const activeToken = currentDashboardToken();
-    const requestIdentity = isApiTokenRequest ? null : dashboardRequestIdentity(req);
+    const localPeer = isApiTokenRequest ? false : dashboardLocalPeerRequestAllowed(req);
+    const requestIdentity = isApiTokenRequest ? null : dashboardRequestIdentity(req, localPeer);
     const globalDashboardConfig = readGlobalConfig().dashboard;
     const publicReadOnly = globalDashboardConfig?.publicReadOnly
       ?? config.dashboard.publicReadOnly;
@@ -5116,6 +5181,7 @@ const server = createServer(async (req, res) => {
           tokenFromRequest: authedToken(req, url, activeToken),
           activeToken,
           publicReadOnly,
+          localPeer,
         });
     const { legacyAuthed, allowOwnerActor, canManageHost, workbenchOnlyIdentity, decision } = gateResult;
     // Private platform diagnostics have a JSON 403 gate even when the generic
@@ -5721,6 +5787,7 @@ const server = createServer(async (req, res) => {
     })) return;
 
     if (req.method === 'GET' && url.pathname === '/api/sessions') {
+      const includeTaskStatus = includesSessionTaskStatus(url.searchParams);
       let refreshedAppIds: Set<string> | undefined;
       // Per-app sessionIds covered by this round's successful snapshots.
       // hydrateSessions only upserts, so a successful but empty/partial
@@ -5793,7 +5860,8 @@ const server = createServer(async (req, res) => {
       const browserLark = projectSessionPreviewsForBrowser(enriched);
       lazyTopicLinkBackfill.trigger(browserLark);
       const projected = new Map((projectSessionsForAudience(browserLark,sessionBoardAudience) as Array<Record<string,unknown>&{sessionId:string}>).map(row=>[row.sessionId,row]));
-      return jsonRes(res,200,{...page,...providerFields,sessions:page.sessions.flatMap(row=>row.provider==='wecom'?[row]:projected.has(row.sessionId)?[projected.get(row.sessionId)!]:[])});
+      const sessions = page.sessions.flatMap(row=>row.provider==='wecom'?[row]:projected.has(row.sessionId)?[projected.get(row.sessionId)!]:[]);
+      return jsonRes(res,200,{...page,...providerFields,sessions:attachSessionTaskStatus(sessions, includeTaskStatus)});
     }
 
     // Desktop / operator UI: aggregate pending ask-hooks across daemons.
@@ -5945,7 +6013,13 @@ const server = createServer(async (req, res) => {
         // 那里进来的机器主人和协管者都解析成 legacy 身份，能看到。
         hostTerminal: legacyAuthed,
         bound: readPlatformBinding() !== null,
-        ...(authed ? { configuredBotCount: readConfiguredBotCount(BOTS_JSON_PATH) } : {}),
+        ...(authed ? {
+          configuredBotCount: readConfiguredBotCount(BOTS_JSON_PATH),
+          platforms: platformTunnels.status().map(status => ({
+            ...status,
+            primary: readPlatformBinding()?.platformUrl === status.platformUrl,
+          })),
+        } : {}),
       });
     }
     if (req.method === 'PUT' && url.pathname === '/api/settings') {
@@ -9193,6 +9267,7 @@ const server = createServer(async (req, res) => {
       csrfTokens: controlCsrfTokens,
       getBot: appId => loadBotConfigs().find(bot => bot.larkAppId === appId),
     })) return;
+    if (await handleTriggerUserAuthProxy(req, res, url, daemonProxyDeps, requestIdentity, controlCsrfTokens)) return;
     if (await handleOncallImprovementProxy(req, res, url, daemonProxyDeps, requestIdentity, controlCsrfTokens)) return;
     if (await handleDaemonProxyRoute(BOT_PROXY_ROUTES, req, res, url, daemonProxyDeps)) return;
 
@@ -9919,8 +9994,61 @@ void (async () => {
   }
 })();
 
-// 中心化平台隧道（已绑定才启动；每台机器一个，跑在 dashboard 进程里）
-let platformTunnel: { stop(): void } | null = null;
+// 中心化平台隧道：按规范化 platformUrl 并行维护，主平台只影响默认链接与全局默认值。
+const platformTunnels = new PlatformTunnelSupervisor({
+  readBindings: readPlatformBindings,
+  removeBinding: (platformUrl, expected) => removePlatformBinding(platformUrl, expected),
+  pendingStore: {
+    load: readPendingPlatformRemovals,
+    add: addPendingPlatformRemoval,
+    remove: removePendingPlatformRemoval,
+  },
+  onBindingRemoved: revokeRemovedPlatformBinding,
+  signature: binding => JSON.stringify({
+    machineId: binding.machineId,
+    machineToken: binding.machineToken,
+    name: binding.name,
+    primary: readPlatformBinding()?.platformUrl === binding.platformUrl,
+  }),
+  startTunnel: (binding, hooks) => {
+    const existingToken = currentDashboardToken();
+    // Avoid re-validating an already-materialized token path on managed hosts.
+    if (!existingToken) {
+      loadOrCreatePersistedToken(TOKEN_PATH);
+      logger.info('[platform-tunnel] 已初始化 dashboard token');
+    }
+    const version = readBotmuxVersion();
+    const primary = readPlatformBinding()?.platformUrl === binding.platformUrl;
+    const teamSyncOwner = { platformUrl: binding.platformUrl, machineId: binding.machineId };
+    if (primary) {
+      const durableOwner = getPlatformTeamSyncOwner(config.session.dataDir);
+      if (durableOwner?.platformUrl !== teamSyncOwner.platformUrl || durableOwner?.machineId !== teamSyncOwner.machineId) {
+        clearPlatformTeamSync(config.session.dataDir, teamSyncOwner);
+      }
+    }
+    let secondaryTeamSyncRev = '';
+    const handle = startPlatformTunnelClient({
+      binding,
+      getDashboardPort: () => boundDashboardPort,
+      getDashboardToken: currentDashboardToken,
+      getVersion: () => version,
+      getBots: () => readPlatformBotsInfo(),
+      getTeamSyncRev: () => primary ? getPlatformTeamSyncRev(config.session.dataDir, teamSyncOwner) : secondaryTeamSyncRev,
+      onTeamSync: payload => {
+        // The legacy team-trust snapshot is primary-owned. Secondary tunnels ack
+        // their own rev without overwriting that global authorization state.
+        if (primary) handlePlatformTeamSync(binding, payload);
+        else secondaryTeamSyncRev = payload.rev;
+      },
+      onUnbound: hooks.onUnbound,
+      applyClientDefaults: primary,
+      log: (msg, extra) => logger.info(`[platform-tunnel] ${binding.platformUrl} ${msg}${extra ? ' ' + JSON.stringify(extra) : ''}`),
+    });
+    logger.info(`[platform-tunnel] 绑定到 ${binding.platformUrl}，启动隧道`);
+    return handle;
+  },
+  log: (message, error) => logger.warn(`[platform-tunnel] ${message}: ${error instanceof Error ? error.message : String(error ?? '')}`),
+});
 onPlatformClientDefaultsChange(() => {
   void broadcastOpenApiTransportReload();
 });
@@ -9982,39 +10110,23 @@ function readPlatformBotsInfo(): PlatformBotInfo[] {
 
 function startPlatformTunnelIfBound(): void {
   try {
-    const binding = readPlatformBinding();
-    if (!binding) return;
-    const existingToken = currentDashboardToken();
-    // An already-materialized dashboard token is sufficient to start the
-    // tunnel. Avoid re-validating its path via secureHostFilePath(): on Linux
-    // the request-time read is descriptor-pinned, while deployments whose HOME
-    // is a root-owned symlink (common on managed dev hosts) can make the
-    // path-returning helper fail even though the 0600 file is safely readable.
-    // Only the first token creation needs the path+lock helper.
-    if (!existingToken) {
-      loadOrCreatePersistedToken(TOKEN_PATH);
-      logger.info('[platform-tunnel] 已初始化 dashboard token');
-    }
-    const version = readBotmuxVersion();
-    platformTunnel = startPlatformTunnelClient({
-      binding,
-      getDashboardPort: () => boundDashboardPort,
-      getDashboardToken: currentDashboardToken,
-      getVersion: () => version,
-      getBots: () => readPlatformBotsInfo(),
-      getTeamSyncRev: () => getPlatformTeamSyncRev(config.session.dataDir),
-      onTeamSync: handlePlatformTeamSync,
-      log: (msg, extra) => logger.info(`[platform-tunnel] ${msg}${extra ? ' ' + JSON.stringify(extra) : ''}`),
-    });
-    logger.info(`[platform-tunnel] 绑定到 ${binding.platformUrl}，启动隧道`);
+    platformTunnels.reconcile();
   } catch (e) {
-    logger.warn(`[platform-tunnel] 启动失败: ${(e as Error).message}`);
+    logger.warn(`[platform-tunnel] 对账失败: ${(e as Error).message}`);
   }
 }
 
+// CLI notification is the fast path; this bounded cadence is the eventual
+// consistency path for unreachable/failed notifications and pending unbound writes.
+const platformTunnelReconcileTimer = setInterval(startPlatformTunnelIfBound, 30_000);
+platformTunnelReconcileTimer.unref();
+
 /** 平台 team-sync 落盘（roster + 团队群镜像）。 */
-function handlePlatformTeamSync(payload: PlatformTeamSyncMessage): void {
-  const applied = applyPlatformTeamSync(config.session.dataDir, payload);
+function handlePlatformTeamSync(binding: PlatformBinding, payload: PlatformTeamSyncMessage): void {
+  const applied = applyPlatformTeamSync(config.session.dataDir, payload, Date.now(), {
+    platformUrl: binding.platformUrl,
+    machineId: binding.machineId,
+  });
   if (!applied) {
     logger.warn('[platform-tunnel] team-sync 负载无效，忽略');
     return;
@@ -10035,7 +10147,8 @@ async function shutdown(): Promise<void> {
   subs.clear();
   registry.stop();
   resourceMonitor.stop();
-  platformTunnel?.stop();
+  clearInterval(platformTunnelReconcileTimer);
+  platformTunnels.stopAll();
   hostTerminalManager.shutdown();
   await Promise.all([
     hostReplicaHeartbeat?.stop(1_500),

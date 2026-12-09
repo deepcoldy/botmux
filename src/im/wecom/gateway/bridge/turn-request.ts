@@ -12,6 +12,7 @@ import { nativePolicyRevision, type NativeCoreState } from '../native-core.js';
 import { scanWecomRepositories, wecomRepositoryStillValid, type WecomRepository, type WecomRepositoryScan } from '../native-repos.js';
 import { wecomTurnChannelInstruction } from '../presentation.js';
 import { wecomPromptLine } from '../prompt-lines.js';
+import { wecomReplyDelivery } from '../../config/message-config.js';
 import type { TriggerRequest } from '../../../../services/trigger-types.js';
 import type { WecomInboundMessage } from '../../protocol/types.js';
 import type { WecomBridgePolicy } from './types.js';
@@ -117,7 +118,10 @@ export function wecomTurnRequest(
     envelope,
     payloadTrusted: true,
     instruction: [
-      wecomPromptLine('wecom.task.delivery_auto'),
+      // As in Feishu: `send` (the default but for doubao) has the model send
+      // its messages itself (bridge/model-sends.ts); `transcript` has the
+      // gateway post the turn's output.
+      wecomPromptLine(wecomReplyDelivery(policy) === 'send' ? 'wecom.task.delivery_self_send' : 'wecom.task.delivery_auto'),
       wecomTurnChannelInstruction(message.chatType),
       role,
     ].filter(Boolean).join('\n\n'),

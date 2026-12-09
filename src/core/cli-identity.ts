@@ -46,7 +46,7 @@ import { resolveEntrySpawn } from './self-spawn.js';
 import type { IdentityStorageModel } from './lark-tool-binding.js';
 import { capabilityOn, capabilitiesOf, type TriggerUserAuthCapability as Capability, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { isUsableOpenId } from '../utils/user-token.js';
-import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
+import { readCliAuthEpoch, captureCliAuthEpochFile, CLI_AUTH_EPOCH_ROOT } from '../services/cli-auth-epoch.js';
 import { personOf } from '../services/person-directory.js';
 import { logger } from '../utils/logger.js';
 import { ensureSessionTempLayout, sessionTempDir, sessionTempDirWithoutAlias } from './session-temp.js';
@@ -1126,6 +1126,23 @@ export function renderIdentityEnv(identity: CliIdentity): string {
   return header + pairs.map(([k, v]) => `${k}=${quoteFor(k, v)}`).join('\n') + '\n';
 }
 
+const SNAPSHOT_EPOCH_KEYS = ['BOTMUX_IDENTITY_AUTH_EPOCH_PATH', 'BOTMUX_IDENTITY_AUTH_EPOCH',
+  'BOTMUX_IDENTITY_PERSON_EPOCH_PATH', 'BOTMUX_IDENTITY_PERSON_EPOCH'] as const;
+
+/** Single-file identities carry only revocation metadata in addition to their
+ * existing env. Directory binds let another daemon's atomic epoch write retire
+ * an old snapshot without needing access to that daemon's session data dir. */
+function captureSingleIdentityEpochStamp(identity: CliIdentity): string {
+  if (!('openId' in identity) || !isUsableOpenId(identity.openId)
+    || ('mode' in identity && identity.mode === 'denied')) return '';
+  const keys = [identity.openId, personOf(identity.openId)?.unionId].filter((key): key is string => !!key);
+  const before = keys.map(key => readCliAuthEpoch(key));
+  const stamps = keys.map(captureCliAuthEpochFile);
+  if (stamps.some((stamp, index) => stamp.epoch !== before[index])) throw new Error('cli_authorization_changed');
+  return stamps.map((stamp, index) =>
+    `${SNAPSHOT_EPOCH_KEYS[index * 2]}=${shellSingleQuote(stamp.path)}\n${SNAPSHOT_EPOCH_KEYS[index * 2 + 1]}=${shellSingleQuote(String(stamp.epoch))}\n`).join('');
+}
+
 /** The deny message is prose and legitimately spans lines; a credential never
  *  does, and one containing a newline means something upstream is wrong. */
 function quoteFor(key: string, value: string): string {
@@ -1293,7 +1310,10 @@ export function writeSessionIdentity(
     throw new Error('ByteCloud credential export is unavailable for a strict session');
   }
   const identity = publishedIdentityShape(sessionDataDir, sessionId, published);
-  const body = renderIdentityEnv(identity);
+  // The primary and its companions carry the SAME authority snapshot. A
+  // revocation between their writes must retire all of the old credentials.
+  const epochStamp = model === 'proven' ? '' : captureSingleIdentityEpochStamp(identity);
+  const body = renderIdentityEnv(identity) + epochStamp;
   const path = sessionIdentityPath(sessionDataDir, sessionId, identity.tool, identity.turnId);
   if (model === 'proven') {
     if (!identity.turnId) throw new Error('[cli-identity] proven identity requires a turn id');
@@ -1321,7 +1341,7 @@ export function writeSessionIdentity(
       for (const companion of companionsOf(identity)) {
         atomicWriteFileSync(
           sessionIdentityPath(sessionDataDir, sessionId, companion.tool),
-          renderIdentityEnv(companion),
+          renderIdentityEnv(companion) + epochStamp,
           { mode: 0o600 },
         );
       }
@@ -1911,6 +1931,16 @@ export function renderIdentityWrapper(
       `    printf '%s\\n' 'botmux: 使用 Webhook JWT 需要支持按轮凭据隔离的会话。' >&2; return ${IDENTITY_DENIED_EXIT_CODE} ;;`,
       'esac',
     ] : []),
+    // Every identified personal file must carry a readable live revocation
+    // stamp. Pre-upgrade snapshots are refreshed by the next personal turn.
+    `case "$${MODE_VAR}" in user|user-home)`,
+    `  if [ -n "$${OPEN_ID_VAR}" ]; then`,
+    '    __botmux_epoch_current "$BOTMUX_IDENTITY_AUTH_EPOCH_PATH" "$BOTMUX_IDENTITY_AUTH_EPOCH" || return 77',
+    '    if [ -n "$BOTMUX_IDENTITY_PERSON_EPOCH_PATH" ]; then',
+    '      __botmux_epoch_current "$BOTMUX_IDENTITY_PERSON_EPOCH_PATH" "$BOTMUX_IDENTITY_PERSON_EPOCH" || return 77',
+    '    fi',
+    '  fi ;;',
+    'esac',
     // Ordinary legacy snapshots retain the historical both-sides-present check.
     // If either side names runAs, however, a missing turn/marker is itself a
     // refusal: there is no safe legacy identity to fall back to for that turn.
@@ -1956,6 +1986,15 @@ export function renderIdentityWrapper(
     ...(isBytecloudFamily ? [...BYTEDCLI_SCAN_FN, ...BYTECLOUD_CLEAN_RUN_FN] : []),
     ...(tool === 'bytedcli' ? ['__botmux_requested_region=', '__botmux_codebase=', '__botmux_followup_region=', ...BYTEDCLI_REGION_FREE_FN] : []),
     ...(governsMeego ? BYTEDCLI_MEEGO_FN : []),
+    ...(model !== 'proven' ? [
+      '__botmux_epoch_current() {',
+      `  case "$2" in ''|*[!0-9]*) return 1 ;; esac`,
+      '  [ -f "$1" ] && [ -r "$1" ] || return 1',
+      '  __botmux_epoch_value=',
+      '  IFS= read -r __botmux_epoch_value < "$1" || [ -n "$__botmux_epoch_value" ] || return 1',
+      '  [ "$__botmux_epoch_value" = "$2" ]',
+      '}',
+    ] : []),
     '__botmux_resolve() {',
     `  ${MODE_VAR}=`,
     `  ${DENY_MSG_VAR}=`,
@@ -1965,6 +2004,7 @@ export function renderIdentityWrapper(
     // daemon-provided identity when it carries them.
     `  ${TURN_VAR}=`,
     `  ${OPEN_ID_VAR}=`,
+    ...SNAPSHOT_EPOCH_KEYS.map(key => `  ${key}=`),
     `  ${UNATTENDED_VAR}=`,
     ...(tool === 'bytedcli'
       ? [...Object.values(BYTEDCLI_REGIONAL_JWT_VARS), ...Object.values(BYTEDCLI_REGIONAL_STATE_VARS),
@@ -2164,7 +2204,7 @@ export function renderIdentityWrapper(
     `      printf '%s\\n' 'botmux: ${tool} 的按人身份目录缺失，命令未执行。请重新发送 /login 完成授权后重试。' >&2`,
     `      exit ${IDENTITY_DENIED_EXIT_CODE}`,
     '    fi',
-    `    unset ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR}`,
+    `    unset ${SNAPSHOT_EPOCH_KEYS.join(' ')} ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR}`,
     `    HOME="$${HOME_VAR}" exec ${shellSingleQuote(realBinaryPath)} "$@"`,
     '    ;;',
     '  turn-mismatch)',
@@ -2215,13 +2255,13 @@ export function renderIdentityWrapper(
       `    __botmux_run_clean "$__botmux_home" ${shellSingleQuote(exportKeys + (tool === 'bytedcli' ? ' BYTEDCLI_CLOUD_SITE' : ''))} exec ${shellSingleQuote(realBinaryPath)} "$@" ;;`,
       '  esac',
     ] : []),
-    `  unset ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}` : ''}`,
+    `  unset ${SNAPSHOT_EPOCH_KEYS.join(' ')} ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}` : ''}`,
     tool === BITSCLI_COMPANION_TOOL
       ? `  __botmux_run_clean "$__botmux_home" ${shellSingleQuote(IDENTITY_ENV_KEYS.bitscli.join(' '))} exec ${shellSingleQuote(realBinaryPath)} "$@"`
       : `  HOME="$__botmux_home" exec ${shellSingleQuote(realBinaryPath)} "$@"`,
     'fi',
     ...(tool === BITSCLI_COMPANION_TOOL ? [`printf '%s\\n' 'botmux: bitscli 的按人目录缺失，命令未执行。' >&2`, `exit ${IDENTITY_DENIED_EXIT_CODE}`] : []),
-    `unset ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}` : ''}`,
+    `unset ${SNAPSHOT_EPOCH_KEYS.join(' ')} ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}` : ''}`,
     `exec ${shellSingleQuote(realBinaryPath)} "$@"`,
     '',
   ].join('\n');
@@ -2552,6 +2592,7 @@ export function installIdentityWrapper(
 ): string | null {
   if (!realBinaryPath) return null;
   mkdirSync(binDir, { recursive: true });
+  if (model !== 'proven') mkdirSync(CLI_AUTH_EPOCH_ROOT, { recursive: true, mode: 0o700 });
   const path = join(binDir, commandName);
   atomicWriteFileSync(path, renderIdentityWrapper(tool, realBinaryPath, model, identityResolver, nativeCapabilities), { mode: 0o755 });
   return path;

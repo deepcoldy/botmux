@@ -27,6 +27,7 @@ import { randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
 import MarkdownIt from 'markdown-it';
 import { repairCardStrongPunctuation } from './card-strong-punctuation.js';
+import { protectCardMarkdownUrls } from './card-markdown-urls.js';
 import type Token from 'markdown-it/lib/token.mjs';
 import StateInline from 'markdown-it/lib/rules_inline/state_inline.mjs';
 import { t, type Locale } from '../../i18n/index.js';
@@ -953,14 +954,15 @@ function runtimeEffortLabel(
   source: CardUsageSnapshot['reasoningEffortSource'],
   locale: Locale | undefined,
   capitalize: boolean,
+  showSource: boolean,
 ): string {
   const compact = compactRuntimeLabel(reasoningEffort, 10);
   if (!compact) return '';
   const effort = capitalize
     ? (compact === 'xhigh' ? 'XHigh' : compact.charAt(0).toUpperCase() + compact.slice(1))
     : compact;
-  if (source === 'selected') return t('card.usage.effort_selected', { effort }, locale);
-  if (source === 'last-execution') return t('card.usage.effort_last_execution', { effort }, locale);
+  if (showSource && source === 'selected') return t('card.usage.effort_selected', { effort }, locale);
+  if (showSource && source === 'last-execution') return t('card.usage.effort_last_execution', { effort }, locale);
   return effort;
 }
 
@@ -970,6 +972,7 @@ function runtimeEffortLabel(
 export function cardUsageRuntimeSegment(
   usage: CardUsageSnapshot,
   locale?: Locale,
+  options: { showEffortSource?: boolean } = {},
 ): string | null {
   // Strip a leading `provider/` routing prefix (e.g. `model_hub/es1_orange_o48`
   // \u2192 `es1_orange_o48`) so the card shows the bare model name, not the relay's
@@ -982,7 +985,7 @@ export function cardUsageRuntimeSegment(
   if (mappedName) {
     // Explicit labels own variant naming; the raw variant remains in the snapshot.
     // The effort-source qualifier is preserved exactly as on the raw-ID path.
-    const label = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, true);
+    const label = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, true, options.showEffortSource !== false);
     return `**${model}**${label ? ` (${label})` : ''}`;
   }
   const variant = usage.modelBackendVariant === 'standard'
@@ -990,7 +993,7 @@ export function cardUsageRuntimeSegment(
     : usage.modelBackendVariant === 'max'
       ? 'Max'
       : '';
-  const effortLabel = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, false);
+  const effortLabel = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, false, options.showEffortSource !== false);
   const tail = [variant, effortLabel].filter(Boolean);
   return `**${model}**${tail.length > 0 ? `\u00a0${tail.join(' · ')}` : ''}`;
 }
@@ -1132,7 +1135,7 @@ export function buildReplyCardFooter(opts: {
   if (opts.usage) {
     const usageSeg = !policy.usage ? null : cardUsageFooterSegment(opts.usage, opts.locale);
     if (usageSeg) { parts.push(usageSeg); hasUsage = true; }
-    const runtimeSeg = !policy.model ? null : cardUsageRuntimeSegment(opts.usage, opts.locale);
+    const runtimeSeg = !policy.model ? null : cardUsageRuntimeSegment(opts.usage, opts.locale, { showEffortSource: policy.effortSource });
     if (runtimeSeg) { parts.push(runtimeSeg); hasUsage = true; }
   }
   const durationMs = opts.presentation?.timing?.executionDurationMs ?? opts.executionDurationMs;
@@ -1570,6 +1573,10 @@ export function buildCardBodyElements(
   // label like `**说明：**正文` shows raw asterisks. Move the punctuation
   // across the delimiter; already-renderable markdown stays byte-identical.
   input = repairCardStrongPunctuation(input);
+  // Protect HTTP(S) URLs with Markdown-special characters (both explicit
+  // `[title](url)` destinations and bare URLs) so Feishu does not truncate
+  // them or render underscores inside URLs as italics.
+  input = protectCardMarkdownUrls(input);
   // Pre-pass: a line that is nothing but 2+ images renders as a side-by-side
   // image row (column_set) instead of stacked full-width images. Everything
   // else flows through the markdown element builder unchanged. Fence-aware so

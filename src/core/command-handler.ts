@@ -7,7 +7,8 @@ import { markCodexAppBtwQuotaDispatched, settleCodexAppBtwQuota } from '../servi
 import { privateReplyEnabled } from './private-reply.js';
 import { replyTargetKey } from './reply-target.js';
 import { noteReplyCardTurnStarted } from './reply-card-turn-start.js';
-import { resolveSessionModelPinView } from './session-model.js';
+import { resolveSessionLaunchEffort, resolveSessionLaunchModel, resolveSessionModelPinView } from './session-model.js';
+import { resolveQoderModelId } from '../services/qoder-models.js';
 import { sessionContractPrimary } from './session-contract-primary.js';
 import { forkManualTurn } from './manual-turn-dispatch.js';
 import { showDefaultModelPicker, showSessionModelPicker, authorizeSessionPinModel } from '../im/lark/session-model-picker.js';
@@ -77,6 +78,7 @@ import { ALL_CLI_IDS, cliAliasesSelecting, createCliAdapterSync, resolveCliName 
 import type { CliId, ResumableSession } from '../adapters/cli/types.js';
 import { resolveCliRuntime, runtimeInstallationKey } from '../adapters/cli/runtime.js';
 import { cliSelectionSnapshot, sessionCliPathOverride } from './cli-selection-snapshot.js';
+import { resolveSessionCliConfigDir } from './cli-config-dir.js';
 import { RPC_CAPABLE_CLIS } from '../codex-rpc-lifecycle.js';
 import { deleteMessage, sendMessage, sendUserMessage, sendEphemeralCard, replyMessage, listChatBotMembers, resolveUserUnionId, getChatModeStrict, getMessageThreadId, getMessageDetail, uploadImage, UserTokenMissingError, forwardMessage, getChatName } from '../im/lark/client.js';
 import type { OutboundMessageOptions } from '../im/lark/client.js';
@@ -93,7 +95,7 @@ import { updateReplyCardNativeThinking, replyCardModeFor, updateTurnReplyCard } 
 import { supportsUnifiedReplyCardCli } from '../services/turn-reply-card.js';
 import { publicReplyCardActivity, publicReplyCardTools } from '../im/lark/turn-reply-card.js';
 import { scheduleTimeZone } from '../utils/timezone.js';
-import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, interruptCodexAppTurn, getCodexAppBtwWorker, sendCodexAppBtw, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
+import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, updateQoderConfig, updateQoderEffort, rollbackSessionModelPin, interruptCodexAppTurn, getCodexAppBtwWorker, sendCodexAppBtw, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
 import {
   expandHome,
   getSessionWorkingDir,
@@ -196,9 +198,9 @@ import { REWIND_BACKUP_RETENTION, pruneRewindBackupsBeside, registerRewindBackup
 import { trackProcessExited, waitAllWithin } from './producer-quiescence.js';
 import { clearBridgeTurnJournal } from '../services/bridge-turn-journal.js';
 import { resolveSessionTranscriptPath } from '../services/transcript-resolver.js';
-import { atomcodeResumeTargetExists } from '../services/atomcode-sessions.js';
-import { isolatedAtomcodeHomeForSession } from '../services/atomcode-launch-home.js';
 import { coordinationModeIsPrimary } from '../services/durable-coordination-runtime.js';
+import { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
+export { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
 import { acquireChatDeletionGuardSync } from '../services/chat-deletion-guard.js';
 import { rehomeReplyTargetState, inheritTurnReplyRouting } from './reply-target.js';
 import { isSharedAdoptSession } from './shared-adopt.js';
@@ -229,7 +231,7 @@ import { runGroupContextSlashCommand } from './group-context-command.js';
 // normalization without a circular import; imported for internal use and
 // re-exported to keep callers (daemon.ts, tests) importing from command-handler
 // unchanged.
-import { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, normalizePassthroughCommand, parseCustomPassthroughInput, cliHasNoRawPassthroughSurface, slashInvocationHasArgs } from './passthrough-commands.js';
+import { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, normalizePassthroughCommand, parseCustomPassthroughInput, cliHasNoRawPassthroughSurface, narrowFramedPassthroughCommands, slashInvocationHasArgs } from './passthrough-commands.js';
 export { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS };
 import { antigravityTransport } from '../services/antigravity-transport.js';
 
@@ -442,7 +444,17 @@ export function resolvePassthroughCommands(larkAppId?: string, cliIdOverride?: s
   // external message. Riff turns every write into its own remote task, so a
   // typed command never reaches a slash parser. Keep all of these on the
   // normal structured turn path.
-  if (cliHasNoRawPassthroughSurface(effectiveCliId)) return new Set();
+  if (cliHasNoRawPassthroughSurface(effectiveCliId)) {
+    const narrow = narrowFramedPassthroughCommands(effectiveCliId);
+    if (narrow.length === 0) return new Set();
+    const narrowed = new Set(narrow);
+    if (includeCustom && larkAppId) {
+      for (const c of resolveBotDisabledPassthroughCommands(larkAppId)) {
+        narrowed.delete(c);
+      }
+    }
+    return narrowed;
+  }
   for (const c of resolveAdapterDefaultPassthroughCommands(larkAppId, effectiveCliId, transport)) {
     effective.add(c);
   }
@@ -1584,9 +1596,14 @@ export function configWriteFailureText(
 }
 
 function configEffectNote(effect: ConfigEffect, loc: Locale): string {
-  return effect === 'immediate'
-    ? t('cmd.config.effect_immediate', undefined, loc)
-    : t('cmd.config.effect_next_session', undefined, loc);
+  if (effect === 'immediate') {
+    return t('cmd.config.effect_immediate', undefined, loc);
+  }
+  if (effect === 'next-session') {
+    return t('cmd.config.effect_next_session', undefined, loc);
+  }
+  // followUpReply：Antigravity/adopt 走实时开关推送，Codex 沿用 worker 启动配置。
+  return t('cmd.config.effect_mixed_follow_up', undefined, loc);
 }
 
 function clearedUnsupportedNote(cleared: RemoteRunnerModelOptions | undefined, loc: Locale): string {
@@ -2356,20 +2373,20 @@ export async function reconcileRetiredEffortTaskInput(
   ds: DaemonSession, rootId: string, message: LarkMessage, deps: CommandHandlerDeps, larkAppId: string, nativeAudit?: { original: string; observed: string },
 ): Promise<boolean> {
   const replay = deps.effortTaskReplay;
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
   const confirmation = replay && findEffortTaskConfirmation(ds.session, message.messageId);
-  const command = parseEffortTaskCommand(message.content);
+  const command = parseEffortTaskCommand(message.content, cliId);
   const senderChanged = confirmation?.senderIdentityHash
     ? confirmation.senderIdentityHash !== effortTaskSenderFingerprint(message)
     : nativeAudit !== undefined && nativeAudit.original !== nativeAudit.observed;
   if (!replay || !confirmation || (!command?.task && confirmation.terminal !== 'ignored' && !senderChanged)) return false;
   const worker = ds.worker, workerGeneration = ds.workerGeneration;
   const generation = ds.session.workerGeneration, nativeId = ds.session.cliSessionId, sessionId = ds.session.sessionId;
-  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
   const committed = ds.session.durablePrimaryInputCommits?.some(proof => proof.turnId === message.messageId);
   const current = () => deps.activeSessions.get(sessionKey(rootId, larkAppId)) === ds
     && ds.session.sessionId === sessionId && ds.worker === worker && ds.workerGeneration === workerGeneration
     && ds.session.workerGeneration === generation
-    && ((cliId === 'atomcode' && nativeId === undefined) || ds.session.cliSessionId === nativeId)
+    && (((cliId === 'atomcode' || cliId === 'qodercli') && nativeId === undefined) || ds.session.cliSessionId === nativeId)
     && ds.session.status === 'active';
   if (confirmation.terminal && confirmation.inputHash === replay.inputHash) {
     try { await replay.checkpoint(ds.session, current); }
@@ -2379,7 +2396,7 @@ export async function reconcileRetiredEffortTaskInput(
   }
   if (confirmation.inputHash === replay.inputHash && confirmation.effort === command?.effort
     && (committed || (confirmation.cliId === cliId
-      && (!(cliId === 'atomcode' && confirmation.nativeId === undefined) && confirmation.nativeId === nativeId)
+      && (!((cliId === 'atomcode' || cliId === 'qodercli') && confirmation.nativeId === undefined) && confirmation.nativeId === nativeId)
       && confirmation.workerGeneration === workerGeneration && confirmation.sessionWorkerGeneration === generation))) return false;
   const auditedSenderFlip = recordEffortTaskSenderFlip(confirmation, message, nativeAudit);
   if (auditedSenderFlip) logger.warn(`[${larkAppId}] retired effort sender flip ${message.messageId}: ${JSON.stringify(confirmation.senderFlipAudit)}`);
@@ -2937,8 +2954,23 @@ export async function handleCommand(
         }
         // Do not interrupt a business turn just to change its next launch.
         try {
+          const botCfg = getBot(ds.larkAppId).config;
+          const pinCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
           const beforePin = ds.session.modelPin ? { ...ds.session.modelPin } : undefined;
-          const beforeView = resolveSessionModelPinView(ds, getBot(ds.larkAppId).config);
+          const beforeView = resolveSessionModelPinView(ds, botCfg);
+          const previousState = {
+            modelPin: ds.session.modelPin ? { ...ds.session.modelPin } : undefined,
+            reasoningEffort: ds.session.reasoningEffort,
+            qoderEffortIntent: ds.session.qoderEffortIntent,
+            initQoderReasoningEffort: ds.initConfig?.qoderReasoningEffort,
+            snapshotReasoningEffort: ds.session.cliLaunchSnapshot?.reasoningEffort,
+            modelPinCleared: ds.modelPinCleared,
+          };
+          const resolvedPinModel = args[0] === '--follow-bot'
+            ? undefined
+            : pinCliId === 'qodercli'
+              ? (resolveQoderModelId(args[0]!) || args[0]!)
+              : args[0]!;
           // R22/R24：直接 /modelpin 命令与卡片路径同源，落 pin 前过会话级
           // 写入授权（遵循 adopt/冻结形态边界；customOnly 校验 Bot 名单，
           // settings replace 校验当前名单；清除/--follow-bot 放行）。
@@ -2955,20 +2987,98 @@ export async function handleCommand(
           // A pinned Codex level is judged against the live catalogue of the
           // runtime this session launches (its frozen CLI/runtime/profile).
           const reasoningCatalog = args[0] !== '--follow-bot' && args[1]
-            ? await loadSessionCodexReasoningCatalog(ds.session, getBot(ds.larkAppId).config)
+            ? await loadSessionCodexReasoningCatalog(ds.session, botCfg)
             : null;
           const changed = writeSessionModelPin(ds, args[0] === '--follow-bot' ? undefined : {
-            model: args[0]!, ...(args[1] ? { effort: args[1] as import('../services/codex-reasoning-effort.js').CodexReasoningEffort } : {}),
+            model: resolvedPinModel!, ...(args[1] ? { effort: args[1] as import('../services/codex-reasoning-effort.js').CodexReasoningEffort } : {}),
             source: 'command', setBy: message.senderId, setAt: new Date().toISOString(),
           }, { reasoningCatalog });
           if (changed === false) { await sessionReply(rootId, '本话题未固定，无需解除。'); break; }
           const writtenPin = ds.session.modelPin;
-          const view = resolveSessionModelPinView(ds, getBot(ds.larkAppId).config);
+          const view = resolveSessionModelPinView(ds, botCfg);
           if (!ds.session.modelPin && beforeView?.shadowedBy) {
             await sessionReply(rootId, `已解除话题固定；当前启动仍优先使用 ${beforeView.shadowedBy}：${beforeView.launchModel ?? ''}，本次无需重启 CLI。`); break;
           }
           if (view?.shadowedBy || view?.inactiveReason) {
             await sessionReply(rootId, modelPinText(view) + '；设置已保存，本次不为它重启 CLI。'); break;
+          }
+          const canHotSwitchQoder = pinCliId === 'qodercli'
+            && ds.worker && !ds.worker.killed && ds.workerReady && ds.cliReady
+            && ds.session.status === 'active'
+            && !ds.adoptedFrom && !ds.initConfig?.adoptMode && !isRemoteBackendSession(ds);
+          const hotWorker = ds.worker;
+          const hotGeneration = ds.workerGeneration;
+          const hotNativeId = ds.session.cliSessionId;
+          const stillAuthorized = () => activeSessions.get(sessionKey(rootId, larkAppId!)) === ds
+            && ds.worker === hotWorker && ds.workerGeneration === hotGeneration
+            && (hotNativeId === undefined || ds.session.cliSessionId === hotNativeId)
+            && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message);
+          if (canHotSwitchQoder) {
+            const targetModel = ds.session.modelPin
+              ? ds.session.modelPin.model
+              : resolveSessionLaunchModel(ds, botCfg);
+            const targetEffort = resolveSessionLaunchEffort(ds, botCfg, targetModel, ds.session.reasoningEffort);
+            const effortOptional = !(ds.session.modelPin && ds.session.modelPin.effort !== undefined);
+            if (targetModel) {
+              const liveResult = await updateQoderConfig(
+                ds,
+                {
+                  model: targetModel,
+                  ...(targetEffort ? { effort: targetEffort, ...(effortOptional ? { effortOptional: true } : {}) } : {}),
+                },
+                undefined,
+                stillAuthorized,
+                async deferred => {
+                  if (deferred.status === 'applied' || deferred.status === 'superseded' || !stillAuthorized()) return;
+                  const actualModel = deferred.observedModel ?? deferred.model ?? '未知';
+                  const actualEffort = deferred.observedReasoningEffort ?? deferred.reasoningEffort;
+                  await sessionReply(rootId, `Qoder 模型/推理强度延迟应用失败：${deferred.reason ?? deferred.status}；当前运行 ${actualModel}${actualEffort ? ` · ${actualEffort}` : ''}。设置已保留，将在下次启动时重试；也可修正后重新执行 /modelpin。`);
+                },
+              );
+              if (liveResult.status === 'error' && liveResult.reason === 'model_pin_persist_failed') {
+                await sessionReply(rootId, `模型别名已解析为 ${liveResult.model ?? '目标模型'}，但话题模型设置写盘失败；未确认保存，请稍后重试。`);
+                break;
+              }
+              if ((liveResult.status === 'invalid' || liveResult.status === 'error') && liveResult.rollback === 'failed') {
+                const actualModel = liveResult.observedModel ?? liveResult.model ?? '未知';
+                const actualEffort = liveResult.observedReasoningEffort ?? liveResult.reasoningEffort;
+                await sessionReply(rootId, `Qoder 模型切换失败，且运行中的 CLI 未能恢复原配置；当前观测为 ${actualModel}${actualEffort ? ` · ${actualEffort}` : ''}。新的话题设置已保留，请检查模型/档位后重试或 /restart。`);
+                break;
+              }
+              if (liveResult.status === 'invalid') {
+                try {
+                  rollbackSessionModelPin(ds, previousState);
+                } catch (rollbackError) {
+                  await sessionReply(rootId, `Qoder 运行配置已恢复，但话题设置回滚失败：${String(rollbackError instanceof Error ? rollbackError.message : rollbackError)}；当前保存的仍为 ${ds.session.modelPin?.model ?? '(未固定)'}${ds.session.modelPin?.effort ? ` · ${ds.session.modelPin.effort}` : ''}，请修正后重新执行 /modelpin。`);
+                  break;
+                }
+                const detail = liveResult.reason
+                  ?? (liveResult.choices?.length ? `可选：${liveResult.choices.join(', ')}` : '模型或推理强度不受当前 Qoder 会话支持');
+                await sessionReply(rootId, `模型切换失败（已回滚原设置）：${detail}`);
+                break;
+              }
+              if (liveResult.status === 'applied') {
+                const effectiveModel = liveResult.model ?? targetModel;
+                const effectiveEffort = liveResult.reasoningEffort === null
+                  ? undefined
+                  : (liveResult.reasoningEffort ?? targetEffort);
+                await sessionReply(rootId, (ds.session.modelPin
+                  ? `已在线切换话题模型（无需重启 CLI）：${effectiveModel}${effectiveEffort ? ` · ${effectiveEffort}` : ''}`
+                  : `已解除话题固定并在线切换至 ${effectiveModel}${effectiveEffort ? ` · ${effectiveEffort}` : ''}（无需重启 CLI）。`));
+                break;
+              }
+              if (liveResult.status === 'future_only') {
+                const effectiveModel = liveResult.model ?? targetModel;
+                const effectiveEffort = liveResult.reasoningEffort === null
+                  ? undefined
+                  : (liveResult.reasoningEffort ?? targetEffort);
+                await sessionReply(rootId, (ds.session.modelPin
+                  ? `已保存话题固定：${effectiveModel}${effectiveEffort ? ` · ${effectiveEffort}` : ''}，将在下一轮自动应用（无需重启 CLI）。`
+                  : `已解除话题固定，下一轮将自动应用 ${effectiveModel}${effectiveEffort ? ` · ${effectiveEffort}` : ''}（无需重启 CLI）。`));
+                break;
+              }
+              if (!stillAuthorized()) break;
+            }
           }
           const applyNow = ds.worker && !ds.worker.killed && sessionAcceptsDirectCommand(ds)
             && !ds.adoptedFrom && !isRemoteBackendSession(ds);
@@ -3145,9 +3255,14 @@ export async function handleCommand(
           break;
         }
         const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
-        const effortCommand = parseEffortTaskCommand(message.content);
+        const effortCommand = parseEffortTaskCommand(message.content, cliId);
         if (!effortCommand) {
-          await sessionReply(rootId, t(cliId === 'atomcode' ? 'cmd.effort.atomcode_usage' : 'cmd.effort.usage', undefined, loc));
+          const usageKey = cliId === 'atomcode'
+            ? 'cmd.effort.atomcode_usage'
+            : cliId === 'qodercli'
+              ? 'cmd.effort.qoder_usage'
+              : 'cmd.effort.usage';
+          await sessionReply(rootId, t(usageKey, undefined, loc));
           break;
         }
         const { effort, task } = effortCommand;
@@ -3160,7 +3275,7 @@ export async function handleCommand(
         const current = () => activeSessions.get(sessionKey(rootId, larkAppId!)) === ds
           && ds.worker === worker && ds.workerGeneration === workerGeneration
           && ds.session.workerGeneration === generation
-          && ((cliId === 'atomcode' && nativeId === undefined) || ds.session.cliSessionId === nativeId) && ds.session.status === 'active';
+          && (((cliId === 'atomcode' || cliId === 'qodercli') && nativeId === undefined) || ds.session.cliSessionId === nativeId) && ds.session.status === 'active';
         // Unconfirmed commands keep their original first-await/native IPC order.
         if (confirmation && await reconcileRetiredEffortTaskInput(ds, rootId, message, deps, larkAppId!)) break;
         if (replay && !confirmation && (ds.session.codexEffortTaskConfirmations?.length ?? 0) >= 64
@@ -3172,15 +3287,59 @@ export async function handleCommand(
             break;
           }
         }
-        const result: import('../types.js').CodexAppEffortResult = confirmation
-          ? { status: 'future_only', reason: cliId === 'codex' || cliId === 'atomcode' ? 'cli_next_turn' : undefined }
-          : await (cliId === 'codex' ? updateCodexCliEffort : cliId === 'atomcode' ? updateAtomcodeEffort : updateCodexAppEffort)(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message), { source: 'command', setBy: message.senderId });
+        let resolveQoderDeferred: ((result: import('../types.js').QoderConfigResult) => void) | undefined;
+        const qoderDeferredOutcome = task && cliId === 'qodercli'
+          ? new Promise<import('../types.js').QoderConfigResult>(resolve => { resolveQoderDeferred = resolve; })
+          : undefined;
+        let result: import('../types.js').CodexAppEffortResult = confirmation
+          ? { status: 'future_only', reason: cliId === 'codex' || cliId === 'atomcode' || cliId === 'qodercli' ? 'cli_next_turn' : undefined }
+          : cliId === 'qodercli'
+            ? await updateQoderEffort(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message),
+              { source: 'command', setBy: message.senderId }, async deferred => {
+                resolveQoderDeferred?.(deferred);
+                if (deferred.status === 'applied' || deferred.status === 'superseded') return;
+                // Attached tasks get their result and task_not_submitted reply
+                // after this wait below; do not send a duplicate deferred error.
+                if (!task && current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message)) {
+                  await sessionReply(rootId, t('cmd.effort.qoder_deferred_error', {
+                    effort, detail: deferred.reason ?? deferred.status,
+                  }, loc));
+                }
+              }, task !== undefined)
+            : await (cliId === 'codex'
+              ? updateCodexCliEffort
+              : cliId === 'atomcode'
+                ? updateAtomcodeEffort
+                : updateCodexAppEffort)(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message), { source: 'command', setBy: message.senderId });
+        const selectionAtConfirmation = JSON.stringify([
+          ds.session.modelPin, ds.session.reasoningEffort, ds.session.qoderEffortIntent,
+          ds.initConfig?.model, ds.initConfig?.reasoningEffort, ds.initConfig?.qoderReasoningEffort,
+        ]);
+        const canSubmitAttachedTask = () => current()
+          && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message)
+          && selectionAtConfirmation === JSON.stringify([
+            ds.session.modelPin, ds.session.reasoningEffort, ds.session.qoderEffortIntent,
+            ds.initConfig?.model, ds.initConfig?.reasoningEffort, ds.initConfig?.qoderReasoningEffort,
+          ]);
+        if (task && cliId === 'qodercli' && result.status === 'future_only' && !confirmation) {
+          const deferred = await qoderDeferredOutcome!;
+          if (deferred.status === 'applied') {
+            result = { ...result, status: 'applied' };
+          } else {
+            result = {
+              ...result,
+              status: deferred.status === 'superseded' ? 'error' : deferred.status,
+              choices: deferred.choices,
+              reason: undefined,
+            };
+          }
+        }
         const saved = result.status === 'applied' || result.status === 'future_only';
-        if (replay && saved && current()) {
+        if (replay && saved && canSubmitAttachedTask()) {
           try {
             recordEffortTaskConfirmation(ds.session, { messageId: message.messageId, inputHash: replay.inputHash,
               senderIdentityHash: effortTaskSenderFingerprint(message),
-              effort: effort as NonNullable<import('../types.js').Session['reasoningEffort']>, cliId: cliId!,
+              effort: effort as import('../services/codex-effort-task-state.js').EffortTaskConfirmation['effort'], cliId: cliId!,
               nativeId: ds.session.cliSessionId ?? nativeId, workerGeneration, sessionWorkerGeneration: generation });
             sessionStore.updateSession(ds.session);
             await replay.checkpoint(ds.session, current);
@@ -3201,7 +3360,9 @@ export async function handleCommand(
             ? 'cmd.effort.invalid_without_choices'
             : result.status === 'unavailable' && cliId === 'atomcode'
               ? 'cmd.effort.atomcode_unavailable'
-              : `cmd.effort.${result.status}`;
+              : result.status === 'unavailable' && cliId === 'qodercli'
+                ? 'cmd.effort.qoder_unavailable'
+                : `cmd.effort.${result.status}`;
         try {
           await sessionReply(rootId, t(replyKey, {
             effort, choices: result.choices?.join(', ') ?? '',
@@ -3212,7 +3373,7 @@ export async function handleCommand(
         }
         if (task) {
           let accepted = false;
-          if (saved && current() && deps.submitEffortTask) {
+          if (saved && canSubmitAttachedTask() && deps.submitEffortTask) {
             try { accepted = await deps.submitEffortTask(ds, message, task, deps.invocationReplyTarget); }
             catch (error) {
               // The callback has not confirmed acceptance; do not silently
@@ -8579,7 +8740,7 @@ export async function handleCommand(
           );
         }
         try {
-          await upsertForkPanelCard(ds, loc, { preferredReplyToMessageId: message.messageId });
+          await upsertForkPanelCard(ds, loc, { preferredReplyToMessageId: message.messageId, dmTopicRootId: invocationThreadRoot(deps) });
         } catch (err) {
           logger.warn(
             `[${logTag}] /fork --create panel refresh failed: `
@@ -8594,7 +8755,7 @@ export async function handleCommand(
           await replyNoSession(replyHere, loc, 'cmd.fork.no_session');
           break;
         }
-        await upsertForkPanelCard(ds, loc, { allowEmpty: true, preferredReplyToMessageId: message.messageId });
+        await upsertForkPanelCard(ds, loc, { allowEmpty: true, preferredReplyToMessageId: message.messageId, dmTopicRootId: invocationThreadRoot(deps) });
         break;
       }
 
@@ -8732,15 +8893,18 @@ export async function handleCommand(
         // early empty return here and skip filesystem discovery (the runner
         // protocols reject raw input; ebsd requires its service-user envelope).
         const noPassthrough = cliHasNoRawPassthroughSurface(effectiveCliId);
+        const narrowFramed = noPassthrough ? narrowFramedPassthroughCommands(effectiveCliId) : [];
         // Transport must match the live session's frozen spawn env (then the bot
         // config): an Antigravity ACP session has no TUI modal lists to show.
         const listTransport = effectiveCliId === 'antigravity'
           ? guardTransportFromEnv(ds?.initConfig?.env ?? botCfg?.env)
           : undefined;
         const adapterExcluded = noPassthrough ? new Set<string>() : new Set(resolveAdapterExcludedPassthroughCommands(larkAppId, effectiveCliId, listTransport));
-        const botDisabled = noPassthrough ? new Set<string>() : resolveBotDisabledPassthroughCommands(larkAppId);
+        const botDisabled = noPassthrough && narrowFramed.length === 0
+          ? new Set<string>()
+          : resolveBotDisabledPassthroughCommands(larkAppId);
         const builtin = noPassthrough
-          ? []
+          ? narrowFramed.filter(c => !botDisabled.has(c))
           : [...PASSTHROUGH_COMMANDS].filter(c => !adapterExcluded.has(c) && !botDisabled.has(c));
         const adapterDefaults = noPassthrough
           ? []
@@ -8754,18 +8918,36 @@ export async function handleCommand(
             .map(normalizePassthroughCommand)
             .filter((c): c is string => !!c && !botDisabled.has(c)),
         )];
-        const disabled = noPassthrough ? [] : [...botDisabled];
+        const disabled = noPassthrough
+          ? narrowFramed.filter(c => botDisabled.has(c))
+          : [...botDisabled];
         const excluded = noPassthrough ? [] : [...adapterExcluded].filter(c => !custom.includes(c) && !botDisabled.has(c));
         // 文件发现按有效会话 CLI 解析；跨 CLI（冻结 ≠ 当前配置）时不套用当前配置的
         // cliPathOverride（它属于另一个 CLI）。Codex App 直接跳过发现。
         const adapterPathOverride = effectiveCliId === botCfg?.cliId ? botCfg?.cliPathOverride : undefined;
+        // Skill/command discovery must read the same frozen/configured profile
+        // root as the launch and recovery paths; otherwise a per-Bot Codex Home
+        // (or Claude config dir) lists the default account's commands.
+        const adapterConfigDir = resolveSessionCliConfigDir({
+          cliId: effectiveCliId,
+          agentFrozen: ds?.session.agentFrozen,
+          sessionCliConfigDir: ds?.session.cliConfigDir,
+          codexProfileHome: ds?.session.codexProfileHome,
+          botCliConfigDir: botCfg?.cliConfigDir,
+          adoptedFrom: ds?.session.adoptedFrom,
+          cliLaunchSnapshot: ds?.session.cliLaunchSnapshot,
+          cliInstanceBinding: ds?.session.cliInstanceBinding,
+        });
         let cliAdapter;
         if (!noPassthrough) {
           try {
             cliAdapter = createCliAdapterSync(
               effectiveCliId,
               adapterPathOverride,
-              effectiveCliId === 'antigravity' && listTransport ? { antigravityTransport: listTransport } : undefined,
+              {
+                ...(adapterConfigDir ? { configDir: adapterConfigDir } : {}),
+                ...(effectiveCliId === 'antigravity' && listTransport ? { antigravityTransport: listTransport } : {}),
+              },
             );
           } catch (err) {
             logger.warn(`[${logTag}] /list-slash-command could not create adapter for ${effectiveCliId}: ${err instanceof Error ? err.message : String(err)}`);
@@ -8805,8 +8987,10 @@ export async function handleCommand(
           t('help.heading_session', undefined, loc),
           ...(helpCliId === 'atomcode'
             ? [t('cmd.effort.atomcode_usage', undefined, loc)]
-            : ['codex', 'codex-app'].includes(helpCliId)
-              ? [t('cmd.effort.usage', undefined, loc)] : []),
+            : helpCliId === 'qodercli'
+              ? [t('cmd.effort.qoder_usage', undefined, loc)]
+              : ['codex', 'codex-app'].includes(helpCliId)
+                ? [t('cmd.effort.usage', undefined, loc)] : []),
           t('help.close', { cliName }, loc),
           t('help.dismiss', undefined, loc),
           t('help.cleanup_wt', undefined, loc),
@@ -9110,6 +9294,7 @@ export async function startCodexAppThreadSession(
       delete current.session.cliLaunchMode;
       delete current.session.model;
       delete current.session.reasoningEffort;
+      delete current.session.qoderEffortIntent;
       current.session.serviceTier = 'inherit';
       delete current.session.agentFrozen;
     } else {
@@ -9328,6 +9513,52 @@ export async function discoverResumableSessionsForBot(
   }
 }
 
+interface ResumeImportLineage {
+  workingDir: DaemonSession['workingDir'];
+  hasHistory: boolean;
+  initForkSession?: boolean;
+  session: Pick<DaemonSession['session'],
+    | 'workingDir'
+    | 'cliSessionId'
+    | 'title'
+    | 'projectRouteRevision'
+    | 'projectImportSource'
+    | 'pendingSharedResumeImport'
+    | 'pendingSharedResumeImportGeneration'
+    | 'pendingSharedResumeImportPrevious'
+    | 'pendingForkSession'
+    | 'projectImportPending'>;
+}
+
+function captureResumeImportLineage(ds: DaemonSession): ResumeImportLineage {
+  return {
+    workingDir: ds.workingDir,
+    hasHistory: ds.hasHistory,
+    initForkSession: ds.initConfig?.forkSession,
+    session: {
+      workingDir: ds.session.workingDir,
+      cliSessionId: ds.session.cliSessionId,
+      title: ds.session.title,
+      projectRouteRevision: ds.session.projectRouteRevision,
+      projectImportSource: ds.session.projectImportSource,
+      pendingSharedResumeImport: ds.session.pendingSharedResumeImport,
+      pendingSharedResumeImportGeneration: ds.session.pendingSharedResumeImportGeneration,
+      pendingSharedResumeImportPrevious: ds.session.pendingSharedResumeImportPrevious
+        ? structuredClone(ds.session.pendingSharedResumeImportPrevious)
+        : undefined,
+      pendingForkSession: ds.session.pendingForkSession,
+      projectImportPending: ds.session.projectImportPending,
+    },
+  };
+}
+
+function applyResumeImportLineage(ds: DaemonSession, lineage: ResumeImportLineage): void {
+  ds.workingDir = lineage.workingDir;
+  ds.hasHistory = lineage.hasHistory;
+  if (ds.initConfig) ds.initConfig.forkSession = lineage.initForkSession;
+  Object.assign(ds.session, lineage.session);
+}
+
 /** Import (resume) a stored session into the current topic: re-spawn the bot's
  *  CLI via `--resume <cliSessionId>` in `cwd`. Mirrors the manual resume path —
  *  the worker owns the CLI (NOT an observe-adopt), so no `adoptedFrom` is set. */
@@ -9361,27 +9592,29 @@ export async function startResumeImportSession(
     }
     const owningAppId = current.larkAppId || larkAppId;
     const botConfig = owningAppId ? getBot(owningAppId).config : undefined;
-    const isolatedHome = owningAppId
-      ? isolatedAtomcodeHomeForSession({
-          larkAppId: owningAppId,
-          session: current.session,
-          initConfig: current.initConfig,
-          cliId: botConfig?.cliId,
-          botReadIsolation: botConfig?.readIsolation,
-          botWrapperCli: botConfig?.wrapperCli,
-          sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
-        })
-      : undefined;
-    if (isolatedHome && atomcodeResumeTargetExists({
-      cliSessionId: target.cliSessionId,
-      workingDir: target.cwd,
-      dataDir: isolatedHome,
-    }) !== true) {
+    if (isIsolatedResumeImportTargetUnavailable({
+      larkAppId: owningAppId,
+      session: current.session,
+      initConfig: current.initConfig,
+      cliId: botConfig?.cliId,
+      botReadIsolation: botConfig?.readIsolation,
+      botAssistantMode: botConfig?.assistantMode,
+      botWrapperCli: botConfig?.wrapperCli,
+      target,
+    })) {
       // Discovery scans the host home, but the worker's sandboxed Tier-1 probe
       // can only resume from the isolated home. Refuse BEFORE changing durable
       // state or claiming success; never silently demote an import to fresh.
       return { status: 'isolated_target_unavailable' as const, anchor: sessionAnchorId(current) };
     }
+    const previousLineage = captureResumeImportLineage(current);
+    const previousSession = { ...previousLineage.session };
+    delete previousSession.pendingSharedResumeImportPrevious;
+    current.session.pendingSharedResumeImportPrevious = {
+      ...previousSession,
+      workingDir: previousLineage.workingDir ?? previousLineage.session.workingDir ?? target.cwd,
+      hasHistory: previousLineage.hasHistory,
+    };
     current.workingDir = target.cwd;
     current.session.workingDir = target.cwd;
     current.session.cliSessionId = target.cliSessionId;
@@ -9401,16 +9634,96 @@ export async function startResumeImportSession(
     // sandboxed, matching restore semantics). Mark history so this is a resume.
     current.hasHistory = true;
     sessionStore.updateSession(current.session);
-    forkWorker(current, '', true);
+
+    const importedLineage = captureResumeImportLineage(current);
+    const importedRevision = current.session.projectRouteRevision;
+    const replies: Promise<void>[] = [];
+    const queueReply = (content: string): void => {
+      const reply = sessionReply(sessionAnchorId(current), content).then(() => undefined);
+      replies.push(reply);
+      void reply.catch(error => logger.warn(`[adopt] Failed to deliver resume-import reply: ${String(error)}`));
+    };
+    const importStillCurrent = (): boolean => (
+      current === ds
+      && current.session.status === 'active'
+      && deps.activeSessions.get(activeSessionKey(current)) === current
+      && current.session.projectRouteRevision === importedRevision
+      && current.session.cliSessionId === target.cliSessionId
+      && current.session.pendingSharedResumeImport === target.cliSessionId
+    );
+    const rollback = (): 'restored' | 'stale' | 'failed' => {
+      if (!importStillCurrent()) return 'stale';
+      applyResumeImportLineage(current, previousLineage);
+      try {
+        sessionStore.updateSession(current.session);
+      } catch (error) {
+        // Keep memory faithful to the last durable image if the compensating
+        // write fails; never pretend the old lineage was restored successfully.
+        applyResumeImportLineage(current, importedLineage);
+        logger.warn(`[adopt] Failed to roll back resume import: ${String(error)}`);
+        return 'failed';
+      }
+      noteProjectAssociationChanged(current.session);
+      return 'restored';
+    };
+    let admission: 'accepted' | 'deferred' | 'rejected' | undefined;
+    let deferredReplySent = false;
+    let terminal = false;
+    const succeed = (): void => {
+      if (terminal) return;
+      terminal = true;
+      queueReply(t('cmd.adopt.resume_success', {
+        cliName: sessionCliDisplayName(current), project, title: target.title || target.cliSessionId.slice(0, 8),
+      }, loc));
+    };
+    const reject = (): void => {
+      if (terminal) return;
+      terminal = true;
+      const outcome = rollback();
+      if (outcome === 'stale') return;
+      queueReply(t(outcome === 'failed'
+        ? 'cmd.adopt.resume_rollback_failed'
+        : 'cmd.adopt.resume_start_failed', { cliName: sessionCliDisplayName(current) }, loc));
+    };
+    let started: boolean;
+    try {
+      started = forkWorker(current, '', true, {
+        onAdmission: value => {
+          admission = value;
+          if (value === 'accepted') {
+            succeed();
+          } else if (value === 'rejected') {
+            reject();
+          } else if (!terminal && !deferredReplySent) {
+            deferredReplySent = true;
+            queueReply(t('cmd.adopt.resume_pending', { cliName: sessionCliDisplayName(current) }, loc));
+          }
+        },
+      });
+    } catch (error) {
+      logger.warn(`[adopt] Resume-import fork threw before admission: ${String(error)}`);
+      started = false;
+      reject();
+    }
     noteProjectAssociationChanged(current.session);
-    return { status: 'resumed' as const, anchor: sessionAnchorId(current) };
+    // Real forkWorker always reports a terminal/deferred admission. Preserve
+    // compatibility with older adapters/mocks while treating an explicit false
+    // without a callback as the rejection it represents.
+    if (!admission) {
+      if (started === false) reject();
+      else succeed();
+    }
+    return { status: 'resumed' as const, anchor: sessionAnchorId(current), replies };
   });
   if (resumed.status === 'gone') {
     await replyNoSession((content) => sessionReply(sessionAnchorId(ds), content), loc);
     return;
   }
   if (resumed.status === 'isolated_target_unavailable') {
-    await sessionReply(resumed.anchor, t('cmd.adopt.isolated_resume_unavailable', undefined, loc));
+    await sessionReply(
+      resumed.anchor,
+      t('cmd.adopt.isolated_resume_unavailable', { cliName: sessionCliDisplayName(ds) }, loc),
+    );
     return;
   }
   if (resumed.status === 'pending') {
@@ -9421,8 +9734,7 @@ export async function startResumeImportSession(
     return;
   }
 
-  const cliName = sessionCliDisplayName(ds);
-  await sessionReply(sessionAnchorId(ds), t('cmd.adopt.resume_success', { cliName, project, title: target.title || target.cliSessionId.slice(0, 8) }, loc));
+  await Promise.all(resumed.replies);
 }
 
 /** Freeze the command's source before attachment preparation or panel delivery. */
@@ -9785,13 +10097,21 @@ export async function startForkSubtopicSession(
   }
 }
 
+function invocationThreadRoot(deps: CommandHandlerDeps): string | undefined {
+  return deps.invocationReplyTarget?.mode === 'thread' ? deps.invocationReplyTarget.rootMessageId : undefined;
+}
+
 /** Re-post the parent session's fork panel at the bottom of the topic. Reading
  *  each child row from the store keeps `/forklist` status current without
  *  coupling child lifecycle to its parent. */
 async function upsertForkPanelCard(
   parentDs: DaemonSession,
   loc: Locale,
-  opts?: { allowEmpty?: boolean; preferredReplyToMessageId?: string; sourceOptions?: OutboundMessageOptions },
+  opts?: {
+    allowEmpty?: boolean; preferredReplyToMessageId?: string; sourceOptions?: OutboundMessageOptions;
+    /** Flat DM only: root of the native DM topic the command was sent in. */
+    dmTopicRootId?: string;
+  },
 ): Promise<void> {
   const appId = parentDs.larkAppId;
   const chatId = parentDs.chatId;
@@ -9822,12 +10142,18 @@ async function upsertForkPanelCard(
   const rootId = parentDs.session.rootMessageId?.startsWith('oc_')
     ? undefined : parentDs.session.rootMessageId;
   // 扁平私聊（p2pMode=chat）的 /forklist：命令消息是 DM 顶层消息，对它
-  // reply_in_thread 会凭空开一个把面板装进去的新话题。父会话 root 又是
-  // chatId（oc_，无法 reply）。直接平坦发到 DM，与 /fork 成功时的面板同形。
+  // reply_in_thread 会凭空开一个把面板装进去的新话题。父会话 root 是 chatId
+  // （oc_，无法 reply），或这段 DM 的第一条消息（om_）——回复它同样会在那条
+  // 旧消息下开话题，把面板藏进去。顶层命令直接平坦发到 DM；在 DM 原生话题里
+  // 发的命令回到那个话题。
   const flatP2pParent = parentDs.chatType === 'p2p' && parentDs.scope === 'chat';
   const replyTargets: string[] = [];
-  if (!flatP2pParent && opts?.preferredReplyToMessageId) replyTargets.push(opts?.preferredReplyToMessageId);
-  if (rootId && rootId !== opts?.preferredReplyToMessageId) replyTargets.push(rootId);
+  if (flatP2pParent) {
+    if (opts?.dmTopicRootId) replyTargets.push(opts.dmTopicRootId);
+  } else {
+    if (opts?.preferredReplyToMessageId) replyTargets.push(opts?.preferredReplyToMessageId);
+    if (rootId && rootId !== opts?.preferredReplyToMessageId) replyTargets.push(rootId);
+  }
   let cardId: string | undefined;
   for (const target of replyTargets) {
     try {
@@ -9844,7 +10170,7 @@ async function upsertForkPanelCard(
     }
   }
   if (!cardId) {
-    logger.warn('[fork-panel] all reply targets failed; falling back to a flat chat message');
+    if (replyTargets.length) logger.warn('[fork-panel] all reply targets failed; falling back to a flat chat message');
     try {
       cardId = sourceOptions
         ? await sendMessage(appId, chatId, cardBody, 'interactive', undefined, undefined, sourceOptions)
@@ -9852,7 +10178,7 @@ async function upsertForkPanelCard(
     } catch (sendErr) {
       if (stopOnFailure) throw sendErr;
       logger.warn(
-        `[fork-panel] failed to post panel card via both reply and flat send: `
+        `[fork-panel] failed to post panel card via ${replyTargets.length ? 'both reply and flat send' : 'flat send'}: `
         + `${sendErr instanceof Error ? sendErr.message : sendErr}`,
       );
     }

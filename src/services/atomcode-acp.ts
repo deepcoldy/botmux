@@ -14,8 +14,13 @@ const ATOMCODE_ACP_GATEWAY_ADAPTER = {
 
 type Json = Record<string, any>;
 
-const MAX_EARLY_CONFIG_UPDATES = 32;
+const MAX_EARLY_UPDATES = 32;
 const MAX_RUNTIME_MODEL_CHARS = 256;
+const MAX_SESSION_TITLE_CHARS = 512;
+const MAX_SESSION_UPDATED_AT_CHARS = 128;
+const MAX_COST_CURRENCY_CHARS = 16;
+const MAX_STDERR_DIAGNOSTICS_BYTES = 16_384;
+const MAX_STDERR_ERROR_SNIPPET_CHARS = 512;
 
 export const ATOMCODE_FINAL_MAX_BYTES = 8_000_000;
 // Per-line NDJSON cap measured on the WIRE bytes of one JSON-RPC message. The
@@ -37,7 +42,7 @@ const LIVE_CONFIG_TIMEOUT_MS = 6_000;
 const CLOSE_REQUEST_TIMEOUT_MS = 6_000;
 // Brief cooperative window after `session/cancel` so AtomCode can drop its
 // `setsid()` bash tool children before we SIGTERM the ACP process group.
-const CANCEL_GRACE_TIMEOUT_MS = 1_500;
+export const CANCEL_GRACE_TIMEOUT_MS = 1_500;
 const GRACEFUL_EXIT_TIMEOUT_MS = 1_500;
 // Bounded cross-process lease-contention retry window on session/resume|load.
 // Covers an overlapping retiring runner's graceful teardown ceiling
@@ -76,6 +81,26 @@ export interface AtomcodeAcpRuntime {
   reasoningEffort?: CodexReasoningEffort;
 }
 
+export interface AtomcodeAcpSessionInfo {
+  /** Session title. `null` means the agent explicitly cleared it (ACP v1). */
+  title?: string | null;
+  /** ISO 8601 last-activity timestamp. `null` means explicitly cleared (ACP v1). */
+  updatedAt?: string | null;
+}
+
+export interface AtomcodeAcpUsageUpdate {
+  used?: number;
+  size?: number;
+  percentUsed?: number;
+  costAmount?: number;
+  costCurrency?: string;
+  credits?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+}
+
 export interface AtomcodeAcpSessionOptions {
   executable: string;
   cwd: string;
@@ -92,13 +117,27 @@ export interface AtomcodeAcpSessionOptions {
   onRuntime?: (runtime: AtomcodeAcpRuntime) => void;
   /** Server-acknowledged reasoning effort (`null` when ACP reports `off` or an unrecognised value). */
   onReasoningEffort?: (effort: CodexReasoningEffort | null) => void;
+  /** Live ACP `session_info_update` notifications (title / updatedAt, preserving ACP v1 `null` clear). */
+  onSessionInfo?: (info: AtomcodeAcpSessionInfo) => void;
+  /** Live ACP `usage_update` notifications (context occupancy / cost / tokens). */
+  onUsageUpdate?: (usage: AtomcodeAcpUsageUpdate) => void;
   /** Non-fatal setup diagnostics (for example MCP Gateway config warnings). */
   onWarning?: (warning: string) => void;
+  /** Optional low-level observer invoked for decoded `stderr` chunks from the ACP child. */
+  onStderr?: (chunk: string) => void;
+  /** Optional low-level observer invoked for each raw chunk written to the ACP
+   *  subprocess's `stdin.write()`. Intended for diagnostics/tests asserting exact
+   *  write boundaries; zero overhead when omitted. */
+  onStdinWrite?: (chunk: string) => void;
 }
 
 export interface AtomcodeAcpResult {
   sessionId: string;
   content: string;
+  /** Wire stopReason of the settled prompt turn (e.g. `end_turn`, `cancelled`). */
+  stopReason?: string;
+  latestUsage?: AtomcodeAcpUsageUpdate;
+  sessionInfo?: AtomcodeAcpSessionInfo;
 }
 
 export interface AtomcodeLiveConfigResult {
@@ -109,6 +148,172 @@ export interface AtomcodeLiveConfigResult {
 
 const isObject = (value: unknown): value is Json =>
   !!value && typeof value === 'object' && !Array.isArray(value);
+
+const isPresent = (value: unknown): boolean =>
+  value !== undefined && value !== null;
+
+function sanitizeSingleLineText(raw: unknown, maxChars: number): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, '')
+    .trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > maxChars ? cleaned.slice(0, maxChars) : cleaned;
+}
+
+function parseNonNegativeFinite(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function parseNonNegativeInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function roundPercent(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function isSessionMetadataUpdate(sessionUpdate: unknown): boolean {
+  return sessionUpdate === 'config_option_update'
+    || sessionUpdate === 'session_info_update'
+    || sessionUpdate === 'usage_update';
+}
+
+/** Normalize an ACP `session_info_update` payload into a partial patch.
+ *  ACP v1 types `title`/`updatedAt` as `string | null` with "Set to null to
+ *  clear": an explicit `null` is preserved as a `null` patch field, while an
+ *  absent or malformed value omits the field so the merged snapshot keeps the
+ *  previous value. Returns `undefined` when no usable field is present. */
+export function normalizeAtomcodeAcpSessionInfoUpdate(update: unknown): AtomcodeAcpSessionInfo | undefined {
+  if (!isObject(update)) return undefined;
+  const patch: AtomcodeAcpSessionInfo = {};
+  if (Object.hasOwn(update, 'title')) {
+    if (update.title === null) {
+      patch.title = null;
+    } else {
+      const title = sanitizeSingleLineText(update.title, MAX_SESSION_TITLE_CHARS);
+      if (title !== undefined) patch.title = title;
+    }
+  }
+  if (Object.hasOwn(update, 'updatedAt')) {
+    if (update.updatedAt === null) {
+      patch.updatedAt = null;
+    } else {
+      const updatedAt = sanitizeSingleLineText(update.updatedAt, MAX_SESSION_UPDATED_AT_CHARS);
+      if (updatedAt !== undefined) patch.updatedAt = updatedAt;
+    }
+  }
+  return Object.keys(patch).length > 0 ? patch : undefined;
+}
+
+/** Normalize an ACP v1 / AtomCode `usage_update` payload with strict uint64
+ *  integer checks for `used`/`size` (including safe `size === 0`) and finite
+ *  bounds for optional cost/token fields. Returns `undefined` when no valid
+ *  usage fields are present. */
+export function normalizeAtomcodeAcpUsageUpdate(update: unknown): AtomcodeAcpUsageUpdate | undefined {
+  if (!isObject(update)) return undefined;
+  const meta = isObject(update._meta) ? update._meta : undefined;
+  const quota = isObject(meta?.quota) ? meta.quota : undefined;
+  const tokenCount = isObject(quota?.token_count) ? quota.token_count : undefined;
+  const nestedUsage = isObject(update.usage) ? update.usage : undefined;
+
+  const out: AtomcodeAcpUsageUpdate = {};
+
+  const hasUsed = isPresent(update.used);
+  const hasSize = isPresent(update.size);
+  const used = parseNonNegativeInt(update.used);
+  const size = parseNonNegativeInt(update.size);
+  const pairValid = (!hasUsed && !hasSize)
+    || (hasUsed && hasSize && used !== undefined && size !== undefined);
+  if (pairValid) {
+    if (used !== undefined) out.used = used;
+    if (size !== undefined) out.size = size;
+  }
+
+  const rawPercent = isPresent(update.percentUsed) ? update.percentUsed : meta?.percentUsed;
+  const rawRatio = isPresent(update.contextUsageRatio)
+    ? update.contextUsageRatio
+    : isPresent(update.context_usage_ratio)
+      ? update.context_usage_ratio
+      : isPresent(meta?.contextUsageRatio)
+        ? meta?.contextUsageRatio
+        : meta?.context_usage_ratio;
+
+  if (isPresent(rawPercent)) {
+    if (typeof rawPercent === 'number' && Number.isFinite(rawPercent) && rawPercent >= 0 && rawPercent <= 100) {
+      out.percentUsed = roundPercent(rawPercent);
+    }
+  } else if (isPresent(rawRatio)) {
+    if (typeof rawRatio === 'number' && Number.isFinite(rawRatio) && rawRatio >= 0 && rawRatio <= 1) {
+      out.percentUsed = roundPercent(rawRatio * 100);
+    }
+  } else if (out.used !== undefined && out.size !== undefined && out.size > 0) {
+    out.percentUsed = Math.min(100, roundPercent((out.used / out.size) * 100));
+  }
+
+  if (isObject(update.cost)) {
+    const amount = parseNonNegativeFinite(update.cost.amount);
+    const currency = sanitizeSingleLineText(update.cost.currency, MAX_COST_CURRENCY_CHARS);
+    if (amount !== undefined && currency !== undefined) {
+      out.costAmount = amount;
+      out.costCurrency = currency;
+    }
+  }
+
+  const rawCredits = isPresent(update.credits)
+    ? update.credits
+    : isPresent(meta?.credits)
+      ? meta?.credits
+      : isPresent(quota?.total_credits)
+        ? quota?.total_credits
+        : quota?.credits;
+  const credits = parseNonNegativeFinite(rawCredits);
+  if (credits !== undefined) out.credits = credits;
+
+  const inputTokens = parseNonNegativeInt(
+    update.inputTokens
+      ?? update.input_tokens
+      ?? nestedUsage?.inputTokens
+      ?? nestedUsage?.input_tokens
+      ?? tokenCount?.input_tokens,
+  );
+  const outputTokens = parseNonNegativeInt(
+    update.outputTokens
+      ?? update.output_tokens
+      ?? nestedUsage?.outputTokens
+      ?? nestedUsage?.output_tokens
+      ?? tokenCount?.output_tokens,
+  );
+  const cacheReadTokens = parseNonNegativeInt(
+    update.cacheReadTokens
+      ?? update.cachedReadTokens
+      ?? update.cache_read_tokens
+      ?? update.cache_read_input_tokens
+      ?? nestedUsage?.cacheReadTokens
+      ?? nestedUsage?.cachedReadTokens
+      ?? nestedUsage?.cache_read_tokens
+      ?? nestedUsage?.cache_read_input_tokens
+      ?? tokenCount?.cache_read_input_tokens,
+  );
+  const cacheWriteTokens = parseNonNegativeInt(
+    update.cacheWriteTokens
+      ?? update.cachedWriteTokens
+      ?? update.cache_write_tokens
+      ?? update.cache_creation_input_tokens
+      ?? nestedUsage?.cacheWriteTokens
+      ?? nestedUsage?.cachedWriteTokens
+      ?? nestedUsage?.cache_write_tokens
+      ?? nestedUsage?.cache_creation_input_tokens
+      ?? tokenCount?.cache_creation_input_tokens,
+  );
+  if (inputTokens !== undefined) out.inputTokens = inputTokens;
+  if (outputTokens !== undefined) out.outputTokens = outputTokens;
+  if (cacheReadTokens !== undefined) out.cacheReadTokens = cacheReadTokens;
+  if (cacheWriteTokens !== undefined) out.cacheWriteTokens = cacheWriteTokens;
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 
 function atomcodeAcpConfigOption(options: readonly Json[], id: string, category: string): Json | undefined {
   return options.find(option => option.id === id)
@@ -128,15 +333,33 @@ export function parseAtomcodeIdleTimeout(raw: string | undefined): number {
 }
 
 /** Split NDJSON lines by byte delimiter so multi-byte UTF-8 characters can span reads. */
-export function createAtomcodeFrameReader(onLine: (line: string) => void | boolean) {
+export function createAtomcodeFrameReader(
+  onLine: (line: string) => void | boolean,
+  maxFrameBytes: number = MAX_FRAME_BYTES,
+) {
+  if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0) {
+    throw new Error('invalid_atomcode_max_frame_bytes');
+  }
   let frameBytes = 0;
   let fragments: Buffer[] = [];
+  let discardingOversized = false;
   return (chunk: Buffer): void => {
     for (let start = 0; start < chunk.length;) {
       const end = chunk.indexOf(0x0a, start);
+      if (discardingOversized) {
+        if (end < 0) return;
+        discardingOversized = false;
+        start = end + 1;
+        continue;
+      }
       const part = chunk.subarray(start, end < 0 ? chunk.length : end);
       frameBytes += part.length;
-      if (frameBytes > MAX_FRAME_BYTES) throw new Error('atomcode_acp_frame_limit');
+      if (frameBytes > maxFrameBytes) {
+        fragments = [];
+        frameBytes = 0;
+        discardingOversized = end < 0;
+        throw new Error('atomcode_acp_frame_limit');
+      }
       if (part.length) fragments.push(part);
       if (end < 0) return;
       const line = Buffer.concat(fragments, frameBytes).toString('utf8');
@@ -163,6 +386,7 @@ interface ActiveTurnState {
   turnLifetime: AbortController;
   inputSignal: AbortSignal;
   aborted: boolean;
+  cancelRequested: boolean;
   closed: boolean;
   interactionPending: boolean;
   content: string;
@@ -170,6 +394,7 @@ interface ActiveTurnState {
   messageId?: string;
   nextMessage: boolean;
   incoming: Map<number | string, 'elicitation/create' | 'session/request_permission'>;
+  cancelTimer?: ReturnType<typeof setTimeout>;
   turnSettled: Promise<void>;
   resolveTurnSettled: () => void;
   onUpdate?: (update: Json) => void;
@@ -187,7 +412,12 @@ interface OpenConnectionOptions {
   permission: 'full' | 'smart';
   onSession?: (sessionId: string) => void;
   onRuntimeState?: (runtime: AtomcodeAcpRuntime, effort: CodexReasoningEffort | null | undefined, force?: boolean) => void;
+  onSessionInfo?: (info: AtomcodeAcpSessionInfo) => void;
+  onUsageUpdate?: (usage: AtomcodeAcpUsageUpdate) => void;
   onWarning?: (warning: string) => void;
+  onStderr?: (chunk: string) => void;
+  onClosedStderr?: (stderr: string) => void;
+  onStdinWrite?: (chunk: string) => void;
   onDisconnected?: () => void;
 }
 
@@ -254,10 +484,20 @@ class AtomcodeAcpConnection {
   private readonly pending = new Map<number, PendingRpc>();
   private readonly exited: Promise<void>;
   private readonly onRuntimeState?: (runtime: AtomcodeAcpRuntime, effort: CodexReasoningEffort | null | undefined, force?: boolean) => void;
+  private readonly onSessionInfo?: (info: AtomcodeAcpSessionInfo) => void;
+  private readonly onUsageUpdate?: (usage: AtomcodeAcpUsageUpdate) => void;
+  private readonly onStderr?: (chunk: string) => void;
+  private readonly onStdinWrite?: (chunk: string) => void;
   private readonly onDisconnected?: () => void;
-  private readonly earlyConfigUpdates: Json[] = [];
+  private readonly earlyUpdates: Json[] = [];
+  private stderrChunks: Buffer[] = [];
+  private stderrBytes = 0;
 
   private sessionId = '';
+  // Two-phase session commit gate: metadata arriving before session/new|resume|load
+  // commits stays buffered in `earlyUpdates` so a failed resume/load never leaks
+  // target metadata into runtime/usage/title observers.
+  private sessionCommitted = false;
   private canClose = false;
   private nextId = 1;
   private childExited = false;
@@ -276,6 +516,8 @@ class AtomcodeAcpConnection {
   private configOptions: Json[] = [];
   private runtime: AtomcodeAcpRuntime = {};
   private latestReasoningEffort: CodexReasoningEffort | null | undefined;
+  private sessionInfoSnapshot?: AtomcodeAcpSessionInfo;
+  private latestUsageSnapshot?: AtomcodeAcpUsageUpdate;
   // Hold runtime announcements until open() finishes all configure() RPCs so
   // pre-config defaults or failed handshakes never flicker onto the card.
   private runtimeSettled = false;
@@ -292,6 +534,10 @@ class AtomcodeAcpConnection {
     ];
     this.child = spawnOwnedModelProcess(opts.executable, cliArgs, { cwd: opts.cwd, env });
     this.onRuntimeState = opts.onRuntimeState;
+    this.onSessionInfo = opts.onSessionInfo;
+    this.onUsageUpdate = opts.onUsageUpdate;
+    this.onStderr = opts.onStderr;
+    this.onStdinWrite = opts.onStdinWrite;
     this.onDisconnected = opts.onDisconnected;
     let markExited!: () => void;
     this.exited = new Promise<void>(resolve => {
@@ -307,7 +553,7 @@ class AtomcodeAcpConnection {
       this.exitDrainTimer = undefined;
       this.exitDrainDeadline = undefined;
       this.destroyStreams();
-      if (!this.wireClosed) this.fail(new Error('atomcode_acp_process_exited'));
+      if (!this.wireClosed) this.fail(this.formatExitError('atomcode_acp_process_exited'));
     };
 
     const scheduleExitDrain = () => {
@@ -323,7 +569,21 @@ class AtomcodeAcpConnection {
     };
 
     const readFrames = createAtomcodeFrameReader(line => {
-      this.handleMessage(JSON.parse(line));
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        // Plain-text stdout noise (CLI/plugin banners) is safe to ignore. A
+        // line that looks like a JSON object/array but fails to parse is a
+        // corrupted JSON-RPC frame: fail closed so a lost prompt response does
+        // not leave the timeout-less prompt RPC pending forever (R2 P2-2).
+        const trimmedStart = line.trimStart();
+        if (trimmedStart.startsWith('{') || trimmedStart.startsWith('[')) {
+          throw new Error('atomcode_acp_frame_invalid_json');
+        }
+        return !this.failure && !this.wireClosed;
+      }
+      this.handleMessage(parsed);
       return !this.failure && !this.wireClosed;
     });
     this.child.stdout.on('data', (chunk: Buffer) => {
@@ -338,13 +598,28 @@ class AtomcodeAcpConnection {
         scheduleExitDrain();
       }
     });
-    // Settle immediately on stdout EOF after exit even if a detached grandchild still holds stderr open.
+    const streamsDrained = () =>
+      (this.child.stdout.readableEnded || this.child.stdout.destroyed)
+      && (this.child.stderr.readableEnded || this.child.stderr.destroyed);
+    // Settle immediately once both stdout and stderr reach EOF after exit; if a
+    // detached grandchild still holds a pipe open, scheduleExitDrain bounds teardown.
     this.child.stdout.once('end', () => {
-      if (this.childExited) finalizeExitFailure();
+      if (this.childExited && streamsDrained()) finalizeExitFailure();
     });
-    // Drain stderr without retaining it so verbose tool diagnostics cannot exhaust memory or block the pipe.
-    this.child.stderr.resume();
-    this.child.stdin.on('error', () => this.fail(new Error('atomcode_acp_transport_closed')));
+    // Retain a bounded 16 KiB tail ring buffer of stderr so exit/crash errors carry actionable diagnostics.
+    this.child.stderr.on('data', (chunk: Buffer) => {
+      this.recordStderr(chunk);
+      if (this.onStderr) {
+        try { this.onStderr(chunk.toString('utf8')); } catch { /* diagnostics must not break ACP */ }
+      }
+      if (this.childExited && this.exitDrainTimer && !this.wireClosed && !this.failure) {
+        scheduleExitDrain();
+      }
+    });
+    this.child.stderr.once('end', () => {
+      if (this.childExited && streamsDrained()) finalizeExitFailure();
+    });
+    this.child.stdin.on('error', () => this.fail(this.formatExitError('atomcode_acp_transport_closed')));
     this.child.stdout.on('error', () => { /* ignore errors after bounded pipe destroy */ });
     this.child.stderr.on('error', () => { /* ignore errors after bounded pipe destroy */ });
     this.child.on('error', () => {
@@ -354,8 +629,8 @@ class AtomcodeAcpConnection {
     });
     // Track OS process exit separately from stdio 'close': a detached grandchild
     // that inherited stdout/stderr can prevent 'close' from ever firing after the
-    // ACP process itself has exited. Give in-flight RPCs only a bounded idle drain
-    // window for buffered stdout frames before destroying pipes and failing RPCs.
+    // ACP process itself has exited. Give in-flight RPCs and crash stderr only a
+    // bounded idle drain window before destroying pipes and failing RPCs.
     this.child.once('exit', () => {
       markExited();
       try { this.child.stdin.destroy(); } catch { /* ignore */ }
@@ -363,9 +638,7 @@ class AtomcodeAcpConnection {
         this.destroyStreams();
         return;
       }
-      if ((this.pending.size === 0 && !this.activeTurn)
-        || this.child.stdout.readableEnded
-        || this.child.stdout.destroyed) {
+      if (streamsDrained() || (this.pending.size === 0 && !this.activeTurn && this.stderrBytes === 0 && (this.child.stderr.readableEnded || this.child.stderr.destroyed))) {
         finalizeExitFailure();
       } else {
         scheduleExitDrain();
@@ -420,7 +693,7 @@ class AtomcodeAcpConnection {
           // Observe synchronously inside handleMessage so coalesced post-response
           // config_option_update frames in the same stdout chunk apply in wire order.
           if (result.sessionId === undefined || result.sessionId === conn.sessionId) {
-            conn.observeConfigState(result);
+            conn.commitSessionMetadata(result);
           }
         });
         if (control.sessionId !== undefined && control.sessionId !== conn.sessionId) {
@@ -433,8 +706,7 @@ class AtomcodeAcpConnection {
             // Pre-response notifications belong before the response in wire order;
             // binding sessionId here ensures post-response notifications in the same
             // stdout chunk apply right after this response.
-            conn.drainEarlyConfigUpdates();
-            conn.observeConfigState(result);
+            conn.commitSessionMetadata(result);
           }
         });
         if (typeof control.sessionId !== 'string' || !control.sessionId) {
@@ -470,6 +742,8 @@ class AtomcodeAcpConnection {
       return conn;
     } catch (error) {
       await conn.close(false);
+      const tail = conn.getStderrDiagnostics();
+      if (tail) opts.onClosedStderr?.(tail);
       throw error;
     } finally {
       signal.removeEventListener('abort', onOpenAbort);
@@ -482,10 +756,16 @@ class AtomcodeAcpConnection {
       && !this.wireClosed
       && !this.childExited
       && !this.activeTurn
+      && this.pending.size === 0
       && this.child.exitCode === null
       && this.child.signalCode === null
       && !this.child.stdin.destroyed
       && !this.child.stdin.writableEnded;
+  }
+
+  getStderrDiagnostics(): string {
+    if (!this.stderrChunks.length) return '';
+    return Buffer.concat(this.stderrChunks, this.stderrBytes).toString('utf8');
   }
 
   /** Advertised option values for a config option (filtered to BotMux reasoning
@@ -556,9 +836,10 @@ class AtomcodeAcpConnection {
   }
 
   /** Execute a single `session/prompt` turn on this live connection. Leaves
-   *  the connection warm on `end_turn`; any error, abort, or non-`end_turn`
-   *  stop reason tears down the entire process group so neither wire framing
-   *  nor child tool processes can poison subsequent turns. */
+   *  the connection warm on `end_turn` and on cooperative `session/cancel`
+   *  settling cleanly with `stopReason: 'cancelled'`; any other error, timeout,
+   *  or transport failure tears down the entire process group so neither wire
+   *  framing nor child tool processes can poison subsequent turns. */
   async prompt(turn: AtomcodeAcpTurnOptions, signal: AbortSignal): Promise<AtomcodeAcpResult> {
     signal.throwIfAborted();
     if (!this.isReusable()) {
@@ -573,6 +854,7 @@ class AtomcodeAcpConnection {
       turnLifetime,
       inputSignal,
       aborted: false,
+      cancelRequested: false,
       closed: false,
       interactionPending: false,
       content: '',
@@ -588,39 +870,14 @@ class AtomcodeAcpConnection {
     };
     this.activeTurn = state;
 
-    let cancelTimer: ReturnType<typeof setTimeout> | undefined;
     const onTurnAbort = () => {
       if (state.aborted) return;
       state.aborted = true;
-      turnLifetime.abort(new Error('atomcode_acp_aborted'));
-      if (this.sessionId && this.activeTurn === state && !this.failure && !this.wireClosed) {
-        try {
-          // Unpark any server-initiated permission/form RPC before session/cancel so
-          // AtomCode's inline turn loop does not stay blocked until CANCEL_GRACE_TIMEOUT_MS.
-          for (const [reqId, reqMethod] of state.incoming) {
-            const cancelResult = reqMethod === 'session/request_permission'
-              ? { outcome: { outcome: 'cancelled' } }
-              : { action: 'cancel' };
-            this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: reqId, result: cancelResult })}\n`);
-          }
-          state.incoming.clear();
-          this.child.stdin.write(`${JSON.stringify({
-            jsonrpc: '2.0',
-            method: 'session/cancel',
-            params: { sessionId: this.sessionId },
-          })}\n`);
-          // Allow AtomCode to process `session/cancel` and drop `setsid()` bash
-          // children before escalating to SIGTERM on the ACP process group.
-          cancelTimer = setTimeout(() => this.fail(new Error('atomcode_acp_aborted')), CANCEL_GRACE_TIMEOUT_MS);
-          cancelTimer.unref?.();
-          return;
-        } catch { /* fall through to immediate teardown */ }
-      }
-      this.fail(new Error('atomcode_acp_aborted'));
+      this.dispatchCancelNotification(state);
     };
     signal.addEventListener('abort', onTurnAbort, { once: true });
 
-    let succeeded = false;
+    let keepConnectionHealthy = false;
     try {
       if (signal.aborted) onTurnAbort();
       const result = await this.request(
@@ -628,19 +885,55 @@ class AtomcodeAcpConnection {
         { sessionId: this.sessionId, prompt: [{ type: 'text', text: turn.content }] },
         false,
       );
-      if (state.aborted || signal.aborted) {
+      if (this.failure) {
+        throw this.failure;
+      }
+      if (state.incoming.size) {
+        throw new Error('atomcode_acp_question_incomplete');
+      }
+      if (state.aborted || signal.aborted || state.cancelRequested) {
+        // Cooperative cancel settled cleanly within the grace window: keep the warm
+        // ACP process and in-session state reusable for the next turn while still
+        // honoring the AbortSignal rejection contract.
+        if (result.stopReason === 'cancelled' && !this.failure && !this.wireClosed && !this.closingRequested) {
+          keepConnectionHealthy = true;
+        }
         throw new Error('atomcode_acp_aborted');
       }
-      if (state.incoming.size || this.failure || state.inputSignal.aborted) {
+      if (state.inputSignal.aborted) {
         throw this.failure ?? new Error('atomcode_acp_question_incomplete');
+      }
+      // Defensive compatibility for a clean `cancelled` settlement without a
+      // local abort (no AbortSignal abort, no session/cancel notification).
+      // AtomCode v5.2.9 source shows Ask cancels degrade to declined/deny tool
+      // results and the turn continues (end_turn); a whole-turn `cancelled`
+      // comes from the Cancel path (which the abort branch above handles). But
+      // the ACP wire allows this shape and qoder settles it on its success
+      // path, so keep the warm process and hand the reason to the runner for a
+      // cancelled final. Other non-`end_turn` reasons stay fatal.
+      if (result.stopReason === 'cancelled') {
+        keepConnectionHealthy = true;
+        return {
+          sessionId: this.sessionId,
+          content: state.content,
+          stopReason: 'cancelled',
+          ...(this.latestUsageSnapshot ? { latestUsage: { ...this.latestUsageSnapshot } } : {}),
+          ...(this.sessionInfoSnapshot ? { sessionInfo: { ...this.sessionInfoSnapshot } } : {}),
+        };
       }
       if (result.stopReason !== 'end_turn') {
         throw new Error(`atomcode ACP 执行未完成：${result.stopReason ?? 'unknown'}`);
       }
-      succeeded = true;
-      return { sessionId: this.sessionId, content: state.content };
+      keepConnectionHealthy = true;
+      return {
+        sessionId: this.sessionId,
+        content: state.content,
+        ...(this.latestUsageSnapshot ? { latestUsage: { ...this.latestUsageSnapshot } } : {}),
+        ...(this.sessionInfoSnapshot ? { sessionInfo: { ...this.sessionInfoSnapshot } } : {}),
+      };
     } finally {
-      clearTimeout(cancelTimer);
+      clearTimeout(state.cancelTimer);
+      state.cancelTimer = undefined;
       signal.removeEventListener('abort', onTurnAbort);
       // Mark the turn closed and flush interaction-pending synchronously so a
       // late-settling onUserInput from this turn cannot flip the next turn's budget state.
@@ -654,11 +947,53 @@ class AtomcodeAcpConnection {
       // Resolve turnSettled BEFORE awaiting close(false) so a concurrent close(true)
       // waiting on cooperative cancel cannot deadlock with this finally block.
       state.resolveTurnSettled();
-      if (!succeeded) {
+      if (!keepConnectionHealthy) {
         turnLifetime.abort(new Error('atomcode_acp_closed'));
         await this.close(false);
       }
     }
+  }
+
+  private writeCoalescedCancel(state: ActiveTurnState): void {
+    // Coalesce all pending interaction-cancel responses and `session/cancel`
+    // into a single `stdin.write` call so AtomCode cannot act on an unparked
+    // interaction before `session/cancel` reaches the pipe.
+    const frames: string[] = [];
+    for (const [reqId, reqMethod] of state.incoming) {
+      const cancelResult = reqMethod === 'session/request_permission'
+        ? { outcome: { outcome: 'cancelled' } }
+        : { action: 'cancel' };
+      frames.push(`${JSON.stringify({ jsonrpc: '2.0', id: reqId, result: cancelResult })}\n`);
+    }
+    state.incoming.clear();
+    frames.push(`${JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/cancel',
+      params: { sessionId: this.sessionId },
+    })}\n`);
+    this.writeStdin(frames.join(''));
+  }
+
+  private dispatchCancelNotification(state: ActiveTurnState): boolean {
+    if (state.closed) return false;
+    if (!state.turnLifetime.signal.aborted) {
+      state.turnLifetime.abort(new Error('atomcode_acp_aborted'));
+    }
+    if (state.cancelRequested) return true;
+    state.cancelRequested = true;
+    if (this.sessionId && this.activeTurn === state && !this.failure && !this.wireClosed
+      && !this.child.stdin.destroyed && !this.child.stdin.writableEnded) {
+      try {
+        this.writeCoalescedCancel(state);
+        // Allow AtomCode to process `session/cancel` and drop `setsid()` bash
+        // children before escalating to SIGTERM on the ACP process group.
+        state.cancelTimer = setTimeout(() => this.fail(new Error('atomcode_acp_aborted')), CANCEL_GRACE_TIMEOUT_MS);
+        state.cancelTimer.unref?.();
+        return true;
+      } catch { /* fall through to immediate teardown */ }
+    }
+    this.fail(new Error('atomcode_acp_aborted'));
+    return false;
   }
 
   /** Idempotently tear down this connection. When `graceful` is true and no
@@ -670,18 +1005,18 @@ class AtomcodeAcpConnection {
     this.closingRequested = true;
     // Wait for cooperative cancel when close(true) follows lifecycle.abort() on an active turn,
     // so AtomCode can drop its setsid() bash children instead of being SIGKILL'd at 1ms.
-    const cooperativeCancel = graceful && this.activeTurn?.aborted ? this.activeTurn.turnSettled : undefined;
+    const cooperativeCancel = graceful && this.activeTurn && (this.activeTurn.aborted || this.activeTurn.cancelRequested)
+      ? this.activeTurn.turnSettled
+      : undefined;
     // Never wait on idle session/close while a prompt or human-input round-trip is active;
     // cancel immediately so blocked onUserInput handlers unblock without stalling.
     const effectiveGraceful = graceful && !this.activeTurn;
     if (!effectiveGraceful && !cooperativeCancel) {
-      if (this.activeTurn && !this.activeTurn.aborted && this.sessionId && !this.failure && !this.wireClosed) {
+      if (this.activeTurn && !this.activeTurn.cancelRequested && this.sessionId && !this.failure && !this.wireClosed
+        && !this.child.stdin.destroyed && !this.child.stdin.writableEnded) {
+        this.activeTurn.cancelRequested = true;
         try {
-          this.child.stdin.write(`${JSON.stringify({
-            jsonrpc: '2.0',
-            method: 'session/cancel',
-            params: { sessionId: this.sessionId },
-          })}\n`);
+          this.writeCoalescedCancel(this.activeTurn);
         } catch { /* process teardown follows */ }
       }
       // Escalate an in-flight graceful close, cooperative cancel, or post-EOF grace wait immediately.
@@ -766,6 +1101,45 @@ class AtomcodeAcpConnection {
     }
   }
 
+  private recordStderr(chunk: Buffer): void {
+    if (!chunk.length) return;
+    if (chunk.length >= MAX_STDERR_DIAGNOSTICS_BYTES) {
+      const tail = Buffer.from(chunk.subarray(chunk.length - MAX_STDERR_DIAGNOSTICS_BYTES));
+      this.stderrChunks = [tail];
+      this.stderrBytes = tail.length;
+      return;
+    }
+    this.stderrChunks.push(Buffer.from(chunk));
+    this.stderrBytes += chunk.length;
+    while (this.stderrBytes > MAX_STDERR_DIAGNOSTICS_BYTES && this.stderrChunks.length > 0) {
+      const excess = this.stderrBytes - MAX_STDERR_DIAGNOSTICS_BYTES;
+      const head = this.stderrChunks[0]!;
+      if (head.length <= excess) {
+        this.stderrChunks.shift();
+        this.stderrBytes -= head.length;
+      } else {
+        this.stderrChunks[0] = head.subarray(excess);
+        this.stderrBytes -= excess;
+      }
+    }
+  }
+
+  private formatExitError(code: string): Error {
+    const raw = this.getStderrDiagnostics();
+    const cleaned = raw
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .map(line => line.trim())
+      .filter(line => line.length > 0 && !/^(?:telemetry\b.*(?:disabled|enabled|opt[- ]?out)|notice:\s*telemetry\b)/i.test(line))
+      .join('\n')
+      .trim();
+    if (!cleaned) return new Error(code);
+    const snippet = cleaned.length > MAX_STDERR_ERROR_SNIPPET_CHARS
+      ? `…${cleaned.slice(-MAX_STDERR_ERROR_SNIPPET_CHARS)}`
+      : cleaned;
+    return new Error(`${code}: ${snippet}`);
+  }
+
   private destroyStreams(): void {
     try { this.child.stdin.destroy(); } catch { /* ignore */ }
     try { this.child.stdout.destroy(); } catch { /* ignore */ }
@@ -791,6 +1165,8 @@ class AtomcodeAcpConnection {
         if (!isResumeLeaseBusyError(error) || remaining <= 0 || waitSignal.aborted) {
           throw error;
         }
+        // Discard any pre-commit metadata buffered during the rejected attempt before retrying.
+        this.earlyUpdates.length = 0;
         try {
           await sleepWithAbort(Math.min(RESUME_LEASE_RETRY_INTERVAL_MS, remaining), waitSignal);
         } catch (waitError) {
@@ -833,11 +1209,18 @@ class AtomcodeAcpConnection {
     if (first) this.onDisconnected?.();
   }
 
+  private writeStdin(chunk: string): void {
+    this.child.stdin.write(chunk);
+    if (this.onStdinWrite) {
+      try { this.onStdinWrite(chunk); } catch { /* non-fatal diagnostic */ }
+    }
+  }
+
   private write(message: Json): void {
     if (this.failure || this.wireClosed || this.lifetime.signal.aborted) {
       throw this.failure ?? new Error('atomcode_acp_closed');
     }
-    this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
+    this.writeStdin(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
   }
 
   private request(
@@ -899,6 +1282,52 @@ class AtomcodeAcpConnection {
   private settleRuntime(): void {
     this.runtimeSettled = true;
     this.announceRuntime(true);
+    if (this.sessionInfoSnapshot) this.announceSessionInfo();
+    if (this.latestUsageSnapshot) this.announceUsageUpdate();
+  }
+
+  private observeSessionInfo(update: Json): void {
+    const patch = normalizeAtomcodeAcpSessionInfoUpdate(update);
+    if (!patch) return;
+    const prev = this.sessionInfoSnapshot;
+    this.sessionInfoSnapshot = {
+      ...(prev?.title !== undefined ? { title: prev.title } : {}),
+      ...(prev?.updatedAt !== undefined ? { updatedAt: prev.updatedAt } : {}),
+      ...(patch.title !== undefined ? { title: patch.title } : {}),
+      ...(patch.updatedAt !== undefined ? { updatedAt: patch.updatedAt } : {}),
+    };
+    this.announceSessionInfo();
+  }
+
+  private announceSessionInfo(): void {
+    if (!this.runtimeSettled || !this.sessionCommitted || this.closingRequested || this.wireClosed || this.failure || !this.sessionInfoSnapshot) return;
+    try {
+      this.onSessionInfo?.({ ...this.sessionInfoSnapshot });
+    } catch { /* cosmetic metadata must not break execution */ }
+  }
+
+  private observeUsageUpdate(update: Json): void {
+    const normalized = normalizeAtomcodeAcpUsageUpdate(update);
+    if (!normalized) return;
+    this.latestUsageSnapshot = normalized;
+    this.announceUsageUpdate();
+  }
+
+  private announceUsageUpdate(): void {
+    if (!this.runtimeSettled || !this.sessionCommitted || this.closingRequested || this.wireClosed || this.failure || !this.latestUsageSnapshot) return;
+    try {
+      this.onUsageUpdate?.({ ...this.latestUsageSnapshot });
+    } catch { /* cosmetic metadata must not break execution */ }
+  }
+
+  private handleSessionMetadataUpdate(update: Json): void {
+    if (update.sessionUpdate === 'config_option_update') {
+      this.observeConfigState(update);
+    } else if (update.sessionUpdate === 'session_info_update') {
+      this.observeSessionInfo(update);
+    } else if (update.sessionUpdate === 'usage_update') {
+      this.observeUsageUpdate(update);
+    }
   }
 
   /** Last server-acknowledged runtime snapshot for a forced replay to a
@@ -907,10 +1336,16 @@ class AtomcodeAcpConnection {
     return { runtime: { ...this.runtime }, reasoningEffort: this.latestReasoningEffort };
   }
 
-  private drainEarlyConfigUpdates(): void {
-    for (const params of this.earlyConfigUpdates.splice(0)) {
+  private commitSessionMetadata(result: Json): void {
+    this.sessionCommitted = true;
+    this.drainEarlyUpdates();
+    this.observeConfigState(result);
+  }
+
+  private drainEarlyUpdates(): void {
+    for (const params of this.earlyUpdates.splice(0)) {
       if (params.sessionId === this.sessionId && isObject(params.update)) {
-        this.observeConfigState(params.update);
+        this.handleSessionMetadataUpdate(params.update);
       }
     }
   }
@@ -972,11 +1407,13 @@ class AtomcodeAcpConnection {
       }
       if (message.method !== 'session/update') return;
       const params = message.params;
-      if (!this.sessionId) {
-        // A response and notification can share one stdout chunk before open() binds sessionId.
-        if (isObject(params) && isObject(params.update) && params.update.sessionUpdate === 'config_option_update') {
-          if (this.earlyConfigUpdates.length >= MAX_EARLY_CONFIG_UPDATES) this.earlyConfigUpdates.shift();
-          this.earlyConfigUpdates.push(params);
+      if (!this.sessionCommitted) {
+        // Buffer early metadata frames before session/new|resume|load commits so
+        // coalesced pre-response updates apply in wire order on success and are
+        // discarded cleanly if resume/load fails.
+        if (isObject(params) && isObject(params.update) && isSessionMetadataUpdate(params.update.sessionUpdate)) {
+          if (this.earlyUpdates.length >= MAX_EARLY_UPDATES) this.earlyUpdates.shift();
+          this.earlyUpdates.push(params);
         }
         return;
       }
@@ -987,25 +1424,28 @@ class AtomcodeAcpConnection {
         throw new Error('atomcode_acp_update_session_mismatch');
       }
       const update = params.update;
-      if (update.sessionUpdate === 'config_option_update') {
-        this.observeConfigState(update);
-      }
+      this.handleSessionMetadataUpdate(update);
       if (!turn || turn.closed) return;
       if (update.sessionUpdate === 'agent_message_chunk') {
-        if (update.content?.type !== 'text' || typeof update.content.text !== 'string') {
+        if (!isObject(update.content) || typeof update.content.type !== 'string' || !update.content.type.trim()) {
           throw new Error('atomcode_acp_message_invalid');
         }
-        const id = typeof update.messageId === 'string' ? update.messageId : undefined;
-        // AtomCode advances messageId after each LLM round/Usage; reset so pre-tool prose stays out of the final reply.
-        if ((id && id !== turn.messageId) || (!id && turn.nextMessage)) {
-          turn.content = '';
-          turn.contentBytes = 0;
+        if (update.content.type === 'text') {
+          if (typeof update.content.text !== 'string') {
+            throw new Error('atomcode_acp_message_invalid');
+          }
+          const id = typeof update.messageId === 'string' ? update.messageId : undefined;
+          // AtomCode advances messageId after each LLM round/Usage; reset so pre-tool prose stays out of the final reply.
+          if ((id && id !== turn.messageId) || (!id && turn.nextMessage)) {
+            turn.content = '';
+            turn.contentBytes = 0;
+          }
+          turn.messageId = id;
+          turn.nextMessage = false;
+          turn.contentBytes += Buffer.byteLength(update.content.text);
+          if (turn.contentBytes > ATOMCODE_FINAL_MAX_BYTES) throw new Error('atomcode_acp_content_limit');
+          turn.content += update.content.text;
         }
-        turn.messageId = id;
-        turn.nextMessage = false;
-        turn.contentBytes += Buffer.byteLength(update.content.text);
-        if (turn.contentBytes > ATOMCODE_FINAL_MAX_BYTES) throw new Error('atomcode_acp_content_limit');
-        turn.content += update.content.text;
       } else if (update.sessionUpdate === 'tool_call') {
         turn.nextMessage = true;
       }
@@ -1063,6 +1503,7 @@ export class AtomcodeAcpSession {
   private announcedRuntime?: AtomcodeAcpRuntime;
   private announcedReasoningEffort: CodexReasoningEffort | null | undefined;
   private hasAnnouncedReasoningEffort = false;
+  private lastStderr = '';
 
   constructor(private readonly opts: AtomcodeAcpSessionOptions) {
     this.nativeSessionId = opts.nativeSessionId;
@@ -1073,6 +1514,11 @@ export class AtomcodeAcpSession {
       throw new Error('invalid_atomcode_idle_timeout');
     }
     this.idleTimeoutMs = rawIdle;
+  }
+
+  /** Return the bounded 16 KiB tail of stderr from the active or most recently closed ACP child. */
+  getStderrDiagnostics(): string {
+    return this.connection ? this.connection.getStderrDiagnostics() : this.lastStderr;
   }
 
   /** Hot-switch model and/or reasoning effort without restarting the runner.
@@ -1312,7 +1758,18 @@ export class AtomcodeAcpSession {
               if (this.disposed || (opened && this.connection !== opened)) return;
               this.publishRuntimeState(runtime, effort, force === true);
             },
+            onSessionInfo: info => {
+              if (this.disposed || (opened && this.connection !== opened)) return;
+              try { this.opts.onSessionInfo?.({ ...info }); } catch { /* cosmetic metadata must not break execution */ }
+            },
+            onUsageUpdate: usage => {
+              if (this.disposed || (opened && this.connection !== opened)) return;
+              try { this.opts.onUsageUpdate?.({ ...usage }); } catch { /* cosmetic metadata must not break execution */ }
+            },
             onWarning: this.opts.onWarning,
+            onStderr: this.opts.onStderr,
+            onClosedStderr: tail => { this.lastStderr = tail; },
+            onStdinWrite: this.opts.onStdinWrite,
             onDisconnected: () => {
               if (opened && this.connection === opened) {
                 // Track background exit cleanup so the next turn awaits lease release.
@@ -1348,7 +1805,16 @@ export class AtomcodeAcpSession {
       return result;
     } catch (error) {
       if (conn) {
-        await this.detachAndClose(conn, false);
+        if (conn.isReusable() && !this.disposed) {
+          // Cooperative cancel settled cleanly on AbortSignal: keep the warm connection alive.
+          if (this.idleTimeoutMs === 0) {
+            await this.detachAndClose(conn, true);
+          } else {
+            armIdle = true;
+          }
+        } else {
+          await this.detachAndClose(conn, false);
+        }
       }
       throw error;
     } finally {
@@ -1419,6 +1885,7 @@ export class AtomcodeAcpSession {
   }
 
   private detachAndClose(conn: AtomcodeAcpConnection, graceful: boolean): Promise<void> {
+    this.lastStderr = conn.getStderrDiagnostics();
     if (this.connection === conn) {
       this.connection = undefined;
     }
@@ -1428,7 +1895,11 @@ export class AtomcodeAcpSession {
     this.closingConnections.add(conn);
     const p = conn.close(graceful)
       .catch(() => {})
-      .finally(() => { this.closingConnections.delete(conn); });
+      .finally(() => {
+        const tail = conn.getStderrDiagnostics();
+        if (tail) this.lastStderr = tail;
+        this.closingConnections.delete(conn);
+      });
     const prev = this.teardownPromise;
     const chained = prev ? prev.catch(() => {}).then(() => p) : p;
     this.teardownPromise = chained;

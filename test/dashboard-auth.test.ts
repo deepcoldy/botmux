@@ -656,6 +656,22 @@ describe('dashboard secret persistence', () => {
   }, 20_000);
 });
 
+describe('buildSetCookie', () => {
+  it('issues a persistent owner cookie that survives browser restarts', () => {
+    const header = buildSetCookie('tk_abc');
+    // 持久 cookie：必须有正的 Max-Age。会话 cookie 会在关浏览器后丢失，
+    // 这正是 owner 每次都要重新用 ?t= 登录的根因。
+    const maxAge = /Max-Age=(\d+)/.exec(header)?.[1];
+    expect(maxAge).toBeDefined();
+    expect(Number(maxAge)).toBeGreaterThan(0);
+    // 安全属性不能被顺带丢掉。
+    expect(header).toContain('HttpOnly');
+    expect(header).toContain('SameSite=Lax');
+    // 仍可被 parseCookie 还原为同一个 token。
+    expect(parseCookie(header)).toBe('tk_abc');
+  });
+});
+
 describe('parseCookie', () => {
   it('extracts botmux_dashboard_token value', () => {
     const v = parseCookie('foo=bar; botmux_dashboard_token=tk_abc; x=1');
