@@ -34,7 +34,7 @@ import { FinalOutputHandoffHost, FinalOutputRejectedError } from '../src/service
 import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
 import { resolveAsyncTriggerState } from '../src/services/async-trigger-state.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
-import { privateGuidance, type GuidanceIo } from '../src/services/private-guidance.js';
+import { privateGuidance, recordLateGuidanceFailure, type GuidanceIo } from '../src/services/private-guidance.js';
 import { productionFunction } from './helpers/codex-async-answer-function-harness.js';
 
 const topicDetailMock = vi.fn(async () => ({ items: [{ message_id: 'om_root', deleted: true }] }));
@@ -376,7 +376,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     vi.useRealTimers();
   });
 
-  it('persists a late duty final through the real no-waiter final_output branch after restart', async () => {
+  it.each(['final', 'failure', 'live failure'])('persists a private %s before acknowledging worker delivery', async outcome => {
     const ds = makeDs();
     ds.adoptedFrom = undefined;
     ds.session.larkAppId = 'app_test';
@@ -391,17 +391,72 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const running = await call({ op: 'open' });
     const turn = running.turns[0]!;
     expect(turn.state).toBe('running');
-    ds.pendingWaitPromises = undefined; // daemon restart drops the expired waiter
+    const id = turn.dispatchTurnId!;
+    if (outcome === 'live failure') {
+      ds.pendingWaitPromises = new Map([[id, { resolve: vi.fn(), reject: () => {
+        if (!recordLateGuidanceFailure(config.session.dataDir, ds.session, id)) throw new Error('missing private record');
+      } }]]);
+    } else {
+      ds.pendingWaitPromises = undefined; // Restart drops the in-memory waiter.
+    }
     const sessionReply = vi.fn(async () => 'om_should_not_send');
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
     const complete = vi.fn();
     const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
-    deliver(ds, { ...finalOutputMsg(), turnId: turn.dispatchTurnId!, content: 'late after restart' }, 'tag', 0, complete);
-    expect(complete).toHaveBeenCalledExactlyOnceWith(true);
+    const msg = { ...finalOutputMsg(), turnId: id, content: 'late after restart', turnFailed: outcome !== 'final' };
+    const folder = join(config.session.dataDir, 'duty-sessions');
+    renameSync(folder, folder + '-offline');
+    deliver(ds, msg, 'tag', 0, complete);
+    expect(complete).toHaveBeenLastCalledWith(false);
+    if (outcome === 'live failure') expect(ds.pendingWaitPromises?.has(id)).toBe(true);
+    renameSync(folder + '-offline', folder);
+    deliver(ds, msg, 'tag', 0, complete);
+    expect(complete).toHaveBeenLastCalledWith(true);
     expect(sessionReply).not.toHaveBeenCalled();
-    expect((await call({ op: 'open' })).turns[0]).toMatchObject({
-      answer: 'late after restart', answeredAt: expect.any(Number),
-    });
+    const saved = (await call({ op: 'open' })).turns[0];
+    expect(saved).toMatchObject(outcome === 'final' ? { answer: msg.content, answeredAt: expect.any(Number) }
+      : { state: 'failed', answer: '', answeredAt: expect.any(Number) });
+  });
+
+  it.each(['native', 'handoff'] as const)('restores a private answer without a live waiter through %s', async transport => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.larkAppId = ds.larkAppId;
+    ds.session.sessionId = `sid-duty-${transport}`;
+    const io: GuidanceIo = {
+      context: async () => ({ question: 'question' }), conversation: async () => [],
+      generate: async () => ({ answer: '', draft: '', waiting: true }), publish: vi.fn(),
+    };
+    const call = (input: object) => privateGuidance(config.session.dataDir, ds.session, input, io);
+    const opened = await call({ op: 'open' });
+    const queued = await call({ op: 'append', revision: opened.revision, text: 'queued private input' });
+    const turnId = queued.turns[0]!.dispatchTurnId!;
+    const sessionReply = vi.fn(async () => 'om_should_not_send');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const base = { ...finalOutputMsg(), sessionId: ds.session.sessionId, turnId, content: 'recovered answer' };
+    if (transport === 'native') {
+      ds.session.cliId = 'codex-app';
+      ds.session.codexAppDispatchLedger = [{ dispatchId: 'private-dispatch', turnId, state: 'prepared',
+        content: '', deliverySink: 'http_wait' }];
+      __testOnly_setupWorkerHandlers(ds, ds.worker!);
+      await ds.worker!.listeners('message')[0]({
+        ...base, codexAppSettlement: { requestId: 'private-settle', generation: 'private-generation', seq: 1,
+          dispatchId: 'private-dispatch' },
+      });
+      expect(ds.worker!.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'codex_app_dispatch_persisted', requestId: 'private-settle', ok: true,
+      }));
+    } else {
+      ds.initConfig = { ...ds.initConfig, finalOutputHandoff: { version: 2, token: 'private-handoff' } };
+      __testOnly_setupWorkerHandlers(ds, ds.worker!);
+      const snapshot = outputSnapshot(ds.larkAppId, base);
+      await ds.worker!.listeners('message')[0]({
+        ...base, handoff: { version: 2, token: 'private-handoff', id: snapshot.id, fingerprint: snapshot.fingerprint },
+      });
+      expect(outputDeliveryJournal(config.session.dataDir, ds.larkAppId).read(snapshot.id)?.state).toBe('settled');
+    }
+    expect((await call({ op: 'open' })).turns[0]).toMatchObject({ answer: base.content });
+    expect(sessionReply).not.toHaveBeenCalled();
   });
 
   it.each([3_000_000, 8_000_000])('delivers a %i-byte MiniMax final as one Markdown file after a transient send failure', async size => {

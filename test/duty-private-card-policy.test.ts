@@ -82,7 +82,7 @@ describe.each(predicates)('%s', (_name, disabled) => {
   });
 });
 
-it('arms the duty response budget from the real worker-start IPC branch', () => {
+it('marks a private history turn active from the real worker-start IPC branch', () => {
   const start = vi.fn();
   const turnId = dutyHistoryTurnPrefix + 'worker-start';
   const worker = {};

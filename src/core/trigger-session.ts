@@ -102,6 +102,8 @@ export interface TriggerSessionInternalOptions {
   creatorBirthAlarm?: string;
   /** Text entered by the authenticated operator, delivered as native user input. */
   operatorMessage?: string;
+  /** Authenticated Dashboard input without a personal tool credential. */
+  dashboardOperator?: { sender?: ResolvedSender };
   operatorAttachments?: LarkAttachment[];
   operatorCorrection?: true;
   /** Reject a host-only event before reserving its at-most-once turn lease. */
@@ -968,23 +970,24 @@ function waitForSessionFinalOutput(
         resolve({ ok: false, triggerId, errorCode: 'trigger_failed', error: err.message });
       },
     };
+    const backgroundHistory = isHistoryInput(triggerId) && !!onLateFinalOutput && !!onLateFailure;
+    const retainOutcomeSink = () => {
+      waiter.resolve = (text: string) => {
+        onLateFinalOutput?.(text);
+        settled = true;
+        drop();
+      };
+      waiter.reject = (error: Error) => {
+        onLateFailure?.(error);
+        settled = true;
+        drop();
+      };
+    };
     const onTimeout = () => {
       if (settled) return;
       if (onLateFinalOutput || onLateFailure) {
-        // Keep the exact duty-turn sink alive after the synchronous caller has
-        // gone. A final/failure must persist before the worker IPC is acked;
-        // throwing leaves this expired waiter available for a replay.
         waiter.expired = true;
-        waiter.resolve = (text: string) => {
-          onLateFinalOutput?.(text);
-          settled = true;
-          drop();
-        };
-        waiter.reject = (error: Error) => {
-          onLateFailure?.(error);
-          settled = true;
-          drop();
-        };
+        retainOutcomeSink();
       } else {
         settled = true;
         drop();
@@ -995,16 +998,17 @@ function waitForSessionFinalOutput(
       if (settled || waiter.started) return;
       waiter.started = true;
       waiter.createdAt = Date.now();
-      timer = setTimeout(onTimeout, timeoutMs);
+      if (!backgroundHistory) timer = setTimeout(onTimeout, timeoutMs);
     };
     ds.pendingWaitPromises!.set(triggerId, waiter);
     try {
       if (process.env.BOTMUX_FINAL_OUTPUT_HANDOFF === '1') outputDeliveryJournal(config.session.dataDir, ds.larkAppId).rememberSink(ds.session.sessionId, triggerId, { kind: 'http', mode: 'wait' });
-      // Private duty turns can sit behind a long ordinary turn. Only their
-      // worker-start signal consumes the response budget; other HTTP waits keep
-      // the legacy admission-based timing unchanged.
+      // Dashboard history acknowledges dispatch and persists the worker outcome
+      // by turn ID, independently of both the browser and HTTP wait budgets.
+      if (backgroundHistory) retainOutcomeSink();
       if (!isDutyTurn(triggerId) || (!onLateFinalOutput && !onLateFailure)) waiter.start();
       dispatchTurn();
+      if (backgroundHistory) resolve({ ok: true, triggerId, action: 'queued' });
     } catch (err) {
       settled = true;
       if (timer) clearTimeout(timer);
@@ -1201,6 +1205,7 @@ function buildExistingSessionContent(
   owner?: ResolvedSender,
   rootMessageId?: string,
   attachments?: LarkAttachment[],
+  dashboardOperator?: TriggerSessionInternalOptions['dashboardOperator'],
 ) {
   ensureSessionWhiteboard(ds);
   const botCfg = getBot(larkAppId).config;
@@ -1221,9 +1226,8 @@ function buildExistingSessionContent(
     sessionBackendType: ds.session.backendType,
     promptInjection: sessionPromptInjection(ds),
     turnId,
+    ...(owner || dashboardOperator ? { sender: owner ?? dashboardOperator?.sender, messageLocation: { rootMessageId } } : {}),
     ...(owner ? {
-      sender: owner,
-      messageLocation: { rootMessageId },
       trustedCaller: { requestLarkAppId: larkAppId, requestUserOpenId: owner.openId, senderType: 'user' },
     } : {}),
   });
@@ -1345,7 +1349,8 @@ async function dispatchSessionTurn(
   const stableTurnId = internal?.stableTurnId?.trim();
   const ownerActor = req.actor === 'owner';
   const runAs = req.runAs;
-  const hostInstructionOnly = ownerActor || (runAs !== undefined && !deps.verifiedUserWebhook);
+  const dashboardOperator = internal?.dashboardOperator;
+  const hostInstructionOnly = !!dashboardOperator || ownerActor || (runAs !== undefined && !deps.verifiedUserWebhook);
   const triggerId = webhookCredential?.id ?? (stableTurnId || `trg_${ownerActor ? 'owner_' : runAs !== undefined ? 'runas_' : ''}${randomUUID()}`);
   rememberTriggerTurn(triggerId, req.source.type);
   if (deps.externalRequest === true) rememberExternalTriggerTurn(triggerId);
@@ -1511,7 +1516,7 @@ async function dispatchSessionTurn(
 
   const dryRun = !!req.options?.dryRun;
   const dutyTurn = isDutyTurn(triggerId);
-  const privateHistory = ownerActor && dutyTurn;
+  const privateHistory = (ownerActor || !!dashboardOperator) && dutyTurn;
   // Only the authenticated dashboard marks a private turn as a queued
   // correction. The directive is for Botmux and never part of the prompt.
   const operatorCorrection = dutyTurn && req.instruction && internal?.operatorCorrection === true
@@ -2030,7 +2035,7 @@ async function dispatchSessionTurn(
 
     const workerIsLive = !!target.worker && !target.worker.killed;
     const replyAnchor = target.currentReplyTarget ?? target.session.currentReplyTarget;
-    const ownerRoot = owner
+    const ownerRoot = owner || dashboardOperator
       ? (sharedTopicRootId ?? (target.scope === 'thread' ? target.session.rootMessageId : replyAnchor?.rootMessageId))
       : undefined;
     let content: ReturnType<typeof buildExistingSessionContent>;
@@ -2038,7 +2043,8 @@ async function dispatchSessionTurn(
       if (!owner) stageTriggerReadModel(target, req, triggerId, undefined, sharedTopicRootId);
       content = buildExistingSessionContent(
         target, prompt, larkAppId, chatId, codexAppText, codexAppApplicationContext,
-        owner && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext, triggerId, owner, ownerRoot, internal?.operatorAttachments,
+        (owner || dashboardOperator) && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext,
+        triggerId, owner, ownerRoot, internal?.operatorAttachments, dashboardOperator,
       );
     } catch (err) {
       withdrawSharedTopicSeed();
