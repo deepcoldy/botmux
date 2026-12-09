@@ -86,11 +86,30 @@ export function resolveRenderDimensions(cfg: RenderDimensionConfig): RenderDimen
  *
  * Identity is intentionally NOT checked here: the saved record may point at
  * the previous backend instance. Callers re-bind the record to the new backend
- * after spawn.
+ * after spawn. The same resize validation applies so a stored/oversized grid
+ * cannot reach a fresh PTY or renderer.
  */
 export function resolveInheritedSpawnGrid(saved: RenderDimensions | null | undefined): RenderDimensions | null {
-  if (!saved) return null;
-  const { cols, rows } = saved;
-  if (!Number.isSafeInteger(cols) || !Number.isSafeInteger(rows) || cols < 1 || rows < 1) return null;
-  return { cols, rows };
+  if (!saved || !isValidTerminalGrid(saved.cols, saved.rows)) return null;
+  return { cols: saved.cols, rows: saved.rows };
+}
+
+/**
+ * Hard safety ceiling for a browser-supplied terminal resize before it reaches
+ * a PTY or the long-lived headless renderer. Every real terminal stays far
+ * below this; the bound exists so an authenticated-but-malformed/oversized
+ * resize (e.g. 1,000,000x1000) cannot make xterm-headless allocate a grid big
+ * enough to V8-OOM the worker — a fatal exit 134 that try/catch cannot recover.
+ * Matches the 1..1000 sanity range RemoteRunnerBackend already enforces. This
+ * is independent of MAX_RENDER_COLS/ROWS, which bound the Lark PNG canvas.
+ */
+export const MAX_TERMINAL_RESIZE_COLS = 1000;
+export const MAX_TERMINAL_RESIZE_ROWS = 1000;
+
+/** Validate an untrusted resize payload: finite safe integers within bounds. */
+export function isValidTerminalGrid(cols: unknown, rows: unknown): boolean {
+  return typeof cols === 'number' && typeof rows === 'number'
+    && Number.isSafeInteger(cols) && Number.isSafeInteger(rows)
+    && cols >= 1 && rows >= 1
+    && cols <= MAX_TERMINAL_RESIZE_COLS && rows <= MAX_TERMINAL_RESIZE_ROWS;
 }

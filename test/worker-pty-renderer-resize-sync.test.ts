@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { TerminalRenderer } from '../src/utils/terminal-renderer.js';
 import { headlessRendererFollowsWebResize } from '../src/adapters/backend/types.js';
-import { resolveInheritedSpawnGrid } from '../src/utils/render-dimensions.js';
+import { resolveInheritedSpawnGrid, isValidTerminalGrid } from '../src/utils/render-dimensions.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
@@ -281,9 +281,32 @@ describe('inherited spawn grid after PTY restart', () => {
     expect(resolveInheritedSpawnGrid({ cols: 100, rows: 30 })).toEqual({ cols: 100, rows: 30 });
   });
 
-  it.each([null, undefined, { cols: 0, rows: 30 }, { cols: 100, rows: -2 }, { cols: 1.5, rows: 30 }, { cols: Number.NaN, rows: 30 }])
+  it.each([null, undefined, { cols: 0, rows: 30 }, { cols: 100, rows: -2 }, { cols: 1.5, rows: 30 }, { cols: Number.NaN, rows: 30 }, { cols: 1001, rows: 30 }, { cols: 100, rows: 1001 }])
   ('falls back to defaults for %p', saved => {
     expect(resolveInheritedSpawnGrid(saved as { cols: number; rows: number } | null | undefined)).toBeNull();
+  });
+
+  it('accepts the inherited grid at the safety ceiling', () => {
+    expect(resolveInheritedSpawnGrid({ cols: 1000, rows: 1000 })).toEqual({ cols: 1000, rows: 1000 });
+  });
+});
+
+describe('web resize grid validation', () => {
+  it.each([
+    [160, 50], [211, 45], [1, 1], [1000, 1000], [80, 24],
+  ])('accepts realistic safe grid %sx%s', (cols, rows) => {
+    expect(isValidTerminalGrid(cols, rows)).toBe(true);
+  });
+
+  it.each([
+    // Kimi R2 OOM probe: an oversized grid must never reach PTY/renderer.
+    [1_000_000, 1000],
+    [1001, 1000], [1000, 1001], [10_000, 100],
+    [0, 50], [-1, 50], [160, 0], [160, -5],
+    [1.5, 50], [160, 2.25], [Number.NaN, 50], [Number.Infinity, 50],
+    ['211', 45], [211, '45'], [null, 50], [undefined, 50], [{}, 50],
+  ])('rejects invalid grid %p x %p', (cols, rows) => {
+    expect(isValidTerminalGrid(cols, rows)).toBe(false);
   });
 });
 
