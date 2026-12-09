@@ -119,22 +119,53 @@ export async function executeTrackedLarkDocument(request: LarkDocumentRequest, c
   if (inflight.has(key)) throw new Error('document_delivery_request_in_progress');
   inflight.add(key);
   try {
+    const respond = (record: LarkDocumentDeliveryRecord, journalFailed = false): Record<string, unknown> => {
+      let failed = journalFailed;
+      // The mutation journal itself is canonical resource evidence. Merging
+      // into the original creation is a repairable secondary index, not a
+      // reason to discard a result the host already observed.
+      if (record.nativeResult && record.resources.some(resource => !original.resources.includes(resource))) {
+        try {
+          store.registerResources(original, record.nativeResult, request.command);
+          original.resources = [...new Set([...original.resources, ...record.resources])];
+        } catch { failed = true; }
+      }
+      const status = failed ? 'journal_persist_failed' : !context.isCurrent() ? stoppedStatus(context) : undefined;
+      if (!status && record.nativeResult) return record.nativeResult;
+      return { ...record.nativeResult,
+        document_delivery: { status: status ?? 'verified', document_id: original.documentId } };
+    };
     const previous = store.get(context, request.requestId);
     const digest = documentDigest([request.command, request.options, request.file]);
     if (previous && (previous.digest !== digest || previous.identityTurnId !== context.identityTurnId)) throw new Error('document_delivery_request_conflict');
-    if (previous?.status === 'verified') return previous.nativeResult!;
-    if (previous) throw new Error('document_delivery_write_outcome_unknown');
+    if (previous && previous.kind !== 'mutation') throw new Error('document_delivery_request_conflict');
+    if (previous?.status === 'verified') {
+      // A visible verified rename may still have failed its directory fsync.
+      // Re-commit the known result (never the native write) before reporting
+      // success; this also works after a restart has discarded memory receipts.
+      if (previous.recoveryMarker) {
+        try { store.save(previous); return respond(previous); }
+        catch { return respond(previous, true); }
+      }
+      const committed = store.commitMutationResult(previous);
+      return respond(committed.record, !committed.persisted || committed.record.recoveryMarker === true);
+    }
+    if (previous) {
+      const recovered = store.recoverMutationResult(previous);
+      if (!recovered) throw new Error('document_delivery_write_outcome_unknown');
+      return respond(recovered.record, !recovered.persisted || recovered.record.recoveryMarker === true);
+    }
     const reserved = store.reserve(context, request, original.recipient, original);
     if (!reserved.created) throw new Error('document_delivery_request_in_progress');
-    const record = reserved.record;
+    const reservedRecord = reserved.record;
     // Existing-object identity comes only from host-owned creation provenance.
-    record.documentId = original.documentId; store.save(record);
+    reservedRecord.documentId = original.documentId; store.save(reservedRecord);
     let result: Record<string, unknown>;
     try { result = await execute(request); } catch { throw new Error('document_delivery_write_outcome_unknown'); }
     const returnedId = nativeDocument(result)?.document_id;
     if (returnedId !== undefined && returnedId !== original.documentId) throw new Error('document_delivery_document_id_mismatch');
-    record.nativeResult = result; record.status = 'verified'; record.resources = documentResourceIds(result, request.command); store.save(record);
-    store.registerResources(original, result, request.command);
-    return context.isCurrent() ? result : { ...result, document_delivery: { status: stoppedStatus(context), document_id: original.documentId } };
+    reservedRecord.nativeResult = result; reservedRecord.status = 'verified'; reservedRecord.resources = documentResourceIds(result, request.command);
+    const committed = store.commitMutationResult(reservedRecord);
+    return respond(committed.record, !committed.persisted || committed.record.recoveryMarker === true);
   } finally { inflight.delete(key); }
 }

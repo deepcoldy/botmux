@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { __testOnly_maskMounts } from '../src/adapters/backend/sandbox.js';
 import { LarkDocumentDeliveryStore } from '../src/core/lark-document-delivery-store.js';
-import { deliverLarkDocument } from '../src/core/lark-document-delivery.js';
+import { deliverLarkDocument, executeTrackedLarkDocument } from '../src/core/lark-document-delivery.js';
 import * as atomicWrite from '../src/utils/atomic-write.js';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 vi.mock('node:fs', async importOriginal => {
@@ -234,4 +234,138 @@ describe('compact creation recovery', () => {
     expect(recovered.result.data).toBeUndefined();
     expect(recovered.durable.nativeResult).toBeUndefined();
   }, 20_000);
+});
+
+describe('compact mutation recovery', () => {
+  const recipient = { memberType: 'openid' as const, memberId: 'ou_person', openId: 'ou_person', source: 'requester' as const };
+  const ctx = { appId: 'cli_target', sessionId: 'mutation-session', identityTurnId: 'om_mutation', isCurrent: () => true };
+  async function setup() {
+    const store = new LarkDocumentDeliveryStore(data);
+    await deliverLarkDocument({ requestId: 'mutation-base', command: 'docs +create', options: { title: 'Report' } }, ctx, store, {
+      resolveRecipient: async () => recipient,
+      execute: async () => ({ data: { document: { document_id: 'doc_mutation' } } }),
+      verifyOwner: async () => true,
+      transfer: async () => {},
+    });
+    const original = store.findObject(ctx.appId, ctx.sessionId, 'doc_mutation')!;
+    const request = { requestId: 'mutation-write', command: 'docs +update', options: { doc: 'doc_mutation', command: 'append', content: '<p>More</p>' } };
+    return { store, original, request };
+  }
+  const nativeResult = (resource: string) => ({ data: { document: { document_id: 'doc_mutation',
+    new_blocks: [{ block_type: 'whiteboard', block_token: resource }] } }, native: 'mutation result retained' });
+
+  it('recovers a compact mutation and its resource link in a new process without replay', async () => {
+    const { store, original, request } = await setup();
+    const resource = 'board_compact_mutation';
+    let fullWriteFailures = 0, originalMergeFailures = 0, writes = 0;
+    const actualWrite = atomicWrite.atomicWriteFileSync;
+    vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((path, value, options) => {
+      const candidate = JSON.parse(String(value)) as { kind?: string; status?: string; nativeResult?: unknown; recoveryMarker?: boolean; resources?: string[] };
+      if (candidate.kind === 'mutation' && candidate.status === 'verified' && candidate.nativeResult !== undefined && candidate.recoveryMarker === undefined) {
+        fullWriteFailures++; throw new Error('injected full mutation failure');
+      }
+      if (candidate.kind === 'creation' && candidate.resources?.includes(resource)) {
+        originalMergeFailures++; throw new Error('injected original resource merge failure');
+      }
+      return actualWrite(path, value, options);
+    });
+    const first = await executeTrackedLarkDocument(request, ctx, store, original, async () => { writes++; return nativeResult(resource); });
+    expect(first).toMatchObject({ native: 'mutation result retained', data: { document: { document_id: 'doc_mutation' } },
+      document_delivery: { status: 'journal_persist_failed', document_id: 'doc_mutation' } });
+    expect({ fullWriteFailures, originalMergeFailures, writes }).toEqual({ fullWriteFailures: 1, originalMergeFailures: 1, writes: 1 });
+    const durable = store.get(ctx, request.requestId);
+    expect(durable).toMatchObject({ kind: 'mutation', status: 'verified', recoveryMarker: true, documentId: 'doc_mutation', resources: [resource] });
+    expect(durable?.nativeResult).toBeUndefined();
+    expect(original.resources).not.toContain(resource);
+
+    const source = `
+      import { LarkDocumentDeliveryStore } from './src/core/lark-document-delivery-store.js';
+      import { executeTrackedLarkDocument } from './src/core/lark-document-delivery.js';
+      const store = new LarkDocumentDeliveryStore(${JSON.stringify(data)});
+      const ctx = ${JSON.stringify(ctx)}; ctx.isCurrent = () => true;
+      const request = ${JSON.stringify(request)};
+      const original = store.findObject(ctx.appId, ctx.sessionId, 'doc_mutation');
+      if (!original) throw new Error('creation provenance missing');
+      let writes = 0;
+      const result = await executeTrackedLarkDocument(request, ctx, store, original,
+        async () => { writes++; throw new Error('mutation must not repeat'); });
+      const resource = store.findObject(ctx.appId, 'later-session', ${JSON.stringify(resource)})?.documentId;
+      process.stdout.write(JSON.stringify({ result, writes, resource, durable: store.get(ctx, request.requestId) }));
+    `;
+    const output = await new Promise<string>((done, reject) => {
+      const child = spawnTsEvalWithRepoImports(source, { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '', stderr = '';
+      child.stdout!.on('data', c => stdout += c); child.stderr!.on('data', c => stderr += c);
+      child.on('error', reject);
+      child.on('close', code => code === 0 ? done(stdout) : reject(new Error(stderr)));
+    });
+    const recovered = JSON.parse(output);
+    expect(recovered).toMatchObject({ writes: 0, resource: 'doc_mutation',
+      result: { document_delivery: { status: 'verified', document_id: 'doc_mutation' } },
+      durable: { status: 'verified', recoveryMarker: true, documentId: 'doc_mutation', resources: [resource] } });
+    expect(recovered.result.data).toBeUndefined();
+    expect(recovered.durable.nativeResult).toBeUndefined();
+  }, 20_000);
+
+  it('returns and recovers a known result while both full and compact writes remain unavailable', async () => {
+    const { store, original, request } = await setup();
+    const resource = 'board_receipt_mutation';
+    const actualWrite = atomicWrite.atomicWriteFileSync;
+    const spy = vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((path, value, options) => {
+      const candidate = JSON.parse(String(value)) as { kind?: string; status?: string; resources?: string[] };
+      if (candidate.kind === 'mutation' && candidate.status === 'verified') throw new Error('injected mutation journal outage');
+      if (candidate.kind === 'creation' && candidate.resources?.includes(resource)) throw new Error('injected original merge outage');
+      return actualWrite(path, value, options);
+    });
+    let writes = 0;
+    const execute = async () => { writes++; return nativeResult(resource); };
+    const first = await executeTrackedLarkDocument(request, ctx, store, original, execute);
+    const second = await executeTrackedLarkDocument(request, ctx, new LarkDocumentDeliveryStore(data), original, execute);
+    for (const result of [first, second]) expect(result).toMatchObject({ native: 'mutation result retained',
+      document_delivery: { status: 'journal_persist_failed', document_id: 'doc_mutation' } });
+    expect(writes).toBe(1);
+    expect(store.get(ctx, request.requestId)).toMatchObject({ status: 'creating', documentId: 'doc_mutation' });
+    expect(store.get(ctx, request.requestId)?.nativeResult).toBeUndefined();
+    expect(store.findObject(ctx.appId, ctx.sessionId, resource)?.documentId).toBe('doc_mutation');
+
+    spy.mockImplementation(actualWrite);
+    const recovered = await executeTrackedLarkDocument(request, ctx, new LarkDocumentDeliveryStore(data), original, execute);
+    expect(recovered).toMatchObject({ native: 'mutation result retained', data: { document: { document_id: 'doc_mutation' } } });
+    expect(recovered.document_delivery).toBeUndefined();
+    expect(writes).toBe(1);
+    const restarted = new LarkDocumentDeliveryStore(data);
+    expect(restarted.get(ctx, request.requestId)).toMatchObject({ status: 'verified', documentId: 'doc_mutation', resources: [resource] });
+    expect(restarted.findObject(ctx.appId, 'later-session', resource)?.documentId).toBe('doc_mutation');
+  });
+
+  it('re-proves a visible verified mutation whose prior directory fsyncs failed', async () => {
+    const { store, original, request } = await setup();
+    const resource = 'board_fsync_mutation';
+    const reservation = store.reserve(ctx, request, recipient, original).record;
+    reservation.documentId = original.documentId; store.save(reservation);
+    store.registerResources(original, nativeResult(resource), request.command);
+    original.resources = [...new Set([...original.resources, resource])];
+    let directoryFsyncFailures = 0, directoryFsyncSuccesses = 0;
+    const actualFsync = fs.fsyncSync;
+    vi.spyOn(fs, 'fsyncSync').mockImplementation(fd => {
+      if (actualFs.fstatSync(fd).isDirectory()) {
+        if (directoryFsyncFailures < 2) { directoryFsyncFailures++; throw new Error('injected mutation directory fsync failure'); }
+        directoryFsyncSuccesses++;
+      }
+      return actualFsync(fd);
+    });
+    const committed = store.commitMutationResult({ ...reservation, status: 'verified', nativeResult: nativeResult(resource), resources: [resource] });
+    expect(committed.persisted).toBe(false);
+    expect(store.get(ctx, request.requestId)).toMatchObject({ status: 'verified', documentId: 'doc_mutation' });
+    expect(directoryFsyncFailures).toBe(2);
+    expect(directoryFsyncSuccesses).toBe(0);
+
+    let writes = 0;
+    const recovered = await executeTrackedLarkDocument(request, ctx, new LarkDocumentDeliveryStore(data), original,
+      async () => { writes++; throw new Error('mutation must not repeat'); });
+    expect(recovered).toMatchObject({ native: 'mutation result retained', data: { document: { document_id: 'doc_mutation' } } });
+    expect(writes).toBe(0);
+    expect(directoryFsyncSuccesses).toBe(1);
+    expect(new LarkDocumentDeliveryStore(data).get(ctx, request.requestId)).toMatchObject({ status: 'verified', resources: [resource] });
+  });
 });

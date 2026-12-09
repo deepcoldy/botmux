@@ -128,8 +128,9 @@ export class LarkDocumentDeliveryStore {
         || !id(record.recipient.openId) || typeof record.recipient.memberId !== 'string'
         || !['requester', 'machine'].includes(record.recipient.source)
         || !Array.isArray(record.resources) || !record.resources.every(id)
-        || record.recoveryMarker !== undefined && (record.recoveryMarker !== true || record.kind !== 'creation'
-          || record.status === 'creating' || record.nativeResult !== undefined)
+        || record.recoveryMarker !== undefined && (record.recoveryMarker !== true
+          || record.status === 'creating' || record.nativeResult !== undefined
+          || record.kind === 'mutation' && record.status !== 'verified')
         || record.status !== 'creating' && (!id(record.documentId) || !record.recoveryMarker && !record.nativeResult)) throw new Error('document_delivery_invalid_record');
       return record;
     } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
@@ -167,7 +168,8 @@ export class LarkDocumentDeliveryStore {
     return `${this.root}/${this.key(record, record.requestId)}`;
   }
   private matchesReservation(durable: LarkDocumentDeliveryRecord, receipt: LarkDocumentDeliveryRecord): boolean {
-    return durable.kind === 'creation' && receipt.kind === 'creation'
+    return durable.kind === receipt.kind
+      && (durable.kind !== 'mutation' || durable.creationKey === receipt.creationKey)
       && this.key(durable, durable.requestId) === this.key(receipt, receipt.requestId)
       && durable.identityTurnId === receipt.identityTurnId && durable.digest === receipt.digest
       && JSON.stringify(durable.recipient) === JSON.stringify(receipt.recipient);
@@ -177,6 +179,16 @@ export class LarkDocumentDeliveryStore {
   commitCreatedResult(record: LarkDocumentDeliveryRecord): { record: LarkDocumentDeliveryRecord; persisted: boolean } {
     if (record.kind !== 'creation' || record.status !== 'created' || !record.documentId
       || nativeDocument(record.nativeResult ?? {})?.document_id !== record.documentId) throw new Error('document_delivery_invalid_creation_receipt');
+    return this.commitResult(record);
+  }
+  commitMutationResult(record: LarkDocumentDeliveryRecord): { record: LarkDocumentDeliveryRecord; persisted: boolean } {
+    const returnedId = nativeDocument(record.nativeResult ?? {})?.document_id;
+    if (record.kind !== 'mutation' || record.status !== 'verified' || !id(record.documentId)
+      || !/^[a-f0-9]{64}$/.test(record.creationKey ?? '') || !record.nativeResult
+      || returnedId !== undefined && returnedId !== record.documentId) throw new Error('document_delivery_invalid_mutation_receipt');
+    return this.commitResult(record);
+  }
+  private commitResult(record: LarkDocumentDeliveryRecord): { record: LarkDocumentDeliveryRecord; persisted: boolean } {
     const recordKey = this.key(record, record.requestId);
     const key = this.receiptKey(record), frozen = structuredClone(record), bytes = Buffer.byteLength(JSON.stringify(frozen));
     recoveryReceipts.delete(key);
@@ -203,9 +215,9 @@ export class LarkDocumentDeliveryStore {
       const actual = commit(false);
       recoveryReceipts.delete(key); return { record: actual, persisted: true };
     } catch {
-      // The provider has already created the document. If the full native
-      // response cannot be journaled, retain its id/recipient/resources in a
-      // second locked write so a restart can still finish the owner transfer.
+      // The provider operation has already completed. If the full native
+      // response cannot be journaled, retain its identity/provenance in a
+      // second locked write so a restart can recover the known outcome.
       try {
         const actual = commit(true);
         recoveryReceipts.delete(key); return { record: actual, persisted: true };
@@ -220,6 +232,15 @@ export class LarkDocumentDeliveryStore {
     if (reservation.recoveryMarker && reservation.documentId) return { record: reservation, persisted: true };
     return undefined;
   }
+  recoverMutationResult(reservation: LarkDocumentDeliveryRecord): { record: LarkDocumentDeliveryRecord; persisted: boolean } | undefined {
+    if (reservation.kind !== 'mutation') return undefined;
+    const receipt = recoveryReceipts.get(this.receiptKey(reservation));
+    if (receipt && this.matchesReservation(reservation, receipt.record)) return this.commitMutationResult(receipt.record);
+    if (reservation.recoveryMarker && reservation.status === 'verified' && reservation.documentId) {
+      return { record: reservation, persisted: true };
+    }
+    return undefined;
+  }
   findObject(appId: string, _sessionId: string, objectId: string): LarkDocumentDeliveryRecord | undefined {
     if (!id(objectId)) return undefined;
     this.checkPrivate(this.root, true);
@@ -229,7 +250,7 @@ export class LarkDocumentDeliveryStore {
       const record = this.readKey(file.slice(0, -5));
       if (!record || record.appId !== appId) continue;
       records.push(record);
-      if (record.kind === 'creation' && record.status === 'creating') {
+      if (record.status === 'creating') {
         const receipt = recoveryReceipts.get(this.receiptKey(record));
         if (receipt && this.matchesReservation(record, receipt.record)) records.push(structuredClone(receipt.record));
       }
