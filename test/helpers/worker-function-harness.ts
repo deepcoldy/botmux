@@ -78,6 +78,11 @@ import { readGrokRuntimeObservation } from '../../src/services/grok-runtime-obse
 import { ClaudeEffortObserver } from '../../src/services/claude-effort-observer.js';
 import { TerminalEffortChoiceTracker } from '../../src/services/terminal-effort-choice.js';
 import { shouldSkipScratchResumeProbe } from '../../src/services/atomcode-sessions.js';
+import {
+  ATOMCODE_MCP_SERVERS_ENV,
+  buildAtomcodeDynamicMcpServersEnv,
+  resolveAtomcodeLaunchAdditionalDirs,
+} from '../../src/adapters/cli/atomcode.js';
 import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel } from '../../src/core/model-removal-interrupt.js';
 import { takeCodexModelPinApply } from '../../src/core/worker-launch-model.js';
 import { CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_RATE_LIMIT_ERROR_CODE } from '../../src/services/codex-transcript.js';
@@ -570,6 +575,9 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // so the AST-evaluated function resolves it (Bun shard
     // worker-traex-snapshot-initial-prompt exercises this call).
     if (key === 'migrateLegacySandboxFields') return migrateLegacySandboxFields;
+    if (key === 'ATOMCODE_MCP_SERVERS_ENV') return ATOMCODE_MCP_SERVERS_ENV;
+    if (key === 'buildAtomcodeDynamicMcpServersEnv') return buildAtomcodeDynamicMcpServersEnv;
+    if (key === 'resolveAtomcodeLaunchAdditionalDirs') return resolveAtomcodeLaunchAdditionalDirs;
     // PR #4811's Codex Home pin calls these inside extracted worker functions
     // (engageCodexRpc / spawnCliBody / handleContractDaemonMessage); the
     // AST-evaluated scope cannot see worker.ts's module imports. Wire the real

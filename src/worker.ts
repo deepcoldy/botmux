@@ -148,6 +148,11 @@ import {
 } from './adapters/cli/read-isolation.js';
 import { qoderConfigDir, resolveLaunchAdditionalDirs } from './adapters/cli/qodercli.js';
 import {
+  ATOMCODE_MCP_SERVERS_ENV,
+  buildAtomcodeDynamicMcpServersEnv,
+  resolveAtomcodeLaunchAdditionalDirs,
+} from './adapters/cli/atomcode.js';
+import {
   UnsafeQoderIsolatedHomeError,
   hostQoderConfigDir,
   provisionQoderIsolatedHome,
@@ -46017,6 +46022,48 @@ async function spawnCliBody(
     const effectiveEnv: NodeJS.ProcessEnv = { ...buildArgsBaseEnv };
     for (const key of buildArgsEnvUnset ?? []) delete effectiveEnv[key];
     Object.assign(effectiveEnv, buildArgsEnv);
+    const denyPaths = [
+      ...(cfg.readDenyExtraPaths ?? []),
+      ...(cfg.sandboxHidePaths ?? []),
+      ...(credentialBoundaryActive
+        ? [
+            ...protectedPathsForHome(hostHomeDir),
+            ...buildCredentialIsolationRules({
+              homeDir: hostHomeDir,
+              botmuxHome: canonicalPathNearest(configuredBotmuxHome),
+              defaultBotmuxHome: canonicalPathNearest(defaultBotmuxHome),
+            }, protectedPathsForHome(hostHomeDir)).denyPaths,
+          ]
+        : []),
+    ];
+    if (cfg.cliId === 'atomcode') {
+      const activeAtomcodeDataDir = isolatedAtomcodeHome ?? atomcodeDataDir(effectiveEnv);
+      const atomcodeIsolationRoots = isolatedAtomcodeHome && isolationBotHome
+        ? resolveAtomcodeSpawnIsolationRoots({
+            botHome: isolationBotHome,
+            hostAtomcodeDir: atomcodeHostSourceDir ?? join(hostHomeDir, '.atomcode'),
+            defaultHostAtomcodeDir: join(hostHomeDir, '.atomcode'),
+            workingDir: buildArgsWorkingDir,
+          })
+        : null;
+      const sensitiveRoots = [
+        defaultBotmuxHome,
+        configuredBotmuxHome,
+        ...(atomcodeHostSourceDir ? [atomcodeHostSourceDir] : []),
+        ...(atomcodeIsolationRoots?.denyPaths ?? []),
+      ];
+      return resolveAtomcodeLaunchAdditionalDirs({
+        sandboxPaths: effectiveSandboxPaths,
+        scratchRequested,
+        home: hostHomeDir,
+        protectedRoots: defaultProtectedRoots(),
+        workingDir: buildArgsWorkingDir,
+        dataDir: activeAtomcodeDataDir,
+        nativeEnv: effectiveEnv,
+        sensitiveRoots,
+        denyPaths,
+      });
+    }
     const activeQoderConfigDir = isolatedQoderHome ?? qoderConfigDir(effectiveEnv);
     const qoderIsolationRoots = isolatedQoderHome && isolationBotHome
       ? resolveQoderSpawnIsolationRoots({
@@ -46031,20 +46078,6 @@ async function spawnCliBody(
       configuredBotmuxHome,
       ...(qoderHostConfigDir ? [qoderHostConfigDir] : []),
       ...(qoderIsolationRoots?.denyPaths ?? []),
-    ];
-    const denyPaths = [
-      ...(cfg.readDenyExtraPaths ?? []),
-      ...(cfg.sandboxHidePaths ?? []),
-      ...(credentialBoundaryActive
-        ? [
-            ...protectedPathsForHome(hostHomeDir),
-            ...buildCredentialIsolationRules({
-              homeDir: hostHomeDir,
-              botmuxHome: canonicalPathNearest(configuredBotmuxHome),
-              defaultBotmuxHome: canonicalPathNearest(defaultBotmuxHome),
-            }, protectedPathsForHome(hostHomeDir)).denyPaths,
-          ]
-        : []),
     ];
     return resolveLaunchAdditionalDirs({
       sandboxPaths: effectiveSandboxPaths,
@@ -46684,6 +46717,61 @@ async function spawnCliBody(
   }
   if (readIsolationOriginChannelId) {
     childEnv.BOTMUX_ORIGIN_CHANNEL_ID = readIsolationOriginChannelId;
+  }
+  if (cfg.cliId === 'atomcode') {
+    if (scratchRequested) {
+      delete childEnv[ATOMCODE_MCP_SERVERS_ENV];
+      delete perBotInjectEnv[ATOMCODE_MCP_SERVERS_ENV];
+    } else {
+      const mergedMcpEnv: NodeJS.ProcessEnv = { ...childEnv, ...perBotInjectEnv };
+      const gatewayUrl = mergedMcpEnv.BOTMUX_MCP_GATEWAY_HTTP_URL
+        ?? mergedMcpEnv.BOTMUX_MCP_GATEWAY_URL
+        ?? process.env.BOTMUX_MCP_GATEWAY_HTTP_URL
+        ?? process.env.BOTMUX_MCP_GATEWAY_URL;
+      const gatewayToken = mergedMcpEnv.BOTMUX_MCP_GATEWAY_HTTP_TOKEN
+        ?? mergedMcpEnv.BOTMUX_MCP_GATEWAY_TOKEN
+        ?? process.env.BOTMUX_MCP_GATEWAY_HTTP_TOKEN
+        ?? process.env.BOTMUX_MCP_GATEWAY_TOKEN;
+      try {
+        const dynamicMcpEnv = buildAtomcodeDynamicMcpServersEnv({
+          env: mergedMcpEnv,
+          gatewayUrl,
+          gatewayToken,
+        });
+        if (dynamicMcpEnv) {
+          childEnv[ATOMCODE_MCP_SERVERS_ENV] = dynamicMcpEnv[ATOMCODE_MCP_SERVERS_ENV];
+          if (ATOMCODE_MCP_SERVERS_ENV in perBotInjectEnv) {
+            perBotInjectEnv[ATOMCODE_MCP_SERVERS_ENV] = dynamicMcpEnv[ATOMCODE_MCP_SERVERS_ENV];
+          }
+        } else {
+          delete childEnv[ATOMCODE_MCP_SERVERS_ENV];
+          delete perBotInjectEnv[ATOMCODE_MCP_SERVERS_ENV];
+        }
+      } catch (err) {
+        delete childEnv[ATOMCODE_MCP_SERVERS_ENV];
+        delete perBotInjectEnv[ATOMCODE_MCP_SERVERS_ENV];
+        log(`[mcp-gateway] WARN invalid AtomCode dynamic MCP server config: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    // Never leave raw HTTP gateway tokens in the spawned child's ambient env.
+    delete childEnv.BOTMUX_MCP_GATEWAY_HTTP_TOKEN;
+    delete childEnv.BOTMUX_MCP_GATEWAY_TOKEN;
+    delete perBotInjectEnv.BOTMUX_MCP_GATEWAY_HTTP_TOKEN;
+    delete perBotInjectEnv.BOTMUX_MCP_GATEWAY_TOKEN;
+  } else {
+    // BOTMUX_ATOMCODE_MCP_SERVERS_JSON rides the CLI-agnostic
+    // BOTMUX_INJECTED_ENV_KEYS pane transport so the AtomCode tmux pane receives
+    // it; the worker only synthesizes/consumes that value for atomcode. An
+    // ambient copy inherited from the daemon environment (e.g. under strict
+    // env policy) must not reach other CLIs and their tool processes, since the
+    // normalized JSON may carry AtomCode MCP Bearer headers or stdio secrets.
+    // Scrub both env layers before planChildSpawnEnv copies them into the spawn.
+    delete childEnv[ATOMCODE_MCP_SERVERS_ENV];
+    delete perBotInjectEnv[ATOMCODE_MCP_SERVERS_ENV];
+    delete childEnv.BOTMUX_MCP_GATEWAY_HTTP_TOKEN;
+    delete childEnv.BOTMUX_MCP_GATEWAY_TOKEN;
+    delete perBotInjectEnv.BOTMUX_MCP_GATEWAY_HTTP_TOKEN;
+    delete perBotInjectEnv.BOTMUX_MCP_GATEWAY_TOKEN;
   }
 
   // Credential-only children also get the rotating managed-origin claim through
