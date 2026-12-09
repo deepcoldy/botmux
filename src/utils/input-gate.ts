@@ -445,6 +445,25 @@ export function decideHardTimeoutAction(supportsTypeAhead: boolean): 'flush' | '
 }
 
 /**
+ * Single source of truth for checking whether a rendered viewport shows a
+ * CLI's mounted prompt/composer for first-write liveness and argv-baked
+ * opening-turn type-ahead. For Cursor, scope the check to the bottom composer
+ * region (`busyProbeRegion`) so quoted prompt text higher up in scrollback
+ * never falsely counts as a mounted composer.
+ */
+export function matchesFirstWritePrompt(
+  readyPattern: RegExp | undefined,
+  viewport: string | undefined,
+  cliId?: string,
+): boolean {
+  if (!readyPattern || !viewport) return false;
+  const region = cliId === 'cursor'
+    ? busyProbeRegion(viewport, 'cursor')
+    : stripAnsiScreenText(viewport);
+  return readyPattern.test(region);
+}
+
+/**
  * May the FIRST write of a fresh CLI spawn (startup commands or the first
  * queued prompt) be typed now?
  *
@@ -472,25 +491,6 @@ export function decideHardTimeoutAction(supportsTypeAhead: boolean): 'flush' | '
  * ready signal or the hard cap would only turn a held first message into a
  * rejected one. It stays queued until the box is ready.
  */
-/**
- * Single source of truth for checking whether a rendered viewport shows a
- * CLI's mounted prompt/composer for first-write liveness and argv-baked
- * opening-turn type-ahead. For Cursor, scope the check to the bottom composer
- * region (`busyProbeRegion`) so quoted prompt text higher up in scrollback
- * never falsely counts as a mounted composer.
- */
-export function matchesFirstWritePrompt(
-  readyPattern: RegExp | undefined,
-  viewport: string | undefined,
-  cliId?: string,
-): boolean {
-  if (!readyPattern || !viewport) return false;
-  const region = cliId === 'cursor'
-    ? busyProbeRegion(viewport, 'cursor')
-    : stripAnsiScreenText(viewport);
-  return readyPattern.test(region);
-}
-
 export function decideFirstWriteLiveness(state: {
   readyPattern: RegExp | undefined;
   /** Rendered viewport text; undefined when no screen is available. */
