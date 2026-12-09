@@ -28,7 +28,7 @@ export async function readQuotedMessages(
     getMessageDetail: Parameters<typeof getQuotedMessageDetail>[2];
     expandMergeForward: ExpandMergeForwardFn;
     resolveMergedCard: ResolveMergedCardFn;
-    downloadResources: (appId: string, messageId: string, resources: MessageResource[], senderOpenId?: string, assistantOwnerOpenId?: string, storage?: 'host' | 'shared') => Promise<{ attachments: LarkAttachment[]; needLogin?: boolean }>;
+    downloadResources: (appId: string, messageId: string, resources: MessageResource[]) => Promise<{ attachments: LarkAttachment[]; needLogin?: boolean }>;
     decorate: (message: QuotedReadMessage) => Promise<unknown>;
   },
 ) {
@@ -53,7 +53,7 @@ export async function readQuotedMessages(
         delete message.mergedStructuredContent;
         if (message.resources.length) {
           if (options.download) {
-            const downloaded = await deps.downloadResources(appId, messageId, message.resources, undefined, undefined, 'shared');
+            const downloaded = await deps.downloadResources(appId, messageId, message.resources);
             message.attachments = downloaded.attachments;
             if (downloaded.needLogin) message.needLogin = true;
           } else message.attachmentDownloadSkipped = true;
