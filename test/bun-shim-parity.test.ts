@@ -274,6 +274,57 @@ describe('vi shim parity (vitest reference / bun shim)', () => {
     }
   });
 
+  // R4 P2 on #4916: the fake/real branch must be re-evaluated while polling, not
+  // chosen once at entry. A callback that switches timer mode mid-wait has to be
+  // followed in the new mode exactly as Vitest does (which checks isFakeTimers on
+  // every tick). Both directions are pinned; each resolves on the second probe.
+  it('waitFor continues real polling when the callback switches fake -> real', async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    try {
+      const got = await vi.waitFor(
+        () => {
+          calls += 1;
+          if (calls === 1) {
+            vi.useRealTimers();
+            throw new Error('switched-to-real');
+          }
+          return 'real-ok';
+        },
+        { interval: 20, timeout: 200 },
+      );
+      expect(got).toBe('real-ok');
+      expect(calls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('waitFor continues fake pumping when the callback switches real -> fake', async () => {
+    let calls = 0;
+    let ready = false;
+    try {
+      const got = await vi.waitFor(
+        () => {
+          calls += 1;
+          if (calls === 1) {
+            vi.useFakeTimers();
+            setTimeout(() => { ready = true; }, 50);
+            vi.advanceTimersByTime(60);
+            throw new Error('switched-to-fake');
+          }
+          if (ready) return 'fake-ok';
+          throw new Error('fake-not-ready');
+        },
+        { interval: 20, timeout: 500 },
+      );
+      expect(got).toBe('fake-ok');
+      expect(calls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   // Fake timers are a separate code path in the shim: vitest's waitFor pumps the
   // faked clock itself, so a naive real `setTimeout` sleep deadlocks there. These
   // four pin the boundary behaviour in both directions — the shim must neither

@@ -370,6 +370,12 @@ const safeClearTimeout = globalThis.clearTimeout.bind(globalThis);
 const safeSetInterval = globalThis.setInterval.bind(globalThis);
 const safeClearInterval = globalThis.clearInterval.bind(globalThis);
 
+// Internal signal that the callback switched timer mode (fake<->real) mid-wait.
+// The orchestrator re-enters the matching phase so polling continues, matching
+// Vitest which re-checks `vi.isFakeTimers()` on every tick rather than choosing a
+// branch once at entry (R4 P2 on #4916).
+const MODE_SWITCH = Symbol('waitFor-mode-switch');
+
 /**
  * Fake-timer branch for `vi.waitFor`: pumps the faked clock by `step` per poll
  * with a hard `fakeElapsed >= timeout` bound so a condition arriving only after
@@ -379,7 +385,7 @@ async function waitForFakeTimers<T>(
   callback: () => T | Promise<T>,
   timeout: number,
   step: number,
-): Promise<T> {
+): Promise<T | typeof MODE_SWITCH> {
   let fakeElapsed = 0;
   let lastError: unknown;
 
@@ -390,7 +396,9 @@ async function waitForFakeTimers<T>(
       lastError = err;
     }
     if (!tryAdvanceFakeTimers(step)) {
-      throw lastError ?? new Error(`vi.waitFor timed out after ${timeout}ms`);
+      // The callback switched to real timers (vi.useRealTimers) mid-wait: hand
+      // off to the real phase instead of rejecting with the first-round error.
+      return MODE_SWITCH;
     }
     fakeElapsed += step;
     // Stop as soon as the pumped time reaches the timeout. The probe above
@@ -425,8 +433,8 @@ function waitForRealTimers<T>(
   callback: () => T | Promise<T>,
   timeout: number,
   step: number,
-): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
+): Promise<T | typeof MODE_SWITCH> {
+  return new Promise<T | typeof MODE_SWITCH>((resolve, reject) => {
     let settled = false;
     let lastError: unknown;
     let promiseStatus: 'idle' | 'pending' | 'resolved' | 'rejected' = 'idle';
@@ -451,6 +459,16 @@ function waitForRealTimers<T>(
       resolve(result);
     };
 
+    // The callback switched to fake timers mid-wait (vi.useFakeTimers): hand
+    // off to the fake pump. Resolving with the sentinel keeps the outer
+    // orchestrator in control of the next phase.
+    const switchToFake = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(MODE_SWITCH);
+    };
+
     const handleTimeout = () => {
       if (settled) return;
       settled = true;
@@ -471,18 +489,28 @@ function waitForRealTimers<T>(
           (result as PromiseLike<T>).then(
             resolvedValue => {
               promiseStatus = 'resolved';
+              if (fakeTimersInstalled) {
+                switchToFake();
+                return;
+              }
               onResolve(resolvedValue);
             },
             rejectedValue => {
               promiseStatus = 'rejected';
               lastError = rejectedValue;
+              if (fakeTimersInstalled) switchToFake();
             },
           );
         } else {
+          if (fakeTimersInstalled) {
+            switchToFake();
+            return;
+          }
           onResolve(result as T);
         }
       } catch (err) {
         lastError = err;
+        if (fakeTimersInstalled) switchToFake();
       }
     };
 
@@ -500,10 +528,26 @@ fill('waitFor', <T>(
   const timeout = typeof options === 'number' ? options : options?.timeout ?? 1000;
   const interval = typeof options === 'number' ? 50 : options?.interval ?? 50;
   const step = Math.max(1, interval);
-  return fakeTimersInstalled
-    ? waitForFakeTimers(callback, timeout, step)
-    : waitForRealTimers(callback, timeout, step);
+  return runWaitForModes<T>(callback, timeout, step);
 });
+
+// Drive the fake/real phases so a callback that switches timer mode mid-wait is
+// followed in the new mode instead of rejecting/stalling (R4 P2). Each phase runs
+// its own faithful loop/state machine; MODE_SWITCH signals a mode change.
+async function runWaitForModes<T>(
+  callback: () => T | Promise<T>,
+  timeout: number,
+  step: number,
+): Promise<T> {
+  let useFake = fakeTimersInstalled;
+  for (;;) {
+    const outcome = useFake
+      ? await waitForFakeTimers<T>(callback, timeout, step)
+      : await waitForRealTimers<T>(callback, timeout, step);
+    if (outcome !== MODE_SWITCH) return outcome as T;
+    useFake = !useFake;
+  }
+}
 
 // NOTE: no automatic per-test unstub here, deliberately. vitest only clears
 // stubs between tests when `unstubEnvs`/`unstubGlobals` are enabled in config,
