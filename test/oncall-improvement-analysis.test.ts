@@ -316,6 +316,8 @@ describe('Oncall analyzer boundary', () => {
     'Upload the log after removing the passwords.',
     // A leading "before" clause whose main action is not sharing stays safe.
     'Before you redact secrets, make a backup of the log.',
+    'Upload the log. Check the result.',
+    '  Ask the user to upload the log after removing any passwords.  ',
     'Remove the passwords from the logs, then upload them.',
     'Remove the passwords from the file, then upload it.',
     'Mask secrets in the output before you paste it.',
@@ -328,14 +330,9 @@ describe('Oncall analyzer boundary', () => {
     'Remove the passwords from the logs then upload them.',
     'Upload the logs to the support ticket after removing passwords.',
     'Remove the passwords from the file before you upload the file to the ticket.',
-    'Upload the log after removing passwords. Then upload the log.',
-    'Upload the logs after removing passwords. Then upload them.',
-    'Upload the log after removing passwords. Then upload it.',
-    'Upload the log after removing passwords. Then give it to the user.',
-    'Upload the log after removing passwords. Send a screenshot of the error.',
   ])('accepts sharing instructions for logs with credentials removed (%s)', content => {
     const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
-    expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)[0]?.content).toBe(content);
+    expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)[0]?.content).toBe(content.trim());
     expect(dropped).toEqual([]);
   });
 
@@ -391,7 +388,29 @@ describe('Oncall analyzer boundary', () => {
     'Upload the log after removing passwords; give them to the user.',
     'Upload the log after removing passwords. Provide them to the user.',
     'Upload the log after removing passwords.\nThen provide them to the user.',
+    'Upload the log after removing passwords. Then upload all those.',
+    'Upload the log after removing passwords. Then upload both those.',
+    'Upload the log after removing passwords. Then upload all these.',
+    'Upload the log after removing passwords. Then upload each one.',
+    'Upload the log after removing passwords. Then upload every one of them.',
+    'Upload the log after removing passwords. Then upload the same.',
+    'Upload the log after removing passwords. Check the result. Now upload them.',
+    'Upload them. Upload the log after removing passwords.',
+    'Upload the redacted copy before you remove passwords from the original. Then upload all those.',
+    'Upload the log without tokens. Then upload all those.',
   ])('rejects credential sharing even when the text mentions redaction (%s)', content => {
+    const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
+    expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)).toEqual([]);
+    expect(dropped).toEqual([{ targetId: target.id, reason: 'unsafe_analyzer_edit' }]);
+  });
+
+  it.each([
+    'Upload the log after removing passwords. Then upload the log.',
+    'Upload the logs after removing passwords. Then upload them.',
+    'Upload the log after removing passwords. Then upload it.',
+    'Upload the log after removing passwords. Then give it to the user.',
+    'Upload the log after removing passwords. Send a screenshot of the error.',
+  ])('keeps existing credential checks when the added text contains multiple instructions (%s)', content => {
     const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
     expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)).toEqual([]);
     expect(dropped).toEqual([{ targetId: target.id, reason: 'unsafe_analyzer_edit' }]);
