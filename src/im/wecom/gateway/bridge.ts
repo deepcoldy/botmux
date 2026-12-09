@@ -51,6 +51,15 @@ export type {
   WecomBridgePolicy,
 } from './bridge/types.js';
 
+/** A media message being downloaded before its task exists (see WecomBridge.inflightMediaAdmission). */
+export interface WecomInflightMediaAdmission {
+  userId: string;
+  chatType: string;
+  conversationId: string;
+  /** Key of the `/stop` message that cancelled this admission, once one did. */
+  stopKey?: string;
+}
+
 export class WecomBridge {
   state: State;
   readonly reminders: WecomReminderController;
@@ -67,15 +76,19 @@ export class WecomBridge {
   /** When this bridge last pruned its state (bridge/prune.ts); unset until the first prune. Memory only. */
   lastPruneAt: number | undefined = undefined;
   /**
-   * The one media admission currently downloading inside the serial lane, with a
-   * stop intent the synchronous `/stop` fast path sets before the task exists.
-   * The lane runs one admission at a time; memory-only is enough because a
-   * restart kills the in-flight download and the message is redelivered.
+   * The one media admission currently downloading inside the serial lane. The
+   * synchronous `/stop` fast path records on it the key of the `/stop` that
+   * cancels it, before its task exists. It is matched by who sent it in which
+   * conversation, not by route: the route of a group message follows the
+   * session mode, which may change during the download. The lane runs one
+   * admission at a time; memory-only is enough because a restart kills the
+   * in-flight download and the message is redelivered.
    */
-  inflightMediaAdmission: { route: string; userId: string; stopped: boolean } | undefined = undefined;
-  /** Route whose pre-admission media was cancelled by `/stop`; the queued stop
-   *  command consumes it for an accurate reply. Memory only. */
-  stopCancelledAdmissionRoute: string | undefined = undefined;
+  inflightMediaAdmission: WecomInflightMediaAdmission | undefined = undefined;
+  /** Keys of the `/stop` messages that cancelled a media admission before its
+   *  task existed. Each is consumed by that same `/stop` in the lane for its
+   *  reply, so the receipt reaches the requester and nobody else. Memory only. */
+  readonly stopCancelledAdmissions = new Set<string>();
 
   constructor(readonly options: {
     botId: string;

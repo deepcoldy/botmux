@@ -9,14 +9,20 @@
  * multiple of 32 bytes — so padding is removed by hand, not by the cipher's
  * 16-byte PKCS#7 check. (developer.work.weixin.qq.com/document/path/101463)
  *
- * Files land in `<core data dir>/attachments/<core bot id>/wecom-<msgid>/`: the
+ * Files land in `<core data dir>/attachments/<core bot id>/wecom-<msgid>-<random>/`: the
  * same per-bot bucket Feishu downloads use (core/attachment-path.ts), so the
  * dedicated core's startup prune (core/attachment-prune.ts) reclaims them like
  * any other inbound attachment. Nothing here is told by the user where to write.
  */
-import { createDecipheriv, createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { closeSync, constants as fsConstants, fchmodSync, fstatSync, mkdirSync, openSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, dirname, extname, join, resolve } from 'node:path';
+import {
+  assertExistingAncestorWithinRoot,
+  assertWithinRoot,
+  writeViaRename,
+  type DownloadDirGuard,
+} from '../../../core/attachment-write.js';
 import type { WecomAttachment } from '../protocol/types.js';
 
 /** One downloaded attachment, as the turn's task instruction lists it. */
@@ -36,6 +42,9 @@ export interface WecomMediaOptions {
   download?: typeof fetch;
   /** Per-item size cap; defaults to WECOM_MEDIA_MAX_BYTES. */
   maxBytes?: number;
+  /** Tests only: runs once the message directory is created and validated,
+   *  before any file is written (where a racing CLI could swap it). */
+  afterDirectory?: (dir: string) => void;
 }
 
 /** Largest single image or file the gateway accepts. */
@@ -103,7 +112,30 @@ export function contentDispositionName(header: string | null): string | undefine
   }
   if (!name) return undefined;
   const safe = basename(name.replace(/\0/g, '').replace(/\\/g, '/')).trim();
-  return safe && safe !== '.' && safe !== '..' ? safe.slice(0, 200) : undefined;
+  return safe && safe !== '.' && safe !== '..' ? truncateUtf8Name(safe, NAME_MAX_BYTES) : undefined;
+}
+
+/** Longest file name kept, in UTF-8 bytes: room under the usual 255-byte
+ *  NAME_MAX for the `<n>-` prefix a saved file gets. */
+const NAME_MAX_BYTES = 200;
+
+/** `name` cut to `maxBytes` UTF-8 bytes on a character boundary, keeping a
+ *  short extension, so a long (e.g. Chinese) name is shortened instead of
+ *  failing the whole message with ENAMETOOLONG. */
+export function truncateUtf8Name(name: string, maxBytes: number): string {
+  if (Buffer.byteLength(name) <= maxBytes) return name;
+  const ext = extname(name);
+  const keptExt = ext && Buffer.byteLength(ext) <= 32 ? ext : '';
+  const stem = keptExt ? name.slice(0, -keptExt.length) : name;
+  let out = '';
+  let bytes = Buffer.byteLength(keptExt);
+  for (const ch of stem) {
+    const size = Buffer.byteLength(ch);
+    if (bytes + size > maxBytes) break;
+    out += ch;
+    bytes += size;
+  }
+  return `${out || 'file'}${keptExt}`;
 }
 
 /**
@@ -203,37 +235,80 @@ export async function saveWecomAttachments(
       ? error
       : new WecomMediaError('download', error instanceof Error ? error.message : String(error));
   }
-  const dir = join(options.dir, messageDirName(messageId));
+  const { dir, guard } = createMessageDirectory(options.dir, messageId);
   try {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    // Explicitly: an inherited ACL or umask can widen what mkdir/write were asked for.
-    chmodSync(dir, 0o700);
+    options.afterDirectory?.(dir);
     const saved: WecomLocalAttachment[] = [];
-    const used = new Set<string>();
     let imageN = 0, fileN = 0;
-    items.forEach((item, index) => {
+    for (const [index, item] of items.entries()) {
       const { data, disposition } = fetched[index];
       const image = sniffImage(data);
-      const name = item.type === 'image'
-        ? `image-${++imageN}.${image?.ext ?? 'bin'}`
-        : contentDispositionName(disposition) ?? `file-${++fileN}`;
-      let unique = name;
-      for (let i = 2; used.has(unique); i++) {
-        unique = `${i}-${name}`;
+      let name: string;
+      let physical: string;
+      if (item.type === 'image') {
+        name = physical = `image-${++imageN}.${image?.ext ?? 'bin'}`;
+      } else {
+        const n = ++fileN;
+        const given = contentDispositionName(disposition);
+        name = given ?? `file-${n}`;
+        // Numbered, so two names that one file system treats as the same entry
+        // (`a.txt` / `A.txt` on case-insensitive APFS) are still two files.
+        physical = given ? `${n}-${given}` : name;
       }
-      used.add(unique);
-      const path = join(dir, unique);
-      writeFileSync(path, data, { mode: 0o600 });
-      chmodSync(path, 0o600);
+      const path = join(dir, physical);
+      await writeViaRename(path, async fd => {
+        // Explicitly: an inherited ACL or umask can widen the requested mode.
+        fchmodSync(fd, 0o600);
+        writeFileSync(fd, data);
+      }, guard, { exclusive: true });
       saved.push({
         type: item.type,
         path,
-        name: unique,
+        name,
         ...(image ? { mimeType: image.mimeType } : {}),
         ...(item.quoted ? { quoted: true } : {}),
       });
-    });
+    }
     return saved;
+  } catch (error) {
+    // rm never follows a symlink swapped in at `dir`; it removes the link.
+    rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+/**
+ * A fresh directory for one message inside the bucket, validated the way the
+ * Feishu download validates its own (core/attachment-write.ts). The bucket is
+ * writable from the CLI's file sandbox, so it may hold planted symlinks: the
+ * deepest existing ancestor must resolve inside the attachment root before
+ * mkdir, the message directory is always a new name (never one that is already
+ * there, planted or left over) created without following links, its mode is set
+ * through a no-follow descriptor, and its identity is what every file write
+ * re-checks before publishing.
+ */
+function createMessageDirectory(bucketDir: string, messageId: string): { dir: string; guard: DownloadDirGuard } {
+  const bucket = resolve(bucketDir);
+  // `<core data dir>/attachments`: host-owned, outside what the CLI may write.
+  const root = dirname(bucket);
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const realRoot = realpathSync(root);
+  assertExistingAncestorWithinRoot(bucket, realRoot);
+  mkdirSync(bucket, { recursive: true, mode: 0o700 });
+  const dir = join(bucket, `${messageDirName(messageId)}-${randomBytes(4).toString('hex')}`);
+  mkdirSync(dir, { mode: 0o700 });
+  try {
+    const fd = openSync(dir, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+    let guard: DownloadDirGuard;
+    try {
+      fchmodSync(fd, 0o700);
+      const info = fstatSync(fd);
+      guard = { dev: info.dev, ino: info.ino, root: realRoot };
+    } finally {
+      closeSync(fd);
+    }
+    assertWithinRoot(realpathSync(dir), realRoot, dir);
+    return { dir, guard };
   } catch (error) {
     rmSync(dir, { recursive: true, force: true });
     throw error;
@@ -247,7 +322,7 @@ function xmlEscape(value: string): string {
 /**
  * Remove the whole per-message directory after a downloaded set is rejected
  * before admission (`/stop` mid-download, repo/quota refusal). All items of one
- * message live in the same `wecom-<msgid>` directory; no task references them.
+ * message live in the same `wecom-<msgid>-<random>` directory; no task references them.
  */
 export function discardWecomAttachments(attachments: readonly WecomLocalAttachment[]): void {
   const first = attachments[0];

@@ -45,7 +45,7 @@ import { isSlashSessionGone } from '../core-client.js';
 import type { WecomInboundMessage, WecomTemplateCard } from '../../protocol/types.js';
 import type { WecomAdmissionOutcome } from '../../contract/dashboard-dto.js';
 import type { Task, WecomBridgePolicy } from './types.js';
-import type { WecomBridge } from '../bridge.js';
+import type { WecomBridge, WecomInflightMediaAdmission } from '../bridge.js';
 
 export function admission(this: WecomBridge, outcome: WecomAdmissionOutcome, message: WecomInboundMessage): void {
   try {
@@ -189,38 +189,45 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
       await refuseTurn.call(this, ctx, 'busy', '会话已暂停或管理操作尚未确认，请先在Dashboard恢复或检查会话。');
       return;
     }
-    let attachments: WecomLocalAttachment[] | undefined;
     if (media.length && this.options.media) {
       // Published before the await so the synchronous /stop fast path can mark
       // this admission even while the download is in flight and no task exists.
-      this.inflightMediaAdmission = { route: ctx.route, userId: message.userId, stopped: false };
+      const admission: WecomInflightMediaAdmission = {
+        userId: message.userId,
+        chatType: message.chatType,
+        conversationId: message.conversationId,
+      };
+      this.inflightMediaAdmission = admission;
       try {
+        let attachments: WecomLocalAttachment[];
         try {
           attachments = await saveWecomAttachments(message.messageId, media, this.options.media);
         } catch (error) {
-          if (this.inflightMediaAdmission?.stopped) {
+          if (admission.stopKey) {
             // The user stopped while the download was failing/slow: report the
             // cancellation from the queued /stop command, not a download error.
-            this.stopCancelledAdmissionRoute = ctx.route;
+            this.stopCancelledAdmissions.add(admission.stopKey);
             return;
           }
           this.options.log?.(`[wecom] 消息附件未能保存：${error instanceof Error ? error.message : String(error)}`);
           await refuseTurn.call(this, ctx, 'unsupported', mediaRefusal(error));
           return;
         }
-        if (this.inflightMediaAdmission.stopped) {
+        if (admission.stopKey) {
           // /stop arrived during the download: drop the bytes and never admit.
           // The queued /stop command owns the user-facing reply.
           discardWecomAttachments(attachments);
-          this.stopCancelledAdmissionRoute = ctx.route;
+          this.stopCancelledAdmissions.add(admission.stopKey);
           return;
         }
-        await admitTask.call(this, ctx, turn, sessionId, attachments);
+        await admitTask.call(this, ctx, turn, sessionId, attachments, admission);
       } finally {
-        this.inflightMediaAdmission = undefined;
+        if (this.inflightMediaAdmission === admission) {
+          this.inflightMediaAdmission = undefined;
+        }
       }
     } else {
-      await admitTask.call(this, ctx, turn, sessionId, attachments);
+      await admitTask.call(this, ctx, turn, sessionId);
     }
   });
 }
@@ -244,28 +251,40 @@ function stopBesideTheLane(this: WecomBridge, message: WecomInboundMessage): voi
   // Persist cancellation immediately even while the normal queue awaits network I/O.
   // JavaScript state writes are synchronous; no read-modify-write crosses this save.
   const eventKey = messageKey(this, message);
-  if (!this.halted
-    && !this.poisoned
-    && !this.state.seen[eventKey]
-    && !this.state.tasks[eventKey]
-    && this.allowed(message.userId)
-    && message.text.trim().toLowerCase() === '/stop') {
-    const route = this.routeForMessage(message);
-    const task = Object.values(this.state.tasks).find(item => item.route === route && !item.delivered);
-    if (task && task.message.userId === message.userId) {
-      task.stopRequested = true;
-      if (!task.dispatchAttempted && !task.sessionId) {
-        task.result = '任务已停止。';
-      }
-      this.save();
-    } else if (this.inflightMediaAdmission?.route === route
-      && this.inflightMediaAdmission.userId === message.userId) {
-      // The media task does not exist yet (download in flight), same sender as
-      // the /stop. Mark the admission so it discards its bytes and never
-      // creates/dispatches a task; this runs synchronously ahead of the queued
-      // tick and /stop lane jobs.
-      this.inflightMediaAdmission.stopped = true;
+  if (this.halted
+    || this.poisoned
+    || this.state.seen[eventKey]
+    || this.state.tasks[eventKey]
+    || message.text.trim().toLowerCase() !== '/stop') {
+    return;
+  }
+  const inflight = this.inflightMediaAdmission;
+  if (inflight
+    && !inflight.stopKey
+    && inflight.userId === message.userId
+    && inflight.chatType === message.chatType
+    && inflight.conversationId === message.conversationId
+    && this.capability(message, false) !== 'denied') {
+    // The media task does not exist yet (download in flight) and this /stop
+    // comes from its sender in its conversation, who may still talk here (the
+    // lane's own admission check: a first grant or open private chat has no
+    // task yet for allowed() to find). Record which /stop cancelled it, so the
+    // admission discards its bytes and never creates a task, and only this
+    // /stop is told so. Runs synchronously ahead of the queued tick and lane jobs.
+    inflight.stopKey = eventKey;
+    return;
+  }
+  if (!this.allowed(message.userId)) {
+    return;
+  }
+  const route = this.routeForMessage(message);
+  const task = Object.values(this.state.tasks).find(item => item.route === route && !item.delivered);
+  if (task && task.message.userId === message.userId) {
+    task.stopRequested = true;
+    if (!task.dispatchAttempted && !task.sessionId) {
+      task.result = '任务已停止。';
     }
+    this.save();
   }
 }
 
@@ -617,7 +636,12 @@ async function stopCommand(this: WecomBridge, ctx: InboundContext): Promise<void
   this.admission('command', ctx.message);
   this.save();
   let reply: string;
-  if (active) {
+  if (this.stopCancelledAdmissions.delete(messageKey(this, ctx.message))) {
+    // This very /stop cancelled a media message during its download, before
+    // its task existed. Checked first: a task or member that shows up on the
+    // route meanwhile does not take this receipt, nor is it stopped by it.
+    reply = '已停止该消息的处理。';
+  } else if (active) {
     active.stopRequested = true;
     this.save();
     if (!active.sessionId && !active.triggerId && !active.dispatchAttempted) {
@@ -629,10 +653,6 @@ async function stopCommand(this: WecomBridge, ctx: InboundContext): Promise<void
       } catch { /* poll authoritative terminal state */ }
     }
     reply = '已请求停止当前任务。';
-  } else if (this.stopCancelledAdmissionRoute === ctx.route) {
-    // The /stop fast path landed while the media was downloading, before the task existed.
-    this.stopCancelledAdmissionRoute = undefined;
-    reply = '已停止该消息的处理。';
   } else {
     reply = '当前没有运行中的任务。';
   }
@@ -699,6 +719,7 @@ async function admitTask(
   turn: TurnText,
   sessionId: string | undefined,
   attachments?: WecomLocalAttachment[],
+  admission?: WecomInflightMediaAdmission,
 ): Promise<void> {
   const { message, route, key } = ctx;
   const { summary } = turn;
@@ -708,9 +729,9 @@ async function admitTask(
   const repository = await turnRepository.call(this, { route, message, key, policy, sessionId });
   // A /stop that arrived during the (possibly peer) repository lookup wins over
   // admission: drop the files and stay silent; the queued stop command replies.
-  if (attachments?.length && this.inflightMediaAdmission?.route === route && this.inflightMediaAdmission.stopped) {
+  if (attachments?.length && admission?.stopKey) {
     discardWecomAttachments(attachments);
-    this.stopCancelledAdmissionRoute = route;
+    this.stopCancelledAdmissions.add(admission.stopKey);
     return;
   }
   if ('refusal' in repository) {
@@ -752,6 +773,10 @@ async function admitTask(
     (this.state.summaryCursors ??= {})[route] = summary.cursor;
   }
   this.save();
+  // The task exists now: a /stop from here on finds and stops it like any task.
+  if (admission && this.inflightMediaAdmission === admission) {
+    this.inflightMediaAdmission = undefined;
+  }
   this.admission('accepted', message);
   // A failed acknowledgement must never remove durable admission.
   try {

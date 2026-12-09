@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createCipheriv, randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import {
   contentDispositionName,
   decryptWecomMedia,
   saveWecomAttachments,
   sniffImage,
+  truncateUtf8Name,
   wecomAttachmentsBlock,
   wecomCoreAttachmentsDir,
   WecomMediaError,
@@ -17,6 +18,7 @@ import { normalizeWecomMessage } from '../src/im/wecom/protocol/messages.js';
 import { WecomBridge, type WecomCore } from '../src/im/wecom/gateway/bridge.js';
 import { CoreRejectedError } from '../src/im/wecom/gateway/core-client.js';
 import { peerFallbackInstruction } from '../src/im/wecom/gateway/bridge/peer.js';
+import { writeViaRename } from '../src/core/attachment-write.js';
 import type { WecomInboundMessage } from '../src/im/wecom/protocol/types.js';
 import type { TriggerRequest } from '../src/services/trigger-types.js';
 
@@ -26,6 +28,17 @@ function tempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'wecom-media-'));
   directories.push(dir);
   return dir;
+}
+/** The directories saved for `messageId` in `bucket` (`wecom-<msgid>-<random>`). */
+function messageDirs(bucket: string, messageId: string): string[] {
+  if (!existsSync(bucket)) return [];
+  return readdirSync(bucket).filter(name => name.startsWith(`wecom-${messageId}-`)).map(name => join(bucket, name));
+}
+/** The one directory saved for `messageId` in `bucket`. */
+function messageDir(bucket: string, messageId: string): string {
+  const found = messageDirs(bucket, messageId);
+  expect(found).toHaveLength(1);
+  return found[0];
 }
 
 /** WeCom's encryption: AES-256-CBC, IV = key[0..16), PKCS#7 padded to a multiple of 32 bytes. */
@@ -100,10 +113,12 @@ describe('企微入站媒体：下载保存', () => {
         'https://w/file': { body: encrypt(Buffer.from('report'), aesKey), headers: { 'content-disposition': 'attachment; filename="a.txt"' } },
       }),
     });
+    const saveDir = messageDir(dir, 'msg1');
     expect(saved).toEqual([
-      { type: 'image', path: join(dir, 'wecom-msg1', 'image-1.png'), name: 'image-1.png', mimeType: 'image/png' },
-      { type: 'file', path: join(dir, 'wecom-msg1', 'a.txt'), name: 'a.txt', quoted: true },
+      { type: 'image', path: join(saveDir, 'image-1.png'), name: 'image-1.png', mimeType: 'image/png' },
+      { type: 'file', path: join(saveDir, '1-a.txt'), name: 'a.txt', quoted: true },
     ]);
+    expect(statSync(saveDir).mode & 0o777).toBe(0o700);
     expect(readFileSync(saved[0].path)).toEqual(png);
     expect(readFileSync(saved[1].path, 'utf8')).toBe('report');
     expect(statSync(saved[0].path).mode & 0o777).toBe(0o600);
@@ -135,7 +150,7 @@ describe('企微入站媒体：下载保存', () => {
     ], { dir, download })).rejects.toMatchObject({ reason: 'download' });
     expect(download).toHaveBeenCalledTimes(2);
     expect(aborted).toBe(true);
-    expect(existsSync(join(dir, 'wecom-m2'))).toBe(false);
+    expect(messageDirs(dir, 'm2')).toEqual([]);
   });
   it('附件清单沿用飞书的 <attachments> 形状，引用来的标 source="quote"', () => {
     const block = wecomAttachmentsBlock([
@@ -194,7 +209,7 @@ describe('企微入站媒体：桥接', () => {
     await f.bridge.tick();
     expect(f.core.trigger).toHaveBeenCalledTimes(1);
     const request = vi.mocked(f.core.trigger).mock.calls[0][0];
-    const path = join(f.mediaDir, 'wecom-m1', 'image-1.png');
+    const path = join(messageDir(f.mediaDir, 'm1'), 'image-1.png');
     expect(request.instruction).toContain(`<image n="1" path="${path}" mime_type="image/png" />`);
     expect(request.envelope.rawText).not.toContain(path);
     expect(request.envelope.rawText).toContain('只有图片或文件');
@@ -293,7 +308,7 @@ describe('企微入站媒体：评审补充的完整性与交叠覆盖', () => {
     await f.bridge.tick();
     expect(f.core.trigger).toHaveBeenCalledTimes(1);
     const request = vi.mocked(f.core.trigger).mock.calls[0][0];
-    const path = join(f.mediaDir, 'wecom-mq1', 'image-1.png');
+    const path = join(messageDir(f.mediaDir, 'mq1'), 'image-1.png');
     expect(request.instruction).toContain(`<image n="1" path="${path}" mime_type="image/png" source="quote" />`);
     expect(request.envelope.rawText).toContain('解释一下');
   });
@@ -310,7 +325,7 @@ describe('企微入站媒体：评审补充的完整性与交叠覆盖', () => {
     expect(trigger).toHaveBeenCalledTimes(2);
     const renewed = trigger.mock.calls[1][0] as TriggerRequest;
     expect(renewed.target.sessionId).toBeUndefined();
-    expect(renewed.instruction).toContain(join(f.mediaDir, 'wecom-mrenew', 'image-1.png'));
+    expect(renewed.instruction).toContain(join(messageDir(f.mediaDir, 'mrenew'), 'image-1.png'));
     expect(renewed.instruction).toContain('<attachments>');
   });
 
@@ -353,7 +368,7 @@ describe('企微入站媒体：评审补充的完整性与交叠覆盖', () => {
     expect(trigger).not.toHaveBeenCalled();
     expect(transport.send).not.toHaveBeenCalled();
     // The cancelled admission must not leave the downloaded plaintext behind.
-    expect(existsSync(join(mediaDir, 'wecom-mstop'))).toBe(false);
+    expect(messageDirs(mediaDir, 'mstop')).toEqual([]);
     // The queued /stop command reports the pre-admission cancellation once.
     expect(transport.reply).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'mstop-cmd' }), expect.stringContaining('已停止'));
   });
@@ -365,5 +380,197 @@ describe('企微入站媒体：评审补充的完整性与交叠覆盖', () => {
     const withMedia = peerFallbackInstruction('前缀\n<attachments>\n  <image n="1" path="/x/a.png" />\n</attachments>');
     expect(withMedia).toContain('无法读取');
     expect(withMedia).toContain('重新发送');
+  });
+});
+
+describe('企微入站媒体：复审回归（符号链接、/stop 归属、文件名、过期附件）', () => {
+  const imageItem = [{ type: 'image' as const, url: 'https://w/img', aesKey }];
+  const imageDownload = () => downloads({ 'https://w/img': { body: encrypt(png, aesKey) } });
+  const named = (name: string, body: string) => ({
+    body: encrypt(Buffer.from(body), aesKey),
+    headers: { 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}` },
+  });
+  /** attachments/<bot> under a temp dir, plus a sibling directory outside the attachment root. */
+  function bucketAndOutside() {
+    const dir = tempDir();
+    const bucket = join(dir, 'attachments', 'bot');
+    const outside = join(dir, 'outside');
+    mkdirSync(bucket, { recursive: true });
+    mkdirSync(outside);
+    return { dir, bucket, outside };
+  }
+
+  it('符号链接：预置在消息目录名上的链接不会被跟随，文件只落在桶内新建的目录', async () => {
+    const { bucket, outside } = bucketAndOutside();
+    symlinkSync(outside, join(bucket, 'wecom-msg'));
+    const saved = await saveWecomAttachments('msg', imageItem, { dir: bucket, download: imageDownload() });
+    expect(readdirSync(outside)).toEqual([]);
+    expect(saved[0].path.startsWith(join(bucket, 'wecom-msg-'))).toBe(true);
+    expect(readFileSync(saved[0].path)).toEqual(png);
+  });
+  it('符号链接：桶本身被换成指向附件根目录外的链接时整条拒收，桶外不落文件', async () => {
+    const { dir, outside } = bucketAndOutside();
+    const bucket = join(dir, 'attachments', 'linked');
+    symlinkSync(outside, bucket);
+    await expect(saveWecomAttachments('msg', imageItem, { dir: bucket, download: imageDownload() })).rejects.toThrow(/outside/);
+    expect(readdirSync(outside)).toEqual([]);
+  });
+  it('符号链接：消息目录建好后被并发换成链接时拒收，不经链接写到桶外，链接本身被清掉', async () => {
+    const { bucket, outside } = bucketAndOutside();
+    await expect(saveWecomAttachments('msg', imageItem, {
+      dir: bucket,
+      download: imageDownload(),
+      afterDirectory: created => {
+        rmSync(created, { recursive: true });
+        symlinkSync(outside, created);
+      },
+    })).rejects.toThrow();
+    expect(readdirSync(outside)).toEqual([]);
+    expect(messageDirs(bucket, 'msg')).toEqual([]);
+  });
+  it('文件名：同一条消息的 a.txt 与 A.txt 存成两个编号不同的文件，大小写不敏感的文件系统上也不互相覆盖', async () => {
+    const dir = tempDir();
+    const saved = await saveWecomAttachments('case', [
+      { type: 'file', url: 'https://w/a', aesKey },
+      { type: 'file', url: 'https://w/b', aesKey },
+    ], { dir, download: downloads({ 'https://w/a': named('a.txt', 'lower'), 'https://w/b': named('A.txt', 'upper') }) });
+    expect(saved.map(item => basename(item.path))).toEqual(['1-a.txt', '2-A.txt']);
+    expect(saved.map(item => item.name)).toEqual(['a.txt', 'A.txt']);
+    expect(saved.map(item => readFileSync(item.path, 'utf8'))).toEqual(['lower', 'upper']);
+  });
+  it('文件名：排他发布——目标已存在时失败，不覆盖原文件，也不留暂存文件', async () => {
+    const dir = tempDir();
+    const target = join(dir, 't.txt');
+    writeFileSync(target, 'old');
+    await expect(writeViaRename(target, async fd => { writeFileSync(fd, 'new'); }, undefined, { exclusive: true }))
+      .rejects.toMatchObject({ code: 'EEXIST' });
+    expect(readFileSync(target, 'utf8')).toBe('old');
+    expect(readdirSync(dir)).toEqual(['t.txt']);
+  });
+  it('文件名：超长中文文件名按 UTF-8 字节截断并保留扩展名，整条消息照常保存', async () => {
+    const long = `${'报'.repeat(100)}.txt`;
+    expect(Buffer.byteLength(truncateUtf8Name(long, 200))).toBeLessThanOrEqual(200);
+    expect(truncateUtf8Name(long, 200)).toMatch(/^报+\.txt$/);
+    expect(truncateUtf8Name('short.txt', 200)).toBe('short.txt');
+    const dir = tempDir();
+    const saved = await saveWecomAttachments('long', [{ type: 'file', url: 'https://w/l', aesKey }], {
+      dir, download: downloads({ 'https://w/l': named(long, 'content') }),
+    });
+    expect(Buffer.byteLength(basename(saved[0].path))).toBeLessThanOrEqual(255);
+    expect(saved[0].path.endsWith('.txt')).toBe(true);
+    expect(readFileSync(saved[0].path, 'utf8')).toBe('content');
+  });
+
+  /** A bridge whose single download stays pending until `release()`. */
+  function pendingDownloadBridge(policy: () => Record<string, unknown>, allowedUsers: string[]) {
+    const dir = tempDir();
+    const transport = { reply: vi.fn(async (_m: WecomInboundMessage, _t: string, _o?: unknown) => {}), send: vi.fn(async () => {}) };
+    const trigger = vi.fn(async () => ({ ok: true, triggerId: 't1', target: { kind: 'turn', sessionId: 's1' } }));
+    const core: WecomCore = {
+      trigger,
+      result: vi.fn(async () => ({ ok: true, state: 'completed', output: { content: 'ANSWER' } })),
+      interrupt: vi.fn(async () => {}),
+    };
+    let resolveDownload: (response: Response) => void = () => {};
+    const download = vi.fn(() => new Promise<Response>(resolve => {
+      resolveDownload = resolve;
+    })) as unknown as typeof fetch;
+    const mediaDir = join(dir, 'attachments', 'local_wecom_x');
+    const bridge = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers, transport, core, policy,
+      media: { dir: mediaDir, download },
+    } as any);
+    return {
+      bridge, transport, trigger, download, mediaDir,
+      release: () => resolveDownload(new Response(encrypt(png, aesKey), { status: 200 })),
+      /** The text each message id was answered with. */
+      replyTo: (messageId: string) => transport.reply.mock.calls
+        .filter(call => call[0].messageId === messageId).map(call => call[1]),
+    };
+  }
+  const groupImage = (messageId: string, userId: string): WecomInboundMessage => ({
+    messageId, userId, conversationId: 'g1', chatType: 'group', text: '@bot 看图',
+    attachments: [{ type: 'image', url: 'https://w/img', aesKey }], replyContext: { requestId: `req-${messageId}` },
+  });
+  const stopFrom = (messageId: string, userId: string, chat: { chatType: 'single' | 'group'; conversationId: string }): WecomInboundMessage => ({
+    messageId, userId, ...chat, text: chat.chatType === 'group' ? '@bot /stop' : '/stop',
+    attachments: [], replyContext: { requestId: `req-${messageId}` },
+  });
+
+  it('/stop：开放私聊里第一次发图的人（还没有任何任务）下载期间 /stop，排在前面的 tick 也不派发', async () => {
+    const f = pendingDownloadBridge(() => ({ allowedUsers: ['alice'], p2pOpen: true, disableStreamingCard: true }), ['alice']);
+    const media: WecomInboundMessage = {
+      messageId: 'bob-img', userId: 'bob', conversationId: 'bob', chatType: 'single', text: '',
+      attachments: [{ type: 'image', url: 'https://w/img', aesKey }], replyContext: { requestId: 'req-bob-img' },
+    };
+    const mediaP = f.bridge.receive(media);
+    await vi.waitFor(() => expect(f.download).toHaveBeenCalledTimes(1));
+    const tickP = f.bridge.tick();
+    const stopP = f.bridge.receive(stopFrom('bob-stop', 'bob', { chatType: 'single', conversationId: 'bob' }));
+    f.release();
+    await Promise.all([mediaP, tickP, stopP]);
+    expect(f.trigger).not.toHaveBeenCalled();
+    expect(messageDirs(f.mediaDir, 'bob-img')).toEqual([]);
+    expect(f.replyTo('bob-stop')).toEqual(['已停止该消息的处理。']);
+  });
+  it('/stop：下载期间群会话方式从按人切到全群共享，发图人的 /stop 仍能拦住这条消息', async () => {
+    let shared = false;
+    const f = pendingDownloadBridge(() => ({
+      allowedUsers: ['alice'], disableStreamingCard: true,
+      ...(shared ? { sessionMode: { regularGroupReplyMode: 'chat' } } : {}),
+    }), ['alice']);
+    const mediaP = f.bridge.receive(groupImage('g-img', 'alice'));
+    await vi.waitFor(() => expect(f.download).toHaveBeenCalledTimes(1));
+    shared = true;
+    const tickP = f.bridge.tick();
+    const stopP = f.bridge.receive(stopFrom('g-stop', 'alice', { chatType: 'group', conversationId: 'g1' }));
+    f.release();
+    await Promise.all([mediaP, tickP, stopP]);
+    expect(f.trigger).not.toHaveBeenCalled();
+    expect(f.replyTo('g-stop')).toEqual(['已停止该消息的处理。']);
+  });
+  it('/stop：全群共享会话下别人的 /stop 拦不住、也拿不走发图人的「已停止」回执', async () => {
+    const f = pendingDownloadBridge(() => ({
+      allowedUsers: ['alice', 'bob'], disableStreamingCard: true, sessionMode: { regularGroupReplyMode: 'chat' },
+    }), ['alice', 'bob']);
+    const mediaP = f.bridge.receive(groupImage('a-img', 'alice'));
+    await vi.waitFor(() => expect(f.download).toHaveBeenCalledTimes(1));
+    const bobP = f.bridge.receive(stopFrom('b-stop', 'bob', { chatType: 'group', conversationId: 'g1' }));
+    const aliceP = f.bridge.receive(stopFrom('a-stop', 'alice', { chatType: 'group', conversationId: 'g1' }));
+    f.release();
+    await Promise.all([mediaP, bobP, aliceP]);
+    expect(f.trigger).not.toHaveBeenCalled();
+    expect(f.replyTo('b-stop')).toEqual(['当前没有运行中的任务。']);
+    expect(f.replyTo('a-stop')).toEqual(['已停止该消息的处理。']);
+  });
+
+  it('过期附件：任务还没派发出去时附件目录被清理，不把失效路径交给 core，而是告诉用户重发', async () => {
+    const dir = tempDir();
+    const transport = { reply: vi.fn(async () => {}), send: vi.fn(async () => {}) };
+    const trigger = vi.fn(async (_r: TriggerRequest) => { throw new Error('core offline'); });
+    const core: WecomCore = {
+      trigger: trigger as unknown as WecomCore['trigger'],
+      result: vi.fn(async () => ({ ok: true, state: 'completed', output: { content: 'answer' } })),
+      interrupt: vi.fn(async () => {}),
+    };
+    const mediaDir = join(dir, 'attachments', 'local_wecom_x');
+    const bridge = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice'], transport, core,
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true }),
+      media: { dir: mediaDir, download: imageDownload() },
+    } as any);
+    await bridge.receive({
+      messageId: 'old', userId: 'alice', conversationId: 'alice', chatType: 'single', text: '',
+      attachments: [{ type: 'image', url: 'https://w/img', aesKey }], replyContext: { requestId: 'req-old' },
+    });
+    await bridge.tick();
+    expect(trigger).toHaveBeenCalledTimes(1);
+    // The core's startup prune removed the directory while the task waited.
+    rmSync(messageDir(mediaDir, 'old'), { recursive: true });
+    await bridge.tick();
+    await bridge.tick();
+    expect(trigger).toHaveBeenCalledTimes(1);
+    const sent = JSON.stringify([...transport.reply.mock.calls, ...transport.send.mock.calls]);
+    expect(sent).toContain('过期被清理');
   });
 });
