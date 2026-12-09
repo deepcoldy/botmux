@@ -324,6 +324,10 @@ describe('Oncall analyzer boundary', () => {
     'Upload them after removing the passwords from the logs.',
     'Remove the passwords from the logs, then upload all of them.',
     'Remove the passwords from the logs, then upload those.',
+    'Remove the passwords from the logs, then upload the logs.',
+    'Remove the passwords from the logs then upload them.',
+    'Upload the logs to the support ticket after removing passwords.',
+    'Remove the passwords from the file before you upload the file to the ticket.',
   ])('accepts sharing instructions for logs with credentials removed (%s)', content => {
     const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
     expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)[0]?.content).toBe(content);
@@ -365,6 +369,17 @@ describe('Oncall analyzer boundary', () => {
     'Remove the passwords from the file, then upload all of them.',
     'Remove the passwords from the file, then upload both of them.',
     'Remove the passwords from the file, then upload those.',
+    'Remove the passwords from the file, then upload all those.',
+    'Remove the passwords from the file, then upload both those.',
+    'Remove the passwords from the file, then upload all these.',
+    'Remove the passwords from the file, then upload each one.',
+    'Remove the passwords from the file, then upload every one of them.',
+    'Remove the passwords from the file, then upload.',
+    'Upload all those after removing passwords.',
+    'Upload each one after removing passwords.',
+    'Upload the log with and without passwords.',
+    'Upload the log after removing passwords or not.',
+    'Upload the log rather than after removing passwords.',
   ])('rejects credential sharing even when the text mentions redaction (%s)', content => {
     const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
     expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)).toEqual([]);

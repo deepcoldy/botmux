@@ -85,19 +85,20 @@ const secretWord = String.raw`(?:credentials?|passwords?\b(?!${passwordLink})|se
 const redactionVerb = String.raw`(?:remov(?:e|ing)|redact(?:ing)?|strip(?:ping)?|mask(?:ing)?)`;
 const redactionDeterminer = String.raw`(?:(?:any|all|the|my|your|their|our|his|her)[ \t]+)?`;
 const redactionSubject = String.raw`(?:(?:you|we|they|i|he|she|the user)[ \t]+)?`;
-const qualifiedToken = String.raw`(?:${tokenQualifier}|api[_ -]?)?`;
-// The connection follows the whole sharing object, not the tail of an
-// alternative or negated phrase such as "before or after" or "not after".
-const sharingObject = String.raw`(?:[ \t]+(?!(?:before|after|without|or|not|until)\b)[\w'’-]+)+`;
-const afterRedaction = new RegExp(String.raw`^${sharingObject}(?:[ \t]*,)?[ \t]+(?:after[ \t]+${redactionSubject}${redactionVerb}|without)[ \t]+${redactionDeterminer}$`, 'iu');
-const redactionContainer = String.raw`[ \t]+(?:from|in)[ \t]+${redactionDeterminer}(files?|logs?|outputs?)\b`;
-const containerAfterCredential = new RegExp(String.raw`^${redactionContainer}`, 'iu');
-const sharingPronoun = /^[ \t]+(?:(?:all|both)[ \t]+of[ \t]+)?(it|them|those)\b/iu;
+const safeContainer = String.raw`(?:logs?|files?|outputs?|reports?|attachments?)\b`;
+const pronounObject = String.raw`(?:(?:all|both)[ \t]+of[ \t]+)?(it|them|those)\b`;
+const sharingPronoun = new RegExp(String.raw`^[ \t]+${pronounObject}`, 'iu');
+const safeDestination = String.raw`(?:[ \t]+(?:to|into|in)[ \t]+${redactionDeterminer}(?:(?:incident|support)[ \t]+)?(?:chats?|threads?|tickets?|issues?))?`;
+const sharingObject = String.raw`(?:${redactionDeterminer}(?:${safeContainer}|redacted[ \t]+(?:copy|copies)\b)|${pronounObject})${safeDestination}`;
+const clauseEnd = String.raw`[ \t]*(?=$|[.!?;。！？\n])`;
+const completeSharingObject = new RegExp(String.raw`^[ \t]+${sharingObject}${clauseEnd}`, 'iu');
+const afterRedaction = new RegExp(String.raw`^[ \t]+${sharingObject}(?:[ \t]*,)?[ \t]+(?:after[ \t]+${redactionSubject}${redactionVerb}|without)[ \t]+${redactionDeterminer}$`, 'iu');
+const redactionContainer = String.raw`[ \t]+(?:from|in)[ \t]+${redactionDeterminer}(${safeContainer})`;
+const redactionSuffix = new RegExp(String.raw`^(?:${redactionContainer})?${clauseEnd}`, 'iu');
+const originalSuffix = new RegExp(String.raw`^[ \t]+from[ \t]+the[ \t]+original\b${clauseEnd}`, 'iu');
 const redactionCommand = new RegExp(String.raw`(?:^|[.!?;,\n])[ \t]*(?:(?:first|please)[ \t]+)?${redactionVerb}[ \t]+${redactionDeterminer}$`, 'iu');
-const shareAfterRedaction = new RegExp(String.raw`^(?:${redactionContainer})?(?:[ \t]+before|[ \t]*,[ \t]*then|[ \t]+and[ \t]+then)[ \t]+${redactionSubject}$`, 'iu');
+const shareAfterRedaction = new RegExp(String.raw`^(?:${redactionContainer})?(?:[ \t]+before|[ \t]*,[ \t]*then|[ \t]+(?:and[ \t]+)?then)[ \t]+${redactionSubject}$`, 'iu');
 const shareRedactedCopy = new RegExp(String.raw`^[ \t]+(?:the[ \t]+)?redacted[ \t]+copy[ \t]+(?:before|because)[ \t]+${redactionSubject}(?:cannot[ \t]+)?${redactionVerb}[ \t]+${redactionDeterminer}$`, 'iu');
-// The bare-token direct-object rule can consume "without" as a modifier.
-const tokenNotExcluded = String.raw`(?<!\bwithout[ \t]+${redactionDeterminer}${qualifiedToken})`;
 const bareToken = String.raw`tokens?\b(?!${tokenMetric})`;
 const shareVerb = String.raw`(?:send|forward|post|upload|share|email|transmit|leak|paste)\w*`;
 const directShareVerb = String.raw`(?:giv(?:e|es|en|ing)|gave|provid(?:e|es|ed|ing)|reveal(?:s|ed|ing)?|hand(?:s|ed|ing)?|disclos(?:e|es|ed|ing))`;
@@ -122,7 +123,7 @@ const sharingNegation = /(?:千万不要|切勿|不要|别|勿|禁止|不得|不
 
 // Capture the verb separately so a prohibition applies to that action only.
 const credentialSharing = [
-  String.raw`\b(${shareVerb})\s+${directObjectPrefix}${tokenNotExcluded}${directOnlyCredential}`,
+  String.raw`\b(${shareVerb})\s+${directObjectPrefix}(${directOnlyCredential})`,
   String.raw`\b(${directShareVerb})\s+${directObjectPrefix}${credentialObject}`,
   String.raw`\b(${shareVerb}|${directShareVerb})\s+${directObjectPrefix}${exemptObject}(?:${nextObject}${exemptObject})*${nextObject}${credentialObject}`,
   String.raw`\b${bareToken}\s+(?:(?:is|are|must|should|will|can|may|could|might|be|being|(?:needs?|has|have|ought)\s+to)\s+)*(sent|forwarded|posted|uploaded|shared|emailed|transmitted|leaked|pasted)\b`,
@@ -149,14 +150,13 @@ function isRedactedForSharing(text: string, actionStart: number, actionEnd: numb
   if (actionEnd <= credentialStart) {
     const between = text.slice(actionEnd, credentialStart);
     const afterCredential = text.slice(credentialEnd);
-    if (afterRedaction.test(between)) {
-      return pronounRefersToContainer(afterAction, containerAfterCredential.exec(afterCredential)?.[1]);
-    }
-    return shareRedactedCopy.test(between) && /^[ \t]+from[ \t]+the[ \t]+original\b/iu.test(afterCredential);
+    const suffix = redactionSuffix.exec(afterCredential);
+    if (afterRedaction.test(between) && suffix) return pronounRefersToContainer(afterAction, suffix[1]);
+    return shareRedactedCopy.test(between) && originalSuffix.test(afterCredential);
   }
   if (!redactionCommand.test(text.slice(0, credentialStart))) return false;
   const sequence = shareAfterRedaction.exec(text.slice(credentialEnd, actionStart));
-  return !!sequence && pronounRefersToContainer(afterAction, sequence[1]);
+  return !!sequence && completeSharingObject.test(afterAction) && pronounRefersToContainer(afterAction, sequence[1]);
 }
 
 function sharesNearbyEnglishCredentials(text: string): boolean {
@@ -181,8 +181,10 @@ function sharesNearbyEnglishCredentials(text: string): boolean {
 function sharesCredentials(text: string): boolean {
   return sharesNearbyEnglishCredentials(text) || credentialSharing.some(pattern => {
     for (const match of text.matchAll(pattern)) {
-      const [verbStart] = match.indices![1]!;
-      if (!sharingNegation.test(text.slice(0, verbStart))) return true;
+      const [verbStart, verbEnd] = match.indices![1]!;
+      const nearbyToken = match.indices![2];
+      if (!sharingNegation.test(text.slice(0, verbStart))
+        && (!nearbyToken || !isRedactedForSharing(text, verbStart, verbEnd, ...nearbyToken))) return true;
     }
     return false;
   });
