@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +15,7 @@ import { selectSessionPage } from '../src/dashboard/session-pagination.js';
 import { verifyTerminalControlGrant } from '../src/core/terminal-control-grant.js';
 import { parseWecomConfig } from '../src/im/wecom/config/config.js';
 import { readWecomConfigPaths, registerWecomConfig, wecomConfigId } from '../src/im/wecom/config/discovery.js';
+import { withFileLock } from '../src/utils/file-lock.js';
 import { WecomBridge } from '../src/im/wecom/gateway/bridge.js';
 import { startWecomGatewayControl } from '../src/im/wecom/gateway/gateway-control.js';
 import type { TriggerRequest } from '../src/services/trigger-types.js';
@@ -238,9 +239,43 @@ describe('WeCom gateway control, config discovery, and native command triggers',
     cleanups.push(() => rmSync(root2, { recursive: true, force: true }));
     mkdirSync(join(root2, 'unscanned'));
     writeFileSync(join(root2, 'unscanned', 'hidden.json'), '{}');
-    await Promise.all([registerWecomConfig(join(root2, 'one.json'), root2), registerWecomConfig(join(root2, 'two.json'), root2)]);
-    expect(readWecomConfigPaths(root2)).toEqual(expect.arrayContaining([join(root2, 'config.json'), join(root2, 'one.json'), join(root2, 'two.json')]));
-    expect(readWecomConfigPaths(root2)).toHaveLength(3);
+    // Wide concurrent fan-out: every registration serializes on the same
+    // config-registry lock and performs a durable fsync write inside it. The
+    // old 100ms lock-wait budget turned this shape into FILE_LOCK_TIMEOUT on a
+    // loaded CI runner (two registrations already reproduced it); all
+    // registrations must succeed and every path must land exactly once.
+    const concurrentFiles = Array.from({ length: 12 }, (_, i) => join(root2, `concurrent-${i}.json`));
+    await Promise.all(concurrentFiles.map(file => registerWecomConfig(file, root2)));
+    const expectedPaths = [join(root2, 'config.json'), ...concurrentFiles];
+    expect(readWecomConfigPaths(root2)).toEqual(expect.arrayContaining(expectedPaths));
+    expect(readWecomConfigPaths(root2)).toHaveLength(expectedPaths.length);
+  });
+
+  it('waits for a healthy lock holder past the old 100ms budget instead of timing out', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'wecom-lock-hold-'));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const index = join(root, 'config-registry.json');
+    const lockPath = `${index}.lock`;
+    const heldFile = join(root, 'held.json');
+    // A separate top-level holder keeps the registry lock for 250ms (longer
+    // than the old 100ms wait budget) while a registration queues on it. The
+    // registration must wait for the live holder and then land its path;
+    // restoring `{ maxWaitMs: 100 }` in registerWecomConfig rejects here.
+    let releaseHold: () => void = () => {};
+    const holdReleased = new Promise<void>(resolve => { releaseHold = resolve; });
+    const holder = withFileLock(index, () => holdReleased);
+    const waitForLockFile = async () => {
+      for (let i = 0; i < 100 && !existsSync(lockPath); i++) await new Promise(resolve => setTimeout(resolve, 5));
+      expect(existsSync(lockPath)).toBe(true);
+    };
+    await waitForLockFile();
+    const registration = registerWecomConfig(heldFile, root);
+    registration.catch(() => { /* observed below; keeps the mutation rejection handled */ });
+    await new Promise(resolve => setTimeout(resolve, 250));
+    releaseHold();
+    await holder;
+    await registration;
+    expect(readWecomConfigPaths(root)).toContain(heldFile);
   });
 
   it('WeCom native command triggers render scoped templates, freeze admitted requests, and reject forbidden commands', async () => {
