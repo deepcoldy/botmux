@@ -298,6 +298,14 @@ export async function wecomAskCardEvent(ctx: {
   row.eventIds[event.messageId] = true;
   ctx.save();
   if (ctx.current?.(snapshot.origin) === false) {
+    // An answer this card already got accepted must not be overwritten by an
+    // invalidation on a late/redelivered callback (a new message id after the
+    // task stopped). Show the recorded answer to the clicker only; the
+    // everyone answer card from acceptance stays the group's final state.
+    if (row.answer) {
+      await ctx.update(answeredAskCard(event.taskId, ask, row.answer));
+      return true;
+    }
     await ctx.update(staleAskCard(event.taskId), { everyone: true });
     return true;
   }
@@ -328,7 +336,22 @@ export async function wecomAskCardEvent(ctx: {
     return option ? settleAskClick(ctx, row, await answer({ action: 'toggle', questionIndex, key: option.key })) : true;
   }
   if (parts[1] === 'submit' || parts[1] === 'confirm') {
-    const selections = ask.questions.map((_, index) => [...(ask.selections?.[index] ?? [])]);
+    // The button-card event carries no choices. Build the whole answer from a
+    // fresh core read: row.snapshot can be stale when the refresh after the
+    // last toggle failed, and submitting that cache would answer with the
+    // pre-toggle choice. If the read fails, do not guess — keep the card
+    // answerable and tell the clicker to retry.
+    let selections: string[][];
+    try {
+      const fresh = (await ctx.core.asks(snapshot.origin.sessionId, snapshot.origin.turnId))
+        .find(item => item.ask.askId === ask.askId);
+      selections = fresh
+        ? fresh.ask.questions.map((_, index) => [...(fresh.ask.selections?.[index] ?? [])])
+        : ask.questions.map((_, index) => [...(ask.selections?.[index] ?? [])]);
+    } catch {
+      await ctx.update(buildWecomAskCard(row.snapshot, 0, false, '状态刷新失败，请重试提交'));
+      return true;
+    }
     return settleAskClick(ctx, row, await answer({ action: 'choose', selections, confirmEmpty: parts[1] === 'confirm' }), selections);
   }
   return true;
