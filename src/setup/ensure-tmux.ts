@@ -22,7 +22,7 @@
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import { lstatSync, readFileSync, unlinkSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { detectPlatform, type PackageManager, type PlatformInfo } from './detect-platform.js';
 import { tmuxSocketArgs } from '../adapters/backend/tmux-socket.js';
@@ -42,9 +42,12 @@ import {
   inheritedFromCoreOnlyService,
   isBotmuxManagedTmuxEnvKey,
   isBotmuxManagedTmuxServerGlobalEnvKey,
+  isCliIdentityPath,
+  cliIdentityOriginalShell,
   scrubTraeGitAttributionEnv,
   TRAE_GIT_ATTRIBUTION_PATH_RE,
 } from '../utils/child-env.js';
+import { isExecutable } from '../utils/executable.js';
 
 export interface TmuxResult {
   installed: boolean;
@@ -473,6 +476,15 @@ export function tmuxClientEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.Proc
   if (inheritedFromCoreOnlyService(env) && cleaned.WEB_EXTERNAL_HOST === frozenHost) {
     delete cleaned.WEB_EXTERNAL_HOST;
   }
+  // A managed Bash shim is pane-local. The first client otherwise snapshots it
+  // into the server's global environment and every co-tenant pane inherits one
+  // session's path. Restore the host shell for the client/bootstrap only; the
+  // per-pane assignment in buildBotmuxEnvAssignments still supplies the shim.
+  if (isCliIdentityPath(cleaned.SHELL)) {
+    const original = cliIdentityOriginalShell(cleaned);
+    if (original) cleaned.SHELL = original;
+    else delete cleaned.SHELL;
+  }
   const rest: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(cleaned)) {
     // TMUX/TMUX_PANE would re-target a dead parent server; botmux-managed keys
@@ -517,9 +529,42 @@ export interface TmuxGlobalEnvScrubResult {
   /** False means no tmux server answered (or tmux was temporarily unavailable). */
   serverFound: boolean;
   removed: string[];
-  /** Existing keys rewritten to preserve non-Trae config after filtering. */
+  /** Existing env keys rewritten, plus repaired server options such as default-shell. */
   updated: string[];
   failed: string[];
+}
+
+/** Resolve the user's registered shell without trusting a possibly-shimmed env. */
+function defaultShellForTmuxRepair(): string {
+  let uid = -1;
+  let username = '';
+  try { ({ uid, username } = userInfo()); } catch { /* no local account record */ }
+  let shell = '';
+  if (process.platform === 'darwin' && username) {
+    try {
+      shell = execFileSync('dscl', ['.', '-read', `/Users/${username}`, 'UserShell'], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 1000,
+      }).match(/UserShell:\s*(\S+)/)?.[1] ?? '';
+    } catch { /* try the next local source */ }
+  } else if (uid >= 0) {
+    try {
+      shell = execFileSync('getent', ['passwd', String(uid)], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 1000,
+      }).trim().split(':')[6]?.trim() ?? '';
+    } catch { /* try /etc/passwd below */ }
+  }
+  if (!shell && uid >= 0) {
+    try {
+      const line = readFileSync('/etc/passwd', 'utf8').split('\n')
+        .find(entry => entry.split(':')[2] === String(uid));
+      shell = line?.split(':')[6]?.trim() ?? '';
+    } catch { /* no readable passwd file */ }
+  }
+  // Bun reports $SHELL here rather than getpwuid, which could resurrect the shim.
+  if (!shell && !process.versions.bun) {
+    try { shell = userInfo().shell?.trim() ?? ''; } catch { /* use /bin/sh */ }
+  }
+  return shell && isExecutable(shell) ? shell : '/bin/sh';
 }
 
 /**
@@ -566,6 +611,22 @@ export function scrubTmuxServerGlobalEnv(socketName?: string): TmuxGlobalEnvScru
     const separator = line.indexOf('=');
     if (separator <= 0) continue;
     serverEnv[line.slice(0, separator)] = line.slice(separator + 1);
+  }
+  // A server booted by an affected build may already hold one session's shim.
+  // No ORIG_SHELL survives in this shared table, so remove only the value that
+  // is recognizably ours; an ordinary user SHELL must remain untouched.
+  if (isCliIdentityPath(serverEnv.SHELL)) names.push('SHELL');
+  // tmux also captures the boot client's SHELL in default-shell. Check it on
+  // every scrub, independently of whether the environment value still exists.
+  let managedDefaultShell = false;
+  let defaultShellReadFailed = false;
+  try {
+    const defaultShell = execFileSync('tmux', [...socketArgs, 'show-options', '-gv', 'default-shell'], {
+      encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000, env: tmuxEnv(),
+    }).trim();
+    managedDefaultShell = isCliIdentityPath(defaultShell);
+  } catch {
+    defaultShellReadFailed = true;
   }
   // `show-environment` is LOSSY: values render through the CLIENT locale
   // (non-ASCII becomes '_' under C — which is what the fleet daemons actually
@@ -658,7 +719,7 @@ export function scrubTmuxServerGlobalEnv(socketName?: string): TmuxGlobalEnvScru
   // Keys deliberately left untouched because their exact value was unreadable.
   // Reported through `failed` (the daemon already logs that) so the degraded
   // condition is observable rather than silent.
-  const failed: string[] = [...unsafeGitKeys];
+  const failed: string[] = [...unsafeGitKeys, ...(defaultShellReadFailed ? ['default-shell'] : [])];
   for (const name of new Set([...names, ...gitChanges.keys()])) {
     if (unsafeGitKeys.has(name)) continue;
     try {
@@ -677,6 +738,16 @@ export function scrubTmuxServerGlobalEnv(socketName?: string): TmuxGlobalEnvScru
       // Keep the exact failed key observable to callers without exposing its
       // (potentially sensitive) old value in logs.
       failed.push(name);
+    }
+  }
+  if (managedDefaultShell) {
+    try {
+      execFileSync('tmux', [...socketArgs, 'set-option', '-g', 'default-shell', defaultShellForTmuxRepair()], {
+        stdio: 'ignore', timeout: 2000, env: tmuxEnv(),
+      });
+      updated.push('default-shell');
+    } catch {
+      failed.push('default-shell');
     }
   }
   return { serverFound: true, removed, updated, failed };

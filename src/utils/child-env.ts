@@ -923,6 +923,7 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // every governed call silently resolves the real tool and runs as the machine
   // account.
   'BOTMUX_IDENTITY_BIN',
+  'BOTMUX_IDENTITY_ORIG_SHELL',
   'BOTMUX_WRAPPER_BIN',
   'BOTMUX_LARK_TOOL_BINDING',
   'ZDOTDIR',
@@ -1300,6 +1301,22 @@ export function isCliIdentityPath(value: string | undefined): boolean {
   return !!value && /(?:^|[\\/])cli-identity[\\/][^\\/]+\.bin(?:[\\/]|$)/.test(value);
 }
 
+/** The host shell behind an active per-session Bash shim, never another shim. */
+export function cliIdentityOriginalShell(env: NodeJS.ProcessEnv): string | undefined {
+  if (!isCliIdentityPath(env.SHELL)) return undefined;
+  const original = env.BOTMUX_IDENTITY_ORIG_SHELL?.trim();
+  return original && !isCliIdentityPath(original) ? original : undefined;
+}
+
+/** Add the real shell to sandbox exec grants only when its shim is active. */
+export function execEntriesWithCliIdentityShell(
+  entries: readonly string[],
+  env: NodeJS.ProcessEnv,
+): string[] {
+  const original = cliIdentityOriginalShell(env);
+  return original ? [...entries, original] : [...entries];
+}
+
 export function scrubCliIdentityEnv(env: NodeJS.ProcessEnv): void {
   delete env.BOTMUX_LARK_TOOL_BINDING;
   const bin = env.BOTMUX_IDENTITY_BIN?.replace(/[\\/]+$/, '');
@@ -1318,6 +1335,11 @@ export function scrubCliIdentityEnv(env: NodeJS.ProcessEnv): void {
   }
   for (const key of ['ZDOTDIR', 'BASH_ENV', 'GIT_ASKPASS']) {
     if (managed(env[key])) delete env[key];
+  }
+  if (managed(env.SHELL)) {
+    const origShell = env.BOTMUX_IDENTITY_ORIG_SHELL?.trim();
+    if (origShell && !managed(origShell)) env.SHELL = origShell;
+    else delete env.SHELL;
   }
   for (const key of Object.keys(env)) {
     if (key.startsWith('BOTMUX_IDENTITY_')) delete env[key];
