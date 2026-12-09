@@ -6,7 +6,7 @@ import {
   buildBridgeSendMarkerContent,
   type BridgeSendMarker,
 } from './bridge-fallback-gate.js';
-import { recordCrossChatFollowThreadBinding } from './cross-chat-follow-thread-store.js';
+import { recordCrossChatFollowThreadBinding, recoverCrossChatFollowThreadBinding } from './cross-chat-follow-thread-store.js';
 
 export interface RecordBridgeReplyMarkerInput {
   attachmentsExpected?: number;
@@ -51,20 +51,34 @@ function persistBridgeReplyMarker(
   dataDir: string,
   sessionId: string,
   marker: BridgeSendMarker,
+  followBindingWrite: 'fresh' | 'recover' = 'fresh',
 ): BridgeSendMarker {
   return withBridgeReplyMarkerLock(dataDir, sessionId, () => {
     const markerDir = join(dataDir, 'turn-sends');
     if (!existsSync(markerDir)) mkdirSync(markerDir, { recursive: true });
+    if (followBindingWrite === 'recover') {
+      // Recovery is complete only when both journals have their evidence. If
+      // the host append fails, leave the bridge marker absent so the existing
+      // hasBridgeReplyMarker() guard will retry instead of certifying a half
+      // recovery. A later bridge failure is also safe: guarded host recovery
+      // is idempotent and can be repeated before the next bridge append.
+      if (!recoverCrossChatFollowThreadBinding(dataDir, sessionId, marker)) {
+        throw new Error('host follow binding recovery failed');
+      }
+    }
     appendFileSync(join(markerDir, `${sessionId}.jsonl`), `${JSON.stringify(marker)}\n`);
-    recordCrossChatFollowThreadBinding(dataDir, sessionId, marker);
+    if (followBindingWrite === 'fresh') {
+      recordCrossChatFollowThreadBinding(dataDir, sessionId, marker);
+    }
     return marker;
   });
 }
 
 /** Restore the exact persisted content fingerprint/preview and delivery metadata
  * without retaining the full response body in the catch-up ledger. */
-export function recordBridgeReplyMarkerSnapshot(
+function persistBridgeReplyMarkerSnapshot(
   input: RecordBridgeReplyMarkerSnapshotInput,
+  followBindingWrite: 'fresh' | 'recover',
 ): BridgeSendMarker {
   const { dataDir, sessionId, sentAtMs, messageId, turnId, ...snapshot } = input;
   return persistBridgeReplyMarker(dataDir, sessionId, {
@@ -73,7 +87,19 @@ export function recordBridgeReplyMarkerSnapshot(
     sentAtMs,
     ...(messageId ? { messageId } : {}),
     ...(turnId ? { turnId } : {}),
-  });
+  }, followBindingWrite);
+}
+
+export function recordBridgeReplyMarkerSnapshot(
+  input: RecordBridgeReplyMarkerSnapshotInput,
+): BridgeSendMarker {
+  return persistBridgeReplyMarkerSnapshot(input, 'fresh');
+}
+
+export function recoverBridgeReplyMarkerSnapshot(
+  input: RecordBridgeReplyMarkerSnapshotInput,
+): BridgeSendMarker {
+  return persistBridgeReplyMarkerSnapshot(input, 'recover');
 }
 
 /**
@@ -112,12 +138,19 @@ export function recordBridgeReplyMarker(input: RecordBridgeReplyMarkerInput): Br
   return persistBridgeReplyMarker(input.dataDir, input.sessionId, buildBridgeReplyMarker(input));
 }
 
+/** Restore a marker for an already delivered ledger entry. The bridge journal
+ * keeps its ordinary recovery append, while host follow routing treats this as
+ * evidence about an old delivery rather than a fresh mode decision. */
+export function recoverBridgeReplyMarker(input: RecordBridgeReplyMarkerInput): BridgeSendMarker {
+  return persistBridgeReplyMarker(input.dataDir, input.sessionId, buildBridgeReplyMarker(input), 'recover');
+}
+
 /** Merge late aggregate evidence into the existing physical message identity.
  * The early primary and its final receipt are one journal entry, never two
  * competing turns. Attachment messages retain their own independent entries. */
 export function upsertBridgeReplyMarker(input: RecordBridgeReplyMarkerInput): BridgeSendMarker {
   const marker = buildBridgeReplyMarker(input);
-  if (!marker.messageId) return persistBridgeReplyMarker(input.dataDir, input.sessionId, marker);
+  if (!marker.messageId) return persistBridgeReplyMarker(input.dataDir, input.sessionId, marker, 'recover');
   return withBridgeReplyMarkerLock(input.dataDir, input.sessionId, () => {
     const path = join(input.dataDir, 'turn-sends', `${input.sessionId}.jsonl`);
     const content = existsSync(path) ? readFileSync(path, 'utf8') : '';
@@ -138,7 +171,7 @@ export function upsertBridgeReplyMarker(input: RecordBridgeReplyMarkerInput): Br
     if (insertAt < 0) retained.push(JSON.stringify(merged));
     else retained.splice(insertAt, 0, JSON.stringify(merged));
     atomicWriteFileSync(path, `${retained.join('\n')}\n`, { mode: 0o600, durable: true, followTargetSymlink: false });
-    recordCrossChatFollowThreadBinding(input.dataDir, input.sessionId, merged);
+    recoverCrossChatFollowThreadBinding(input.dataDir, input.sessionId, merged);
     return merged;
   });
 }

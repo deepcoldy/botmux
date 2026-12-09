@@ -101,6 +101,275 @@ describe('vi shim parity (vitest reference / bun shim)', () => {
     }
   });
 
+  // Regression for #4866: under runner CPU load, a real-timer sleep clamped to
+  // `remaining` can wake up PAST `deadline` after a late condition has already
+  // become true. Vitest rejects via its timeout timer without re-probing past
+  // the deadline; the bun shim must match and never probe once Date.now() >= deadline.
+  it('waitFor under real timers does NOT probe after the deadline when the event loop stalls past it', async () => {
+    let ready = false;
+    let calls = 0;
+    const stall = setTimeout(() => {
+      const end = Date.now() + 45;
+      while (Date.now() < end) {
+        // Hold the event loop past the 30ms timeout so Date.now() >= deadline
+        // when the clamped sleep resumes.
+      }
+      ready = true;
+    }, 10);
+    try {
+      await expect(
+        vi.waitFor(
+          () => {
+            calls += 1;
+            if (!ready) throw new Error('real-stall-marker');
+            return 'too-late';
+          },
+          { interval: 50, timeout: 30 },
+        ),
+      ).rejects.toThrow('real-stall-marker');
+      expect(calls).toBe(1);
+    } finally {
+      clearTimeout(stall);
+    }
+  });
+
+  // Regression for P2 on #4916: under real timers, slow synchronous callbacks
+  // must not drift the polling cadence past the deadline. Vitest anchors probes
+  // to a fixed `setInterval(interval)` cadence from start (0/50/100/150ms) rather
+  // than sleeping a full `interval` after each callback returns.
+  it('waitFor under real timers keeps a fixed polling cadence when synchronous callbacks are slow', async () => {
+    const start = Date.now();
+    let calls = 0;
+    const got = await vi.waitFor(
+      () => {
+        calls += 1;
+        if (Date.now() - start >= 140) return 'fixed-cadence-ok';
+        if (calls === 2 || calls === 3) {
+          const end = Date.now() + 30;
+          while (Date.now() < end) { /* slow synchronous callback */ }
+        }
+        throw new Error('fixed-cadence-not-ready');
+      },
+      { interval: 50, timeout: 180 },
+    );
+    expect(got).toBe('fixed-cadence-ok');
+  });
+
+  // Regression for the CI red on #4916 (ipc-platform-lark-renewal /
+  // ipc-current-execution-route hit the 180s per-test timeout): a suite that
+  // freezes Date.now via a spy while keeping REAL timers must still get waitFor
+  // to re-poll. Dating the real-timer deadline/cadence off the spied Date.now
+  // pinned the inner sleep loop (`now` never reached `nextPollAt`), so it never
+  // returned to the callback. The shim uses preload-captured safe timers instead
+  // of reading live clock properties.
+  it('waitFor under real timers re-polls when Date.now is frozen by a spy', async () => {
+    const frozen = 1_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => frozen);
+    let ready = false;
+    let calls = 0;
+    const flip = setTimeout(() => { ready = true; }, 60);
+    try {
+      const got = await vi.waitFor(
+        () => {
+          calls += 1;
+          if (!ready) throw new Error('frozen-clock-not-ready');
+          return 'frozen-ok';
+        },
+        { interval: 20, timeout: 1000 },
+      );
+      expect(got).toBe('frozen-ok');
+      // Resolution after a later real-timer flip proves the first failed probe
+      // was followed by another poll rather than the sleep loop stalling.
+      expect(calls).toBeGreaterThanOrEqual(2);
+    } finally {
+      clearTimeout(flip);
+      nowSpy.mockRestore();
+    }
+  });
+
+  // Regression for P2-1 on #4916: performance.now() can also be frozen by a spy
+  // under real timers. Real-timer waitFor scheduling must not depend on live
+  // global clock properties (Date.now or performance.now); matching vitest's
+  // preload-captured safe timers keeps polling unaffected by either spy.
+  it('waitFor under real timers re-polls when performance.now is frozen by a spy', async () => {
+    const perfSpy = vi.spyOn(performance, 'now').mockImplementation(() => 0);
+    let ready = false;
+    let calls = 0;
+    const flip = setTimeout(() => { ready = true; }, 60);
+    try {
+      const got = await vi.waitFor(
+        () => {
+          calls += 1;
+          if (!ready) throw new Error('frozen-perf-not-ready');
+          return 'frozen-perf-ok';
+        },
+        { interval: 20, timeout: 1000 },
+      );
+      expect(got).toBe('frozen-perf-ok');
+      expect(calls).toBeGreaterThanOrEqual(2);
+    } finally {
+      clearTimeout(flip);
+      perfSpy.mockRestore();
+    }
+  }, 5_000);
+
+  // Regression for P2-2 on #4916: while an async callback's returned Promise is
+  // pending, vitest skips intervening interval ticks and does NOT immediately
+  // re-probe when that Promise rejects — it waits for the next interval tick.
+  it('waitFor under real timers waits for the next interval tick after a slow async rejection', async () => {
+    let calls = 0;
+    let transientReady = false;
+    let expire: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await expect(
+        vi.waitFor(
+          () => {
+            calls += 1;
+            if (calls === 1) {
+              return new Promise<string>((_, reject) => {
+                setTimeout(() => {
+                  transientReady = true;
+                  expire = setTimeout(() => { transientReady = false; }, 20);
+                  reject(new Error('async-pending-not-ready'));
+                }, 130);
+              });
+            }
+            if (transientReady) return 'unexpected-catchup-probe';
+            throw new Error('async-pending-not-ready');
+          },
+          { interval: 100, timeout: 300 },
+        ),
+      ).rejects.toThrow('async-pending-not-ready');
+    } finally {
+      if (expire) clearTimeout(expire);
+    }
+  });
+
+  // Regression for P2-3 on #4916: vitest installs the polling interval AFTER
+  // the first synchronous callback returns, so a slow initial callback must not
+  // trigger an immediate catch-up probe.
+  it('waitFor under real timers anchors interval polling after the first synchronous callback returns', async () => {
+    let calls = 0;
+    let transientReady = true;
+    let expire: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await expect(
+        vi.waitFor(
+          () => {
+            calls += 1;
+            if (calls === 1) {
+              const end = Date.now() + 120;
+              while (Date.now() < end) { /* slow initial synchronous callback */ }
+              expire = setTimeout(() => { transientReady = false; }, 25);
+              throw new Error('slow-first-sync-not-ready');
+            }
+            if (transientReady) return 'unexpected-first-catchup-probe';
+            throw new Error('slow-first-sync-not-ready');
+          },
+          { interval: 100, timeout: 250 },
+        ),
+      ).rejects.toThrow('slow-first-sync-not-ready');
+    } finally {
+      if (expire) clearTimeout(expire);
+    }
+  });
+
+  // R4 P2 on #4916: the fake/real branch must be re-evaluated while polling, not
+  // chosen once at entry. A callback that switches timer mode mid-wait has to be
+  // followed in the new mode exactly as Vitest does (which checks isFakeTimers on
+  // every tick). Both directions are pinned; each resolves on the second probe.
+  it('waitFor continues real polling when the callback switches fake -> real', async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    try {
+      const got = await vi.waitFor(
+        () => {
+          calls += 1;
+          if (calls === 1) {
+            vi.useRealTimers();
+            throw new Error('switched-to-real');
+          }
+          return 'real-ok';
+        },
+        { interval: 20, timeout: 200 },
+      );
+      expect(got).toBe('real-ok');
+      expect(calls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('waitFor continues fake pumping when the callback switches real -> fake', async () => {
+    // R5 P2-2 on #4916: waitFor itself must advance the fake clock BEFORE the
+    // next probe (no manual advance inside the callback), so with a 50ms fake
+    // timer and 20ms interval the probes run at 0/20/40/60ms -> calls === 4.
+    let calls = 0;
+    let ready = false;
+    try {
+      const got = await vi.waitFor(
+        () => {
+          calls += 1;
+          if (calls === 1) {
+            vi.useFakeTimers();
+            setTimeout(() => { ready = true; }, 50);
+            throw new Error('switched-to-fake');
+          }
+          if (ready) return 'fake-ok';
+          throw new Error('fake-not-ready');
+        },
+        { interval: 20, timeout: 500 },
+      );
+      expect(got).toBe('fake-ok');
+      expect(calls).toBe(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // R5 P2-1 on #4916: switching timer mode inside a callback that SUCCEEDS
+  // (synchronously or asynchronously) must resolve immediately with that value
+  // rather than discarding it and re-invoking the callback in the new mode.
+  it('waitFor preserves the returned value when a callback switches real -> fake and succeeds', async () => {
+    let syncCalls = 0;
+    try {
+      const syncGot = await vi.waitFor(
+        () => {
+          syncCalls += 1;
+          if (syncCalls === 1) {
+            vi.useFakeTimers();
+            return 'first-ok';
+          }
+          return 'later-ok';
+        },
+        { interval: 20, timeout: 200 },
+      );
+      expect(syncGot).toBe('first-ok');
+      expect(syncCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    let asyncCalls = 0;
+    try {
+      const asyncGot = await vi.waitFor(
+        async () => {
+          asyncCalls += 1;
+          if (asyncCalls === 1) {
+            vi.useFakeTimers();
+            return 'async-first-ok';
+          }
+          return 'async-later-ok';
+        },
+        { interval: 20, timeout: 200 },
+      );
+      expect(asyncGot).toBe('async-first-ok');
+      expect(asyncCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   // Fake timers are a separate code path in the shim: vitest's waitFor pumps the
   // faked clock itself, so a naive real `setTimeout` sleep deadlocks there. These
   // four pin the boundary behaviour in both directions — the shim must neither

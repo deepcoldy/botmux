@@ -301,6 +301,8 @@ export const messages: Record<string, string> = {
   'card.wait.hint.tool': 'Tools are still running. Work continues when they finish.',
   'card.wait.user_input': 'Waiting for your choice',
   'card.wait.hint.user_input': 'Complete the choice in the current interaction card.',
+  'card.wait.cli_input': 'Input queued',
+  'card.wait.hint.cli_input': 'Input has not reached the CLI yet; it will be sent once the current hold clears.',
   'card.wait.elapsed': 'Waiting {seconds}s',
   'card.status.model_queue': 'Waiting for model capacity',
   'card.status.tool_running': 'Running tools',

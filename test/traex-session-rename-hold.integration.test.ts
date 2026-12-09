@@ -99,13 +99,13 @@ async function startWorker(
     outputWhileStalled?: boolean;
     forceTmux?: boolean;
     unknownFooterWhileUnsubmitted?: boolean;
-    mismatchedRenameReceipt?: boolean;
+    rewriteRenameReceipt?: boolean;
     automaticRename?: 'fresh' | 'resume';
   } = {},
 ): Promise<Harness> {
   const {
     unknownFooterAfterRename, outputWhileStalled, forceTmux,
-    unknownFooterWhileUnsubmitted, mismatchedRenameReceipt, automaticRename,
+    unknownFooterWhileUnsubmitted, rewriteRenameReceipt, automaticRename,
   } = options;
   const sessionId = randomUUID();
   const root = mkdtempSync(join(tmpdir(), 'botmux-traex-rename-hold-'));
@@ -174,7 +174,7 @@ function enter(fromUser) {
       return;
     }
     const requestedName = draft.slice(8).trim();
-    const name = ${mismatchedRenameReceipt} ? requestedName + ' (normalised)' : requestedName;
+    const name = ${rewriteRenameReceipt} ? requestedName.replace('、', '/') : requestedName;
     draft = '';
     fs.appendFileSync(${JSON.stringify(renamesPath)}, line({ name, enters: renameEnters }));
     renameEnters = 0;
@@ -367,22 +367,23 @@ function send(child: ChildProcess, message: DaemonToWorker): Promise<void> {
 
 describe('TRAE native rename left in the composer', () => {
   concurrentBatch('batch 1', () => {
-    it.concurrent('restarts an idle CLI with a different saved title and delivers every held follow-up once', () =>
-      withWorker(0, { mismatchedRenameReceipt: true }, async h => {
-        await send(h.child, { type: 'rename_session', title: TITLE });
+    it.concurrent('accepts a rewritten same-thread receipt immediately and delivers held input without restarting', () =>
+      withWorker(0, { rewriteRenameReceipt: true }, async h => {
+        await send(h.child, { type: 'rename_session', title: 'A、B、C' });
         await send(h.child, { type: 'message', content: FOLLOW_UP, turnId: 'om_follow' });
-        await waitFor(h.child, () => h.logs.some(line => line.includes('Native session rename not confirmed (settled)')),
-          h.logs, 'missing exact-title receipt', 30_000);
-        expect(h.submissions()).toEqual([]);
-        await waitFor(h.child, () => h.logs.some(line => line.includes('Restart requested (native session rename receipt timeout)')),
-          h.logs, 'bounded rename recovery', 80_000);
-        // Input arriving during teardown belongs to the replacement too.
-        await send(h.child, { type: 'message', content: 'another follow-up', turnId: 'om_second' });
-        await waitFor(h.child, () => h.submissions().includes('another follow-up'), h.logs, 'held inputs after recovery', 40_000);
-        expect(h.submissions()).toEqual([FOLLOW_UP, 'another follow-up']);
-        expect(h.renames()).toEqual([TITLE + ' (normalised)']);
-        expect(h.logs.filter(line => line.includes('Restart requested (native session rename receipt timeout)'))).toHaveLength(1);
-      }), 150_000);
+        await waitFor(h.child, () => h.messages.some(message =>
+          message.type === 'cli_input_backlog' && message.pending), h.logs, 'queued-input backlog report', 10_000);
+        await waitFor(h.child, () => h.submissions().includes(FOLLOW_UP), h.logs, 'held input after rewritten receipt', 30_000);
+        expect(h.renames()).toEqual(['A/B、C']);
+        expect(h.submissions()).toEqual([FOLLOW_UP]);
+        expect(h.logs.filter(line => line.includes('Restart requested (native session rename receipt timeout)'))).toHaveLength(0);
+        expect(h.logs.filter(line => line.includes('Native session rename not confirmed'))).toHaveLength(0);
+        await waitFor(h.child, () => {
+          const reports = h.messages.filter(message => message.type === 'cli_input_backlog');
+          const latest = reports.at(-1);
+          return latest?.type === 'cli_input_backlog' && latest.pending === false;
+        }, h.logs, 'drained-input backlog report', 10_000);
+      }), 60_000);
 
     it.concurrent('ignores unrelated output and another thread\'s same-title receipt while the TUI has not read the rename', () =>
       withWorker(1, { outputWhileStalled: true }, async h => {

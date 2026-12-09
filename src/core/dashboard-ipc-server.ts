@@ -93,7 +93,7 @@ import { normalizeCalendarBinding, normalizeCalendarDayType, listWorkCalendars, 
 import { resolveWorkspace } from './workspace-metadata.js';
 // src/core/dashboard-ipc-server.ts
 import { canOperate, canTalk, shouldSilenceSubstituteHistoryMessage } from '../im/lark/event-dispatcher.js';
-import { resolveRunAs } from './run-as.js';
+import { resolveRunAs, resolveWebhookUserIdentity } from './run-as.js';
 import {
   DASHBOARD_SCHEDULE_CREATOR_HEADER,
   dashboardCreatorFromRequest,
@@ -408,7 +408,7 @@ import {
   updateTaskWithOptionalPrecondition,
   type SchedulePreconditionMutation,
 } from './schedule-precondition-config.js';
-import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession } from './worker-pool.js';
+import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession } from './worker-pool.js';
 import { sameMergedTurnGroup } from './turn-absorption-state.js';
 import {
   awaitReadonlyTaskContinuationUser,
@@ -799,7 +799,7 @@ import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
 import { missingManagedToolsAdvisory, clearSessionIdentity, recallProvenIdentityContent, recallProvenIdentitySnapshot, refreshSessionIdentity, renderIdentityEnv, sessionIdentityMaterialPresent } from './cli-identity.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
 import { renderWebhookToolCredential, webhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
-import { webhookCredentialProofHeader } from '../platform/webhook-user.js';
+import { webhookCredentialProofHeader, webhookChatScopeHeader, isWebhookChatScope } from '../platform/webhook-user.js';
 import { parseEntryAgent, type EntryAgent } from './entry-agent.js';
 import { assertEntryAgentBackend } from './opening-backend.js';
 import { allowsPersonalIdentityForTurn, isRunAsTurnId, isUnattendedIdentityTurnId, isWebhookCredentialTurn } from './workflow-event-turn.js';
@@ -2280,8 +2280,9 @@ const AS_UNAVAILABLE_NATIVE = 'BOTMUX_AS cannot be used here: --as user runs nat
  *  `lineage_unproven`), never anything about the session; the finer reasons
  *  are given only to a proven caller of the current execution. */
 ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
-  const blocked = (reason: string) => ({
+  const blocked = (reason: string, extra?: { authorizeUrl?: string }) => ({
     schema: CURRENT_EXECUTION_IDENTITY_SCHEMA, status: 'blocked', error: 'current_execution_unverified', reason,
+    ...(extra?.authorizeUrl ? { authorizeUrl: extra.authorizeUrl } : {}),
   });
   const grantDeadline = Date.now() + GRANT_WAIT_CAP_MS;
   let body: unknown;
@@ -2427,14 +2428,11 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
         || !capabilityOn(policy, 'bytecloud')) return jsonRes(res, 403, blocked('unattended_turn'));
       const requiresCodebase = tool === 'codebase' || needsCodebase || codebase === true;
       const exchangeUrl = policy?.gitTokenExchangeUrl;
-      let verifiedUnionId: string | undefined;
-      const webhookExecutionStillCurrent = (unionId: string): boolean => {
+      const webhookExecutionStillCurrent = (): boolean => {
         if (peer.current?.() === false || !executionStillCurrent() || !callerOpenId) return false;
         try {
           const livePolicy = currentPolicy();
-          if (!capabilityOn(livePolicy, 'bytecloud') || (requiresCodebase && livePolicy?.gitTokenExchangeUrl !== exchangeUrl)
-            || !canOperate(ds.larkAppId, ds.chatId, callerOpenId, unionId)) return false;
-          verifiedUnionId = unionId;
+          if (!capabilityOn(livePolicy, 'bytecloud') || (requiresCodebase && livePolicy?.gitTokenExchangeUrl !== exchangeUrl)) return false;
           return true;
         } catch {
           return false;
@@ -2448,7 +2446,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
         executionStillCurrent: webhookExecutionStillCurrent,
       });
       if (strictExport()) return jsonRes(res, 403, blocked('broker_export_disabled'));
-      if (peer.current?.() === false || !executionStillCurrent() || (verifiedUnionId && !webhookExecutionStillCurrent(verifiedUnionId))) {
+      if (!webhookExecutionStillCurrent()) {
         return jsonRes(res, 403, blocked('lineage_unproven'));
       }
       return jsonRes(res, 200, {
@@ -2488,8 +2486,13 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
         return jsonRes(res, 403, blocked('lineage_unproven'));
       }
       if (renewals.includes('denied')) return jsonRes(res, 403, blocked('bytecloud_grant_denied'));
-      if (renewals.includes('regional_authorization_required')) return jsonRes(res, 403, blocked('bytecloud_region_authorization_required'));
-      if (renewals.includes('codebase_authorization_required')) return jsonRes(res, 403, blocked('codebase_grant_authorization_required'));
+      const platformUrl = platformAuthorizeUrl() ?? undefined;
+      if (renewals.includes('regional_authorization_required')) {
+        return jsonRes(res, 403, blocked('bytecloud_region_authorization_required', { authorizeUrl: platformUrl }));
+      }
+      if (renewals.includes('codebase_authorization_required')) {
+        return jsonRes(res, 403, blocked('codebase_grant_authorization_required', { authorizeUrl: platformUrl }));
+      }
       env = recallProvenIdentityContent(dataDir, sessionId, speakerTurnId, tool);
       const consent = renewals.includes('consent_missing');
       if (consent || renewals.includes('not_authorized')) {
@@ -11814,6 +11817,17 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
   if ((ownerActorEndpoint || hostFieldsEndpoint || connectorAgentEndpoint) && !isTrustedHostIpcRequest(req)) {
     return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed' });
   }
+  let webhookChatScope: string[] | undefined;
+  if (webhookUser && req.headers[webhookChatScopeHeader] !== undefined) {
+    try {
+      const raw = req.headers[webhookChatScopeHeader];
+      const scope: unknown = typeof raw === 'string' ? JSON.parse(raw) : undefined;
+      if (!isWebhookChatScope(scope)) throw new Error('invalid scope');
+      webhookChatScope = scope;
+    } catch {
+      return jsonRes(res, 400, { ok: false, errorCode: 'bad_request', error: 'invalid webhook chat scope' });
+    }
+  }
   const activeSessions = getActiveSessionsRegistry();
   if (!activeSessions) return jsonRes(res, 503, { ok: false, errorCode: 'trigger_failed', error: 'active session registry unavailable' });
   let body: unknown;
@@ -11894,10 +11908,13 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
       triggerEnv,
       externalRequest: isExternallySubmittedTriggerSource(valid.request.source),
       verifiedUserWebhook: webhookUser,
+      webhookChatScope,
       connectorAgent,
       webhookCredentialProof: webhookUser && typeof req.headers[webhookCredentialProofHeader] === 'string'
         ? req.headers[webhookCredentialProofHeader] : undefined,
-      resolveRunAs: (chatId: string, runAs: string) => resolveRunAs(cachedLarkAppId, chatId, runAs),
+      resolveRunAs: (chatId: string, runAs: string) => webhookUser && webhookChatScope !== undefined
+        ? resolveWebhookUserIdentity(cachedLarkAppId, runAs)
+        : resolveRunAs(cachedLarkAppId, chatId, runAs),
     });
     const status = result.ok
       ? 200
@@ -11912,7 +11929,7 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
       : (ownerActorEndpoint || (hostFieldsEndpoint && valid.request.actor === 'owner')) && result.errorCode === 'session_not_runnable'
         ? 409
       : result.errorCode === 'bot_not_in_chat' || result.errorCode === 'owner_unresolved' || result.errorCode === 'owner_mismatch'
-        || result.errorCode === 'run_as_not_allowed' || result.errorCode === 'run_as_unresolved'
+        || result.errorCode === 'run_as_not_allowed' || result.errorCode === 'run_as_unresolved' || result.errorCode === 'chat_not_allowed'
         ? 403
         : result.errorCode === 'webhook_tool_credential_unavailable' || result.errorCode === 'bot_chat_membership_unverified'
           ? 503
@@ -13929,7 +13946,8 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
           ?? ds.session.cliId ?? ds.session.adoptedFrom?.cliId ?? ds.adoptedFrom?.cliId ?? cliId,
         );
       }
-      if (hasPendingSessionTurns(ds.session.sessionId) || ds.pendingTurnId !== undefined) {
+      if (hasPendingSessionTurns(ds.session.sessionId) || ds.pendingTurnId !== undefined
+        || hasUnacceptedCliInput(ds)) {
         pendingTurnCount++;
       }
       const lim = ds.usageLimit;
