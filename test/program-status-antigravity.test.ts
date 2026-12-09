@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ANTIGRAVITY_PROGRAM_STATUS_MIN_VERSION,
   createAntigravityAdapter,
+  normalizeAntigravityProgramStatusEvent,
 } from '../src/adapters/cli/antigravity.js';
 import { createAntigravityAcpAdapter } from '../src/adapters/cli/antigravity-acp.js';
 import { buildBotmuxEnvAssignments } from '../src/adapters/backend/tmux-backend.js';
@@ -48,6 +49,11 @@ const AGY_APPROVAL_SCREEN = '\r\nApprove Bash: touch perm_test_file\r\n> 1. Allo
 
 afterEach(() => {
   vi.useRealTimers();
+  // The bun leg runs this file with Bun's own vi compatibility and does not
+  // apply vitest's restoreMocks auto-restore; the Date.now spy installed by
+  // the viewport-lease test would otherwise leak into later fake-timer
+  // scenarios and freeze the clock the spinner guard reads.
+  vi.restoreAllMocks();
 });
 
 describe('Antigravity OSC 7501 launch gating and env handling', () => {
@@ -809,5 +815,271 @@ describe('Antigravity quiet-flush fireIdle decision (flushedCandidateFinal guard
       ...flushBase,
       hasActiveStartedTurn: stillActive,
     })).toBe(true);
+  });
+});
+
+describe('Antigravity non-modal Approve plan OSC 7501 normalization', () => {
+  const ARTIFACT_REVIEW_SCREEN = [
+    '设计方案已输出。',
+    '                                1 artifact · /artifact to review',
+    '────────',
+    '>',
+    '────────',
+    '? for shortcuts',
+  ].join('\r\n') + '\r\n';
+
+  const REAL_PERMISSION_DIALOG_SCREEN = [
+    'Command',
+    '──────────',
+    'Requesting permission for:',
+    '   rm -rf /tmp/demo',
+    '',
+    'Run this command?',
+    '> 1. Yes, run command',
+    '  2. No, cancel',
+    '  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command',
+    'esc to cancel                    Gemini 4 Neon · high',
+  ].join('\n');
+
+  const REAL_QUESTION_PICKER_SCREEN = [
+    'Question',
+    '──────────',
+    'Question 1/1: Choose target?',
+    '> 1. Staging',
+    '  2. Prod',
+    '  ↑/↓ Navigate · enter Select · esc Skip',
+    'esc to cancel                    Gemini 4 Neon · high',
+  ].join('\n');
+
+  it('normalizes root blocked/permission/"Approve plan" to clear on non-modal screens, while preserving all real blocked dialogs and child records', () => {
+    const adapter = createAntigravityAdapter('/bin/agy');
+    expect(adapter.normalizeProgramStatusEvent).toBe(normalizeAntigravityProgramStatusEvent);
+
+    // Non-modal artifact review hint on idle composer -> root-only clear action.
+    expect(normalizeAntigravityProgramStatusEvent(
+      { state: 'blocked', kind: 'permission', msg: 'Approve plan', app: 'antigravity' },
+      { getCurrentScreen: () => ARTIFACT_REVIEW_SCREEN },
+    )).toEqual({ action: 'clear-root', app: 'antigravity' });
+
+    // Even if screen capture throws, falls back to clear-root (never synthesizes idle directly).
+    expect(normalizeAntigravityProgramStatusEvent(
+      { state: 'blocked', kind: 'permission', msg: 'Approve plan', app: 'antigravity' },
+      { getCurrentScreen: () => { throw new Error('capture failed'); } },
+    )).toEqual({ action: 'clear-root', app: 'antigravity' });
+
+    // Defense in depth: if a future agy build renders a real blocking modal with
+    // msg="Approve plan", keep blocked intact.
+    const modalPlanEvent: ProgramStatusEvent = {
+      state: 'blocked', kind: 'permission', msg: 'Approve plan', app: 'antigravity',
+    };
+    expect(normalizeAntigravityProgramStatusEvent(
+      modalPlanEvent,
+      { getCurrentScreen: () => REAL_PERMISSION_DIALOG_SCREEN },
+    )).toBe(modalPlanEvent);
+    expect(normalizeAntigravityProgramStatusEvent(
+      modalPlanEvent,
+      { getCurrentScreen: () => REAL_QUESTION_PICKER_SCREEN },
+    )).toBe(modalPlanEvent);
+
+    // Every other blocked payload MUST stay blocked untouched.
+    const untouchedCases: ProgramStatusEvent[] = [
+      { state: 'blocked', kind: 'permission', msg: 'Approve Bash', app: 'antigravity' },
+      { state: 'blocked', kind: 'permission', msg: 'Approve subagent action', app: 'antigravity' },
+      { state: 'blocked', kind: 'permission', msg: 'Trust this folder?', app: 'antigravity' },
+      { state: 'blocked', kind: 'permission', app: 'antigravity' }, // AGY_CLI_OSC7501_MESSAGES=off
+      { state: 'blocked', kind: 'question', msg: 'Answer question', app: 'antigravity' },
+      { state: 'blocked', kind: 'question', msg: 'Finish setup', app: 'antigravity' },
+      { state: 'blocked', kind: 'auth', msg: 'Sign in required', app: 'antigravity' },
+      { state: 'blocked', kind: 'permission', msg: 'Approve plan', id: 'subagent-1', app: 'antigravity' },
+    ];
+    for (const ev of untouchedCases) {
+      expect(normalizeAntigravityProgramStatusEvent(
+        ev,
+        { getCurrentScreen: () => ARTIFACT_REVIEW_SCREEN },
+      )).toBe(ev);
+    }
+  });
+
+  it('exits OSC authority cleanly across both chunk orders and prevents --resume startup resurrection of Approve plan', () => {
+    vi.useFakeTimers({ now: 0 });
+    const adapter = createAntigravityAdapter('/bin/agy');
+    const stream = new ProgramStatusFramingStream();
+    const detector = new IdleDetector(adapter);
+    const edges: Array<{ edge: 'idle' | 'busy'; source?: string }> = [];
+    let liveScreen = ARTIFACT_REVIEW_SCREEN;
+    detector.onIdle((source) => edges.push({ edge: 'idle', source }));
+    detector.onBusy(() => edges.push({ edge: 'busy' }));
+
+    const feedWire = (chunk: string) => {
+      for (const part of stream.feed(chunk)) {
+        if (part.type === 'status') {
+          const normalized = adapter.normalizeProgramStatusEvent?.(part.event, {
+            getCurrentScreen: () => liveScreen,
+          }) ?? part.event;
+          if (!normalized) continue;
+          if ('action' in normalized) {
+            if (normalized.action === 'clear-root') {
+              detector.clearRootProgramStatus(normalized.app ? { app: normalized.app } : undefined);
+            }
+          } else {
+            detector.observeProgramStatus(normalized);
+          }
+        } else if (part.type === 'data') {
+          detector.feed(part.text);
+        }
+      }
+    };
+
+    // Scenario 1: --resume startup into a conversation that ALREADY has an unreviewed
+    // RequestFeedback artifact. agy emits blocked(Approve plan) before the first input cycle.
+    feedWire(osc(`state=blocked:kind=permission:app=antigravity:msg=${b64('Approve plan')}`) + ARTIFACT_REVIEW_SCREEN);
+    expect(detector.lastProgramStatusReport()).toBe('clear');
+    expect(detector.programStatusBlock()).toBeNull();
+    vi.advanceTimersByTime(3_500);
+    expect(edges).toEqual([{ edge: 'idle', source: 'screen' }]);
+
+    // Starting Turn 1 must NOT resurrect blocked from startup's lastRootReport.
+    detector.reset({ inputCycle: true });
+    expect(detector.programStatusActive()).toBe(false);
+    expect(detector.programStatusBlock()).toBeNull();
+
+    // Scenario 2: Turn 1 runs (`working`), draws idle composer + artifact hint, then emits
+    // blocked(Approve plan). Must drop OSC authority and settle via screen quiescence.
+    edges.length = 0;
+    liveScreen = '\r\nesc to cancel\r\n';
+    feedWire(osc('state=working:app=antigravity') + liveScreen);
+    expect(detector.programStatusActive()).toBe(true);
+    expect(detector.programStatusHeldWorking()).toBe(true);
+
+    liveScreen = ARTIFACT_REVIEW_SCREEN;
+    feedWire(ARTIFACT_REVIEW_SCREEN + osc(`state=blocked:kind=permission:app=antigravity:msg=${b64('Approve plan')}`));
+    expect(detector.programStatusActive()).toBe(false);
+    expect(detector.programStatusBlock()).toBeNull();
+    expect(programStatusBlockHoldsTypeAhead(detector.programStatusBlock())).toBe(false);
+    expect(edges).toEqual([]); // clear-root does not synthesize instant idle
+    vi.advanceTimersByTime(3_500);
+    expect(edges).toEqual([{ edge: 'idle', source: 'screen' }]);
+
+    // Scenario 3: Reverse chunk order — blocked(Approve plan) arrives BEFORE READY_SCREEN
+    // while spinner is still painted. Must not fire idle until READY_SCREEN lands + quiesces.
+    edges.length = 0;
+    detector.reset({ inputCycle: true });
+    liveScreen = '\r\nesc to cancel\r\n';
+    feedWire(osc('state=working:app=antigravity') + liveScreen);
+    feedWire(osc(`state=blocked:kind=permission:app=antigravity:msg=${b64('Approve plan')}`));
+    expect(detector.programStatusActive()).toBe(false);
+    vi.advanceTimersByTime(3_500);
+    expect(edges).toEqual([]); // still waiting for readyPattern
+    liveScreen = ARTIFACT_REVIEW_SCREEN;
+    feedWire(ARTIFACT_REVIEW_SCREEN);
+    vi.advanceTimersByTime(3_500);
+    expect(edges).toEqual([{ edge: 'idle', source: 'screen' }]);
+  });
+
+  it('preserves active child working, child blocked/permission, and evictedBusyIds when root Approve plan is cleared, then exits authority once children finish', () => {
+    vi.useFakeTimers({ now: 0 });
+    const adapter = createAntigravityAdapter('/bin/agy');
+    const stream = new ProgramStatusFramingStream();
+    const detector = new IdleDetector(adapter);
+    const edges: Array<{ edge: 'idle' | 'busy'; source?: string }> = [];
+    let liveScreen = ARTIFACT_REVIEW_SCREEN;
+    detector.onIdle((source) => edges.push({ edge: 'idle', source }));
+    detector.onBusy(() => edges.push({ edge: 'busy' }));
+
+    const feedWire = (chunk: string) => {
+      for (const part of stream.feed(chunk)) {
+        if (part.type === 'status') {
+          const normalized = adapter.normalizeProgramStatusEvent?.(part.event, {
+            getCurrentScreen: () => liveScreen,
+          }) ?? part.event;
+          if (!normalized) continue;
+          if ('action' in normalized) {
+            if (normalized.action === 'clear-root') {
+              detector.clearRootProgramStatus(normalized.app ? { app: normalized.app } : undefined);
+            }
+          } else {
+            detector.observeProgramStatus(normalized);
+          }
+        } else if (part.type === 'data') {
+          detector.feed(part.text);
+        }
+      }
+    };
+
+    // Boot cleanly to first idle.
+    feedWire(osc('state=idle:app=antigravity') + ARTIFACT_REVIEW_SCREEN);
+    vi.advanceTimersByTime(3_500);
+    expect(edges).toEqual([{ edge: 'idle', source: 'screen' }]);
+
+    // Case A: Root working + active child working -> root Approve plan MUST keep authority
+    // and busy hold until the child finishes, then cleanly hand back to screen quiescence.
+    edges.length = 0;
+    detector.reset({ inputCycle: true });
+    feedWire(osc('state=working:app=antigravity'));
+    feedWire(osc('state=working:id=agent-1:app=antigravity'));
+    feedWire(ARTIFACT_REVIEW_SCREEN + osc(`state=blocked:kind=permission:app=antigravity:msg=${b64('Approve plan')}`));
+    expect(detector.programStatusActive()).toBe(true);
+    expect(detector.programStatusHeldBusy()).toBe(true);
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(detector.programStatusBlock()).toBeNull();
+    vi.advanceTimersByTime(4_000);
+    expect(edges).toEqual([]); // child working still blocks idle!
+
+    // Once the child completes (`done`), authority drops cleanly (no strand!) and settles.
+    feedWire(osc('state=done:id=agent-1:app=antigravity'));
+    expect(detector.programStatusActive()).toBe(false);
+    expect(detector.programStatusHeldBusy()).toBe(false);
+    vi.advanceTimersByTime(3_500);
+    expect(edges).toEqual([{ edge: 'idle', source: 'screen' }]);
+
+    // Case B: Root working + active child blocked/permission -> root Approve plan MUST
+    // preserve the child's blocked gate (`fireIdle` vetoed, type-ahead held, no screen idle).
+    edges.length = 0;
+    detector.reset({ inputCycle: true });
+    feedWire(osc('state=working:app=antigravity'));
+    feedWire(osc(`state=blocked:kind=permission:id=agent-1:app=antigravity:msg=${b64('Approve subagent command')}`));
+    feedWire(ARTIFACT_REVIEW_SCREEN + osc(`state=blocked:kind=permission:app=antigravity:msg=${b64('Approve plan')}`));
+    expect(detector.programStatusActive()).toBe(true);
+    expect(detector.programStatusHeldBusy()).toBe(true);
+    expect(detector.programStatusBlock()).toEqual({ kind: 'permission', msg: 'Approve subagent command' });
+    expect(programStatusBlockHoldsTypeAhead(detector.programStatusBlock())).toBe(true);
+    detector.fireIdle(); // must be vetoed by child's blocked record
+    vi.advanceTimersByTime(4_000);
+    expect(edges).toEqual([]);
+
+    // Approving child (working -> done) releases the block and exits authority cleanly.
+    feedWire(osc('state=working:id=agent-1:app=antigravity'));
+    expect(detector.programStatusBlock()).toBeNull();
+    expect(detector.programStatusHeldBusy()).toBe(true);
+    feedWire(osc('state=done:id=agent-1:app=antigravity'));
+    expect(detector.programStatusActive()).toBe(false);
+    vi.advanceTimersByTime(3_500);
+    expect(edges).toEqual([{ edge: 'idle', source: 'screen' }]);
+
+    // Case C: Already-finished child (`done`) in table when root Approve plan arrives ->
+    // no busy children remain, so clear-root immediately drops authority and settles cleanly.
+    edges.length = 0;
+    detector.reset({ inputCycle: true });
+    feedWire(osc('state=working:app=antigravity'));
+    feedWire(osc('state=working:id=agent-done:app=antigravity'));
+    feedWire(osc('state=done:id=agent-done:app=antigravity'));
+    feedWire(ARTIFACT_REVIEW_SCREEN + osc(`state=blocked:kind=permission:app=antigravity:msg=${b64('Approve plan')}`));
+    expect(detector.programStatusActive()).toBe(false);
+    expect(detector.programStatusHeldBusy()).toBe(false);
+    vi.advanceTimersByTime(3_500);
+    expect(edges).toEqual([{ edge: 'idle', source: 'screen' }]);
+
+    // Case D: Overflowed busy children (`evictedBusyIds`) survive root Approve plan clear-root.
+    edges.length = 0;
+    detector.reset({ inputCycle: true });
+    feedWire(osc('state=working:app=antigravity'));
+    for (let i = 0; i < 70; i++) {
+      feedWire(osc(`state=working:id=worker-${i}:app=antigravity`));
+    }
+    feedWire(ARTIFACT_REVIEW_SCREEN + osc(`state=blocked:kind=permission:app=antigravity:msg=${b64('Approve plan')}`));
+    expect(detector.programStatusActive()).toBe(true);
+    expect(detector.programStatusHeldBusy()).toBe(true);
+    vi.advanceTimersByTime(4_000);
+    expect(edges).toEqual([]);
   });
 });
