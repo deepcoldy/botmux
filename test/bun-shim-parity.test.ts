@@ -155,6 +155,37 @@ describe('vi shim parity (vitest reference / bun shim)', () => {
     expect(got).toBe('fixed-cadence-ok');
   });
 
+  // Regression for the CI red on #4916 (ipc-platform-lark-renewal /
+  // ipc-current-execution-route hit the 180s per-test timeout): a suite that
+  // freezes Date.now via a spy while keeping REAL timers must still get waitFor
+  // to re-poll. Dating the real-timer deadline/cadence off the spied Date.now
+  // pinned the inner sleep loop (`now` never reached `nextPollAt`), so it never
+  // returned to the callback. The shim reads a monotonic clock instead.
+  it('waitFor under real timers re-polls when Date.now is frozen by a spy', async () => {
+    const frozen = 1_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => frozen);
+    let ready = false;
+    let calls = 0;
+    const flip = setTimeout(() => { ready = true; }, 60);
+    try {
+      const got = await vi.waitFor(
+        () => {
+          calls += 1;
+          if (!ready) throw new Error('frozen-clock-not-ready');
+          return 'frozen-ok';
+        },
+        { interval: 20, timeout: 1000 },
+      );
+      expect(got).toBe('frozen-ok');
+      // Resolution after a later real-timer flip proves the first failed probe
+      // was followed by another poll rather than the sleep loop stalling.
+      expect(calls).toBeGreaterThanOrEqual(2);
+    } finally {
+      clearTimeout(flip);
+      nowSpy.mockRestore();
+    }
+  });
+
   // Fake timers are a separate code path in the shim: vitest's waitFor pumps the
   // faked clock itself, so a naive real `setTimeout` sleep deadlocks there. These
   // four pin the boundary behaviour in both directions — the shim must neither

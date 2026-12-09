@@ -360,6 +360,19 @@ function tryAdvanceFakeTimers(ms: number): boolean {
   }
 }
 
+// Real-timer scheduling must read a monotonic clock that test code cannot freeze
+// by spying on Date.now(). Several IPC renewal suites install
+// `vi.spyOn(Date, 'now').mockImplementation(() => fixed)` while keeping real
+// timers; dating the deadline/cadence off Date.now() then pins `now` and the
+// inner cadence-break condition never fires, so waitFor sleeps forever without
+// re-probing (CI: ipc-platform-lark-renewal / ipc-current-execution-route hit the
+// 180s per-test timeout). performance.now() is unaffected by the Date spy.
+function realNowMs(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
 fill('waitFor', async <T>(
   callback: () => T | Promise<T>,
   options?: number | { timeout?: number; interval?: number },
@@ -367,7 +380,9 @@ fill('waitFor', async <T>(
   const timeout = typeof options === 'number' ? options : options?.timeout ?? 1000;
   const interval = typeof options === 'number' ? 50 : options?.interval ?? 50;
   const step = Math.max(1, interval);
-  const startedAt = Date.now();
+  // Monotonic on purpose: see realNowMs() — a frozen Date.now() spy must not pin
+  // the real-timer deadline/cadence.
+  const startedAt = realNowMs();
   const deadline = startedAt + timeout;
   let nextPollAt = startedAt;
   // Track how far the FAKE clock has been pumped. A faked `Date.now()` need not
@@ -411,7 +426,7 @@ fill('waitFor', async <T>(
       // `nextPollAt > deadline` also cannot trigger a premature probe.
       nextPollAt += step;
       for (;;) {
-        const now = Date.now();
+        const now = realNowMs();
         if (now >= deadline) {
           throw lastError ?? new Error(`vi.waitFor timed out after ${timeout}ms`);
         }
