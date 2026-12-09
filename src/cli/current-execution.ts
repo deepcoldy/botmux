@@ -180,9 +180,15 @@ export type IdentityRefusalReason = typeof IDENTITY_REFUSAL_REASONS[number];
  *  (`current_execution_unverified`, `identity_material_unavailable`,
  *  `current_execution_route_unavailable`); `reason` names the failing step. */
 export class CurrentExecutionIdentityError extends Error {
-  constructor(readonly code: string, readonly reason: IdentityRefusalReason, options?: { cause?: unknown }) {
+  readonly authorizeUrl?: string;
+  constructor(
+    readonly code: string,
+    readonly reason: IdentityRefusalReason,
+    options?: { cause?: unknown; authorizeUrl?: string },
+  ) {
     super(code, options);
     this.name = 'CurrentExecutionIdentityError';
+    if (options?.authorizeUrl) this.authorizeUrl = options.authorizeUrl;
   }
 }
 
@@ -191,6 +197,30 @@ function refusalReason(body: unknown): IdentityRefusalReason {
     ? (body as Record<string, unknown>).reason : undefined;
   return typeof reason === 'string' && (IDENTITY_REFUSAL_REASONS as readonly string[]).includes(reason)
     ? reason as IdentityRefusalReason : 'unspecified';
+}
+
+const AUTHORIZE_URL_REASONS = new Set<IdentityRefusalReason>([
+  'bytecloud_region_authorization_required',
+  'codebase_grant_authorization_required',
+]);
+
+/** Accept only a generic, token-free http(s) credentials page URL on the two
+ *  platform re-authorization refusal reasons. */
+function refusalAuthorizeUrl(body: unknown, reason: IdentityRefusalReason): string | undefined {
+  if (!AUTHORIZE_URL_REASONS.has(reason)) return undefined;
+  const raw = body && typeof body === 'object' && !Array.isArray(body)
+    ? (body as Record<string, unknown>).authorizeUrl : undefined;
+  if (typeof raw !== 'string' || !raw) return undefined;
+  try {
+    const parsed = new URL(raw);
+    if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:')
+      || parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return undefined;
+    }
+    return parsed.href;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Fetch the identity env BODY for the tool, proven by loopback process
@@ -258,7 +288,12 @@ export async function resolveCurrentExecutionIdentity(options: {
   if (response.status === 404) {
     throw new CurrentExecutionIdentityError('identity_material_unavailable', 'identity_material_unavailable');
   }
-  if (!response.ok) throw new CurrentExecutionIdentityError('current_execution_unverified', refusalReason(body));
+  if (!response.ok) {
+    const reason = refusalReason(body);
+    const authorizeUrl = refusalAuthorizeUrl(body, reason);
+    throw new CurrentExecutionIdentityError('current_execution_unverified', reason,
+      authorizeUrl ? { authorizeUrl } : undefined);
+  }
   if (!isCurrentExecutionIdentityDocument(body)
     || body.sessionId !== options.sessionId || body.larkAppId !== options.larkAppId
     || body.tool !== options.tool) {
