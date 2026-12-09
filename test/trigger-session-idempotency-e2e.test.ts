@@ -87,6 +87,9 @@ vi.mock('../src/core/worker-pool.js', async () => ({
   hasQueuedActivationAdmissionGate: () => false,
 }));
 
+import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
+import { createDurableSessionFacade } from '../src/services/durable-session-facade.js';
+import { admitDurableLarkSession } from '../src/services/durable-session-primary.js';
 import { sessionContractStore } from '../src/services/session-contract-store.js';
 import { reconcileIdempotencyLeasesOnBoot, triggerSessionTurn, convergeIdempotentAsyncTurnOnWorkerExit, buildExternalEventDataContext } from '../src/core/trigger-session.js';
 import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
@@ -141,6 +144,44 @@ describe('triggerSessionTurn — idempotency dispatch (real stores)', () => {
       status: 'completed', content: 'saved answer', createdAt: 1000,
     });
     expect(mockCloseSession).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('selects the committed store on primary boot before facade registration (apiOnly=%s)', async apiOnly => {
+    const ref = { appId: APP, sessionId: 'primary-startup' };
+    const turnId = 'trg_checkpoint';
+    const store = sessionContractStore(tempDir, APP);
+    store.ensure(ref);
+    const execution = store.admitExecution(ref, turnId).ref;
+    const publish = (content: string) => store.apply(ref, { type: 'execution_output', execution,
+      output: { availability: 'available', completeness: 'final', content } });
+    publish('checkpoint answer');
+    store.apply(ref, { type: 'execution_terminal', execution, status: 'succeeded', evidence: 'native_terminal' });
+    const session = { sessionId: ref.sessionId, larkAppId: APP, status: 'active', chatId: 'oc_primary', rootMessageId: 'om_primary',
+      scope: 'thread', chatType: 'group', title: 'primary', createdAt: new Date(1000).toISOString() } as const;
+    createdSessions.push(session);
+    const coordinator = new SqliteDurableCoordinationStore(join(tempDir, 'primary.sqlite'));
+    const facade = createDurableSessionFacade({ store: coordinator, ownerId: 'old' });
+    await admitDurableLarkSession({ facade,
+      message: { eventType: 'lark.im.message.receive_v1', eventId: 'im.message.receive_v1:' + APP + ':om_primary',
+        partitionKey: 'lark-message-routing:' + APP + ':oc_primary', larkAppId: APP, messageId: 'om_primary', attempts: 1, data: {} },
+      session: { ...session, sessionRuntimeContract: store.snapshot(ref) } as import('../src/types.js').Session });
+    publish('local answer');
+    const lease = idempotencyStore.claim({ kind: 'fresh', ownerLarkAppId: APP, sessionId: ref.sessionId, triggerId: turnId,
+      requestHash: 'request', ownerBootId: 'old', key: 'primary-key', now: 1000 });
+    idempotencyStore.transition(APP, 'primary-key', lease.record, { state: 'attempting', now: 1001 }, 'fresh');
+    asyncTriggerStore.recordPending(ref.sessionId, turnId, 1000, APP);
+    vi.stubEnv('BOTMUX_COORDINATION_MODE', 'primary');
+    try {
+      await mockGetBot.withImplementation(() => ({ config: { cliId: 'codex-app', apiOnly } }), async () => {
+        expect(await reconcileIdempotencyLeasesOnBoot(APP, 'new', undefined, apiOnly ? undefined : coordinator)).not.toContain(ref.sessionId);
+        expect(asyncTriggerStore.lookupStrict(ref.sessionId, turnId)?.result.content)
+          .toBe(apiOnly ? 'local answer' : 'checkpoint answer');
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      await facade.stop();
+      await coordinator.close();
+    }
   });
 
   it('first call: forks once, writes a reserved→attempting lease, returns idempotent:false', async () => {

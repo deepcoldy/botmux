@@ -40259,7 +40259,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // operator/supervisor sees it, rather than fail-open into an inconsistent state.
   let idempotencyQuarantinedSessionIds: Set<string>;
   try {
-    idempotencyQuarantinedSessionIds = await reconcileIdempotencyLeasesOnBoot(cfg.larkAppId, getDaemonBootId());
+    idempotencyQuarantinedSessionIds = await reconcileIdempotencyLeasesOnBoot(cfg.larkAppId, getDaemonBootId(),
+      sessionStore.getOwnedSession, durableCoordinationRuntime?.mode === 'primary' && !cfg.apiOnly
+        ? durableCoordinationRuntime.store : undefined);
   } catch (err) {
     logger.error(`[idempotency] boot reconcile failed to converge — aborting bot startup (fail-closed): ${err instanceof Error ? err.message : err}`);
     throw err instanceof Error ? err : new Error(String(err));

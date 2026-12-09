@@ -1,5 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { getBot } from '../bot-registry.js';
+import { coordinationModeIsPrimary } from '../services/durable-coordination-runtime.js';
 import { config } from '../config.js';
 import type { Session } from '../types.js';
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
@@ -22,7 +24,9 @@ export function recoverAsyncCompletion(
 
   const turnId = receipt.triggerId;
   let executions: ExecutionContract[];
-  if (sessionContractPrimary(owner)) {
+  // Boot reconciles leases before the Lark primary facade is registered.
+  // API-only bots use local execution contracts even in that deployment.
+  if (sessionContractPrimary(owner) || (coordinationModeIsPrimary() && !getBot(owner).config.apiOnly)) {
     const snapshot = session.sessionRuntimeContract;
     if (snapshot?.session.ref.appId !== owner || snapshot.session.ref.sessionId !== sessionId) return receipt;
     executions = snapshot.tables.entities
