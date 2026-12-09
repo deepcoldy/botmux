@@ -36,6 +36,12 @@ import { resolveAsyncTriggerState } from '../src/services/async-trigger-state.js
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import { privateGuidance, type GuidanceIo } from '../src/services/private-guidance.js';
 import { productionFunction } from './helpers/codex-async-answer-function-harness.js';
+import {
+  decideFailureDispatcherMention,
+  recordFailureDispatcherMention,
+  FAILURE_DISPATCHER_MENTION_COOLDOWN_MS,
+  type FailureDispatcherMentionInput,
+} from '../src/core/failure-notice-dispatcher-mention.js';
 
 const topicDetailMock = vi.fn(async () => ({ items: [{ message_id: 'om_root', deleted: true }] }));
 const settleCodexAppBtwQuotaMock = vi.hoisted(() => vi.fn(async () => true));
@@ -1857,6 +1863,77 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       } finally {
         vi.unstubAllEnvs();
       }
+    });
+    it('dedupes the admin fallback when it targets the dispatching bot and never bypasses cooldown', async () => {
+      vi.mocked(getOwnerOpenId).mockReturnValue('ou_dispatcher_bot');
+      const sessionReply = vi.fn(async () => 'om_failed_notice');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      seedRequester(ds, 'om_dedup_1', 'ou_dispatcher_bot', true);
+      deliver(ds, failedTurn('om_dedup_1'), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+      const card1 = String(sessionReply.mock.calls[0][1]);
+      expect(mentions(card1).filter(id => id === 'ou_dispatcher_bot')).toHaveLength(1);
+      seedRequester(ds, 'om_dedup_2', 'ou_dispatcher_bot', true);
+      deliver(ds, failedTurn('om_dedup_2'), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+      const card2 = String(sessionReply.mock.calls[1][1]);
+      expect(mentions(card2)).not.toContain('ou_dispatcher_bot');
+    });
+
+    const pureInput = (over: Partial<FailureDispatcherMentionInput> = {}): FailureDispatcherMentionInput => ({
+      turnFailed: true,
+      managedReceiver: false,
+      reportInsteadOfAt: false,
+      dispatchReportBound: false,
+      requesterOpenId: 'ou_dispatcher',
+      requesterEvidence: 'bot',
+      selfBotOpenId: 'ou_self',
+      sessionId: 'sess-1',
+      turnId: 'turn-1',
+      nowMs: 1_000_000,
+      ...over,
+    });
+
+    it('pure decision rejects every non-wake condition and only accepts an ou_ bot id', () => {
+      expect(decideFailureDispatcherMention(pureInput({ turnFailed: false }))).toBeUndefined();
+      expect(decideFailureDispatcherMention(pureInput({ managedReceiver: true }))).toBeUndefined();
+      expect(decideFailureDispatcherMention(pureInput({ reportInsteadOfAt: true }))).toBeUndefined();
+      expect(decideFailureDispatcherMention(pureInput({ dispatchReportBound: true }))).toBeUndefined();
+      expect(decideFailureDispatcherMention(pureInput({ requesterEvidence: 'human' }))).toBeUndefined();
+      expect(decideFailureDispatcherMention(pureInput({ requesterEvidence: 'unknown' }))).toBeUndefined();
+      expect(decideFailureDispatcherMention(pureInput({ requesterOpenId: undefined }))).toBeUndefined();
+      expect(decideFailureDispatcherMention(pureInput({ requesterOpenId: 'on_unionid_xyz' }))).toBeUndefined();
+      expect(decideFailureDispatcherMention(pureInput({ requesterOpenId: 'ou_self', selfBotOpenId: 'ou_self' }))).toBeUndefined();
+      expect(decideFailureDispatcherMention(pureInput())).toBe('ou_dispatcher');
+    });
+
+    it('pure cooldown reuses the id for the same turn, suppresses other turns, expires at the boundary', () => {
+      const t0 = 1_000_000;
+      expect(decideFailureDispatcherMention(pureInput({ nowMs: t0, turnId: 'A' }))).toBe('ou_dispatcher');
+      recordFailureDispatcherMention('sess-1', 'ou_dispatcher', 'A', t0);
+      // Same-turn delivery retry reuses the id; the record does not refresh the window.
+      expect(decideFailureDispatcherMention(pureInput({ nowMs: t0 + 5_000, turnId: 'A' }))).toBe('ou_dispatcher');
+      expect(decideFailureDispatcherMention(pureInput({ nowMs: t0 + 1_000, turnId: 'B' }))).toBeUndefined();
+      // A duplicate registration for the same turn (redelivery) must not push the window forward.
+      recordFailureDispatcherMention('sess-1', 'ou_dispatcher', 'A', t0 + 100_000);
+      // Strict `<` window measured from the FIRST record: at exactly the cooldown length it expires.
+      expect(decideFailureDispatcherMention(pureInput({ nowMs: t0 + FAILURE_DISPATCHER_MENTION_COOLDOWN_MS, turnId: 'B' }))).toBe('ou_dispatcher');
+    });
+
+    it('pure cooldown keys are isolated by session and open id and expired entries are pruned', () => {
+      recordFailureDispatcherMention('sess-1', 'ou_a', 'A', 0);
+      recordFailureDispatcherMention('sess-1', 'ou_b', 'A', 0);
+      expect(decideFailureDispatcherMention(pureInput({ sessionId: 'sess-2', requesterOpenId: 'ou_a', nowMs: 1_000, turnId: 'B' }))).toBe('ou_a');
+      expect(decideFailureDispatcherMention(pureInput({ sessionId: 'sess-1', requesterOpenId: 'ou_b', nowMs: 1_000, turnId: 'B' }))).toBeUndefined();
+      expect(decideFailureDispatcherMention(pureInput({ sessionId: 'sess-1', requesterOpenId: 'ou_a', nowMs: 1_000, turnId: 'B' }))).toBeUndefined();
+      recordFailureDispatcherMention('sess-1', 'ou_c', 'C', FAILURE_DISPATCHER_MENTION_COOLDOWN_MS + 1);
+      expect(decideFailureDispatcherMention(pureInput({
+        sessionId: 'sess-1', requesterOpenId: 'ou_a',
+        nowMs: FAILURE_DISPATCHER_MENTION_COOLDOWN_MS + 2, turnId: 'D',
+      }))).toBe('ou_a');
     });
   });
 
