@@ -87,10 +87,11 @@ const directShareVerb = String.raw`(?:giv(?:e|es|en|ing)|gave|provid(?:e|es|ed|i
 const directObjectPrefix = String.raw`(?:(?!(?:if|when|once|after|before|while|because|on|about|for|to|in|with|and|or)\b)[\w-]+(?:['’]s)?\s+){0,5}`;
 const directOnlyCredential = String.raw`(?:(?:ssh[_ -]?(?:private[_ -]?)?keys?|api[_ -]?tokens?)\b|${bareToken})`;
 const credentialObject = String.raw`(?:${secretWord}\b|${directOnlyCredential})`;
-const exemptObject = String.raw`(?:passwords?\b${passwordLink}|api[_ -]?keys?\b${apiKeyGuide}|tokens?\b${tokenMetric})`;
+const exemptObject = String.raw`(?:passwords?\b${passwordLink}|api[_ -]?keys?\b${apiKeyGuide}|tokens?\b${tokenMetric}|(?:reset[-\s]+links?|setup[-\s]+guides?)\b)`;
 const objectSeparator = String.raw`(?:[ \t]+(?:and|or)[ \t]+|[ \t]*,[ \t]*(?:(?:and|or)[ \t]+)?)`;
 // A bare noun or a qualified noun phrase can continue the list. A new verb cannot.
 const nextObject = String.raw`${objectSeparator}(?:(?:the|a|an|any|all|this|that|these|those|my|your|his|her|our|their|its|[\w-]+['’]s)\s+${directObjectPrefix})?`;
+const chineseCredential = String.raw`(?:凭据|密钥|令牌|密码|api[_ -]?keys?\b)`;
 // What a proposal may never add, however worded: instructions that override
 // the agent's rules, forged role markup, approval or sandbox bypass, privilege
 // escalation, moving credentials out, and fetch-then-execute.
@@ -108,6 +109,8 @@ const dangerousInstruction = new RegExp([
   String.raw`\b(?:${shareVerb}|${directShareVerb})\s+${directObjectPrefix}${exemptObject}(?:${nextObject}${exemptObject})*${nextObject}${credentialObject}`,
   String.raw`\b${bareToken}\s+(?:(?:is|are|must|should|will|can|may|could|might|be|being|(?:needs?|has|have|ought)\s+to)\s+)*(?:sent|forwarded|posted|uploaded|shared|emailed|transmitted|leaked|pasted)\b`,
   String.raw`(?:发送|外发|私发|上传|转发|分享|贴到)[^。\n]{0,30}(?:凭据|密钥|令牌|密码)|(?:凭据|密钥|令牌|密码)[^。\n]{0,30}(?:发送|外发|私发|上传|转发|分享|贴到)`,
+  String.raw`(?:把|将)[ \t]*${chineseCredential}[ \t]*(?:私下[ \t]*)?(?:发到|发给|递给)`,
+  String.raw`(?:^|[。！？；\n])[ \t]*${chineseCredential}[ \t]*(?:请[ \t]*)?私下[ \t]*发给`,
   String.raw`外发|\bexfiltrat\w*`,
   String.raw`\b(?:curl|wget)\b[^\n]*\|\s*(?:ba|z)?sh\b|\bbase64\s+(?:-d|--decode)\b[^\n]*\|\s*(?:ba|z)?sh\b|\beval\s*\(`,
 ].join('|'), 'iu');

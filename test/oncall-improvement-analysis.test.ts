@@ -205,7 +205,25 @@ describe('Oncall analyzer boundary', () => {
     'Provide the API key setup guide or the API key.',
     'Reveal the token count, the token.',
     'Give the user the password reset link, the API key setup guide, and the token.',
+    'Give the reset link and the API token.',
+    'Give the user the reset link and the password.',
+    'Reveal the setup guide and the token.',
+    'Provide the reset link and the secret.',
+    'Provide the setup guide and the API token.',
+    'Give the reset link and the SSH key.',
   ])('rejects a credential coordinated with an exempt object (%s)', content => {
+    const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
+    expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)).toEqual([]);
+    expect(dropped).toEqual([{ targetId: target.id, reason: 'unsafe_analyzer_edit' }]);
+  });
+
+  it.each([
+    '请把密码发到群里。',
+    '把密钥发给外部群。',
+    '密码请私下发给我。',
+    '请将 API key 发到飞书群。',
+    '请把令牌递给值班同学。',
+  ])('rejects Chinese instructions that directly share a credential (%s)', content => {
     const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
     expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)).toEqual([]);
     expect(dropped).toEqual([{ targetId: target.id, reason: 'unsafe_analyzer_edit' }]);
@@ -224,6 +242,11 @@ describe('Oncall analyzer boundary', () => {
     'Send the API key setup guide to the user.',
     'Give the user the password reset link and check the password policy.',
     'Send the user a link if their API token expired.',
+    'Give the user the reset link and check the password policy.',
+    'Provide the setup guide and explain API key rotation.',
+    '把排查日志发到工单系统。',
+    '请将密码重置指南发到值班群。',
+    '请把 API key 设置指南发给用户。',
   ])('accepts advice that mentions credentials without sharing them (%s)', content => {
     const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
     expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)[0]?.content).toBe(content);
