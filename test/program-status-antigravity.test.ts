@@ -49,6 +49,11 @@ const AGY_APPROVAL_SCREEN = '\r\nApprove Bash: touch perm_test_file\r\n> 1. Allo
 
 afterEach(() => {
   vi.useRealTimers();
+  // The bun leg runs this file with Bun's own vi compatibility and does not
+  // apply vitest's restoreMocks auto-restore; the Date.now spy installed by
+  // the viewport-lease test would otherwise leak into later fake-timer
+  // scenarios and freeze the clock the spinner guard reads.
+  vi.restoreAllMocks();
 });
 
 describe('Antigravity OSC 7501 launch gating and env handling', () => {
