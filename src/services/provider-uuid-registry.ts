@@ -258,14 +258,14 @@ export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
     } catch (err) {
       // Only quarantine a genuine corruption of an actual regular DB file.
       // Permission/busy/path/IO errors must be rethrown without renaming
-      // anything (Kimi 6252471190 P2-1): an unreadable-but-healthy DB opened
-      // by another uid was once replaced by an empty DB and two processes
-      // then minted different UUIDs for the same lineage.
+      // anything: an unreadable-but-healthy DB opened by another uid must not
+      // be replaced by an empty DB, or two processes would mint different
+      // UUIDs for the same lineage.
       if (!isCorruptSqliteOpenError(err)) throw err;
       registryTestHooks?.afterCorruptOpenCatch?.(path, err);
       // Genuine corruption signature. Serialize quarantine/recreate across
       // processes so a storm of concurrent openers cannot rename the same
-      // files or race fresh-DB creation (Kimi 6252876691 P2-1). The file-kind
+      // files or race fresh-DB creation. The file-kind
       // gate runs INSIDE the lock: a peer may have just renamed the main file
       // away and not yet recreated it, so a pre-lock stat can observe ENOENT
       // and wrongly rethrow, killing a concurrent opener (self-hosted CI run
