@@ -95,6 +95,82 @@ export function literalSendKeysArgs(target: string, text: string, version = getT
   return body ? ['send-keys', '-t', target, '-l', '--', body, ';', ...hex] : hex;
 }
 
+/** Byte budget for one tmux input batch. The atomic whole-command decision and
+ *  the batch packing target both align with the hard backstop
+ *  {@link TMUX_COMMAND_MAX_BYTES} (tmux's single-imsg cap with a small margin);
+ *  runInputCommands additionally refuses any over-cap batch before the first
+ *  write. Input that fits one command travels as that one atomic command; only
+ *  longer input is split. */
+export const TMUX_INPUT_BATCH_MAX_BYTES = TMUX_COMMAND_MAX_BYTES;
+/** Largest literal run in one `send-keys -l` argument. The exact-pane guard
+ *  re-encodes every non-ASCII-word byte as a 4-byte octal escape, so a run
+ *  this size still fits one batch with its guard. */
+export const TMUX_LITERAL_CHUNK_MAX_BYTES = 1024;
+
+/** Split `text` into runs of at most `maxBytes` UTF-8 bytes without cutting a
+ *  code point. Concatenating the runs gives `text` back.
+ *
+ *  Boundaries are moved off a trailing `;` of a non-final chunk whenever the
+ *  semicolon run can start the next chunk without breaking the byte budget:
+ *  tmux < 3.0 drops a literal send-keys argument whose LAST character is `;`
+ *  (see {@link literalSendKeysArgs}), so a chunk boundary inside a mid-text
+ *  semicolon run must not create that condition. A run of `;` longer than
+ *  `maxBytes` cannot avoid a `;`-ending hard cut; on tmux >= 3.0 those
+ *  trailing semicolons are sent as `-H 3b` hex keys instead. */
+export function splitLiteralTextChunks(text: string, maxBytes = TMUX_LITERAL_CHUNK_MAX_BYTES): string[] {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return [text];
+  const chunks: string[] = [];
+  let rest = text;
+  while (rest.length > 0) {
+    if (Buffer.byteLength(rest, 'utf8') <= maxBytes) {
+      chunks.push(rest);
+      break;
+    }
+    // Code-point-safe prefix that stays within the byte budget.
+    let cutChars = 0;
+    let cutBytes = 0;
+    for (const char of rest) {
+      const bytes = Buffer.byteLength(char, 'utf8');
+      if (cutBytes + bytes > maxBytes) break;
+      cutChars += char.length;
+      cutBytes += bytes;
+    }
+    // Back the cut up to before the trailing semicolon run of the candidate
+    // chunk so a non-final chunk does not end in ';'.
+    let end = cutChars;
+    while (end > 0 && rest[end - 1] === ';') end -= 1;
+    if (end === 0) {
+      // The budget-sized prefix is entirely semicolons: keep the hard cut.
+      end = cutChars;
+    }
+    chunks.push(rest.slice(0, end));
+    rest = rest.slice(end);
+  }
+  return chunks;
+}
+
+/** Pack single tmux commands into consecutive batches whose packed argv (as
+ *  measured by `sizeOf`) stays within `maxBytes`. A command that alone
+ *  exceeds the budget gets a batch of its own (the caller sizes commands so
+ *  this cannot reach tmux's hard cap). Order is preserved. */
+export function batchTmuxInputCommands(
+  commands: readonly (readonly string[])[],
+  sizeOf: (batch: readonly (readonly string[])[]) => number,
+  maxBytes = TMUX_INPUT_BATCH_MAX_BYTES,
+): (readonly string[])[][] {
+  const batches: (readonly string[])[][] = [];
+  let current: (readonly string[])[] = [];
+  for (const command of commands) {
+    if (current.length > 0 && sizeOf([...current, command]) > maxBytes) {
+      batches.push(current);
+      current = [];
+    }
+    current.push(command);
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+
 /** Quote one argument of a command string that tmux parses itself (an if-shell
  *  branch). tmux 2.x has no backslash escapes outside quotes, so the `'\''`
  *  form above splits there; every tmux unescapes `\\`, `\"`, `\$`, `\~` inside
@@ -1547,6 +1623,11 @@ export class TmuxPipeBackend implements SessionBackend {
 
   sendText(text: string): boolean {
     if (this.exited || !this.preparePaneForWrite()) return false;
+    // Shared sendText stays on master's single atomic invocation: the whole
+    // text goes through one guardedSend/exec (literalSendKeysArgs may carry
+    // the trailing-semicolon hex separator as one tmux command sequence).
+    // Byte batching with preflight lives only in sendLines (the antigravity
+    // soft-newline path whose lines can exceed the imsg cap).
     return this.guardedSend('send-keys (text)', () => {
       if (this.nativeStatusRelayWitness) {
         this.runPinned(this.pinnedLiteralCommands(text));
@@ -1575,34 +1656,103 @@ export class TmuxPipeBackend implements SessionBackend {
     });
   }
 
+  /** Lines joined by `softNewlineKey`. tmux takes one command as one imsg
+   * (16 KiB), so the lines travel in byte-bounded batches, a long line split
+   * across several literal sends. The first rejected batch stops the write:
+   * nothing after it — later lines, the caller's Enter — may reach the pane
+   * once part of the input is lost. */
   sendLines(lines: string[], softNewlineKey: string): boolean {
     if (this.exited || lines.length === 0 || !this.preparePaneForWrite()) return false;
-    if (this.nativeStatusRelayWitness) {
-      return this.guardedSend('send-lines', () => {
-        const commands: string[][] = [];
-        for (const [index, line] of lines.entries()) {
-          if (index > 0) commands.push(['send-keys', '-t', this.paneTarget, '--', softNewlineKey]);
-          commands.push(...this.pinnedLiteralCommands(line));
-        }
-        this.runPinned(commands);
-      });
-    }
-    const args: string[] = [];
-    for (let i = 0; i < lines.length; i++) {
-      if (i > 0) args.push(';');
-      args.push(...literalSendKeysArgs(this.paneTarget, lines[i]));
-      if (i < lines.length - 1) {
-        args.push(';');
-        args.push('send-keys', '-t', this.paneTarget, softNewlineKey);
+    const commands: string[][] = [];
+    for (const [index, line] of lines.entries()) {
+      if (index > 0) commands.push(['send-keys', '-t', this.paneTarget, softNewlineKey]);
+      if (line.length > 0) {
+        const literal = this.literalCommands(line);
+        if (literal === null) return false; // deterministic pre-write refusal
+        commands.push(...literal);
       }
     }
-    return this.guardedSend('send-lines', () => {
-      execFileSync('tmux', [...this.tmuxArgs, ...args], {
-        stdio: 'ignore',
-        timeout: 5000,
-        env: tmuxEnv(),
+    if (commands.length === 0) return true;
+    return this.runInputCommands('send-lines', commands);
+  }
+
+  /** Literal `send-keys` commands for `text`: unchanged when they fit one
+   *  tmux command (one atomic write, as before), else chunked so no single
+   *  argument approaches tmux's command cap.
+   *
+   *  Returns null when the NEW chunk boundaries would silently lose a trailing
+   *  ';' on tmux < 3.0 (the splitter's unavoidable hard cut inside a long pure
+   *  semicolon run); the caller must refuse before writing. Atomic whole-command
+   *  shapes keep the master-compatible old-tmux behaviour (the documented
+   *  trailing-semicolon limitation of literalSendKeysArgs), so ordinary short
+   *  messages ending in ';' are not rejected. */
+  private literalCommands(text: string): string[][] | null {
+    const whole = this.literalChunkCommands(text);
+    if (this.inputBatchBytes(whole) <= TMUX_INPUT_BATCH_MAX_BYTES) return whole;
+    const commands: string[][] = [];
+    for (const chunk of splitLiteralTextChunks(text)) commands.push(...this.literalChunkCommands(chunk));
+    const version = getTmuxVersionCached();
+    if (version !== null && !tmuxVersionAtLeast(version, 3, 0)
+        && commands.some(command => {
+          const dashDash = command.indexOf('--');
+          return dashDash >= 0
+            && command.slice(dashDash + 1).some(arg => typeof arg === 'string' && arg.endsWith(';'));
+        })) {
+      process.stderr.write(`[tmux-pipe-backend] send-lines refused before writing: a new chunk boundary would drop a trailing ';' on tmux < 3.0\n`);
+      return null;
+    }
+    return commands;
+  }
+
+  /** literalSendKeysArgs emits a `;` separator only for trailing semicolons. */
+  private literalChunkCommands(chunk: string): string[][] {
+    const args = literalSendKeysArgs(this.paneTarget, chunk);
+    const separator = args.indexOf(';');
+    return separator < 0 ? [args] : [args.slice(0, separator), args.slice(separator + 1)];
+  }
+
+  /** Packed argv bytes tmux would send for one batch of input commands. */
+  private inputBatchBytes(batch: readonly (readonly string[])[]): number {
+    const witness = this.nativeStatusRelayWitness;
+    if (witness) {
+      const args = guardedTmuxPaneArgs(witness, batch);
+      return args ? tmuxCommandBytes(args) : Number.POSITIVE_INFINITY;
+    }
+    return tmuxCommandBytes(batch.flatMap((command, index) => index > 0 ? [';', ...command] : [...command]));
+  }
+
+  /** Run input commands in byte-bounded batches, stopping at the first one
+   *  that fails (each runs behind guardedSend). */
+  private runInputCommands(op: string, commands: readonly (readonly string[])[]): boolean {
+    // Every deterministic refusal happens before the first batch is written,
+    // so a split write never leaves a prefix in the pane for these: a NUL
+    // cannot cross execve, and no batch may exceed tmux's command cap.
+    if (commands.some(command => command.some(arg => arg.includes('\0')))) {
+      process.stderr.write(`[tmux-pipe-backend] ${op} refused before writing: input contains NUL\n`);
+      return false;
+    }
+    const batches = batchTmuxInputCommands(commands, cmds => this.inputBatchBytes(cmds));
+    if (batches.some(batch => this.inputBatchBytes(batch) > TMUX_COMMAND_MAX_BYTES)) {
+      process.stderr.write(`[tmux-pipe-backend] ${op} refused before writing: a batch exceeds tmux's command cap\n`);
+      return false;
+    }
+    for (const batch of batches) {
+      const sent = this.guardedSend(op, () => {
+        if (this.nativeStatusRelayWitness) {
+          this.runPinned(batch);
+          return;
+        }
+        const argv = batch.flatMap((command, index) => index > 0 ? [';', ...command] : [...command]);
+        assertTmuxCommandFits(argv);
+        execFileSync('tmux', [...this.tmuxArgs, ...argv], {
+          stdio: 'ignore',
+          timeout: 5000,
+          env: tmuxEnv(),
+        });
       });
-    });
+      if (!sent) return false;
+    }
+    return true;
   }
 
   /**

@@ -74,8 +74,8 @@ async function startFixture(cliId: 'claude-code' | 'codex' = 'claude-code', apiO
   setLarkAppId(app);
   handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true, coreOnlyPublicRoutes: true });
   const endpoint = `http://127.0.0.1:${handle.port}`;
-  const post = async (key?: string, sessionId?: string) => {
-    const request = { source: { type: 'webhook' }, target: { kind: 'turn', botId: app, ...(sessionId ? { sessionId } : {}) }, instruction: 'Run the offline acceptance test',
+  const post = async (key?: string, sessionId?: string, chatId?: string) => {
+    const request = { source: { type: 'webhook' }, target: { kind: 'turn', botId: app, ...(sessionId ? { sessionId } : {}), ...(chatId ? { chatId } : {}) }, instruction: 'Run the offline acceptance test',
       envelope: { format: 'text', sourceName: 'repro', trusted: false }, options: { asyncReturnSessionId: true,
         ...(key ? sessionId ? { turnIdempotencyKey: key } : { idempotencyKey: key } : {}) } };
     const response = await fetch(endpoint + '/api/trigger', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(request) });
@@ -100,6 +100,30 @@ function fakeWorker() {
     stdout: new EventEmitter(), stderr: new EventEmitter(), send: vi.fn(() => true), kill: vi.fn(() => true) });
   return child as unknown as ChildProcess;
 }
+
+it.each([
+  ['negative membership', { code: 0, data: { is_in_chat: false } }, 403, 'bot_not_in_chat'],
+  ['missing membership', { code: 0, data: {} }, 503, 'bot_chat_membership_unverified'],
+  ['token HTTP 403', new Error('HTTP 403'), 503, 'bot_chat_membership_unverified'],
+  ['upstream HTTP 429', new Error('HTTP 429'), 503, 'bot_chat_membership_unverified'],
+  ['timeout', new Error('ETIMEDOUT'), 503, 'bot_chat_membership_unverified'],
+] as const)('rejects %s before dispatching a real-chat trigger', async (_name, reply, status, errorCode) => {
+  const { registry, post, suppressedReply } = await startFixture('claude-code', false);
+  const request = reply instanceof Error ? vi.fn().mockRejectedValue(reply) : vi.fn().mockResolvedValue(reply);
+  vi.spyOn(botRegistry, 'getBotClient').mockReturnValue({ request } as unknown as ReturnType<typeof botRegistry.getBotClient>);
+  const spawn = vi.fn(() => fakeWorker());
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  const createSession = vi.spyOn(sessionStore, 'createSession');
+
+  expect(await post(undefined, undefined, 'oc_membership_fixture')).toMatchObject({
+    status, body: { ok: false, errorCode },
+  });
+  expect(request).toHaveBeenCalledOnce();
+  expect(createSession).not.toHaveBeenCalled();
+  expect(registry.size).toBe(0);
+  expect(spawn).not.toHaveBeenCalled();
+  expect(suppressedReply).not.toHaveBeenCalled();
+});
 
 it.each([
   { cliId: 'claude-code', tier: 'hard', keyed: true, available: 1024, expectedReads: 1, storageFails: false },
@@ -646,7 +670,7 @@ it('boot reconcile settles a reserved turn lease that CAS-reclassifies to attemp
 it('converges a dormant real-chat async follow-up during marginal defer and re-entry launch failure', async () => {
   vi.stubEnv('BOTMUX_TIME_SCALE', '0.15');
   const { registry, post, poll } = await startFixture('claude-code', false);
-  vi.spyOn(groupsStore, 'isInChat').mockResolvedValue(true);
+  vi.spyOn(groupsStore, 'botInChat').mockResolvedValue(true);
   const spawn = vi.fn(() => { throw new Error('real-chat dormant spawn failure'); });
   workerPool.__testOnly_setWorkerSpawner(spawn);
   const session = sessionStore.createSession(

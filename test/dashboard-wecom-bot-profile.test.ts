@@ -78,3 +78,33 @@ it('submits the actual shared Agent defaults and security controls through the r
   expect(renderer!.root.findByProps({'data-input':'startupCommands'}).props.value).toBe('/model changed\n/effort high');
  }finally{await act(async()=>renderer?.unmount());renderer=undefined;rmSync(root,{recursive:true,force:true});}
 });
+
+it('ReplyDelivery toggle shows the effective CLI default for an unset doubao connection (transcript) and unset codex (send)', async () => {
+  const renderCard = async (cli: string, botConfig: Record<string, unknown>) => {
+    const config: any = {
+      editable: true, revision: '1', cli, model: '', backend: 'pty', workingDirectory: '/work',
+      botConfig, allowedUsers: ['owner'], blockedUsers: [], role: { content: '', injectMode: 'once' },
+    };
+    vi.stubGlobal('fetch', async (input: any) => {
+      const url = String(input);
+      return { ok: true, status: 200, json: async () => url.endsWith('/config') ? config
+        : url.endsWith('/environment') ? { scope: 'bot', rows: [], reserved: { keys: [], prefixes: [] }, redactedHostKeys: [], conflicts: [], inherit: { mode: 'inherit' }, canReveal: false, sessions: [], overlayApplies: true }
+        : url.endsWith('/codex-profiles') ? { connectionId: 'source', status: 'empty', candidates: [] }
+        : { status: 'unknown', models: [] } };
+    });
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(WecomBotDefaultsCard, {
+        shared: BOT_PROFILE_SHARED_PARTS,
+        connection: { id: 'doubao-conn', label: 'WeCom', configuration: 'ready', ownership: 'dashboard', gateway: 'stopped' } as any,
+        cliState: { options: [{ id: 'doubao', label: 'Doubao' }, { id: 'codex', label: 'Codex' }] } as any,
+        activeTab: 'common', onTabChange: vi.fn(), onRefresh: vi.fn(), onAction: vi.fn(),
+      }));
+    });
+    return renderer!.root.findByProps({ 'data-action': 'toggle-reply-delivery' }).props.checked as boolean;
+  };
+  expect(await renderCard('doubao', {})).toBe(true);
+  await act(async () => { renderer?.unmount(); renderer = undefined; });
+  expect(await renderCard('codex', {})).toBe(false);
+  await act(async () => { renderer?.unmount(); renderer = undefined; });
+  expect(await renderCard('doubao', { replyDelivery: 'send' })).toBe(false);
+});

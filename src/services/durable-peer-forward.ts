@@ -993,7 +993,7 @@ export function createPeerTriggerForwardHandler(deps: PeerTriggerForwardHandlerD
       const validationRequest = payload.webhookUser
         ? { ...payload.request, runAs: payload.webhookUser.email, payloadTrusted: undefined }
         : payload.request;
-      const valid = validateTriggerRequest(validationRequest, Boolean(payload.webhookUser));
+      const valid = validateTriggerRequest(validationRequest, Boolean(payload.webhookUser), payload.allowOwnerActor);
       if (!valid.ok) {
         replySigned(valid.status, valid.body);
         return true;

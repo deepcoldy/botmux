@@ -68,7 +68,10 @@ describe('Dashboard board snapshot and WeCom connections', () => {
       }
       if (req.method === 'GET' && route === '/api/sessions') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ sessions: [{ sessionId: 'live-1', status: 'active', title: 'Live', larkAppId: 'cli-board-count', cliId: 'codex', lastMessageAt: 1 }] }));
+        res.end(JSON.stringify({ sessions: [{
+          sessionId: 'live-1', status: 'dormant', title: 'Live', larkAppId: 'cli-board-count', cliId: 'codex', lastMessageAt: 1,
+          lastTurn: { turnId: 't1', outcome: 'delivered', at: 2, summary: 'private delivered summary' },
+        }] }));
         return;
       }
       res.writeHead(404, { 'content-type': 'application/json' });
@@ -110,6 +113,18 @@ describe('Dashboard board snapshot and WeCom connections', () => {
     expect(feishuOnly.status).toBe(200);
     expect(feishuOnly.body).not.toHaveProperty('wecomConnectionCount');
     expect(feishuOnly.body).not.toHaveProperty('wecomSessionIds');
+
+    const anonymousTaskStatus = await request(`${origin}/api/sessions?include=taskStatus`);
+    expect(anonymousTaskStatus.status).toBe(200);
+    const anonymousRow = anonymousTaskStatus.body.sessions.find((row: any) => row.sessionId === 'live-1');
+    expect(anonymousRow.lastTurn).not.toHaveProperty('summary');
+    expect(anonymousRow.taskStatus).toMatchObject({ kind: 'delivered', at: 2 });
+    expect(anonymousRow.taskStatus).not.toHaveProperty('summary');
+    expect(JSON.stringify(anonymousTaskStatus.body)).not.toContain('private delivered summary');
+
+    const adminTaskStatus = await request(`${origin}/api/sessions?include=taskStatus`, admin);
+    expect(adminTaskStatus.body.sessions.find((row: any) => row.sessionId === 'live-1')?.taskStatus)
+      .toMatchObject({ kind: 'delivered', at: 2, summary: 'private delivered summary' });
 
     // 配上一个企业微信连接（只要配置文件存在就算，和 /api/wecom/connections 列出的条目一致）。
     const wecomDir = join(botmuxDir, 'wecom');

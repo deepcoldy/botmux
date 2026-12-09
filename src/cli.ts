@@ -201,7 +201,7 @@ import { scheduleTimeZone } from './utils/timezone.js';
 import { expandHomePath, invalidWorkingDirs } from './utils/working-dir.js';
 import { firstPositional, unknownFlags } from './cli/arg-utils.js';
 import { defaultStatFile, parseSendInvocation, validateClientSendInvocation, type ClientSendPlan } from './cli/send-invocation.js';
-import { SHARED_ROUTE, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
+import { SHARED_ROUTE, authoritativeSharedFailures, invalidSharedTreeQuery, originSnapshotFailure, sharedFailureFromDispatchError, sharedFailureFromLaunch, sharedLaunchStage, type SharedFailure, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
 import { computeInputHash } from './utils/canonical-input-hash.js';
 import { decodeDispatchBriefBase64, dispatchRelayTimeoutMs, parseDispatchArgs, topicDispatchDirectory, type DispatchArgs } from './cli/dispatch-args.js';
 import { renderDispatchTaskTreeText, safeRequirementUrl, type TaskTree } from './core/dispatch-task-tree.js';
@@ -442,6 +442,7 @@ import {
 } from './utils/bot-routing.js';
 import { botsInfoObjectEntries, isBotsInfoRouteEntry, normalizeBotsInfoRouteEntries } from './services/bots-info-shape.js';
 import { getDefaultLocale, isLocale, localeForBot, setDefaultLocale, SUPPORTED_LOCALES, t, type Locale } from './i18n/index.js';
+import { inNativeGatewaySession } from './core/native-gateway-session.js';
 import { sanitizeLocalAddressText, sanitizeLocalAddressNode } from './im/lark/local-address-policy.js';
 import { localAddressContextForBot } from './im/lark/local-address-context.js';
 import {
@@ -19105,7 +19106,12 @@ function dispatchTreeWantsJson(rest: readonly string[]): boolean {
 }
 
 function isDispatchTreeJsonInvocation(cmd: string | undefined, rest: readonly string[]): boolean {
-  return cmd === 'dispatch' && rest[0] === 'tree' && dispatchTreeWantsJson(rest.slice(1));
+  if (cmd !== 'dispatch' || rest[0] !== 'tree') return false;
+  const treeArgs = rest.slice(1);
+  // The shared-run query promises a fixed JSON contract even without --json, so
+  // the early workflow/Riff/transport guards must emit structured errors too.
+  const sharedQuery = treeArgs.some(token => token === '--shared-run' || token.startsWith('--shared-run='));
+  return dispatchTreeWantsJson(treeArgs) || sharedQuery;
 }
 
 /** Exit a `dispatch tree` invocation with either the human line or the
@@ -19123,6 +19129,8 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
 用法:
   botmux dispatch tree [--task-id <需求id>] [--task-url <需求链接>] [--session-id <id>]
                        [--root <派发根消息id>] [--json]
+  botmux dispatch tree --shared-run <派发回执 runId> [--row <目标ID> --report-id <报告ID>] [--json]
+  共享查询固定输出 JSON，可在原会话的 schedule 中调用。仅读取批次或完整报告，卡片关闭时也可用。
 
 说明:
   任务树卡片默认关闭，先在 Dashboard「全局设置 → 多话题编排 → 任务树卡片」开启。
@@ -19135,28 +19143,39 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
     return;
   }
   const wantsJson = dispatchTreeWantsJson(rest);
+  // Detect the shared query from raw argv before parsing so even parse-time
+  // errors (missing value / unknown option) honor its fixed-JSON contract.
+  const sharedQueryArg = rest.some(token => token === '--shared-run' || token.startsWith('--shared-run='));
+  const jsonErrors = wantsJson || sharedQueryArg;
   const flags = new Map<string, string>();
-  const valueFlags = new Set(['--task-id', '--task-url', '--session-id', '--root']);
+  const valueFlags = new Set(['--task-id', '--task-url', '--session-id', '--root', '--shared-run', '--row', '--report-id']);
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i]!;
     const eq = token.indexOf('=');
     const flag = eq >= 0 ? token.slice(0, eq) : token;
     if (flag === '--json') {
-      if (eq >= 0) dispatchTreeFail(wantsJson, 2, 'invalid_flag_value', '--json 不接受值。');
+      if (eq >= 0) dispatchTreeFail(jsonErrors, 2, 'invalid_flag_value', '--json 不接受值。');
       flags.set(flag, '');
       continue;
     }
     if (!valueFlags.has(flag)) {
-      dispatchTreeFail(wantsJson, 2, 'unknown_option', `未知参数: ${token}。用法见 botmux dispatch tree --help`);
+      dispatchTreeFail(jsonErrors, 2, 'unknown_option', `未知参数: ${token}。用法见 botmux dispatch tree --help`);
     }
     const inlineValue = eq >= 0;
     const value = inlineValue ? token.slice(eq + 1) : rest[++i];
     // Only the separated form can mistake the next flag for a value. An
     // inline `--task-id=--release-1` is unambiguous and must keep its value.
     if (value === undefined || value === '' || (!inlineValue && value.startsWith('--'))) {
-      dispatchTreeFail(wantsJson, 2, 'missing_value', `${flag} 需要一个值。`);
+      dispatchTreeFail(jsonErrors, 2, 'missing_value', `${flag} 需要一个值。`);
     }
     flags.set(flag, value);
+  }
+  const runId = flags.get('--shared-run');
+  const row = flags.get('--row');
+  const reportId = flags.get('--report-id');
+  if (invalidSharedTreeQuery({ runId, row, reportId,
+    conflictsWithTreeFlags: ['--root', '--task-id', '--task-url'].some(flag => flags.has(flag)) })) {
+    dispatchTreeFail(jsonErrors, 2, 'invalid_shared_query', '用法见 botmux dispatch tree --help');
   }
   const taskUrl = flags.get('--task-url');
   if (taskUrl !== undefined && !safeRequirementUrl(taskUrl)) {
@@ -19166,7 +19185,7 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
   if (root !== undefined && !/^om_[A-Za-z0-9_-]{1,128}$/.test(root)) {
     dispatchTreeFail(wantsJson, 2, 'invalid_dispatch_root', '--root 必须是话题根消息 ID（om_...）。');
   }
-  if (wantsJson) {
+  if (jsonErrors) {
     const transportRefusal = turnTransportRefusalDetail('dispatch');
     if (transportRefusal) dispatchTreeFail(true, 2, 'no_feishu_transport', transportRefusal);
   } else {
@@ -19175,19 +19194,31 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
   process.env.SESSION_DATA_DIR ??= resolveDataDir();
   const sid = flags.get('--session-id') ?? resolveSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID)?.sessionId;
   if (!sid) {
-    dispatchTreeFail(wantsJson, 1, 'session_unresolved', '无法推断 session-id。请在 Lark 话题内的 CLI 会话中运行，或传 --session-id <id>。');
+    dispatchTreeFail(jsonErrors, 1, 'session_unresolved', '无法推断 session-id。请在 Lark 话题内的 CLI 会话中运行，或传 --session-id <id>。');
   }
   const originClaim = freezeDispatchOriginClaim(sid);
   // Session resolution may throw (e.g. a SQLite store exists but the runtime
   // has no engine). `--json` must still keep the one-JSON-object stderr
   // contract; text mode keeps the original error and stack.
   const resolved = await resolveSessionById(sid, { dataDir: resolveDataDir() }).catch((error: unknown) => {
-    if (!wantsJson) throw error;
+    if (!jsonErrors) throw error;
     dispatchTreeFail(true, 1, 'session_resolution_failed', error instanceof Error ? error.message : String(error));
   });
-  if (!resolved.ok) dispatchTreeFail(wantsJson, 1, 'session_not_found', resolved.message);
+  if (!resolved.ok) dispatchTreeFail(jsonErrors, 1, 'session_not_found', resolved.message);
   const s = resolved.session as unknown as SessionData;
-  if (!s.larkAppId) dispatchTreeFail(wantsJson, 1, 'session_missing_lark_app_id', `session ${sid} 缺少 larkAppId`);
+  if (!s.larkAppId) dispatchTreeFail(jsonErrors, 1, 'session_missing_lark_app_id', `session ${sid} 缺少 larkAppId`);
+  if (runId) {
+    try {
+      const response = await postCurrentSessionDaemonRoute({ path: SHARED_ROUTE, sessionId: sid, larkAppId: s.larkAppId,
+        originClaim, requireOriginClaim: true, body: { op: reportId ? 'read-report' : 'show', runId, row, reportId } });
+      const receipt = await response.json();
+      if (!response.ok || !receipt.ok) throw new Error(receipt.error ?? 'shared_query_failed');
+      console.log(JSON.stringify(receipt));
+    } catch (error) {
+      dispatchTreeFail(true, 1, 'shared_query_failed', error instanceof Error ? error.message : String(error));
+    }
+    return;
+  }
   if (isSilentMessageListenerSession(s)) {
     if (wantsJson) {
       dispatchTreeFail(true, 1, 'silent_message_listener', '来源群已设置静默执行，不能在来源群更新任务树卡片。');
@@ -19977,11 +20008,12 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       now: () => new Date(),
     });
     const prepared = await coordinator.prepare(request);
-    if (!prepared.ok) return { success: false, taskSent: false, targetAppIds: [target.appId], dispatchId, ...prepared };
+    if (!prepared.ok) return { success: false, taskSent: false, targetAppIds: [target.appId], dispatchId, stage: 'prepare' as const, ...prepared };
     if (startTopic) await assertDispatchOriginLive();
     const started = await coordinator.start(dispatchId);
-    if (!started.ok) return { success: false, targetAppIds: [target.appId], dispatchId, ...started };
+    if (!started.ok) return { success: false, targetAppIds: [target.appId], dispatchId, stage: 'start' as const, ...started };
     const operation = started.operation;
+    const launchStage = sharedLaunchStage(prepared.operation.state, operation.state);
     return {
       success: operation.state === 'awaiting_proof',
       taskSent: operation.state === 'awaiting_proof',
@@ -19993,6 +20025,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       threadId: null,
       chatId: targetChatId,
       repo: startTopic?.workingDir ?? repo ?? null,
+      ...(launchStage ? { stage: launchStage } : {}),
       ...('errorCode' in operation ? { errorCode: operation.errorCode } : {}),
       ...dispatchLaunchInspection(operation),
     };
@@ -20033,8 +20066,9 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     const { getChatModeStrict } = await import('./im/lark/client.js');
     const chatMode = await getChatModeStrict(appId, targetChatId);
     const { resolveRegularGroupMode } = await import('./services/chat-reply-mode-store.js');
-    const failures: Array<{ row: string; error: string }> = [];
+    const failures: Array<{ row: string; error: string; failure?: SharedFailure }> = [];
     for (const target of targets) {
+      let failure: SharedFailure | undefined;
       try {
         const row = run.rows.find(r => r.target === target.id)!;
         if (row.accepted || row.status || (target.id.startsWith('ou_') && row.kickoff)) continue;
@@ -20053,7 +20087,16 @@ async function cmdDispatch(rest: string[]): Promise<void> {
         if (!turnId && repo) {
           const reservation: SharedView = await request(SHARED_ROUTE, { op: 'reserve-launch', runId: run.runId, row: target.id });
           const receipt = await launchTarget({ appId: target.id, role: target.role }, { runId: run.runId, root: run.root, brief: instruction, launchedAt: reservation.rows.find(r => r.target === target.id)!.startedAt! });
-          if (!receipt.success) throw new Error(receipt.errorCode ?? 'launch_failed');
+          if (!receipt.success) {
+            const code = receipt.errorCode ?? 'launch_failed';
+            const stage = 'stage' in receipt ? receipt.stage : 'resume';
+            failure = sharedFailureFromLaunch({
+              code, stage,
+              message: 'message' in receipt ? receipt.message : undefined,
+              prior: row.failure, priorError: row.error,
+            });
+            throw new Error(code);
+          }
           turnId = findAncestorSessionContext()?.turnId;
         } else if (!turnId) {
           let openId = target.id;
@@ -20074,15 +20117,25 @@ async function cmdDispatch(rest: string[]): Promise<void> {
         if (exact && turnId) await waitForExactDispatchAcceptance({ targetAppIds: [target.id], chatId: targetChatId, threadRootId: run.root, turnId, sentAtMs: 0 });
         await request(SHARED_ROUTE, { op: 'observe', runId: run.runId, row: target.id });
       } catch (error) {
+        // Always persist the real error code (e.g. launch_origin_changed); the
+        // server merges it against the live row. A stale snapshot may suggest a
+        // cross-turn display diagnosis, but must never replace the persisted code.
         const detail = error instanceof Error ? error.message : String(error);
-        failures.push({ row: target.id, error: detail });
-        await request(SHARED_ROUTE, { op: 'observe', runId: run.runId, row: target.id, error: detail }).catch(() => {});
+        const previous = run.rows.find(r => r.target === target.id);
+        const snapshotFailure = detail === 'launch_origin_changed' ? originSnapshotFailure(previous) : undefined;
+        failure = snapshotFailure ?? failure;
+        failure ??= sharedFailureFromDispatchError(detail);
+        failures.push({ row: target.id, error: detail, failure });
+        await request(SHARED_ROUTE, { op: 'observe', runId: run.runId, row: target.id, error: detail, failure }).catch(() => {});
       }
     }
     const result: SharedView = await request(SHARED_ROUTE, { op: 'show', runId: run.runId });
-    const success = !failures.length && result.rows.every((row: { target: string; accepted?: boolean; kickoff?: string }) =>
+    // Use the server's merged diagnosis for the top-level list so it matches the
+    // inline rows (cross-turn recovery, report-cleared errors, normalization).
+    const reconciledFailures = authoritativeSharedFailures(failures, result.rows);
+    const success = !reconciledFailures.length && result.rows.every((row: { target: string; accepted?: boolean; kickoff?: string }) =>
       row.target.startsWith('ou_') ? !!row.kickoff : row.accepted);
-    console.log(JSON.stringify({ ...result, success, failures }));
+    console.log(JSON.stringify({ ...result, success, failures: reconciledFailures }));
     if (!success) process.exitCode = 1;
     return;
   }
@@ -25540,6 +25593,38 @@ const LARK_FACING_COMMANDS = new Set([
   'tabs', 'top-notice',
   'vc-agent', 'report', 'actor', 'auth',
 ]);
+// `botmux send` in a native gateway (WeCom) session: that session has no Lark
+// transport, so the gate below would refuse it — but its gateway delivers what
+// the model sends (cli/native-gateway-send.ts). Only plain text, only there.
+if (command === 'send' && inNativeGatewaySession()) {
+  // The native path deliberately bypasses the Feishu transport gate below (a
+  // WeCom core session is apiOnly/virtual by design), but it must NOT bypass
+  // the tamper-resistant ancestry-vs-env session conflict check: a CLI whose
+  // ancestor pid-marker names another live session while BOTMUX_SESSION_ID
+  // names this one would otherwise hand the body to the env-named turn's core
+  // queue (trusted-host HMAC passes the core auth). Refuse through the same
+  // path as every Lark-facing command; a honest native session has no conflict.
+  const nativeOriginVerdict = resolveManagedOriginTransport();
+  if (nativeOriginVerdict.sessionConflict) {
+    console.error(managedOriginConflictMessage('send', nativeOriginVerdict.sessionConflict));
+    process.exit(2);
+  }
+  const { runNativeGatewaySend } = await import('./cli/native-gateway-send.js');
+  const { readFileSync: readContentFile } = await import('node:fs');
+  process.exit(await runNativeGatewaySend(process.argv.slice(3), {
+    env: process.env,
+    readStdin,
+    readFile: path => readContentFile(path, 'utf-8'),
+    sessionContext: sessionId => resolveSessionContext(resolveDataDir(), sessionId) ?? undefined,
+    post: async (path, body) => {
+      const daemon = findDaemon(process.env.BOTMUX_LARK_APP_ID);
+      if (!daemon) throw new Error('core not found');
+      return postAskIpc(daemon.ipcPort, path, body);
+    },
+    out: line => console.log(line),
+    err: line => console.error(line),
+  }));
+}
 const managedOriginVerdict = LARK_FACING_COMMANDS.has(command)
   ? resolveManagedOriginTransport()
   : undefined;

@@ -1,0 +1,97 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { antigravityLiveBinaryIsOnDisk, sameFileIdentity } from '../src/services/antigravity-live-binary.js';
+
+// A fake procfs: /proc/<pid>/exe is a symlink to the executable (stat follows
+// it to that inode, as the kernel's magic link does), task/<tid>/children
+// lists child pids.
+let root: string;
+let proc: string;
+let bin: string;
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'agy-live-bin-'));
+  proc = join(root, 'proc');
+  mkdirSync(join(root, 'bin'));
+  bin = join(root, 'bin', 'agy');
+  writeFileSync(bin, 'agy 1.5.12');
+});
+afterEach(() => { rmSync(root, { recursive: true, force: true }); });
+
+function processAt(pid: number, exe: string, children: number[] = []): void {
+  mkdirSync(join(proc, String(pid), 'task', String(pid)), { recursive: true });
+  symlinkSync(exe, join(proc, String(pid), 'exe'));
+  writeFileSync(join(proc, String(pid), 'task', String(pid), 'children'), children.join(' '));
+}
+
+describe('antigravityLiveBinaryIsOnDisk', () => {
+  it('proves a pane whose agy process runs the installed binary (through its launcher shell)', () => {
+    processAt(10, '/bin/bash', [11]);
+    processAt(11, bin, [12]);
+    processAt(12, bin);
+    expect(antigravityLiveBinaryIsOnDisk(10, bin, proc)).toBe(true);
+  });
+
+  it('refuses a process still running a binary that was replaced on disk', () => {
+    const old = join(root, 'bin', 'agy.old');
+    copyFileSync(bin, old);
+    processAt(10, '/bin/bash', [11]);
+    // The kernel keeps the replaced inode; same name, different file.
+    processAt(11, join(root, 'old', 'agy'), []);
+    mkdirSync(join(root, 'old'));
+    copyFileSync(old, join(root, 'old', 'agy'));
+    expect(antigravityLiveBinaryIsOnDisk(10, bin, proc)).toBe(false);
+  });
+
+  it('refuses a deleted executable', () => {
+    processAt(11, `${join(root, 'gone', 'agy')} (deleted)`);
+    expect(antigravityLiveBinaryIsOnDisk(11, bin, proc)).toBe(false);
+  });
+
+  it('refuses when one agy in the tree matches and another does not', () => {
+    mkdirSync(join(root, 'other'));
+    copyFileSync(bin, join(root, 'other', 'agy'));
+    processAt(10, bin, [11]);
+    processAt(11, join(root, 'other', 'agy'));
+    expect(antigravityLiveBinaryIsOnDisk(10, bin, proc)).toBe(false);
+  });
+
+  it('gives no proof without any agy process, pid, or binary', () => {
+    processAt(10, '/bin/bash');
+    expect(antigravityLiveBinaryIsOnDisk(10, bin, proc)).toBe(false);
+    expect(antigravityLiveBinaryIsOnDisk(undefined, bin, proc)).toBe(false);
+    expect(antigravityLiveBinaryIsOnDisk(99, bin, proc)).toBe(false);
+    expect(antigravityLiveBinaryIsOnDisk(10, join(root, 'bin', 'missing'), proc)).toBe(false);
+  });
+
+  it.skipIf(process.getuid?.() === 0)('refuses when a process in the tree cannot be inspected', () => {
+    processAt(10, bin, [11]);
+    processAt(11, bin);
+    // Make the child's exe link unreadable (EACCES), as for a foreign process.
+    chmodSync(join(proc, '11'), 0o000);
+    try {
+      expect(antigravityLiveBinaryIsOnDisk(10, bin, proc)).toBe(false);
+    } finally {
+      chmodSync(join(proc, '11'), 0o755);
+    }
+  });
+
+  it('follows a symlinked install path to the same file', () => {
+    const link = join(root, 'bin', 'agy-link');
+    symlinkSync(bin, link);
+    processAt(11, bin);
+    expect(antigravityLiveBinaryIsOnDisk(11, link, proc)).toBe(true);
+  });
+
+  it('compares 64-bit dev/inode identities exactly instead of Number rounding', () => {
+    // Two distinct inodes just above Number.MAX_SAFE_INTEGER round to the same
+    // Number; the bigint comparison must still distinguish them (R2 P2-5).
+    const base = { dev: 1n, ino: BigInt(Number.MAX_SAFE_INTEGER) + 1n };
+    const adjacent = { dev: 1n, ino: BigInt(Number.MAX_SAFE_INTEGER) + 2n };
+    expect(Number(base.ino)).toBe(Number(adjacent.ino)); // the rounding trap
+    expect(sameFileIdentity(base, base)).toBe(true);
+    expect(sameFileIdentity(base, adjacent)).toBe(false);
+    expect(sameFileIdentity({ dev: 2n, ino: base.ino }, base)).toBe(false);
+  });
+});
