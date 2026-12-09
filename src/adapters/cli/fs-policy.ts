@@ -279,6 +279,8 @@ export interface FsPolicyContext {
    *  whenever LARKSUITE_CLI_DATA_DIR is unset/relative — the common case — and still
    *  protective otherwise). Ignored on darwin. */
   larkCliLinuxStore?: string;
+  /** 默认 Linux 密钥库的物理路径，包含 ~/.local/share 等祖先的 symlink 偏移。 */
+  larkCliLinuxDefaultStore?: string;
   /** Mask host owner's bytedcli / ByteCloud / Meego credential stores (notably
    *  `~/.local/share/bytedcli/data`, which is otherwise exposed read-only via
    *  `commonHomeBaseline`'s `ro(~/.local/share)` on both Linux and macOS) when
@@ -631,6 +633,40 @@ export function larkCliChildDataRoot(canonStore: string | null | undefined): str
   return s.slice(0, lastSlash) || '/';
 }
 
+/** 普通飞书会话可读本 bot 的密钥，也允许 wrapper 在宿主未指定数据根时选用已授权的目录。 */
+export function allowsLarkCliOwnKeys(ctx: Pick<FsPolicyContext, 'larkTransportEnabled' | 'withholdSendCredential' | 'assistantMode'>): boolean {
+  return ctx.larkTransportEnabled !== false && ctx.withholdSendCredential !== true && ctx.assistantMode !== true;
+}
+
+/** 只决定子进程的环境变量。文件策略始终独立保护默认库和宿主选中的库。 */
+export function resolveSandboxLarkCliDataDirPin({
+  rawEnvDataDir, canonicalStore, sandboxHome, allowDefaultUnset,
+}: {
+  rawEnvDataDir: string | undefined;
+  canonicalStore: string | null | undefined;
+  sandboxHome: string;
+  allowDefaultUnset: boolean;
+}): { mode: 'set'; path: string } | { mode: 'unset'; reason: 'default-unset' | 'non-lark-cli-leaf' } {
+  const root = larkCliChildDataRoot(canonicalStore);
+  if (root === null) return { mode: 'unset', reason: 'non-lark-cli-leaf' };
+  const rawUnset = rawEnvDataDir === undefined || rawEnvDataDir === '';
+  const normalizedHome = normalizeFsPath(sandboxHome);
+  const defaultDataRoot = normalizedHome ? `${normalizedHome === '/' ? '' : normalizedHome}/.local/share` : null;
+  if (allowDefaultUnset && rawUnset && defaultDataRoot !== null && root === defaultDataRoot) {
+    return { mode: 'unset', reason: 'default-unset' };
+  }
+  return { mode: 'set', path: root };
+}
+
+/** 同时覆盖默认库的字面路径、物理目标和宿主选中的库。 */
+function linuxLarkCliStores(ctx: Pick<FsPolicyContext, 'homeDir' | 'larkCliLinuxStore' | 'larkCliLinuxDefaultStore'>): Set<string> {
+  return new Set([
+    larkCliLinuxStorePath(ctx.homeDir),
+    larkCliLinuxStorePath(ctx.homeDir, ctx.larkCliLinuxDefaultStore),
+    larkCliLinuxStorePath(ctx.homeDir, ctx.larkCliLinuxStore),
+  ].filter((path): path is string => path !== null));
+}
+
 /**
  * Lexically clean an ABSOLUTE POSIX path the way Go's `filepath.Clean` does
  * (resolve `.`/`..` segments, collapse `//`, drop trailing `/`, clamp `..` at root)
@@ -831,14 +867,8 @@ export function existingHostBytedcliNativeReadOnlyPaths(
  * and the policy silently anchors the DEFAULT store while lark-cli (which Cleans)
  * opens the real one → the real store stays exposed.
  *
- * The worker passes `process.env.LARKSUITE_CLI_DATA_DIR` + the (lexical) home, then
- * nearest-existing-ancestor `canonical()`s the result (a full-path realpath would
- * throw on the nonexistent leaf), and hands it to buildFsPolicy as `larkCliLinuxStore`.
- * This is the AUTHORITATIVE value the in-sandbox lark-cli reads: bwrap has NO
- * `--clearenv`, so the sandboxed child INHERITS `LARKSUITE_CLI_DATA_DIR` from the
- * worker's process env (redactChildEnv doesn't strip it), and the sandbox pins the
- * child's value to the SAME cleaned resolution (`--setenv`/`--unsetenv` in sandbox.ts)
- * so policy == CLI by construction.
+ * worker 对默认库和宿主指定库分别解析最近的物理祖先，再交给文件策略。
+ * 子进程是否需要固定数据根由 resolveSandboxLarkCliDataDirPin 决定。
  */
 export function resolveLarkCliLinuxStoreDir(rawDataDir: string | undefined, homeDir: string): string {
   const cleaned = rawDataDir ? cleanPosixAbsPath(rawDataDir) : null;
@@ -877,6 +907,7 @@ export function computeNoTransportAuthorityRoots(input: {
   defaultBotmuxHome?: string;
   loadedBotsConfigPath?: string;
   larkCliLinuxStore?: string;
+  larkCliLinuxDefaultStore?: string;
 }): string[] {
   const roots = [...new Set([
     input.botmuxHome,
@@ -893,10 +924,7 @@ export function computeNoTransportAuthorityRoots(input: {
     // adds an authority root that would change darwin behavior (e.g. a no-transport
     // workingDir=~/.local/share/lark-cli would newly fail `working-dir-is-authority`). So
     // gate strictly on platform to keep darwin byte-identical to pre-refactor.
-    ...(input.platform === 'linux' ? [
-      `${input.homeDir}/.local/share/lark-cli`,
-      ...(() => { const s = larkCliLinuxStorePath(input.homeDir, input.larkCliLinuxStore); return s ? [s] : []; })(),
-    ] : []),
+    ...(input.platform === 'linux' ? linuxLarkCliStores(input) : []),
   ])].map(normalizeFsPath).filter((r): r is string => !!r);
   const cfg = input.loadedBotsConfigPath ? normalizeFsPath(input.loadedBotsConfigPath) : null;
   if (cfg && !roots.some(root => coversPath(root, cfg))) {
@@ -986,6 +1014,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     defaultBotmuxHome: ctx.defaultBotmuxHome,
     loadedBotsConfigPath: ctx.loadedBotsConfigPath,
     larkCliLinuxStore: ctx.larkCliLinuxStore,
+    larkCliLinuxDefaultStore: ctx.larkCliLinuxDefaultStore,
   });
   // A path is authority-restricted when SOME authority root covers it — EXCEPT the
   // bot's own BOT_HOME carve-out (legitimately re-allowed deeper, minus send-cred).
@@ -1356,7 +1385,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   // 密钥库密封条件：显式 withhold（#3649）或助理模式。生产链路上助理模式隐含
   // withhold（worker 传 withholdSendCredential=true），但 buildFsPolicy 是纯函数、
   // 两个入参独立，assistantMode 单独为 true 时也必须 deny（不依赖调用方传对 withhold）。
-  const sealLarkKeyStore = ctx.withholdSendCredential === true || ctx.assistantMode === true;
+  const sealLarkKeyStore = !allowsLarkCliOwnKeys(ctx);
   if (ctx.platform === 'darwin' && (larkTransport || ctx.withholdSendCredential || ctx.assistantMode)) {
     const larkStore = `${ctx.homeDir}/Library/Application Support/lark-cli`;
     if (sealLarkKeyStore) {
@@ -1395,12 +1424,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   // `mandatory` (not `baseline` like darwin's): see the rank-collision note in the loop.
   // No-transport denies both stores wholesale via authorityRoots and gets NO carve-out.
   if (ctx.platform === 'linux' && (larkTransport || ctx.withholdSendCredential || ctx.assistantMode)) {
-    const stores = new Set<string>();
-    const resolved = larkCliLinuxStorePath(ctx.homeDir, ctx.larkCliLinuxStore);
-    if (resolved) stores.add(resolved);
-    const dflt = normalizeFsPath(`${ctx.homeDir}/.local/share/lark-cli`);
-    if (dflt) stores.add(dflt);
-    for (const larkStore of stores) {
+    for (const larkStore of linuxLarkCliStores(ctx)) {
       // `mandatory` (not `baseline`): if a deployment wires the store onto BOT_HOME
       // itself (store === botHome — e.g. appId 'lark-cli' + LARKSUITE_CLI_DATA_DIR=<botmuxHome>/bots),
       // the internal BOT_HOME readWrite grant lands on the SAME path and would otherwise

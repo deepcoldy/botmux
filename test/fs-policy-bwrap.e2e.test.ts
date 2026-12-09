@@ -28,7 +28,8 @@ import { mkdtempSync, rmSync, rmdirSync, writeFileSync, mkdirSync, chmodSync, re
 import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
 import { tmpdir, homedir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { buildFsPolicy, compileToBwrap } from '../src/adapters/cli/fs-policy.js';
+import { prepareDirectSandbox } from '../src/adapters/backend/sandbox.js';
+import { allowsLarkCliOwnKeys, buildFsPolicy, compileToBwrap, resolveLarkCliLinuxStoreDir, resolveSandboxLarkCliDataDirPin } from '../src/adapters/cli/fs-policy.js';
 import { createOhMyPiAdapter, ompSessionDir } from '../src/adapters/cli/oh-my-pi.js';
 import { sessionSkillManifestPath } from '../src/core/skills/manifest-store.js';
 import { sessionSkillSnapshotRoot, snapshotSessionSkills, type SkillSnapshotTrust } from '../src/core/skills/snapshot.js';
@@ -493,6 +494,95 @@ d('bwrap three-tier enforcement (real bubblewrap)', () => {
     expect(existsSync(join(store, 'appsecret_cli_evil.enc'))).toBe(false);
     rmSync(xdg, { recursive: true, force: true });
   });
+
+  it.each(['default', 'custom', 'no-transport', 'withhold'] as const)(
+    '真实 bwrap 中的条件式 lark-cli wrapper 与共享密钥隔离 (%s)', mode => {
+      const fixture = mkdtempSync(join(S, 'lark-wrapper-'));
+      const home = join(fixture, 'home');
+      const personal = join(fixture, 'personal tools');
+      const config = join(personal, 'config');
+      const personalData = join(personal, 'data');
+      const share = join(home, '.local/share');
+      const custom = join(fixture, 'custom');
+      const raw = mode === 'custom' ? join(fixture, 'custom-link') : undefined;
+      const restricted = mode === 'no-transport' || mode === 'withhold';
+      const physicalLocal = raw ? join(fixture, 'physical-local') : null;
+      const physicalShare = physicalLocal ? join(physicalLocal, 'share') : share;
+      if (raw && physicalLocal) {
+        mkdirSync(home, { recursive: true });
+        mkdirSync(physicalShare, { recursive: true });
+        // symlink 挂在 ~/.local（而非基线规则直接命中的 ~/.local/share），避免
+        // relocateSymlinkedBaselineRules 代迁 deny 规则，确保漏传 larkCliLinuxDefaultStore 必红。
+        symlinkSync(physicalLocal, join(home, '.local'));
+        symlinkSync(custom, raw);
+      }
+      mkdirSync(config, { recursive: true });
+      writeFileSync(join(config, 'profile'), 'personal-profile\n');
+      for (const data of [personalData, physicalShare, ...(raw ? [custom] : [])]) {
+        const store = join(data, 'lark-cli');
+        mkdirSync(store, { recursive: true });
+        writeFileSync(join(store, 'master.key'), 'fixture-master\n');
+        writeFileSync(join(store, 'appsecret_cli_e2e.enc'), data === personalData ? 'personal-key\n' : 'shared-own-key\n');
+        if (data !== personalData) writeFileSync(join(store, 'appsecret_cli_other.enc'), 'sibling-key\n');
+      }
+
+      const wrapper = join(personal, 'lark-cli');
+      writeFileSync(wrapper, [
+        '#!/bin/sh', 'set -e',
+        'if [ -z "$LARKSUITE_CLI_CONFIG_DIR" ]; then export LARKSUITE_CLI_CONFIG_DIR="$1/config"; fi',
+        'if [ -z "$LARKSUITE_CLI_DATA_DIR" ]; then export LARKSUITE_CLI_DATA_DIR="$1/data"; fi',
+        'printf "%s\\n" "$LARKSUITE_CLI_CONFIG_DIR" "$LARKSUITE_CLI_DATA_DIR"',
+        'cat "$LARKSUITE_CLI_CONFIG_DIR/profile"',
+        'shift',
+        'for store do',
+        '  if cat "$store/appsecret_cli_other.enc" 2>/dev/null; then exit 1; fi',
+        'done',
+        // 受限会话即使以 root 读取空文件挂载，也不能读到宿主密钥的任何字节。
+        'for key in master.key appsecret_cli_e2e.enc; do',
+        '  cat "$LARKSUITE_CLI_DATA_DIR/lark-cli/$key" 2>/dev/null || :',
+        'done',
+      ].join('\n'), { mode: 0o755 });
+
+      const flags = { larkTransportEnabled: mode !== 'no-transport', withholdSendCredential: mode === 'withhold' };
+      const defaultStore = realpathSync(resolveLarkCliLinuxStoreDir(undefined, home));
+      const selectedStore = realpathSync(resolveLarkCliLinuxStoreDir(raw, home));
+      const workingDir = join(S, 'proj');
+      const botmuxHome = join(S, 'botmux-home');
+      const dataDir = join(botmuxHome, 'data');
+      const policy = buildFsPolicy({
+        platform: 'linux', homeDir: home, botmuxHome, sessionDataDir: dataDir, workingDir,
+        botHome: join(botmuxHome, 'bots/cli_e2e'), currentAppId: 'cli_e2e', sessionId: mode,
+        redirectedCliData: true, ...flags, larkCliLinuxStore: selectedStore, larkCliLinuxDefaultStore: defaultStore,
+        userPaths: { readOnly: [wrapper, config, personalData, ...(raw ? [physicalShare, custom] : [])] },
+      });
+      policy.rules = policy.rules.filter(rule => rule.access === 'deny' || existsSync(rule.path));
+      const pin = resolveSandboxLarkCliDataDirPin({
+        rawEnvDataDir: raw, canonicalStore: selectedStore, sandboxHome: home, allowDefaultUnset: allowsLarkCliOwnKeys(flags),
+      });
+      const plan = prepareDirectSandbox({
+        sessionId: mode, dataDir, home, policy, chdir: workingDir, cliBin: wrapper,
+        cliArgs: [personal, ...new Set([join(share, 'lark-cli'), defaultStore, selectedStore])],
+        larkCliDataDir: pin.mode === 'set' ? pin.path : null,
+      });
+      expect(plan).not.toBeNull();
+      try {
+        const result = spawnSync(plan!.bin, plan!.args, {
+          encoding: 'utf8', timeout: 15_000,
+          // default 模式下特意注入脏继承值，证明 bwrap 确实发出了 --unsetenv（如清空持久 tmux server 遗留）。
+          env: { PATH: '/usr/bin:/bin', LARKSUITE_CLI_DATA_DIR: raw ?? '/stale-inherited-lark-data' },
+        });
+        expect(result.status, result.stderr).toBe(0);
+        const expectedData = restricted ? share : raw ? custom : personalData;
+        expect(result.stdout.split('\n')).toEqual([
+          config, expectedData, 'personal-profile',
+          ...(restricted ? [] : ['fixture-master', raw ? 'shared-own-key' : 'personal-key']), '',
+        ]);
+      } finally {
+        plan!.cleanup();
+        rmSync(fixture, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('LINUX keystore NESTED in BOT_HOME + no-transport + hostile user RW (KERNEL-level): master.key/siblings STILL hidden (nested-authority regression)', () => {
     // The reproduced escape at the kernel level: LARKSUITE_CLI_DATA_DIR=<BOT_HOME> so the
