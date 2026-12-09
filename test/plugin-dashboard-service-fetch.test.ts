@@ -240,6 +240,24 @@ describe('pluginDashboardApi.serviceFetch, resolvePluginServiceProxyUrl, and SPA
       publicReadOnly: false,
     })).toEqual({ kind: 'ignore' });
 
+    // Feishu label user-OAuth 401 on /api/feed-groups is handled by the label
+    // dialog's own authorize entry; it must not pop the Dashboard login overlay
+    expect(classifyFetchUnauthorized({
+      input: '/api/feed-groups',
+      response: makeRes({ 'x-botmux-auth-scope': 'feishu-user' }),
+      locationHref: base,
+      publicReadOnly: false,
+    })).toEqual({ kind: 'ignore' });
+
+    // The feishu-user scope is only exempt on the feed-groups path; elsewhere
+    // an unmarked-by-contract 401 still means Dashboard session expiry
+    expect(classifyFetchUnauthorized({
+      input: '/api/settings',
+      response: makeRes({ 'x-botmux-auth-scope': 'feishu-user' }),
+      locationHref: base,
+      publicReadOnly: false,
+    })).toEqual({ kind: 'auth-expired' });
+
     // Request method extraction and publicReadOnly behavior
     expect(classifyFetchUnauthorized({
       input: new Request('https://m-123.example.test/api/foo', { method: 'POST' }),

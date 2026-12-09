@@ -363,10 +363,18 @@ export function createLarkClientAssertionProvider(config: LarkClientAssertionCon
   };
 }
 
-export function larkCredentialParams(config: { larkAppSecret?: string; clientAssertion?: LarkClientAssertionConfig }): {
+export function larkCredentialParams(config: {
+  larkAppSecret?: string;
+  clientAssertion?: LarkClientAssertionConfig;
+  larkTransport?: { mode?: 'direct' | 'hosted' };
+}): {
   appSecret?: string;
   clientAssertionProvider?: Lark.ClientAssertionProvider;
 } {
+  // Defence in depth for in-memory/direct callers that bypass the hosted config
+  // parser: a residual direct credential must never cross into a hosted SDK or
+  // WS constructor. The hosted factory supplies its own synthetic provider.
+  if (config.larkTransport?.mode === 'hosted') return {};
   if (config.clientAssertion) {
     return { clientAssertionProvider: createLarkClientAssertionProvider(config.clientAssertion) };
   }

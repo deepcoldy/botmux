@@ -2504,3 +2504,33 @@ it('keeps Node flag parsing constrained to its executable script slot', () => {
   expect(processExecutableArgvSlots('python', ['python', '--no-warnings', '/opt/launcher.py']))
     .toEqual(['python']);
 });
+
+describe('Antigravity agy-real leaf recognition', () => {
+  it('recognizes agy-real (and dot-prefixed .agy-real) as antigravity in comm and descendant BFS', () => {
+    expect(cliIdForComm('agy-real')).toBe('antigravity');
+    expect(cliIdForComm('agy-real', 'antigravity')).toBe('antigravity');
+    expect(cliIdForComm('.agy-real', 'antigravity')).toBe('antigravity');
+    const found = findLaunchedCliPid(100, 'antigravity', CODEX_LEAF_SEARCH_DEPTH, {
+      childrenOf: (pid) => ({ 100: [150], 150: [200], 200: [250] } as Record<number, number[]>)[pid] ?? [],
+      commOf: (pid) => ({ 100: 'sh', 150: 'bwrap', 200: 'agy-real', 250: 'lark-cli' } as Record<number, string>)[pid],
+      isZombie: () => false,
+    });
+    expect(found).toBe(200);
+  });
+
+  it.each([false, true])('attests sandboxed agy-real CLI leaf in worker wiring (late PID=%s)', late => {
+    const result = runWorkerWiring(late, {
+      cliId: 'antigravity',
+      wrapperCli: '',
+      sandboxRequested: true,
+      scopeLaunched: false,
+      comm: 'sh',
+      relayChildren: [150],
+      children: { 150: [200], 200: [250] },
+      childComms: { 150: 'bwrap', 200: 'agy-real', 250: 'lark-cli' },
+      realCodexSearch: true,
+    });
+    expect(lastPublishedPid(result)).toBe(200);
+    expect(publicationPids(result)).not.toContain(250);
+  });
+});

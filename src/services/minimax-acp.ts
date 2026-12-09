@@ -18,7 +18,7 @@ export interface MinimaxAcpOptions extends Omit<McodeExecOptions, 'onEvent'> {
 
 const object = (v: unknown): v is Json => !!v && typeof v === 'object' && !Array.isArray(v);
 
-function selectModelOption(control: Json, requested: string): string {
+function selectModelOption(control: Json, requested: string, preferThinking = false): string {
   const hash = requested.indexOf('#');
   const model = hash < 0 ? requested : requested.slice(0, hash);
   const variant = hash < 0 ? undefined : requested.slice(hash + 1);
@@ -37,11 +37,13 @@ function selectModelOption(control: Json, requested: string): string {
     return (value === model && nativeVariant === wanted)
       || (wanted === 'none-thinking' && (value === `${legacyPrefix}v:` || (value === model && nativeVariant === '')));
   };
+  const currentCandidate = candidates.find(candidate => candidate.value === option.currentValue);
+  const thinkingCandidate = candidates.find(candidate => matchesVariant(candidate, 'thinking'));
   const selected = variant !== undefined
     ? candidates.find(candidate => matchesVariant(candidate, variant))
-    : candidates.find(candidate => candidate.value === option.currentValue)
-      ?? candidates.find(candidate => matchesVariant(candidate, 'thinking'))
-      ?? candidates[0];
+    : preferThinking
+      ? thinkingCandidate ?? currentCandidate ?? candidates[0]
+      : currentCandidate ?? thinkingCandidate ?? candidates[0];
   if (!selected) throw new Error('mcode_acp_model_unavailable');
   return selected.value;
 }
@@ -251,7 +253,7 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
       if (option.currentValue !== value) control = await request('session/set_config_option', { sessionId, configId, value });
     };
     await configure('permissionMode', opts.permission === 'full' ? 'bypassPermissions' : 'auto');
-    if (opts.model) await configure('model', selectModelOption(control, opts.model));
+    if (opts.model) await configure('model', selectModelOption(control, opts.model, Boolean(opts.effort)));
     if (opts.effort) await configure('thinkingEffort', opts.effort);
     const before = readMinimaxUsage(dbPath, sessionId!, true)?.tokens;
     questionnaireCursor = minimaxQuestionnaireCursor(dbPath, sessionId!);

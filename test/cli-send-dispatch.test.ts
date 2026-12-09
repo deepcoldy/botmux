@@ -502,6 +502,207 @@ describe('normalizeInteractiveCardInput', () => {
     if (!denied.ok) expect(denied.error).toContain('callback');
   });
 
+  it('accepts Card 2.0 forms whose submit/reset buttons use behaviors callbacks', () => {
+    const card = {
+      schema: '2.0',
+      body: { elements: [{
+        tag: 'form',
+        name: 'plugin_form',
+        elements: [
+          { tag: 'input', name: 'note', input_type: 'multiline_text', rows: 3 },
+          {
+            tag: 'select_static',
+            name: 'channel',
+            options: [{ text: { tag: 'plain_text', content: 'email' }, value: 'email' }],
+          },
+          {
+            tag: 'button',
+            name: 'submit',
+            form_action_type: 'submit',
+            text: { tag: 'plain_text', content: 'submit' },
+            behaviors: [{ type: 'callback', value: { action: 'demo.form_submit' } }],
+          },
+          {
+            tag: 'button',
+            // Native reset has no selector name; a name would be routable via
+            // the gateway's action.name fallback and must pass policy binding.
+            form_action_type: 'reset',
+            text: { tag: 'plain_text', content: 'reset' },
+          },
+        ],
+      }] },
+    };
+    const raw = JSON.stringify(card);
+    const policy = { allowsAction: (action: string) => action.startsWith('demo.') };
+
+    const accepted = normalizeInteractiveCardInput(raw, { callbackPolicy: policy });
+    expect(accepted.ok).toBe(true);
+    if (accepted.ok) expect(accepted.cardJson).toBe(raw);
+
+    // Display-only default and a foreign plugin prefix both stay denied.
+    expect(normalizeInteractiveCardInput(raw).ok).toBe(false);
+    expect(normalizeInteractiveCardInput(raw, {
+      callbackPolicy: { allowsAction: action => action.startsWith('other.') },
+    }).ok).toBe(false);
+
+    // An unauthorized sibling behavior must not be masked by the allowed one.
+    const mixedCard = JSON.parse(JSON.stringify(card)) as typeof card;
+    const submitButton = mixedCard.body.elements[0].elements[2] as {
+      behaviors: Array<{ type: string; value: { action: string } }>;
+    };
+    submitButton.behaviors.push({ type: 'callback', value: { action: 'other.evil' } });
+    const mixedResult = normalizeInteractiveCardInput(JSON.stringify(mixedCard), { callbackPolicy: policy });
+    expect(mixedResult.ok).toBe(false);
+    if (!mixedResult.ok) expect(mixedResult.error).toContain('behaviors[1].type');
+  });
+
+  it('accepts a named native reset regardless of its name; click routing is provenance-bound', () => {
+    // The reset button's required unique `name` is a schema identifier. The
+    // send policy does not judge it as a selector; the gateway binds any
+    // name-only click to the card's recorded sender plugin (see gateway tests).
+    const card = {
+      schema: '2.0',
+      body: { elements: [{
+        tag: 'form',
+        name: 'plugin_form',
+        elements: [
+          {
+            tag: 'button',
+            name: 'submit',
+            form_action_type: 'submit',
+            text: { tag: 'plain_text', content: 'submit' },
+            behaviors: [{ type: 'callback', value: { action: 'demo.form_submit' } }],
+          },
+          {
+            tag: 'button',
+            name: 'victim.reboot',
+            form_action_type: 'reset',
+            text: { tag: 'plain_text', content: 'reset' },
+          },
+        ],
+      }] },
+    };
+    const policy = { allowsAction: (action: string) => action.startsWith('demo.') };
+    const result = normalizeInteractiveCardInput(JSON.stringify(card), { callbackPolicy: policy });
+    expect(result.ok).toBe(true);
+
+    // The canonical plain schema name and a nameless reset both pass.
+    const plainName = JSON.parse(JSON.stringify(card)) as typeof card;
+    (plainName.body.elements[0].elements[1] as { name: string }).name = 'reset';
+    expect(normalizeInteractiveCardInput(JSON.stringify(plainName), { callbackPolicy: policy }).ok).toBe(true);
+    const nameless = JSON.parse(JSON.stringify(card)) as typeof card;
+    (nameless.body.elements[0].elements[1] as { name?: string }).name = undefined;
+    expect(normalizeInteractiveCardInput(JSON.stringify(nameless), { callbackPolicy: policy }).ok).toBe(true);
+  });
+
+  it('accepts display cards whose opaque data contains a behaviors field', () => {
+    // chart_spec is opaque display data; nested
+    // `behaviors` arrays of plain strings must not be read as interaction
+    // schema, including when the data row carries its own string `tag`.
+    const card = {
+      schema: '2.0',
+      body: { elements: [{
+        tag: 'chart',
+        chart_spec: { data: { values: [
+          { category: 'A', value: 1, behaviors: ['hover'] },
+          { tag: 'prod', category: 'B', value: 2, behaviors: ['hover'] },
+        ] } },
+      }] },
+    };
+    const result = normalizeInteractiveCardInput(JSON.stringify(card), {
+      callbackPolicy: { allowsAction: (action: string) => action.startsWith('demo.') },
+    });
+    expect(result.ok).toBe(true);
+  });
+
+  it('accepts form control field names of every shape inside an authorized form', () => {
+    // R8 P2-2 regression: control `name` values are form field keys (or legacy
+    // selectors); the send policy must not reject ordinary names such as
+    // `close_reason`/`note` or self/foreign selector-shaped names. Click-time
+    // name routing is bound to the card sender via provenance in the gateway.
+    const policy = { allowsAction: (action: string) => action.startsWith('demo.') };
+    for (const tag of ['input', 'select_static', 'date_picker'] as const) {
+      for (const name of ['close_reason', 'note', 'demo.pick', 'victim.reboot']) {
+        const card = {
+          schema: '2.0',
+          body: { elements: [{
+            tag: 'form', name: 'plugin_form',
+            elements: [
+              {
+                tag: 'button', name: 'submit', form_action_type: 'submit',
+                text: { tag: 'plain_text', content: 'submit' },
+                behaviors: [{ type: 'callback', value: { action: 'demo.form_submit' } }],
+              },
+              { tag, name },
+            ],
+          }] },
+        };
+        const result = normalizeInteractiveCardInput(JSON.stringify(card), { callbackPolicy: policy });
+        expect(result.ok, `${tag} name=${name}`).toBe(true);
+      }
+    }
+  });
+
+  it('accepts behavior-shaped objects with string siblings inside chart_spec', () => {
+    // Opaque chart data may contain a callback/open_url-shaped object
+    // next to plain string data; the generic walk owns callback validation.
+    const card = {
+      schema: '2.0',
+      body: { elements: [{
+        tag: 'chart',
+        chart_spec: { data: { values: [{
+          tag: 'prod',
+          behaviors: [
+            { type: 'callback', value: { action: 'demo.hover' } },
+            'hover',
+          ],
+        }] } },
+      }] },
+    };
+    const result = normalizeInteractiveCardInput(JSON.stringify(card), {
+      callbackPolicy: { allowsAction: (action: string) => action.startsWith('demo.') },
+    });
+    expect(result.ok).toBe(true);
+  });
+
+  it('accepts the schema-required named plain reset at normalize time', () => {
+    // The canonical Card 2.0 form reset carries a unique plain name (`reset`);
+    // normalize must accept it. Click-time name routing is provenance-bound in
+    // the gateway (the card's sender plugin), not decided by the send policy.
+    const policy = { allowsAction: (action: string) => action.startsWith('demo.') };
+    const card = {
+      schema: '2.0',
+      body: { elements: [{
+        tag: 'form', name: 'plugin_form',
+        elements: [
+          {
+            tag: 'button', name: 'submit', form_action_type: 'submit',
+            text: { tag: 'plain_text', content: 'submit' },
+            behaviors: [{ type: 'callback', value: { action: 'demo.form_submit' } }],
+          },
+          { tag: 'button', name: 'reset', form_action_type: 'reset',
+            text: { tag: 'plain_text', content: 'reset' } },
+        ],
+      }] },
+    };
+    const accepted = normalizeInteractiveCardInput(JSON.stringify(card), { callbackPolicy: policy });
+    expect(accepted.ok).toBe(true);
+  });
+
+  it('accepts behaviors data inside a callback value payload', () => {
+    // `value.behaviors` / `value.metadata.behaviors` are developer
+    // callback data, not the component's behaviors interaction array.
+    const policy = { callbackPolicy: { allowsAction: (action: string) => action.startsWith('demo.') } };
+    const flat = normalizeInteractiveCardInput(JSON.stringify({
+      tag: 'button', value: { action: 'demo.submit', behaviors: ['hover'] },
+    }), policy);
+    expect(flat.ok).toBe(true);
+    const nested = normalizeInteractiveCardInput(JSON.stringify({
+      tag: 'button', value: { action: 'demo.submit', metadata: { behaviors: ['hover'] } },
+    }), policy);
+    expect(nested.ok).toBe(true);
+  });
+
   it('keeps built-in key/root routing sealed in plugin-card mode', () => {
     const res = normalizeInteractiveCardInput(JSON.stringify({
       schema: '2.0',
