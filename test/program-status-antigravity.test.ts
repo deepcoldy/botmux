@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ANTIGRAVITY_PROGRAM_STATUS_MIN_VERSION,
   createAntigravityAdapter,
+  normalizeAntigravityProgramStatusEvent,
 } from '../src/adapters/cli/antigravity.js';
 import { createAntigravityAcpAdapter } from '../src/adapters/cli/antigravity-acp.js';
 import { buildBotmuxEnvAssignments } from '../src/adapters/backend/tmux-backend.js';
@@ -809,5 +810,157 @@ describe('Antigravity quiet-flush fireIdle decision (flushedCandidateFinal guard
       ...flushBase,
       hasActiveStartedTurn: stillActive,
     })).toBe(true);
+  });
+});
+
+describe('Antigravity non-modal Approve plan OSC 7501 normalization', () => {
+  const ARTIFACT_REVIEW_SCREEN = [
+    '设计方案已输出。',
+    '                                1 artifact · /artifact to review',
+    '────────',
+    '>',
+    '────────',
+    '? for shortcuts',
+  ].join('\r\n') + '\r\n';
+
+  const REAL_PERMISSION_DIALOG_SCREEN = [
+    'Command',
+    '──────────',
+    'Requesting permission for:',
+    '   rm -rf /tmp/demo',
+    '',
+    'Run this command?',
+    '> 1. Yes, run command',
+    '  2. No, cancel',
+    '  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command',
+    'esc to cancel                    Gemini 4 Neon · high',
+  ].join('\n');
+
+  const REAL_QUESTION_PICKER_SCREEN = [
+    'Question',
+    '──────────',
+    'Question 1/1: Choose target?',
+    '> 1. Staging',
+    '  2. Prod',
+    '  ↑/↓ Navigate · enter Select · esc Skip',
+    'esc to cancel                    Gemini 4 Neon · high',
+  ].join('\n');
+
+  it('normalizes root blocked/permission/"Approve plan" to clear on non-modal screens, while preserving all real blocked dialogs and child records', () => {
+    const adapter = createAntigravityAdapter('/bin/agy');
+    expect(adapter.normalizeProgramStatusEvent).toBe(normalizeAntigravityProgramStatusEvent);
+
+    // Non-modal artifact review hint on idle composer -> root clear.
+    expect(normalizeAntigravityProgramStatusEvent(
+      { state: 'blocked', kind: 'permission', msg: 'Approve plan', app: 'antigravity' },
+      { getCurrentScreen: () => ARTIFACT_REVIEW_SCREEN },
+    )).toEqual({ state: 'clear', app: 'antigravity' });
+
+    // Even if screen capture throws, falls back to clear (never synthesizes idle directly).
+    expect(normalizeAntigravityProgramStatusEvent(
+      { state: 'blocked', kind: 'permission', msg: 'Approve plan', app: 'antigravity' },
+      { getCurrentScreen: () => { throw new Error('capture failed'); } },
+    )).toEqual({ state: 'clear', app: 'antigravity' });
+
+    // Defense in depth: if a future agy build renders a real blocking modal with
+    // msg="Approve plan", keep blocked intact.
+    const modalPlanEvent: ProgramStatusEvent = {
+      state: 'blocked', kind: 'permission', msg: 'Approve plan', app: 'antigravity',
+    };
+    expect(normalizeAntigravityProgramStatusEvent(
+      modalPlanEvent,
+      { getCurrentScreen: () => REAL_PERMISSION_DIALOG_SCREEN },
+    )).toBe(modalPlanEvent);
+    expect(normalizeAntigravityProgramStatusEvent(
+      modalPlanEvent,
+      { getCurrentScreen: () => REAL_QUESTION_PICKER_SCREEN },
+    )).toBe(modalPlanEvent);
+
+    // Every other blocked payload MUST stay blocked untouched.
+    const untouchedCases: ProgramStatusEvent[] = [
+      { state: 'blocked', kind: 'permission', msg: 'Approve Bash', app: 'antigravity' },
+      { state: 'blocked', kind: 'permission', msg: 'Approve subagent action', app: 'antigravity' },
+      { state: 'blocked', kind: 'permission', msg: 'Trust this folder?', app: 'antigravity' },
+      { state: 'blocked', kind: 'permission', app: 'antigravity' }, // AGY_CLI_OSC7501_MESSAGES=off
+      { state: 'blocked', kind: 'question', msg: 'Answer question', app: 'antigravity' },
+      { state: 'blocked', kind: 'question', msg: 'Finish setup', app: 'antigravity' },
+      { state: 'blocked', kind: 'auth', msg: 'Sign in required', app: 'antigravity' },
+      { state: 'blocked', kind: 'permission', msg: 'Approve plan', id: 'subagent-1', app: 'antigravity' },
+    ];
+    for (const ev of untouchedCases) {
+      expect(normalizeAntigravityProgramStatusEvent(
+        ev,
+        { getCurrentScreen: () => ARTIFACT_REVIEW_SCREEN },
+      )).toBe(ev);
+    }
+  });
+
+  it('exits OSC authority cleanly across both chunk orders and prevents --resume startup resurrection of Approve plan', () => {
+    vi.useFakeTimers({ now: 0 });
+    const adapter = createAntigravityAdapter('/bin/agy');
+    const stream = new ProgramStatusFramingStream();
+    const detector = new IdleDetector(adapter);
+    const edges: Array<{ edge: 'idle' | 'busy'; source?: string }> = [];
+    let liveScreen = ARTIFACT_REVIEW_SCREEN;
+    detector.onIdle((source) => edges.push({ edge: 'idle', source }));
+    detector.onBusy(() => edges.push({ edge: 'busy' }));
+
+    const feedWire = (chunk: string) => {
+      for (const part of stream.feed(chunk)) {
+        if (part.type === 'status') {
+          const normalized = adapter.normalizeProgramStatusEvent?.(part.event, {
+            getCurrentScreen: () => liveScreen,
+          }) ?? part.event;
+          if (normalized) detector.observeProgramStatus(normalized);
+        } else if (part.type === 'data') {
+          detector.feed(part.text);
+        }
+      }
+    };
+
+    // Scenario 1: --resume startup into a conversation that ALREADY has an unreviewed
+    // RequestFeedback artifact. agy emits blocked(Approve plan) before the first input cycle.
+    feedWire(osc(`state=blocked:kind=permission:app=antigravity:msg=${b64('Approve plan')}`) + ARTIFACT_REVIEW_SCREEN);
+    expect(detector.lastProgramStatusReport()).toBe('clear');
+    expect(detector.programStatusBlock()).toBeNull();
+    vi.advanceTimersByTime(3_500);
+    expect(edges).toEqual([{ edge: 'idle', source: 'screen' }]);
+
+    // Starting Turn 1 must NOT resurrect blocked from startup's lastRootReport.
+    detector.reset({ inputCycle: true });
+    expect(detector.programStatusActive()).toBe(false);
+    expect(detector.programStatusBlock()).toBeNull();
+
+    // Scenario 2: Turn 1 runs (`working`), draws idle composer + artifact hint, then emits
+    // blocked(Approve plan). Must drop OSC authority and settle via screen quiescence.
+    edges.length = 0;
+    liveScreen = '\r\nesc to cancel\r\n';
+    feedWire(osc('state=working:app=antigravity') + liveScreen);
+    expect(detector.programStatusActive()).toBe(true);
+    expect(detector.programStatusHeldWorking()).toBe(true);
+
+    liveScreen = ARTIFACT_REVIEW_SCREEN;
+    feedWire(ARTIFACT_REVIEW_SCREEN + osc(`state=blocked:kind=permission:app=antigravity:msg=${b64('Approve plan')}`));
+    expect(detector.programStatusActive()).toBe(false);
+    expect(detector.programStatusBlock()).toBeNull();
+    expect(programStatusBlockHoldsTypeAhead(detector.programStatusBlock())).toBe(false);
+    expect(edges).toEqual([]); // clear does not synthesize instant idle
+    vi.advanceTimersByTime(3_500);
+    expect(edges).toEqual([{ edge: 'idle', source: 'screen' }]);
+
+    // Scenario 3: Reverse chunk order — blocked(Approve plan) arrives BEFORE READY_SCREEN
+    // while spinner is still painted. Must not fire idle until READY_SCREEN lands + quiesces.
+    edges.length = 0;
+    detector.reset({ inputCycle: true });
+    liveScreen = '\r\nesc to cancel\r\n';
+    feedWire(osc('state=working:app=antigravity') + liveScreen);
+    feedWire(osc(`state=blocked:kind=permission:app=antigravity:msg=${b64('Approve plan')}`));
+    expect(detector.programStatusActive()).toBe(false);
+    vi.advanceTimersByTime(3_500);
+    expect(edges).toEqual([]); // still waiting for readyPattern
+    liveScreen = ARTIFACT_REVIEW_SCREEN;
+    feedWire(ARTIFACT_REVIEW_SCREEN);
+    vi.advanceTimersByTime(3_500);
+    expect(edges).toEqual([{ edge: 'idle', source: 'screen' }]);
   });
 });

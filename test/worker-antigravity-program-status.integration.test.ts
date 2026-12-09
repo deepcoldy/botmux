@@ -19,6 +19,7 @@ const EVENT_TIMEOUT_MS = 30_000;
 const CASE_TIMEOUT_MS = 120_000;
 
 const READY_SCREEN = '\x1b[2J\x1b[H\r\nAntigravity ready\r\n────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
+const ARTIFACT_REVIEW_SCREEN = '\x1b[2J\x1b[H\r\nDesign proposal ready.\r\n1 artifact · /artifact to review\r\n────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
 // Deliberately omit `esc to cancel` so screen-only heuristics would misread
 // this static approval screen as idle after 2s without OSC 7501.
 const APPROVAL_SCREEN = '\x1b[2J\x1b[H\r\nTool confirmation required\r\n────────\r\n  1. Allow once\r\n  2. Deny\r\n────────\r\n? for shortcuts\r\n';
@@ -39,7 +40,7 @@ interface RunHandle {
 interface WorkerFixtureOptions {
   backendType: 'pty' | 'tmux';
   cliVersion: string;
-  mode: 'approval' | 'cold-start-delayed-transcript' | 'simple';
+  mode: 'approval' | 'artifact-review' | 'cold-start-delayed-transcript' | 'simple';
   delayedTranscriptMs?: number;
   promptInjection?: 'default' | 'none';
   botEnv?: Record<string, string>;
@@ -77,6 +78,7 @@ async function withAntigravityWorker(
     idle: osc('state=idle:app=antigravity'),
     working: osc('state=working:app=antigravity'),
     blockedPerm: osc(`state=blocked:kind=permission:app=antigravity:msg=${b64('Approve Bash')}`),
+    blockedPlan: osc(`state=blocked:kind=permission:app=antigravity:msg=${b64('Approve plan')}`),
     done: osc(`state=done:app=antigravity:msg=${b64('Task complete')}`),
   };
 
@@ -95,6 +97,7 @@ const logFile = logIdx >= 0 ? args[logIdx + 1] : null;
 const emitOsc = (process.env.AGY_CLI_OSC7501 || '').trim().toLowerCase() === 'on';
 const OSC = ${JSON.stringify(oscConfig)};
 const READY = ${JSON.stringify(READY_SCREEN)};
+const ARTIFACT_READY = ${JSON.stringify(ARTIFACT_REVIEW_SCREEN)};
 const APPROVAL = ${JSON.stringify(APPROVAL_SCREEN)};
 const mode = ${JSON.stringify(opts.mode)};
 const delayedTranscriptMs = ${JSON.stringify(opts.delayedTranscriptMs ?? 0)};
@@ -164,6 +167,28 @@ process.stdin.on('data', chunk => {
           draw('turn-1-done', (emitOsc ? OSC.done : '') + READY);
         }, 300);
       }, delayedTranscriptMs);
+    } else if (mode === 'artifact-review') {
+      // Mirrors agy 1.5.x after creating an artifact with RequestFeedback: true:
+      // emits OSC working, writes the final reply + idle composer with
+      // "1 artifact · /artifact to review", then emits blocked/permission/"Approve plan"
+      // instead of done/idle (and keeps emitting it on later turns while unreviewed).
+      writeStreamLog();
+      draw('turn-' + turn + '-working', (emitOsc ? OSC.working : '') + '\\r\\nesc to cancel\\r\\n');
+      setTimeout(() => {
+        appendTranscript({ source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\\n' + payload + '\\n</USER_REQUEST>' });
+        if (turn === 1) {
+          appendTranscript({
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            content: 'Starting design check.',
+            tool_calls: [{ name: 'write_file', args: { Path: '/tmp/design.md', ArtifactMetadata: { RequestFeedback: true, UserFacing: true } } }],
+          });
+          appendTranscript({ source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Created file.' });
+        }
+        appendTranscript({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: turn === 1 ? 'design proposal ready' : 'followup reply ' + turn });
+        draw('turn-' + turn + '-artifact-review', ARTIFACT_READY + (emitOsc ? OSC.blockedPlan : ''));
+      }, 300);
     } else {
       writeStreamLog();
       draw('turn-' + turn + '-working', (emitOsc ? OSC.working : '') + '\\r\\nesc to cancel\\r\\n');
@@ -366,4 +391,42 @@ describe('Antigravity OSC 7501 worker integration', () => {
       expect(h.logs()).not.toContain('[program-status] status received');
     });
   }, 45_000);
+
+  for (const backendType of process.env.BOTMUX_TEST_WORKER_BINARY ? ['tmux'] as const : ['pty', 'tmux'] as const) {
+    it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
+      `antigravity ${backendType}: normalizes non-modal Approve plan blocked status to clear so artifact-review turns deliver final_output and accept follow-up turns`,
+      async () => {
+        await withAntigravityWorker({
+          backendType,
+          cliVersion: '1.5.27',
+          mode: 'artifact-review',
+          promptInjection: 'none',
+        }, async h => {
+          await h.waitFor(
+            () => h.pastesAt('turn-1-artifact-review') !== undefined,
+            'artifact review screen reached',
+            WORKER_BOOT_TIMEOUT_MS,
+          );
+          await h.waitFor(
+            () => h.messages.some(m => m.type === 'final_output' && m.turnId === 'om_first' && m.content.includes('design proposal ready')),
+            'first-turn final_output delivered despite OSC 7501 blocked(Approve plan)',
+            EVENT_TIMEOUT_MS,
+          );
+          expect(h.logs()).toContain('[program-status] normalized non-modal blocked (Approve plan) to clear');
+          expect(h.logs()).not.toContain('program status authoritatively reports blocked');
+
+          // Follow-up user turn must NOT deadlock behind the unreviewed artifact hint.
+          h.send({ type: 'message', content: 'second-prompt', turnId: 'om_second' });
+          await h.waitFor(
+            () => h.messages.some(m => m.type === 'final_output' && m.turnId === 'om_second' && m.content.includes('followup reply 2')),
+            'follow-up turn delivered and completed',
+            EVENT_TIMEOUT_MS,
+          );
+          expect(h.pastesTotal()).toBe(2);
+          expect(h.logs()).not.toContain('program status authoritatively reports blocked');
+        });
+      },
+      CASE_TIMEOUT_MS,
+    );
+  }
 });

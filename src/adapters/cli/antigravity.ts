@@ -8,7 +8,8 @@ import { statuslineHookCommand } from '../hook-command.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
 import { delay, scaleMs } from '../../utils/timing.js';
 import { wrapBracketedPaste } from './tui-input.js';
-import { stripAnsiScreenText } from '../../utils/idle-detector.js';
+import { stripAnsiScreenText, type ProgramStatusEvent } from '../../utils/idle-detector.js';
+import { matchAntigravityBlockingPage } from '../../utils/antigravity-blocking-page.js';
 import {
   cliUsageLimitEpisodeKey,
   isAntigravityNativeLimit,
@@ -101,6 +102,57 @@ import {
  *      only shows "N artifact · /artifact to review" in its footer, and the
  *      next message reaches the model.
  */
+
+const ANTIGRAVITY_NON_MODAL_ARTIFACT_REVIEW_MSG = 'Approve plan';
+
+/**
+ * Translate Antigravity CLI's non-modal artifact-review OSC 7501 report
+ * (`state=blocked:kind=permission:msg="Approve plan"`) into a root `clear` so
+ * IdleDetector drops OSC authority and hands turn settlement back to the
+ * authoritative screen + transcript path.
+ *
+ * In `agy` (`termstatus.Derive`), any artifact created with
+ * `RequestFeedback: true` causes the turn to end with `blocked / permission /
+ * "Approve plan"` instead of `done`/`idle`, even though the CLI never opens a
+ * modal dialog — it renders the idle `>` composer with a non-modal
+ * `N artifact · /artifact to review` hint and accepts ordinary user replies.
+ * Keeping that event as `blocked` deadlocks quiet-final delivery, idle probes,
+ * `--resume` startup, and follow-up input.
+ *
+ * Fail-closed guards:
+ * - Root reports only (`event.id === undefined`) — never wipes sibling/child state.
+ * - Exact `blocked` + `kind === 'permission'` + trimmed `msg === 'Approve plan'`
+ *   (real tool approvals `"Approve ..."`, `"Approve subagent action"`,
+ *   `"Trust this folder?"`, `auth`, `question`, and bare `permission` without
+ *   `msg` stay `blocked`).
+ * - If an authoritative screen capture shows an actual blocking modal page
+ *   (`matchAntigravityBlockingPage(screen)`), keep `blocked` intact.
+ * - Translates to `clear` (not `done`), so no synthetic `idle` edge fires
+ *   before the screen/transcript proves the turn actually settled.
+ */
+export function normalizeAntigravityProgramStatusEvent(
+  event: ProgramStatusEvent,
+  ctx?: { getCurrentScreen?: () => string },
+): ProgramStatusEvent {
+  if (
+    event.id !== undefined
+    || event.state !== 'blocked'
+    || event.kind !== 'permission'
+    || event.msg?.trim() !== ANTIGRAVITY_NON_MODAL_ARTIFACT_REVIEW_MSG
+  ) {
+    return event;
+  }
+  try {
+    const screen = ctx?.getCurrentScreen?.();
+    if (screen && matchAntigravityBlockingPage(screen)) {
+      return event;
+    }
+  } catch {
+    // Capture failure falls through to `clear`, which still requires
+    // screen/transcript settlement rather than synthesizing `idle`.
+  }
+  return { state: 'clear', ...(event.app ? { app: event.app } : {}) };
+}
 
 /** First agy release whose OSC 7501 reports are enabled by botmux:
  *  1.4.0 introduced OSC 7501 (`AGY_CLI_OSC7501=on` / `AGY_CLI_OSC7501_MESSAGES=brief`),
@@ -1742,6 +1794,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     programStatusFollowsInputCycle: true,
     programStatusYieldsToTranscriptTerminal: true,
     programStatusBlockedHoldsInput: true,
+    normalizeProgramStatusEvent: normalizeAntigravityProgramStatusEvent,
     spawnEnv: {
       AGY_CLI_OSC7501: 'on',
       AGY_CLI_OSC7501_MESSAGES: 'brief',
