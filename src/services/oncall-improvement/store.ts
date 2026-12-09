@@ -60,6 +60,8 @@ export interface ImprovementProposal {
   notification: { state: 'pending' | 'sending' | 'sent' | 'failed'; messageId?: string; attemptedAt?: number };
   snapshots?: FileSnapshot[];
   error?: string;
+  /** Edits the model proposed that failed a rule and were left out. */
+  dropped?: Array<{ targetId: string; reason: string }>;
 }
 
 export interface ImprovementRun {
@@ -71,6 +73,10 @@ export interface ImprovementRun {
   startedAt: number;
   coverage?: ImprovementCoverage;
   error?: string;
+  startedNoticeSent?: true;
+  manualFailureNotice?: { attemptedAt: number; sent?: true };
+  /** Where a running run is: reading chats, or files analyzed so far. */
+  progress?: { stage: 'reading' | 'analyzing'; done?: number; total?: number };
 }
 
 type ProposalDetails = Pick<ImprovementProposal, 'edits' | 'evidence' | 'coverage' | 'snapshots'>;
@@ -88,6 +94,8 @@ export interface ImprovementState {
   readySource?: 'local' | 'platform';
   daily: Record<string, string>;
   run?: ImprovementRun;
+  // The settings-link card has its own delivery receipt, independent of older switch cards.
+  failureNotice?: { epoch: number; error: string; runId: string; sent?: true };
   manual: ManualClaim[];
   proposals: ProposalIndex[];
 }

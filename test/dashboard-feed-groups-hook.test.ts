@@ -9,6 +9,7 @@ import {
   type FeedGroupsState,
   type UseFeedGroupsOptions,
 } from '../src/dashboard/web/feed-groups.js';
+import { loadFailureText, type LoadFailure } from '../src/dashboard/web/load-failure.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -23,6 +24,16 @@ type Call = { url: string; method: string; body?: any };
 
 function jsonResponse(body: unknown, ok = true, status = ok ? 200 : 500): Response {
   return { ok, status, json: async () => body } as unknown as Response;
+}
+
+/** 服务端缺飞书标签用户授权时的真实响应（`/api/feed-groups` 的 401 JSON）。 */
+function loginRequiredResponse(message = '尚未获得飞书标签权限'): Response {
+  return jsonResponse({ ok: false, error: 'user_login_required', message }, false, 401);
+}
+
+/** Dashboard 自身未登录 / 登录过期：鉴权层回 401 + HTML 页，没有 JSON 错误码。 */
+function dashboardAuthResponse(): Response {
+  return { ok: false, status: 401, json: async () => { throw new SyntaxError('Unexpected token <'); } } as unknown as Response;
 }
 
 let calls: Call[];
@@ -91,20 +102,50 @@ describe('useFeedGroups — 读取', () => {
     h.unmount();
   });
 
-  it('读取失败：error 取 body.message，其次 body.error，最后 HTTP 状态码；loading 收起', async () => {
-    handler = () => jsonResponse({ ok: false, message: '尚未授权' }, false, 401);
+  it('缺飞书标签授权（user_login_required）：needsFeishuAuth，error 用服务端说明；loading 收起', async () => {
+    handler = () => loginRequiredResponse('尚未授权');
     const h = mountHook({ onAuthError: vi.fn() });
     await flush();
+    expect(h.feed.needsFeishuAuth).toBe(true);
     expect(h.feed.error).toBe('尚未授权');
     expect(h.feed.loading).toBe(false);
     expect(h.feed.groups).toEqual([]);
     h.unmount();
+  });
 
-    handler = () => jsonResponse({}, false, 502);
-    const h2 = mountHook({ onAuthError: vi.fn() });
+  it('其它失败不是飞书授权问题：Dashboard 登录失效 / 网络失败 / 接口报错各自分类', async () => {
+    const cases: Array<[() => Response | Promise<Response>, LoadFailure]> = [
+      [dashboardAuthResponse, { kind: 'dashboard-auth' }],
+      [() => { throw new TypeError('Failed to fetch'); }, { kind: 'network' }],
+      [() => jsonResponse({}, false, 502), { kind: 'http', status: 502 }],
+    ];
+    for (const [respond, failure] of cases) {
+      handler = respond;
+      const h = mountHook({ onAuthError: vi.fn() });
+      await flush();
+      expect(h.feed.failure).toEqual(failure);
+      expect(h.feed.needsFeishuAuth).toBe(false);
+      expect(h.feed.error).toBe(loadFailureText(failure));
+      expect(h.feed.loading).toBe(false);
+      h.unmount();
+    }
+  });
+
+  it('reload 重新读取：恢复后清掉失败并带出列表', async () => {
+    let up = false;
+    handler = () => up ? jsonResponse(listBody([{ groupId: 'g9', name: '恢复' }])) : dashboardAuthResponse();
+    const h = mountHook({ onAuthError: vi.fn() });
     await flush();
-    expect(h2.feed.error).toBe('HTTP 502');
-    h2.unmount();
+    expect(h.feed.failure).toEqual({ kind: 'dashboard-auth' });
+
+    up = true;
+    act(() => h.feed.reload());
+    await flush();
+    expect(calls).toHaveLength(2);
+    expect(h.feed.failure).toBeNull();
+    expect(h.feed.error).toBe('');
+    expect(h.feed.groups).toEqual([{ groupId: 'g9', name: '恢复' }]);
+    h.unmount();
   });
 
   it('enabled=false 不发请求；变为 true 才读取；reloadKey 变化重读', async () => {
@@ -163,16 +204,73 @@ describe('useFeedGroups — 授权', () => {
     h.unmount();
   });
 
+  it('多 bot 混合失败的 user_login_required 携带 loginAppId 时，openLogin 定向到该 bot', async () => {
+    // R4 P2-2：聚合 401 只给笼统 user_login_required 时，auth-url 默认选配置
+    // 第一的 bot（可能正是应用 scope 错误的那个）；服务端回传真正需 OAuth 的
+    // bot loginAppId，前端必须用它拼 auth-url。
+    const onAuthError = vi.fn();
+    handler = call => {
+      if (call.url.startsWith('/api/feed-groups/auth-url')) return jsonResponse({ authUrl: 'https://feishu.test/auth' });
+      return jsonResponse(
+        { ok: false, error: 'user_login_required', message: '请授权', loginAppId: 'cli_other' },
+        false,
+        401,
+      );
+    };
+    const h = mountHook({ onAuthError });
+    await flush();
+    expect(h.feed.needsFeishuAuth).toBe(true);
+    expect(h.feed.appId).toBe('');
+    await act(async () => { await h.feed.openLogin(); });
+    expect(calls.at(-1)!.url).toBe('/api/feed-groups/auth-url?larkAppId=cli_other');
+    expect(h.feed.authUrl).toBe('https://feishu.test/auth');
+    expect(onAuthError).not.toHaveBeenCalled();
+    h.unmount();
+  });
+
+  it('先成功留下旧 appId、reload 后混合失败带新 loginAppId 时，openLogin 以当前失败目标为准', async () => {
+    // R5 P2（review 6241781976）：appId 只在成功加载时更新、失败不清空；
+    // 旧成功 appId 不得覆盖本次失败响应的 loginAppId，否则 OAuth 会发给旧 bot。
+    const onAuthError = vi.fn();
+    let phase: 'ok' | 'fail' = 'ok';
+    handler = call => {
+      if (call.url.startsWith('/api/feed-groups/auth-url')) return jsonResponse({ authUrl: 'https://feishu.test/auth' });
+      if (phase === 'ok') return jsonResponse(listBody([{ groupId: 'g1', name: '旧标签' }], 'cli_previous'));
+      return jsonResponse(
+        { ok: false, error: 'user_login_required', message: '请授权', loginAppId: 'cli_current' },
+        false,
+        401,
+      );
+    };
+    const h = mountHook({ onAuthError });
+    await flush();
+    expect(h.feed.appId).toBe('cli_previous');
+    expect(h.feed.groups).toHaveLength(1);
+
+    phase = 'fail';
+    act(() => h.feed.reload());
+    await flush();
+    expect(h.feed.appId).toBe('cli_previous'); // 旧成功值在失败后保留
+    expect(h.feed.needsFeishuAuth).toBe(true);
+    expect(h.feed.failure?.kind === 'http' && h.feed.failure.authAppId).toBe('cli_current');
+
+    await act(async () => { await h.feed.openLogin(); });
+    expect(calls.at(-1)!.url).toBe('/api/feed-groups/auth-url?larkAppId=cli_current');
+    expect(h.feed.authUrl).toBe('https://feishu.test/auth');
+    expect(onAuthError).not.toHaveBeenCalled();
+    h.unmount();
+  });
+
   it('授权链接出现后每秒轮询，一旦读取成功就关闭弹层并刷新列表；轮询失败则弹层保留', async () => {
     vi.useFakeTimers();
     let listOk = false;
     handler = call => {
       if (call.url.startsWith('/api/feed-groups/auth-url')) return jsonResponse({ authUrl: 'https://feishu.test/auth' });
-      return listOk ? jsonResponse(listBody([{ groupId: 'g2', name: '产品' }], 'cli_b')) : jsonResponse({ ok: false }, false, 401);
+      return listOk ? jsonResponse(listBody([{ groupId: 'g2', name: '产品' }], 'cli_b')) : loginRequiredResponse('缺授权');
     };
     const h = mountHook({ onAuthError: vi.fn() });
     await flush();
-    expect(h.feed.error).toBe('HTTP 401');
+    expect(h.feed.error).toBe('缺授权');
 
     await act(async () => { await h.feed.openLogin(); });
     expect(h.feed.authUrl).toBe('https://feishu.test/auth');
@@ -181,7 +279,7 @@ describe('useFeedGroups — 授权', () => {
     // 授权未完成：轮询读取失败，弹层与 error 都保持。
     await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
     expect(h.feed.authUrl).toBe('https://feishu.test/auth');
-    expect(h.feed.error).toBe('HTTP 401');
+    expect(h.feed.error).toBe('缺授权');
 
     // 飞书回调被 daemon 接住后读取成功：弹层自动关闭、error 清空、列表刷新。
     listOk = true;
@@ -203,7 +301,7 @@ describe('useFeedGroups — 授权', () => {
     handler = call => {
       if (call.url.startsWith('/api/feed-groups/auth-url')) return jsonResponse({ authUrl: 'https://feishu.test/auth' });
       if (call.url === '/api/feed-groups/oauth-callback') { authorized = true; return jsonResponse({ ok: true }); }
-      return authorized ? jsonResponse(listBody([{ groupId: 'g3', name: '运营' }])) : jsonResponse({ ok: false }, false, 401);
+      return authorized ? jsonResponse(listBody([{ groupId: 'g3', name: '运营' }])) : loginRequiredResponse();
     };
     const h = mountHook({ onAuthError: vi.fn() });
     await flush();
@@ -225,7 +323,7 @@ describe('useFeedGroups — 授权', () => {
     handler = call => {
       if (call.url.startsWith('/api/feed-groups/auth-url')) return jsonResponse({ authUrl: 'https://feishu.test/auth' });
       if (call.url === '/api/feed-groups/oauth-callback') return jsonResponse({ ok: false, message: 'state 不匹配' }, false, 400);
-      return jsonResponse({ ok: false }, false, 401);
+      return loginRequiredResponse();
     };
     const h = mountHook({ onAuthError });
     await flush();
@@ -240,7 +338,7 @@ describe('useFeedGroups — 授权', () => {
   it('cancelAuth 关闭弹层并清空粘贴框', async () => {
     handler = call => call.url.startsWith('/api/feed-groups/auth-url')
       ? jsonResponse({ authUrl: 'https://feishu.test/auth' })
-      : jsonResponse({ ok: false }, false, 401);
+      : loginRequiredResponse();
     const h = mountHook({ onAuthError: vi.fn() });
     await flush();
     await act(async () => { await h.feed.openLogin(); });
@@ -260,7 +358,8 @@ describe('FeedGroupAuthPrompt / FeedGroupAuthOverlay', () => {
   }
   function stateOf(over: Partial<FeedGroupsState>): FeedGroupsState {
     return {
-      groups: [], appId: '', loading: false, error: '', selectedId: '', newName: '',
+      groups: [], appId: '', loading: false, error: '', failure: null, needsFeishuAuth: false, reload: () => {},
+      selectedId: '', newName: '',
       select: () => {}, authUrl: '', callbackUrl: '', authSubmitting: false,
       setCallbackUrl: () => {}, cancelAuth: () => {}, openLogin: async () => {}, completeLogin: async () => {},
       reset: () => {}, ...over,
@@ -274,9 +373,49 @@ describe('FeedGroupAuthPrompt / FeedGroupAuthOverlay', () => {
     expect(overlay.toJSON()).toBeNull();
   });
 
+  const loginRequired: LoadFailure = { kind: 'http', status: 401, code: 'user_login_required', message: '尚未授权' };
+
+  it('缺飞书授权时 Prompt 提供「立即授权」，点击发起授权', () => {
+    const openLogin = vi.fn(async () => {});
+    const reload = vi.fn();
+    const r = render(React.createElement(FeedGroupAuthPrompt, {
+      feed: stateOf({ error: '尚未授权', failure: loginRequired, needsFeishuAuth: true, openLogin, reload }), className: 'cs-warn',
+    }));
+    act(() => r.root.findByType('button').props.onClick());
+    expect(openLogin).toHaveBeenCalledTimes(1);
+    expect(reload).not.toHaveBeenCalled();
+    expect(r.root.findAllByProps({ role: 'alert' })).toHaveLength(0);
+  });
+
+  it('Dashboard 登录失效 / 网络失败 / 应用 scope 错误时 Prompt 不给飞书授权，只给原因 + 重试', () => {
+    const cases: LoadFailure[] = [
+      { kind: 'dashboard-auth' },
+      { kind: 'network' },
+      // 99991672 是应用未申请 API scope（应用配置），重复用户 OAuth 修不好：
+      // 前端只应如实展示原始原因 + 重试，不能出现「立即授权」。
+      { kind: 'http', status: 503, code: 'feishu_99991672', message: 'Access denied: app scope im:feed_group_v1:read not granted' },
+      { kind: 'http', status: 503, code: 'feishu_20027', message: 'scope not enabled on the authorization page' },
+    ];
+    for (const failure of cases) {
+      const openLogin = vi.fn(async () => {});
+      const reload = vi.fn();
+      const r = render(React.createElement(FeedGroupAuthPrompt, {
+        feed: stateOf({ error: loadFailureText(failure), failure, needsFeishuAuth: false, openLogin, reload }), className: 'hint-warn-inline',
+      }));
+      const root = r.root.findByProps({ role: 'alert' });
+      expect(root.props.className).toBe('hint-warn-inline');
+      expect(root.findByType('small').props.children).toBe(loadFailureText(failure));
+      const buttons = r.root.findAllByType('button');
+      expect(buttons).toHaveLength(1);
+      act(() => buttons[0].props.onClick());
+      expect(reload).toHaveBeenCalledTimes(1);
+      expect(openLogin).not.toHaveBeenCalled();
+    }
+  });
+
   it('Prompt 使用调用方传入的 class；授权中按钮置灰并改文案', () => {
     const r = render(React.createElement(FeedGroupAuthPrompt, {
-      feed: stateOf({ error: '尚未授权', authSubmitting: true }), className: 'cs-warn',
+      feed: stateOf({ error: '尚未授权', failure: loginRequired, needsFeishuAuth: true, authSubmitting: true }), className: 'cs-warn',
     }));
     const root = r.root.findByProps({ className: 'cs-warn' });
     const button = root.findByType('button');

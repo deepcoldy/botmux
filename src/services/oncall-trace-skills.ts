@@ -16,7 +16,12 @@ export type SkillHash = { name: string; path: string } & (
   { dirSha256: string } | { fileSha256: string; scope: 'entrypoint' } | { skipped: 'too_large' | 'unavailable' }
 );
 
-export function hashTraceSkill(name: string, entrypoint: string, project: string | undefined): SkillHash {
+/**
+ * Hash a Skill. When `contents` is given it receives every hashed file by
+ * relative path, so the caller can keep a snapshot that matches the hash.
+ */
+export function hashTraceSkill(name: string, entrypoint: string, project: string | undefined,
+  contents?: Map<string, Buffer>): SkillHash {
   const root = dirname(entrypoint);
   const identity = { name, path: root };
   const files: Array<{ path: string; rel: string; size: number }> = [];
@@ -61,12 +66,15 @@ export function hashTraceSkill(name: string, entrypoint: string, project: string
   try {
     if (root === sep || root === realpathSync(homedir()) || root === project
       || ['skills', '.agents', '.botmux', '.claude', '.codex'].includes(basename(root))) {
-      return { name, path: entrypoint, scope: 'entrypoint', fileSha256: createHash('sha256').update(read(entrypoint, maxBytes)).digest('hex') };
+      const content = read(entrypoint, maxBytes);
+      contents?.set(basename(entrypoint), content);
+      return { name, path: entrypoint, scope: 'entrypoint', fileSha256: createHash('sha256').update(content).digest('hex') };
     }
     walk(root, '', 0);
     const hash = createHash('sha256');
     for (const file of files.sort((a, b) => a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0)) {
       const content = read(file.path, file.size);
+      contents?.set(file.rel, content);
       hash.update(file.rel + '\0' + content.length + '\0').update(content);
     }
     return { ...identity, dirSha256: hash.digest('hex') };
