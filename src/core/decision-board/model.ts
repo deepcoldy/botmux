@@ -8,9 +8,10 @@
  *   - 状态只有 6 个，用于分组；各人的流程词（在审 / 可合 …）写在自由文本 stage 里。
  */
 import type { Locale } from '../../i18n/types.js';
-import { chatAppLink, larkHosts, type Brand } from '../../im/lark/lark-hosts.js';
+import { chatAppLink, larkHosts, threadAppLink, type Brand } from '../../im/lark/lark-hosts.js';
 import { compactNoticeCard, escapeNoticeMarkdown, noticeItemLink, noticeMarkdownLink } from './notice-card.js';
 import type { BoardStep } from './steps.js';
+import { normalizeBoardCardConfig, type BoardCardConfig } from './task-board-config.js';
 
 export {
   BOARD_STEP_LIMITS,
@@ -347,6 +348,8 @@ export function parseUnlinkSpec(raw: string): BoardUnlink | { error: string } {
 
 export interface LinkRenderContext {
   brand: Brand;
+  threadJumpMode?: BoardCardConfig['threadJumpMode'];
+  threadPosition?(threadId: string): number | undefined;
   /** Dashboard 对外基址（不含尾斜杠）；没有时 session 链接不渲染。 */
   dashboardBase?: string;
 }
@@ -367,10 +370,7 @@ export function linkUrl(link: BoardLink, ctx: LinkRenderContext): string | undef
       return chatAppLink(link.ref, ctx.brand);
     case 'thread': {
       const [chatId, threadId] = link.ref.split('/');
-      const host = larkHosts(ctx.brand).applink;
-      const chat = encodeURIComponent(chatId);
-      const thread = encodeURIComponent(threadId);
-      return `https://${host}/client/thread/open?open_chat_id=${chat}&open_thread_id=${thread}&openchatid=${chat}&openthreadid=${thread}&thread_position=-1`;
+      return chatId && threadId ? threadAppLink(chatId, threadId, ctx.brand, ctx.threadJumpMode, ctx.threadJumpMode === 'latest' ? ctx.threadPosition?.(threadId) : undefined) : undefined;
     }
     case 'session':
       return ctx.dashboardBase ? `${ctx.dashboardBase}/#/sessions?session=${encodeURIComponent(link.ref)}` : undefined;
@@ -463,6 +463,7 @@ export interface StewardConfig {
   guideMode?: StewardGuideMode;
   guideText?: string;
   taskBoardCard?: boolean;
+  boardCard?: BoardCardConfig;
   vars?: Record<string, string>;
   /**
    * botmux 拉新群时，新群里有管家的 owner 就把管家一起拉进去（管家只是进群，不发言、不开会话），
@@ -506,7 +507,7 @@ export function normalizeStewardConfig(raw: unknown):
   if (raw === null || raw === undefined) return { ok: true, value: null };
   if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'steward 必须是对象' };
   const r = raw as Record<string, unknown>;
-  const known = new Set(['enabled', 'chatId', 'dispatchChatId', 'workerBot', 'guideMode', 'guideText', 'autoJoinNewGroups', 'autoJoinSoloGroups', 'closeHints', 'decisionCards', 'taskHints', 'taskBoardCard', 'vars']);
+  const known = new Set(['enabled', 'chatId', 'dispatchChatId', 'workerBot', 'guideMode', 'guideText', 'autoJoinNewGroups', 'autoJoinSoloGroups', 'closeHints', 'decisionCards', 'taskHints', 'taskBoardCard', 'boardCard', 'vars']);
   const unknown = Object.keys(r).filter(k => !known.has(k));
   if (unknown.length) return { ok: false, reason: `steward 有未知字段：${unknown.join(', ')}` };
   if (r.enabled !== undefined && typeof r.enabled !== 'boolean') return { ok: false, reason: 'steward.enabled 必须是布尔值' };
@@ -528,6 +529,8 @@ export function normalizeStewardConfig(raw: unknown):
   if (r.taskBoardCard !== undefined && r.taskBoardCard !== null && typeof r.taskBoardCard !== 'boolean') {
     return { ok: false, reason: 'steward.taskBoardCard 必须是布尔值' };
   }
+  const boardCard = normalizeBoardCardConfig(r.boardCard);
+  if (!boardCard.ok) return boardCard;
   let vars: Record<string, string> | undefined;
   if (r.vars !== undefined) {
     if (r.vars === null || typeof r.vars !== 'object' || Array.isArray(r.vars)) {
@@ -590,11 +593,12 @@ export function normalizeStewardConfig(raw: unknown):
     ...(r.closeHints === true ? { closeHints: true } : {}),
     ...(r.taskHints === true ? { taskHints: true } : {}),
     ...(r.taskBoardCard === true ? { taskBoardCard: true } : {}),
+    ...(boardCard.value ? { boardCard: boardCard.value } : {}),
     ...(vars ? { vars } : {}),
   };
   if (!value.enabled && !value.chatId && !value.dispatchChatId && !value.workerBot && !value.guideMode && !value.guideText
     && value.autoJoinNewGroups !== false && value.autoJoinSoloGroups !== true && value.closeHints !== true
-    && value.decisionCards !== false && value.taskHints !== true && value.taskBoardCard !== true && !value.vars) {
+    && value.decisionCards !== false && value.taskHints !== true && value.taskBoardCard !== true && !value.boardCard && !value.vars) {
     return { ok: true, value: null };
   }
   return { ok: true, value };
@@ -1004,7 +1008,7 @@ export interface BatchMessageInput {
   timeZone?: string;
 }
 
-function formatClock(ms: number, timeZone?: string): string {
+export function formatBoardClock(ms: number, timeZone?: string): string {
   try {
     const parts = new Intl.DateTimeFormat('en-CA', {
       timeZone, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
@@ -1087,7 +1091,7 @@ export function formatBatchEntries(
  */
 export function formatBatchMessage(input: BatchMessageInput): string {
   const zh = input.locale !== 'en';
-  const when = formatClock(input.createdAt, input.timeZone);
+  const when = formatBoardClock(input.createdAt, input.timeZone);
   const head = zh
     ? `【决策看板 · 批次 #${input.batchId}】${input.authorName} ${when} 提交了 ${input.entries.length} 项决定。`
       + '按 `botmux board guide` 里「执行一批决定」一节逐项执行，每项做完运行 `botmux board history <编号> --handled "做了什么、结果"`。'

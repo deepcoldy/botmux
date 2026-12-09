@@ -36900,6 +36900,15 @@ button.dboard-add-image { min-height: 28px; padding: 0 10px; font-size: var(--fs
 .bd-steward-mode label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .bd-steward-mode input { width: auto; margin: 0; }
 .bd-steward-guide-input { width: 100%; min-height: 96px; resize: vertical; }
+.bd-steward-card-entry { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; width: 100%; min-width: 0; margin: 0 0 8px; text-align: start; }
+.bd-steward-card-entry small { flex: 1; min-width: 0; color: var(--muted); overflow-wrap: anywhere; }
+.bd-steward-card-entry > :last-child { margin-inline-start: auto; }
+.bd-steward-card-dialog { max-height: calc(100dvh - 32px); overflow: auto; }
+.bd-steward-card-settings { min-width: 0; padding: 18px 20px; }
+.bd-steward-card-head { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+.bd-steward-card-settings .toggle-row { display: flex; }
+.bd-steward-card-settings .bd-steward-guide-actions { flex-wrap: wrap; }
+.bd-steward-card-tip { width: 100%; resize: vertical; }
 .bd-steward-vars { margin-top: 12px; }
 .bd-steward-var-row { display: flex; align-items: flex-start; gap: 8px; margin: 6px 0; }
 .bd-steward-var-row input { width: 30%; min-width: 0; }
@@ -39220,3 +39229,8 @@ dialog.workspace-agents-dialog.is-fullscreen {
   flex: none;
   color: var(--fg);
 }
+
+.oncall-v2-review-prompt { display: grid; gap: 6px; margin: 8px 0 12px; }
+.oncall-v2-review-prompt > label { display: grid; gap: 4px; }
+.oncall-v2-review-prompt textarea { width: 100%; min-width: 0; box-sizing: border-box; font: inherit; line-height: 1.5; resize: vertical; }
+.oncall-v2-review-prompt small { color: var(--muted); line-height: 1.5; flex: 1; }

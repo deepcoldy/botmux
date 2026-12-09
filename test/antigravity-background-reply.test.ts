@@ -76,6 +76,7 @@ function rig() {
     foldReplyEnabled: () => scope.followUpReplyLive ?? scope.lastInitConfig?.followUpReply === true,
     send: vi.fn(),
     log: vi.fn(),
+    emitReadyCodexTurns: vi.fn(),
     codexBridgeIngest: vi.fn((options: any) => {
       const result = drainAntigravityTranscript(path, scope.codexBridgeOffset, scope.state, {
         flushTrailingFinal: options.flushAntigravityTrailingFinal,
@@ -859,6 +860,130 @@ describe('Antigravity replies while background work is still running', () => {
     expect(previews.take(owner, candidate)).toBeUndefined();
   });
 
+  it('flushes the trailing final when footer tasks are solely standing IsDaemon crons, while still holding mixed ordinary tasks', () => {
+    const h = rig();
+    try {
+      const daemonLaunch = {
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          { name: 'schedule', args: { CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: '每30分钟巡检' } },
+          { name: 'schedule', args: { CronExpression: '0 19 9 12 *', IsDaemon: true, Prompt: '明天19:00提醒' } },
+        ],
+      };
+      const daemon1 = {
+        type: 'GENERIC',
+        status: 'RUNNING',
+        content: 'Created At: 2026-12-08T19:47:10+08:00\nTool is running as a background task with task id: conv/task-8486\nTask Description: Cron: */30 * * * *, Prompt: 每30分钟巡检\n',
+      };
+      const daemon2 = {
+        type: 'GENERIC',
+        status: 'RUNNING',
+        content: 'Created At: 2026-12-08T19:47:12+08:00\nTool is running as a background task with task id: conv/task-8487\nTask Description: Cron: 0 19 9 12 *, Prompt: 明天19:00提醒\n',
+      };
+      h.scope.screen = '>\n────────\n? for shortcuts · 2 task(s) · /tasks';
+      h.scope.newTask = true; // footer rose 0 -> 2 during this turn
+      h.queue.mark('om_daemon_turn', '配置两个常驻定时任务', Date.now());
+      h.append(user('配置两个常驻定时任务'), daemonLaunch, daemon1, daemon2, answer('已为你配置好两个定时任务。'));
+      expect(hasAntigravityPendingTasks(h.scope.state)).toBe(false);
+      expect(h.scope.state.activeDaemonTaskIds).toEqual(['conv/task-8486', 'conv/task-8487']);
+
+      // Footer shows 2 tasks, but both are accounted standing daemons -> flushes
+      // cleanly on the 2nd quiet tick instead of deadlocking forever.
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_daemon_turn', finalText: '已为你配置好两个定时任务。' },
+      ]);
+      expect(h.scope.send).not.toHaveBeenCalled();
+
+      // Mixed case (reverse of A1'): 2 standing daemons + 1 transcript-tracked
+      // ordinary task (footer = 3 -> 2 after completion SYSTEM_MESSAGE).
+      // Holds while ordinary task runs, then flushes cleanly once transcript settles it.
+      h.scope.cliSpawnGeneration = 1;
+      h.scope.codexBridgeFallbackActive = () => true;
+      h.scope.antigravityFooterTurnBaseline = {
+        cliSpawnGeneration: 1,
+        turnId: 'om_mixed_turn',
+        count: 2,
+        lastCount: 3,
+        preExistingDaemonCap: 2,
+        observedCurrentPending: false,
+        sawIncrease: true,
+        daemonIdsAtStart: ['conv/task-8486', 'conv/task-8487'],
+      };
+      h.scope.screen = '>\n────────\n? for shortcuts · 3 task(s) · /tasks';
+      h.queue.mark('om_mixed_turn', '再跑一个普通任务', Date.now());
+      h.append(
+        user('再跑一个普通任务'),
+        {
+          type: 'GENERIC',
+          status: 'RUNNING',
+          content: 'Tool is running as a background task with task id: conv/task-ord-1\nTask Description: bun test\n',
+        },
+        answer('正在跑普通任务'),
+      );
+      h.tick();
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+
+      // Ordinary task completes in transcript -> footer drops 3 -> 2 (only the 2
+      // standing daemons remain, effective count = 0) -> flushes cleanly.
+      h.append(
+        {
+          type: 'SYSTEM_MESSAGE',
+          content: '<SYSTEM_MESSAGE>\n[Message] sender=conv/task-ord-1 content=Task id "conv/task-ord-1" finished with result: ok\n</SYSTEM_MESSAGE>',
+        },
+        answer('普通任务已完成。'),
+      );
+      h.scope.screen = '>\n────────\n? for shortcuts · 2 task(s) · /tasks';
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_mixed_turn', finalText: '普通任务已完成。' },
+      ]);
+
+      // R3 P2-3 + R4 test fix: genuinely trigger the antigravity_interrupted
+      // cleanup branch (`isAntigravityInterruptedScreen` === true) and prove
+      // `clearAntigravityTranscriptTurnState` clears turn-local daemon state
+      // (`currentTurnDaemonTaskIds`) while preserving `pendingDaemonKills` and
+      // `activeDaemonTaskIds` so a delayed GENERIC DONE still correlates.
+      const interruptDaemon = 'conv/task-interrupt-daemon';
+      h.queue.mark('om_interrupt_turn', '中断回合', Date.now());
+      h.append(user('中断回合'));
+      h.scope.state = {
+        ...h.scope.state,
+        ignoredDaemonTaskIds: [interruptDaemon],
+        activeDaemonTaskIds: [interruptDaemon],
+        currentTurnDaemonTaskIds: [interruptDaemon],
+        pendingDaemonKills: [{ taskId: interruptDaemon, stepIndex: 5 }],
+      };
+      h.scope.structuredBridgeDriverState = h.scope.state;
+      const owner = h.queue.peek().find(t => t.turnId === 'om_interrupt_turn');
+      expect(owner?.started).toBe(true);
+      h.scope.antigravityObservedWorkingOwner = owner;
+      h.scope.screen = '⎿ Interrupted · What should Antigravity CLI do instead?\n>\n────────\n? for shortcuts';
+      expect(isAntigravityInterruptedScreen(h.scope.screen)).toBe(true);
+      h.tick();
+      expect(h.scope.emitReadyCodexTurns).toHaveBeenCalledTimes(1);
+      expect(h.queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_interrupt_turn', terminalErrorCode: 'antigravity_interrupted' },
+      ]);
+      // Proves the real interrupted cleanup branch executed:
+      expect(h.scope.structuredBridgeDriverState.currentTurnDaemonTaskIds).toBeUndefined();
+      // Proves pendingDaemonKills + activeDaemonTaskIds survived the cleanup:
+      expect(h.scope.structuredBridgeDriverState.pendingDaemonKills).toEqual([
+        { taskId: interruptDaemon, stepIndex: 5 },
+      ]);
+      expect(h.scope.structuredBridgeDriverState.activeDaemonTaskIds).toEqual([interruptDaemon]);
+      // And a delayed GENERIC DONE for step 5 still retires the daemon:
+      h.scope.state = h.scope.structuredBridgeDriverState;
+      h.append({ step_index: 5, type: 'GENERIC', status: 'DONE', content: 'Killed.' });
+      expect(h.scope.state.activeDaemonTaskIds).toBeUndefined();
+      expect(h.scope.state.pendingDaemonKills).toBeUndefined();
+    } finally { h.close(); }
+  });
   it('publishes background reply preview under OSC heldWorking and deduplicates when SYSTEM_MESSAGE later wakes the turn', () => {
     vi.useFakeTimers({ now: 1_000_000 });
     const h = rig();

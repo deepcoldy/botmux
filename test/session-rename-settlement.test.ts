@@ -238,6 +238,26 @@ describe('TRAE native rename surface (0.216.0)', () => {
     expect(decideSessionRenameSettlement({ surface, recorded: true, resubmitted: false, fromPrompt: false })).toBe('release');
   });
 
+  it('recognises a command after native punctuation rewrites, but not a literal-@ edit', () => {
+    const requested = createTraexAdapter().buildSessionRenameCommand!('A、B、C @Bot');
+    expect(requested).toBe('/rename A、B、C ＠Bot');
+    for (const visible of ['/rename A/B、C ＠Bot', '/rename A/B/C ＠Bot']) {
+      const screen = fixture('traex-0.216.0-rename-left-in-composer.txt')
+        .replace(`❯ ${COMMAND}`, `❯ ${visible}`);
+      expect(traexSessionRenameSurface(screen, requested)).toBe('unsubmitted');
+    }
+    for (const edited of ['/rename A/B、C @Bot', '/rename A/C、C ＠Bot']) {
+      const screen = fixture('traex-0.216.0-rename-left-in-composer.txt')
+        .replace(`❯ ${COMMAND}`, `❯ ${edited}`);
+      expect(traexSessionRenameSurface(screen, requested)).toBe('blocked');
+    }
+  });
+
+  it('preserves the readable title at the sender instead of pre-rewriting punctuation', () => {
+    expect(createTraexAdapter().buildSessionRenameCommand!('A、B、C @Bot'))
+      .toBe('/rename A、B、C ＠Bot');
+  });
+
   it('judges the exact command the adapter types', () => {
     const adapter = createTraexAdapter();
     const command = adapter.buildSessionRenameCommand!(TITLE);
@@ -337,6 +357,16 @@ describe('Codex native rename surface (0.167.0)', () => {
     expect(detectCodexChoiceModal(tall)).toBeDefined();
   });
 
+  it('recognises the same rewritten command in the Codex composer without equating edits', () => {
+    const requested = '/rename A、B、C @Bot';
+    const rewritten = left.replace(`› ${COMMAND}`, '› /rename A/B、C @Bot');
+    expect(codexSessionRenameSurface({ viewport: rewritten }, requested)).toBe('unsubmitted');
+    for (const visible of ['/rename A/C、C @Bot', '/rename A/B、C ＠Bot']) {
+      const edited = left.replace(`› ${COMMAND}`, `› ${visible}`);
+      expect(codexSessionRenameSurface({ viewport: edited }, requested)).toBe('blocked');
+    }
+  });
+
   it('is the judge the Codex adapter declares', () => {
     const adapter = createCodexAdapter();
     expect(adapter.sessionRenameSurface!({ viewport: left }, adapter.buildSessionRenameCommand!(TITLE))).toBe('unsubmitted');
@@ -397,16 +427,31 @@ describe('watchNativeSessionIndex', () => {
   };
   const record = (name: string, id = NATIVE_ID) => `${JSON.stringify({ id, thread_name: name, updated_at: '2026-11-23T08:50:37Z' })}\n`;
 
-  it('only counts the exact thread and title appended after it was armed', () => {
+  it('accepts a new non-empty title for the exact live thread without requiring literal text', () => {
     const path = index();
     writeFileSync(path, record(TITLE));
-    const recorded = watchNativeSessionIndex(path, TITLE, () => NATIVE_ID);
+    const recorded = watchNativeSessionIndex(path, 'A、B、C @Bot', () => NATIVE_ID);
     expect(recorded()).toBe(false);
-    appendFileSync(path, record(`${TITLE}\n这是追问内容`));
-    appendFileSync(path, '{"thread_name": "partial');
+    appendFileSync(path, record('A/B、C ＠Bot', 'another-thread'));
     expect(recorded()).toBe(false);
-    appendFileSync(path, `\n${record(TITLE)}`);
+    appendFileSync(path, record('A/B、C ＠Bot'));
     expect(recorded()).toBe(true);
+  });
+
+  it('also accepts later native rewrites or truncation after the live baseline', () => {
+    const path = index();
+    const recorded = watchNativeSessionIndex(path, 'A、B、C with a longer suffix', () => NATIVE_ID);
+    appendFileSync(path, record('A/B/C'));
+    expect(recorded()).toBe(true);
+  });
+
+  it('does not accept malformed, empty-title, or cross-thread live records', () => {
+    const path = index();
+    const recorded = watchNativeSessionIndex(path, TITLE, () => NATIVE_ID);
+    appendFileSync(path, '{"thread_name": "partial');
+    appendFileSync(path, `\n${record('   ')}`);
+    appendFileSync(path, record(TITLE, 'another-thread'));
+    expect(recorded()).toBe(false);
   });
 
   it('rejects another thread\'s same-title receipt', () => {
@@ -443,11 +488,36 @@ describe('watchNativeSessionIndex', () => {
     expect(recorded()).toBe(true);
   });
 
-  it('treats an index created after arming as new records', () => {
+  it('normalizes known input rewrites in a full-history recovery scan', () => {
     const path = index();
-    const recorded = watchNativeSessionIndex(path, TITLE, () => NATIVE_ID);
+    writeFileSync(path, record('A/C、C ＠Bot'));
+    const recorded = watchNativeSessionIndex(path, 'A、B、C @Bot', () => NATIVE_ID, 0);
     expect(recorded()).toBe(false);
-    writeFileSync(path, record(TITLE));
+    appendFileSync(path, record('  A/B、C   ＠Bot  '));
+    expect(recorded()).toBe(true);
+  });
+
+  it('accepts rewrites of either the first or every ideographic comma in history', () => {
+    for (const actual of ['A/B、C', 'A/B/C']) {
+      const path = index();
+      writeFileSync(path, record(actual));
+      expect(watchNativeSessionIndex(path, 'A、B、C', () => NATIVE_ID, 0)()).toBe(true);
+    }
+  });
+
+  it('never treats an older prefix or truncated title as historical proof', () => {
+    const path = index();
+    writeFileSync(path, record('A/B'));
+    expect(watchNativeSessionIndex(path, 'A、B、C', () => NATIVE_ID, 0)()).toBe(false);
+    appendFileSync(path, record('A/B/C'));
+    expect(watchNativeSessionIndex(path, 'A、B、C', () => NATIVE_ID, 0)()).toBe(true);
+  });
+
+  it('treats an index created after arming as new live records even when the CLI rewrites their title', () => {
+    const path = index();
+    const recorded = watchNativeSessionIndex(path, 'A、B、C', () => NATIVE_ID);
+    expect(recorded()).toBe(false);
+    writeFileSync(path, record('A/B、C'));
     expect(recorded()).toBe(true);
   });
 });

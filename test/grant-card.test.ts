@@ -1,3 +1,5 @@
+import { t } from '../src/i18n/index.js';
+import { MAX_GRANT_QUOTA } from '../src/services/grant-policy.js';
 import { describe, it, expect } from 'vitest';
 import { buildGrantCard, buildGrantResultCard, buildGrantRequesterNoticeCard, buildQuotaExhaustedCard } from '../src/im/lark/card-builder.js';
 import { normalizeGrantQuotaOption } from '../src/services/grant-policy.js';
@@ -86,6 +88,11 @@ describe('buildGrantCard', () => {
       && deepFind(value, child => child === expiry).length === 1,
     )[0];
     expect(deepFind(limitsRow, value => value === quota)).toHaveLength(1);
+    const quotaColumn = limitsRow.columns.find((column: any) => column.elements.includes(quota));
+    expect(quotaColumn.elements[quotaColumn.elements.indexOf(quota) + 1]).toMatchObject({
+      tag: 'markdown',
+      content: expect.stringContaining(t('card.grant.quota_hint', { max: MAX_GRANT_QUOTA }, 'zh')),
+    });
     const form = deepFind(card, value => value?.tag === 'form' && value?.name === 'grant_limits_form')[0];
     expect(deepFind(form, value => value === expiry)).toHaveLength(1);
     const actions = deepFind(form, value => value?.tag === 'button');

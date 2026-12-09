@@ -4,6 +4,7 @@ import type { CodexServiceTier } from '../../services/codex-service-tier.js';
 import type { DebugModelCapabilities } from './model-catalog-json.js';
 import type { BackgroundTaskSignals, CodexBridgeEvent } from '../../services/codex-transcript.js';
 import type { BackendType } from '../backend/types.js';
+import type { ProgramStatusEvent } from '../../utils/idle-detector.js';
 
 export interface PtyHandle {
   /** `false` means the backend rejected the write before it could confirm
@@ -1160,6 +1161,19 @@ export interface CliAdapter {
    *  follow-ups `working`) and that have an exact transcript terminal. */
   readonly programStatusYieldsToTranscriptTerminal?: boolean;
 
+  /** Optional adapter-level normalization applied to an incoming OSC 7501
+   *  status event before `IdleDetector.observeProgramStatus` consumes it.
+   *  Translates CLI-specific protocol quirks (such as a non-modal footer hint
+   *  emitted as `blocked`) into canonical botmux program-status semantics
+   *  without leaking CLI-private phrasing into `IdleDetector` or downstream
+   *  worker gates. Returning `{ action: 'clear-root' }` retracts only the root
+   *  record (preserving any active child/subtask records and `evictedBusyIds`);
+   *  returning `null` ignores the event. */
+  normalizeProgramStatusEvent?(
+    event: ProgramStatusEvent,
+    ctx?: { getCurrentScreen?: () => string },
+  ): ProgramStatusEvent | { readonly action: 'clear-root'; readonly app?: string } | null;
+
   /** A structured terminal closes the business turn but does not by itself
    *  prove the PTY composer is writable. On an authoritative local screen,
    *  require fresh composer evidence (`staticBusyClearPattern`, falling back
@@ -1500,12 +1514,14 @@ export interface CliAdapter {
     command: string,
   ): SessionRenameSurface;
 
-  /** Armed right before `command` is typed; the probe turns true once the CLI
-   *  durably recorded that exact title for `cliSessionId` (Codex/TRAE
-   *  `session_index.jsonl`). Missing native identity must disable the probe:
-   *  a same-title record from another thread is not evidence. A matching
-   *  receipt can settle an empty or unrecognised composer, never an occupied
-   *  one or an exact command still waiting in the composer. */
+  /** Armed right before `command` is typed; the live probe turns true once the
+   *  CLI appends a non-empty title for `cliSessionId` (Codex/TRAE
+   *  `session_index.jsonl`). The exact thread id and pre-write byte baseline are
+   *  the execution receipt; terminal input may rewrite the title. An explicit
+   *  `fromByte: 0` historical recovery scan still requires a normalized title.
+   *  Missing native identity must disable either probe. A matching receipt can
+   *  settle an empty or unrecognised composer, never an occupied one or an exact
+   *  command still waiting in the composer. */
   watchSessionRename?(
     command: string,
     context: {

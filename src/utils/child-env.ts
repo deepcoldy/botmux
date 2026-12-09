@@ -784,6 +784,12 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   'BOTMUX_MCP_GATEWAY_SOCKET',
   'BOTMUX_MCP_GATEWAY_REQUIRED',
   'BOTMUX_MCP_GATEWAY_INSTALL_ENTRY',
+  // AtomCode ACP dynamic MCP server config: normalized JSON that may carry HTTP
+  // Bearer headers. The worker synthesizes it per launch into childEnv and the
+  // atomcode runner consumes it; tmux/zellij/zmx panes only receive keys on
+  // this transport list, so it must ride the same per-pane channel as the MCP
+  // socket capability (PTY inherits childEnv wholesale).
+  'BOTMUX_ATOMCODE_MCP_SERVERS_JSON',
   // Public per-session plugin action selectors. This lets isolated and remote
   // CLIs validate interactive cards without reading host-only plugin files.
   'BOTMUX_PLUGIN_CARD_ACTION_CAPABILITIES',

@@ -83,7 +83,7 @@ function setup(
     consumeQuotaOnce: effects.quota, ensureRoot: effects.root, ensureSession: effects.session, ensureWorker: effects.worker,
     isLaunchSessionActive,
   });
-  return { coordinator, operationStore, admissionStore, effects, now, isLaunchSessionActive };
+  return { coordinator, operationStore, admissionStore, effects, now, isLaunchSessionActive, policyConfig: defaultsPolicyConfig };
 }
 
 describe('dispatch launch target coordinator', () => {
@@ -143,7 +143,7 @@ describe('dispatch launch target coordinator', () => {
     req.kickoff = canonicalizeDispatchLaunchKickoff({ ...req.kickoff.payload,
       topicStart: { ...req.kickoff.payload.topicStart!, shared: true } });
     const { coordinator, effects } = setup(async () => ({ ok: true as const, workingDir: '/canonical/b' }), true);
-    expect(await coordinator.prepare(req, { sourceProofVerified: true })).toMatchObject({ ok: false, errorCode: 'POLICY_DENIED' });
+    expect(await coordinator.prepare(req, { sourceProofVerified: true })).toMatchObject({ ok: false, errorCode: 'POLICY_DENIED', message: 'dispatchLaunchPolicy is not configured' });
     expect(effects.worker).not.toHaveBeenCalled();
   });
 
@@ -170,15 +170,34 @@ describe('dispatch launch target coordinator', () => {
     const disabledReq = topicRequest().req;
     disabledReq.requestedOverride = null;
     expect(await disabled.coordinator.prepare(disabledReq, { sourceProofVerified: true }))
-      .toMatchObject({ ok: false, errorCode: 'POLICY_DENIED' });
+      .toMatchObject({ ok: false, errorCode: 'POLICY_DENIED', message: 'dispatchLaunchPolicy is disabled' });
     expect(disabled.effects.worker).not.toHaveBeenCalled();
 
     const excluded = setup(check, true, { enabled: true, allowedSourceAppIds: ['cli_other'] });
     const excludedReq = topicRequest().req;
     excludedReq.requestedOverride = null;
     expect(await excluded.coordinator.prepare(excludedReq, { sourceProofVerified: true }))
-      .toMatchObject({ ok: false, errorCode: 'POLICY_DENIED' });
+      .toMatchObject({ ok: false, errorCode: 'POLICY_DENIED', message: 'source is not in dispatchLaunchPolicy.allowedSourceAppIds' });
     expect(excluded.effects.worker).not.toHaveBeenCalled();
+  });
+
+  it('returns a concrete start refusal when the shared policy is revoked after prepare', async () => {
+    const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));
+    const env = setup(check, true, { enabled: true, allowedSourceAppIds: ['cli_source'] });
+    const { req, start } = topicRequest();
+    req.requestedOverride = null;
+    req.kickoff = canonicalizeDispatchLaunchKickoff({ ...req.kickoff.payload,
+      topicStart: { ...req.kickoff.payload.topicStart!, shared: true } });
+    start.kickoffDigest = req.kickoff.digest;
+    expect(await env.coordinator.prepare(req, { sourceProofVerified: true })).toMatchObject({ ok: true, operation: { state: 'prepared' } });
+    start.launchIdentityDigest = dispatchLaunchIdentityDigest({ ...identity, cliId: 'claude-code' });
+    // Policy is disabled between prepare and start.
+    expect(env.policyConfig).toBeDefined();
+    (env.policyConfig as { enabled: boolean }).enabled = false;
+    const result = await env.coordinator.start(start);
+    expect(result).toMatchObject({ ok: false, errorCode: 'POLICY_DENIED', message: 'dispatchLaunchPolicy is disabled' });
+    expect(env.operationStore.get(req.dispatchId)).toMatchObject({ state: 'failed', errorCode: 'POLICY_DENIED' });
+    expect(env.effects.worker).not.toHaveBeenCalled();
   });
 
   it('allows target-default launches when the configured policy is enabled and lists the source', async () => {

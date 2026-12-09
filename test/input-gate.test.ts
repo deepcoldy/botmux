@@ -18,7 +18,11 @@ import {
   decideHardTimeoutAction,
   decidePostHookPromptEvidence,
   decideSettleMarkReady,
+  isArgvFirstTurnTypeAheadBooted,
+  matchesFirstWritePrompt,
+  shouldArmArgvFirstTurnTypeAheadRecheck,
   shouldArmPostHookPromptEvidenceFallback,
+  shouldFlushTypeAheadOnBusyFirstPromptTimeout,
   shouldReleaseFirstPromptTimeout,
   shouldWaitForPostSessionStartPromptEvidence,
   shouldWriteNow,
@@ -431,5 +435,98 @@ describe('decideFirstWriteLiveness', () => {
       expect(decideFirstWriteLiveness({ ...codex, viewport: undefined, inputBoxReady: true }))
         .toEqual({ write: true, reason: 'input-box-ready' });
     });
+  });
+});
+
+describe('argv-baked opening turn type-ahead gates', () => {
+  const bootedBase = {
+    spawnArgvNeedsWorkingSeed: true,
+    supportsTypeAhead: true,
+    hasReadyPattern: true,
+    hasStartupPendingPattern: false,
+    composerVisible: true,
+    startupBlockerVisible: false,
+  };
+
+  it('admits type-ahead during an argv-baked first turn once the live composer is visible', () => {
+    expect(isArgvFirstTurnTypeAheadBooted(bootedBase)).toBe(true);
+    expect(isArgvFirstTurnTypeAheadBooted({ ...bootedBase, composerVisible: false })).toBe(false);
+    // A per-spawn confirmed first write is a durable latch: the composer may be
+    // scrolled out of a tool-view tail but type-ahead stays safe.
+    expect(isArgvFirstTurnTypeAheadBooted({ ...bootedBase, composerVisible: false, firstWriteConfirmed: true })).toBe(true);
+    // A current blocker still vetoes even after the latch.
+    expect(isArgvFirstTurnTypeAheadBooted({ ...bootedBase, composerVisible: false, firstWriteConfirmed: true, startupBlockerVisible: true })).toBe(false);
+    expect(isArgvFirstTurnTypeAheadBooted({ ...bootedBase, startupBlockerVisible: true })).toBe(false);
+    expect(isArgvFirstTurnTypeAheadBooted({ ...bootedBase, spawnArgvNeedsWorkingSeed: false })).toBe(false);
+    expect(isArgvFirstTurnTypeAheadBooted({ ...bootedBase, supportsTypeAhead: false })).toBe(false);
+    expect(isArgvFirstTurnTypeAheadBooted({ ...bootedBase, hasReadyPattern: false })).toBe(false);
+    expect(isArgvFirstTurnTypeAheadBooted({ ...bootedBase, hasStartupPendingPattern: true })).toBe(false);
+  });
+
+  it('arms first-write liveness recheck when a follow-up arrives before the argv first-turn composer mounts', () => {
+    const recheckBase = {
+      awaitingFirstPrompt: true,
+      spawnArgvNeedsWorkingSeed: true,
+      supportsTypeAhead: true,
+      hasReadyPattern: true,
+      hasStartupPendingPattern: false,
+      startupPending: false,
+      firstWriteConfirmed: false,
+    };
+    expect(shouldArmArgvFirstTurnTypeAheadRecheck(recheckBase)).toBe(true);
+    expect(shouldArmArgvFirstTurnTypeAheadRecheck({ ...recheckBase, awaitingFirstPrompt: false })).toBe(false);
+    expect(shouldArmArgvFirstTurnTypeAheadRecheck({ ...recheckBase, spawnArgvNeedsWorkingSeed: false })).toBe(false);
+    expect(shouldArmArgvFirstTurnTypeAheadRecheck({ ...recheckBase, supportsTypeAhead: false })).toBe(false);
+    expect(shouldArmArgvFirstTurnTypeAheadRecheck({ ...recheckBase, hasReadyPattern: false })).toBe(false);
+    expect(shouldArmArgvFirstTurnTypeAheadRecheck({ ...recheckBase, hasStartupPendingPattern: true })).toBe(false);
+    expect(shouldArmArgvFirstTurnTypeAheadRecheck({ ...recheckBase, startupPending: true })).toBe(false);
+    expect(shouldArmArgvFirstTurnTypeAheadRecheck({ ...recheckBase, firstWriteConfirmed: true })).toBe(false);
+  });
+
+  it('flushes queued type-ahead follow-ups when first-prompt timeout defers ready on a busy turn', () => {
+    const evidence = { supportsTypeAhead: true, hasPendingInput: true, hasComposerEvidence: true };
+    expect(shouldFlushTypeAheadOnBusyFirstPromptTimeout(evidence)).toBe(true);
+    expect(shouldFlushTypeAheadOnBusyFirstPromptTimeout({ ...evidence, supportsTypeAhead: false })).toBe(false);
+    expect(shouldFlushTypeAheadOnBusyFirstPromptTimeout({ ...evidence, hasPendingInput: false })).toBe(false);
+    // Hard-cap clock alone is not enough on the busy-defer branch: a confirmed
+    // busy turn with no mounted composer and no prior write must stay queued.
+    expect(shouldFlushTypeAheadOnBusyFirstPromptTimeout({ ...evidence, hasComposerEvidence: false })).toBe(false);
+  });
+
+  it('scopes Cursor first-write prompt matching to the bottom composer region', () => {
+    const cursorReady = /→\s+(?:Plan, search, build anything|Add a follow-up)/;
+    const quotedAboveLoading = [
+      '  Discussing "→ Add a follow-up" earlier',
+      ...Array.from({ length: 30 }, (_, i) => `  boot line ${i + 1}`),
+      '  Loading…',
+    ].join('\n');
+    const liveComposer = [
+      '  ⠙ Running  10.26k tokens',
+      '  → Add a follow-up                                     ctrl+c to stop',
+    ].join('\n');
+
+    expect(matchesFirstWritePrompt(cursorReady, quotedAboveLoading, 'cursor')).toBe(false);
+    expect(matchesFirstWritePrompt(cursorReady, liveComposer, 'cursor')).toBe(true);
+    // A quote inside the retained 12-line tail still must not match: the marker
+    // is inline after prose, not at the start of a composer row.
+    const quotedWithinTail = [
+      'Cursor Agent',
+      'Discussing "→ Add a follow-up" earlier',
+      'Loading…',
+    ].join('\n');
+    expect(matchesFirstWritePrompt(cursorReady, quotedWithinTail, 'cursor')).toBe(false);
+    expect(matchesFirstWritePrompt(cursorReady, `  → Add a follow-up${' '.repeat(40)}ctrl+c to stop`, 'cursor')).toBe(true);
+    // Agent Local `>` keeps the full-row constraint: a placeholder prefix with
+    // extra draft text is a pending draft, not the empty composer.
+    expect(matchesFirstWritePrompt(cursorReady, '  > Add a follow-up before noon', 'cursor')).toBe(false);
+    expect(matchesFirstWritePrompt(cursorReady, '  > Add a follow-up', 'cursor')).toBe(true);
+    expect(matchesFirstWritePrompt(cursorReady, '  > Add a follow-up                ctrl+c to stop', 'cursor')).toBe(true);
+    expect(decideFirstWriteLiveness({
+      readyPattern: cursorReady,
+      viewport: quotedAboveLoading,
+      readySignal: false,
+      hardCapReached: false,
+      cliId: 'cursor',
+    })).toEqual({ write: false, reason: 'prompt-not-visible' });
   });
 });

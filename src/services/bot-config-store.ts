@@ -3,7 +3,7 @@ import { normalizeOwnerGroupFollowConfig, notifyOwnerGroupFollowChanged } from '
 import { botAcceptsLaunchModel } from '../core/launch-model-capability.js';
 import { parseGroupCreationDefaults } from './group-creation-options.js';
 import { parseInviteConfig } from './invite-config.js';
-import { normalizeStewardConfig } from '../core/decision-board/model.js';
+import { normalizeStewardConfig, type StewardConfig } from '../core/decision-board/model.js';
 import { normalizeBotTaskRoutingConfig } from '../core/task-routing/model.js';
 import { normalizeIdleSpinSuspendConfig } from '../core/idle-spin-config.js';
 import { formatZcodeModelChoice, resolveZcodeModelReference, zcodeAmbiguousModelIds } from './zcode-models.js';
@@ -572,6 +572,11 @@ async function applyConfigFieldInternal(
   if (spec.kind === 'allowedUsers') return { ok: false, reason: 'use_setBotAllowedUsers' };
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
+  if (spec.configKey === 'steward') {
+    const parsed = normalizeStewardConfig(value);
+    if (!parsed.ok) return { ok: false, reason: `invalid_steward: ${parsed.reason}` };
+    value = parsed.value;
+  }
   const expectedAllowedUsers = precondition?.actorOpenId ? JSON.stringify(bot.config.allowedUsers ?? []) : undefined;
   const isClosedCardPrivacy = spec.configKey === 'hideClosedCardWorkingDir' || spec.configKey === 'hideClosedCardResumeCommand';
   let committedClosedCardPrivacy: Pick<BotConfig, 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand'> | undefined;
@@ -939,6 +944,15 @@ async function applyConfigFieldInternal(
         });
       } catch (e) {
         return { write: false, result: `invalid_cli_launch_mode: ${(e as Error).message}` };
+      }
+    } else if (spec.configKey === 'steward') {
+      // Older daemons reject unknown nested steward fields, but preserve bot-entry siblings.
+      delete entry.stewardBoardCard;
+      if (effective === null) delete entry.steward;
+      else {
+        const { boardCard, ...stored } = effective as StewardConfig;
+        entry.steward = stored;
+        if (boardCard) entry.stewardBoardCard = boardCard;
       }
     } else if (effective === null) {
       // [legacy-thinkingCard] 写/清规范键时同步删旧名（懒迁移）；随 normalizeCotEnabled 移除。

@@ -1,5 +1,5 @@
 export type CliUsageLimitKind = 'usage' | 'rate';
-export type CliUsageLimitSource = 'antigravity-error-composer' | 'antigravity-native-log';
+export type CliUsageLimitSource = 'antigravity-error-composer' | 'antigravity-native-log' | 'codex-app-terminal';
 
 /** Serializable transcript position sampled immediately before an Antigravity
  * input was written. A no-output/answered proof may only use USER_INPUT records
@@ -396,7 +396,7 @@ export function detectScreenUsageLimit(
 /**
  * Whether a CLI adapter is authoritative for structured rate limits — i.e. it
  * actually PUBLISHES a `limited` screen_update from a machine signal in its
- * transcript rather than from scraping screen text. Two families qualify:
+ * transcript or signed final rather than from scraping screen text:
  *
  *  - The Claude family (`claudeDataDir`): the worker's
  *    `maybeEmitStructuredRateLimit` reads the transcript's `error:"rate_limit"`
@@ -405,6 +405,8 @@ export function detectScreenUsageLimit(
  *    reads the rollout's `codex_rate_limited` terminal (`isCodexRateLimitEvent`)
  *    and emits `limited`. This emit runs only under the `structuredBridgeIsCodex`
  *    gate, so among codexBridgeQueue CLIs only codex sets the flag.
+ *
+ *  - Codex App publishes from the signed final after matching the worker dispatch.
  *
  * When true the worker passes `suppressRateKind` so the screen-scan `rate`
  * verdict is dropped in favor of the structured signal — otherwise the model's

@@ -748,7 +748,7 @@ function readRequests(logPath: string): Array<Record<string, any>> {
 
 async function exerciseRunner(opts: {
   version: string;
-  behavior?: 'success' | 'capability-error' | 'generic-error' | 'capacity-error' | 'failed-no-error' | 'osc-injection' | 'empty-final' | 'start-response-last';
+  behavior?: 'success' | 'capability-error' | 'generic-error' | 'capacity-error' | 'retry-exhausted-429' | 'quoted-429' | 'failed-no-error' | 'osc-injection' | 'empty-final' | 'start-response-last';
   includeMissingImage?: boolean;
   includeSidecar?: boolean;
   turnCount?: number;
@@ -1119,6 +1119,22 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       await control.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('marks one signed final when native retries end in HTTP 429', async () => {
+    const result = await exerciseRunner({ version: '0.162.1', behavior: 'retry-exhausted-429' });
+    expect(result.finals).toHaveLength(1);
+    expect(result.final).toMatchObject({
+      replyTurnId: 'om_integration_123', errorCode: 'codex_rate_limited',
+      content: expect.stringContaining('429 Too Many Requests'),
+    });
+  });
+
+  it('keeps a generic failure that only quotes the same 429 text', async () => {
+    const result = await exerciseRunner({ version: '0.162.1', behavior: 'quoted-429' });
+    expect(result.finals).toHaveLength(1);
+    expect(result.final.errorCode).toBe('codex_app_turn_failed');
+    expect(result.final.content).toContain('Codex App turn failed: exceeded retry limit');
   });
 
   it('publishes capacity failure as a signed structured terminal rather than a successful reply', async () => {

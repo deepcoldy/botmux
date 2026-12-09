@@ -99,20 +99,40 @@ function readSessionFollowBindings(dataDir: string, sessionId: string): readonly
 }
 
 /**
- * Resolve whether an inbound message in `chatId` (under `candidateRootIds`, e.g.
- * `[message.root_id, message.parent_id]`) is replying to a cross-chat message
- * sent by an active session of `larkAppId` in ANOTHER chat.
+ * Candidate followed roots of a reply inside a Lark topic: the topic root (when
+ * Lark still reports it) and the message it directly replies to. Only a reply
+ * inside a topic (`larkTopicReply` in `im/lark/thread-placement.ts`) may be
+ * looked up — a quote reply on the main timeline carries root_id/parent_id
+ * too, but it is a top-level message of its own chat and must never follow a
+ * cross-chat send back.
+ */
+export function crossChatFollowCandidateRoots(topicReply: {
+  rootMessageId?: string;
+  parentMessageId?: string;
+}): string[] {
+  return [topicReply.rootMessageId, topicReply.parentMessageId]
+    .filter((id): id is string => typeof id === 'string' && id.length > 0);
+}
+
+/**
+ * Resolve whether an inbound message in `chatId` (under `candidateRootIds`, from
+ * {@link crossChatFollowCandidateRoots}) is replying to a followed detoured
+ * message sent by an active session of `larkAppId` (either from another chat, or
+ * from another thread-scope topic in the same chat that explicitly opted in via
+ * `--follow-thread-at`).
  *
  * Precedence:
  *  1. An active thread-scope session in `chatId` itself anchored at one of
  *     `candidateRootIds` always wins (returns `null`).
- *  2. Among active non-listener sessions in other chats (`s.chatId !== chatId`),
+ *  2. Among active non-listener sessions in other chats (`s.chatId !== chatId`)
+ *     or thread-scope sessions in the same chat (`s.chatId === chatId && s.scope !== 'chat'`),
  *     scan their host-only `cross-chat-follow-thread/<sessionId>.jsonl` bindings
- *     for a cross-chat `detoured_send` targeting `chatId` whose `messageId` or
- *     `targetRootMessageId` matches a candidate root id.
+ *     for a `detoured_send` targeting `chatId` whose `messageId` or
+ *     `targetRootMessageId` matches a candidate root id (never matching the
+ *     session's own `rootMessageId`).
  *  3. If the latest matching marker for that `(session, canonicalRootId)` did
- *     not opt out (`crossChatFollowThread !== 'off'`), select the match with the
- *     newest `sentAtMs`.
+ *     not opt out (`crossChatFollowThread !== 'off'`, and `=== 'at'` for same-chat),
+ *     select the match with the newest `sentAtMs`.
  */
 export function resolveCrossChatFollowedThread(input: {
   dataDir: string;
@@ -169,7 +189,7 @@ export function resolveCrossChatFollowedThread(input: {
       || s.queued === true
       || s.larkAppId !== larkAppId
       || !s.chatId
-      || s.chatId === chatId
+      || (s.chatId === chatId && s.scope === 'chat')
       || s.messageListenerRun !== undefined
     ) {
       continue;
@@ -193,11 +213,13 @@ export function resolveCrossChatFollowedThread(input: {
         : (marker.messageId && MESSAGE_ID_RE.test(marker.messageId))
           ? marker.messageId
           : validRoots[0];
+      if (s.chatId === chatId && canonicalRoot === s.rootMessageId) continue;
       latestByCanonicalRoot.set(canonicalRoot, marker);
     }
 
     for (const [canonicalRootId, marker] of latestByCanonicalRoot) {
       if (marker.crossChatFollowThread === 'off') continue;
+      if (s.chatId === chatId && marker.crossChatFollowThread !== 'at') continue;
       const sentAtMs = Number.isFinite(marker.sentAtMs) ? marker.sentAtMs : 0;
       if (!best || sentAtMs > best.sentAtMs) {
         best = {

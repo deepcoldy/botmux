@@ -69,6 +69,7 @@ import { declineSharedLoginConsent, grantSharedLoginConsent, sharedLoginConsente
 import { requireMeegoConsentForPublishedIdentities } from '../../core/cli-identity.js';
 import { noteSenderUnionId } from '../../core/platform-credential-source.js';
 import { SHARED_LOGIN_CONSENT_ACTION, SHARED_LOGIN_CONSENT_CARD_TTL_MS, sharedLoginConsentResultCard } from './shared-login-consent-card.js';
+import { meegoAuthorizationContinuation } from '../../core/meego-authorization-continuation.js';
 import {
   checkNonce,
   claimPendingGrant,
@@ -299,6 +300,9 @@ export interface CardActionData {
   };
   context?: { open_message_id?: string; open_chat_id?: string; [key: string]: unknown };
   open_message_id?: string;
+  /** Flat `card.action.trigger` envelopes may carry the message id only here
+   *  (the dispatcher's `cardActionMessageId` falls back to this third tier). */
+  message_id?: string;
 }
 
 /** Resolved operator identity returned by `resolveCardOperatorUnionId`. */
@@ -2016,8 +2020,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         return { toast: { type: 'error', content: t('card.shared_login_consent.unsaved', undefined, loc) } };
       }
       requireMeegoConsentForPublishedIdentities(config.session.dataDir, operatorOpenId);
+      return JSON.parse(sharedLoginConsentResultCard('denied', 'Meego', loc));
     }
-    return JSON.parse(sharedLoginConsentResultCard(allowed, 'Meego', loc));
+    const continuing = meegoAuthorizationContinuation.consentGranted(larkAppId, operatorOpenId) > 0;
+    return JSON.parse(sharedLoginConsentResultCard(continuing ? 'continuing' : 'allowed', 'Meego', loc));
   }
   // ─── 群内授权卡片动作（限制提交 + grant/revoke，talk-only）──────────────────
   // 不绑定 session，必须在 session 解析之前处理。owner 强闸门 + nonce 校验。
@@ -3926,13 +3932,37 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           'application',
         ),
       };
+      // The voice summary is a turn of its own, opened like retry_last_task:
+      // runner-framed CLIs (Antigravity ACP) refuse input without a turn id.
+      // It summarises the last reply, so it takes that turn's destination
+      // (the source retry_last_task replays). The latest chat turn is not a
+      // substitute: a scheduled fire does not move it, so it can still name
+      // an older thread than the reply being summarised.
+      const voiceTurnId = `voice-${randomUUID()}`;
+      // Restored sessions from before lastCliInputTurnId existed lack the
+      // source turn but keep currentReplyTarget on the exact turn the card
+      // belongs to; fall back only when the newer field is absent. When it is
+      // present it stays authoritative: the single slot can be stale after a
+      // scheduled fire, which must not beat the reply being summarised.
+      const voiceRoutingSourceTurnId = ds.lastCliInputTurnId ?? ds.currentReplyTarget?.turnId;
+      const rollbackReplyRouting = inheritTurnReplyRouting(ds, voiceRoutingSourceTurnId, voiceTurnId);
+      // `botmux send --voice` reads the turn's destination from the session
+      // file: save it before the worker can act on the turn, and admit nothing
+      // when that save fails.
+      try {
+        sessionStore.updateSession(ds.session);
+      } catch (err) {
+        rollbackReplyRouting();
+        logger.warn(
+          `[${tag(ds)}] voice_summary could not save its reply routing: `
+          + `${err instanceof Error ? err.message : String(err)}`,
+        );
+        return { toast: { type: 'warning', content: t('card.voice.toast_worker_busy', undefined, locDs) } };
+      }
       let accepted = false;
       try {
-        if (ds.worker && !ds.worker.killed) accepted = sendWorkerInput(ds, voiceInput);
-        else {
-          forkWorker(ds, voiceInput, ds.hasHistory);
-          accepted = true;
-        }
+        if (ds.worker && !ds.worker.killed) accepted = sendWorkerInput(ds, voiceInput, voiceTurnId);
+        else accepted = forkManualTurn(ds, voiceInput, voiceTurnId, forkWorker);
       } catch (err) {
         logger.warn(
           `[${tag(ds)}] voice_summary failed before acceptance: `
@@ -3940,6 +3970,15 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         );
       }
       if (!accepted) {
+        rollbackReplyRouting();
+        // Best effort: a row left behind only names a turn that never ran.
+        try { sessionStore.updateSession(ds.session); }
+        catch (err) {
+          logger.warn(
+            `[${tag(ds)}] voice_summary could not drop the refused turn's reply routing: `
+            + `${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
         return { toast: { type: 'warning', content: t('card.voice.toast_worker_busy', undefined, locDs) } };
       }
       // Burn the replay key only after live IPC or the durable activation tail
