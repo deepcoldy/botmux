@@ -9,6 +9,7 @@
  * class in ../bridge.ts forwards to it), on its lane; the functions it calls
  * take the bridge as their first argument.
  */
+import { existsSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { WecomPeerAuthorityChangedError } from './peer.js';
 import { enqueueWecomFeedbackEvent, dispatchWecomFeedbackOutbox } from '../native-feedback.js';
@@ -32,6 +33,20 @@ const WECOM_SESSION_RENEWED = '原会话已结束，正在新会话中处理（�
 const TURN_REJECTED = '任务请求被拒绝，请检查 core 配置后使用 /restart 重试。';
 
 /**
+ * What a task ends with when the images or files it saved are gone before its
+ * turn is sent: the dedicated core's startup prune removes attachment
+ * directories older than 14 days, and it cannot see gateway tasks that are
+ * still waiting (e.g. while the core was down). A turn naming paths that no
+ * longer exist is not sent.
+ */
+const ATTACHMENTS_EXPIRED = '这条消息的图片或文件已过期被清理，请重新发送。';
+
+/** Whether any image or file the task saved at admission is missing now. */
+function attachmentsGone(task: Task): boolean {
+  return !!task.attachments?.some(item => !existsSync(item.path));
+}
+
+/**
  * The task was admitted for a session the core no longer has (closed when the
  * agent was switched, by a core restart, or for any other reason): its
  * conversation moves to a new session, as if the user had sent `/restart`.
@@ -46,6 +61,11 @@ async function renewSession(bridge: WecomBridge, task: Task): Promise<boolean> {
   const policy = bridge.policy();
   if (bridge.state.routes[task.route] === task.request.target.sessionId) {
     delete bridge.state.routes[task.route];
+  }
+  if (attachmentsGone(task)) {
+    task.result = ATTACHMENTS_EXPIRED;
+    bridge.save();
+    return false;
   }
   const repository = await turnRepository.call(bridge, {
     route: task.route,
@@ -64,6 +84,7 @@ async function renewSession(bridge: WecomBridge, task: Task): Promise<boolean> {
     envelope: task.request.envelope,
     policy,
     selected: repository.selected,
+    attachments: task.attachments,
   });
   task.request = turn.request;
   task.workingDirectory = turn.workingDirectory;
@@ -211,6 +232,11 @@ async function advanceTask(bridge: WecomBridge, task: Task, asks: AskDispatches)
  * session and trigger ids.
  */
 async function dispatchTask(bridge: WecomBridge, task: Task): Promise<Exclude<TaskStep, 'endTick'>> {
+  if (attachmentsGone(task)) {
+    task.result = ATTACHMENTS_EXPIRED;
+    bridge.save();
+    return 'nextTask';
+  }
   task.dispatchAttempted = true;
   bridge.save();
   const response = await dispatchTurn(bridge, task);

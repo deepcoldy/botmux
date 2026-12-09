@@ -27,7 +27,12 @@ export function normalizeWecomMessage(raw: unknown, requestId: string): WecomInb
   const parsed = content(body);
   const quote = object(body.quote);
   return {messageId, userId, conversationId, chatType, ...parsed, replyContext: {requestId},
-    ...(string(quote.msgtype) ? {quote: {type: string(quote.msgtype), text: content(quote).text}} : {})};
+    ...(string(quote.msgtype) ? {quote: quoteOf(quote)} : {})};
+}
+
+function quoteOf(quote: ObjectValue): NonNullable<WecomInboundMessage['quote']> {
+  const parsed = content(quote);
+  return {type: string(quote.msgtype), text: parsed.text, ...(parsed.attachments.length ? {attachments: parsed.attachments} : {})};
 }
 
 /**

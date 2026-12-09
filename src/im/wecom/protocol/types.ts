@@ -8,7 +8,8 @@ export interface WecomInboundMessage {
   text: string;
   replyContext: { requestId: string };
   attachments: WecomAttachment[];
-  quote?: { type: string; text: string };
+  /** The quoted message: its text, and (in a group, the one way a user can hand the bot an image there) its images and files. */
+  quote?: { type: string; text: string; attachments?: WecomAttachment[] };
 }
 export type WecomMessage = WecomInboundMessage;
 

@@ -1,7 +1,7 @@
 import { assertMessageTopicAvailable, createTopicMessageLookupCache, TopicSendError, type TopicMessageLookup } from '../../cli/topic-send-guard.js';
-import { closeSync, constants as fsConstants, openSync, readFileSync, writeFileSync, createWriteStream, createReadStream, mkdirSync, mkdtempSync, rmSync, statSync, existsSync, lstatSync, renameSync, unlinkSync, realpathSync } from 'node:fs';
+import { readFileSync, writeFileSync, createWriteStream, createReadStream, mkdirSync, mkdtempSync, rmSync, statSync, existsSync, lstatSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, extname, basename, join, sep } from 'node:path';
+import { dirname, extname, basename, join } from 'node:path';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
@@ -69,6 +69,8 @@ import {
 // without importing this whole client graph. Re-exported for existing callers.
 import { larkGet, larkRequestDeadline, LarkCallTimeoutError, withLarkCallTimeout, type LarkRequestOptions } from './lark-get.js';
 import { parseThreadMessagePosition, threadPositionCache } from './thread-position-cache.js';
+import { assertExistingAncestorWithinRoot, assertWithinRoot, writeViaRename, type DownloadDirGuard } from '../../core/attachment-write.js';
+export { assertDownloadDirUnchanged, type DownloadDirGuard } from '../../core/attachment-write.js';
 export { larkGet, type LarkRequestOptions };
 
 /** One descending page contains the exact latest native topic position. */
@@ -2369,38 +2371,6 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
   logger.info(`Downloaded ${type} ${fileKey} → ${savePath} (via User Token)`);
 }
 
-/** The directory a download was validated against: same inode at rename time,
- *  and (when confined) still resolving under the attachment root. */
-export interface DownloadDirGuard { dev: number; ino: number; root?: string }
-
-function assertWithinRoot(real: string, root: string, shown: string): void {
-  if (real !== root && !real.startsWith(root.endsWith(sep) ? root : `${root}${sep}`)) {
-    throw new Error(`Refusing to download outside ${root}: ${shown}`);
-  }
-}
-
-/** Containment of the deepest EXISTING ancestor of `dir`, so mkdir -p cannot be
- *  steered through a planted symlink higher up (attachments/<appId>). */
-function assertExistingAncestorWithinRoot(dir: string, root: string): void {
-  let probe = dir;
-  while (!existsSync(probe)) {
-    const parent = dirname(probe);
-    if (parent === probe) break;
-    probe = parent;
-  }
-  assertWithinRoot(realpathSync(probe), root, dir);
-}
-
-/** Re-check the validated directory right before publishing a file into it. */
-export function assertDownloadDirUnchanged(dir: string, guard: DownloadDirGuard | undefined): void {
-  if (!guard) return;
-  const st = lstatSync(dir);
-  if (st.isSymbolicLink() || !st.isDirectory() || st.dev !== guard.dev || st.ino !== guard.ino) {
-    throw new Error(`Download directory changed while writing: ${dir}`);
-  }
-  if (guard.root) assertWithinRoot(realpathSync(dir), guard.root, dir);
-}
-
 async function downloadWithAppToken(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file', savePath: string, guard?: DownloadDirGuard, maxBytes?: number, signal?: AbortSignal): Promise<void> {
   const c = getBotClient(larkAppId);
   // Route through client.request() (empty-GET-body guard) instead of the
@@ -2481,46 +2451,6 @@ async function downloadWithUserToken(userToken: string, messageId: string, fileK
     throw new ResourceTooLargeError(maxBytes, buf.length);
   }
   await writeViaRename(savePath, async (fd) => { await fdWriteAll(fd, buf); }, guard);
-}
-
-/** Write to a fresh sibling descriptor, then rename it over `savePath`: a
- *  symlink already sitting at `savePath` is replaced, never written through.
- *  The descriptor is opened synchronously immediately after the directory
- *  check. If the directory is replaced afterwards, the staging pathname cannot
- *  name an external file created by an attacker, and the final rename fails
- *  closed instead of publishing bytes outside the validated directory. */
-async function writeViaRename(savePath: string, write: (fd: number) => Promise<void>, guard?: DownloadDirGuard): Promise<void> {
-  const dir = dirname(savePath);
-  const before = lstatSync(dir);
-  if (before.isSymbolicLink() || !before.isDirectory()) throw new Error(`Refusing to download into a non-directory: ${dir}`);
-  // Same directory the caller validated before the network wait (a later lstat
-  // alone would accept a swapped-in external directory as a fresh baseline).
-  const expected: DownloadDirGuard = guard ?? { dev: before.dev, ino: before.ino };
-  assertDownloadDirUnchanged(dir, expected);
-  // Staging name independent of the destination name: a valid 250-char file
-  // name plus a suffix would exceed NAME_MAX. Open NOW, before any await.
-  const tmp = join(dir, `.botmux-dl-${process.pid}-${randomBytes(4).toString('hex')}.part`);
-  const fd = openSync(tmp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
-  let renamed = false;
-  try {
-    // `write` owns no descriptor lifecycle: it must never close `fd`, so this
-    // function is its single closer. A WriteStream/pipeline would close the fd
-    // on error even with autoClose:false, leaving the finally to close a number
-    // another open() may have recycled in between.
-    await write(fd);
-    // Rename only into that same directory. If an attacker swaps it after this
-    // check, `tmp` no longer resolves to the descriptor's original directory,
-    // so there is no external staging file for the rename to publish.
-    assertDownloadDirUnchanged(dir, expected);
-    renameSync(tmp, savePath);
-    renamed = true;
-  } finally {
-    try { closeSync(fd); } catch { /* already closed */ }
-    if (!renamed) {
-      // Never unlink through a replacement directory.
-      try { assertDownloadDirUnchanged(dir, expected); unlinkSync(tmp); } catch { /* */ }
-    }
-  }
 }
 
 async function writeResourceToDisk(res: any, savePath: string, guard?: DownloadDirGuard, maxBytes?: number, signal?: AbortSignal): Promise<void> {

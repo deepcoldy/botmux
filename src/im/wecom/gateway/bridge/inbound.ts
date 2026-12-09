@@ -39,12 +39,13 @@ import {
   commandTriggerArgs,
 } from '../../../../services/command-trigger.js';
 import { turnRepository, wecomTurnEnvelope, wecomTurnRequest } from './turn-request.js';
+import { saveWecomAttachments, discardWecomAttachments, WecomMediaError, WECOM_MEDIA_MAX_BYTES, WECOM_MEDIA_MAX_ITEMS, type WecomLocalAttachment } from '../media.js';
 import { taskCardActionsExpired } from './card-events.js';
 import { isSlashSessionGone } from '../core-client.js';
 import type { WecomInboundMessage, WecomTemplateCard } from '../../protocol/types.js';
 import type { WecomAdmissionOutcome } from '../../contract/dashboard-dto.js';
 import type { Task, WecomBridgePolicy } from './types.js';
-import type { WecomBridge } from '../bridge.js';
+import type { WecomBridge, WecomInflightMediaAdmission } from '../bridge.js';
 
 export function admission(this: WecomBridge, outcome: WecomAdmissionOutcome, message: WecomInboundMessage): void {
   try {
@@ -135,7 +136,19 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
   const policy = this.policy();
   const message = wecomCommandMessage(inbound, name => gatewayHandlesCommand(policy, name));
   stopBesideTheLane.call(this, message);
-  return this.enqueue(async () => {
+  // Register before the lane wait: a stop must also cover a media message still
+  // queued behind another user's download. The entry is removed on every settle.
+  const admission: WecomInflightMediaAdmission | undefined = this.options.media
+    && (message.attachments.length || message.quote?.attachments?.length)
+    ? {
+      userId: message.userId,
+      chatType: message.chatType,
+      conversationId: message.conversationId,
+      controller: new AbortController(),
+    }
+    : undefined;
+  if (admission) this.mediaAdmissions.add(admission);
+  const queued = this.enqueue(async () => {
     if (this.halted) {
       this.admission('halted', message);
       return;
@@ -163,12 +176,20 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
       return;
     }
     const turn = turnText.call(this, ctx, passthrough);
+    // Images and files are taken only when this gateway knows where its core
+    // reads them (options.media). Without it, as before media support: a message
+    // that carries media is refused, and the media of a quoted message is ignored.
+    const media = this.options.media
+      ? [...message.attachments, ...(message.quote?.attachments ?? []).map(item => ({ ...item, quoted: true }))]
+      : [];
     // Identity challenges are control-plane material, including platform replays after verification.
     if (/^BOTMUX-ID-[A-Fa-f0-9]{32}$/.test(ctx.text)
       || (ctx.text.startsWith('/') && !turn.commandTrigger && !turn.summary && ctx.text !== '/start')
-      || !ctx.text
-      || message.attachments.length) {
-      await refuseTurn.call(this, ctx, 'unsupported', '目前支持文字对话及 /status、/stop、/restart。图片、文件、话题和飞书工具暂不支持。');
+      || (!ctx.text && !media.length)
+      || (message.attachments.length && !this.options.media)) {
+      await refuseTurn.call(this, ctx, 'unsupported', this.options.media
+        ? '目前支持文字、图片和文件，以及 /status、/stop、/restart。话题和飞书工具暂不支持。'
+        : '目前支持文字对话及 /status、/stop、/restart。图片、文件、话题和飞书工具暂不支持。');
       return;
     }
     if (ctx.active) {
@@ -180,8 +201,60 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
       await refuseTurn.call(this, ctx, 'busy', '会话已暂停或管理操作尚未确认，请先在Dashboard恢复或检查会话。');
       return;
     }
-    await admitTask.call(this, ctx, turn, sessionId);
+    if (media.length && this.options.media && admission) {
+      try {
+        let attachments: WecomLocalAttachment[];
+        try {
+          if (admission.stopKey) {
+            // Cancelled while still queued behind another lane job: do not even
+            // start the download; the queued /stop command owns the reply.
+            this.stopCancelledAdmissions.add(admission.stopKey);
+            return;
+          }
+          attachments = await saveWecomAttachments(message.messageId, media, {
+            ...this.options.media,
+            signal: admission.controller.signal,
+          });
+        } catch (error) {
+          if (admission.stopKey) {
+            // The user stopped while the download was failing/slow: report the
+            // cancellation from the queued /stop command, not a download error.
+            this.stopCancelledAdmissions.add(admission.stopKey);
+            return;
+          }
+          this.options.log?.(`[wecom] 消息附件未能保存：${error instanceof Error ? error.message : String(error)}`);
+          await refuseTurn.call(this, ctx, 'unsupported', mediaRefusal(error));
+          return;
+        }
+        if (admission.stopKey) {
+          // /stop arrived during the download: drop the bytes and never admit.
+          // The queued /stop command owns the user-facing reply.
+          discardWecomAttachments(attachments);
+          this.stopCancelledAdmissions.add(admission.stopKey);
+          return;
+        }
+        await admitTask.call(this, ctx, turn, sessionId, attachments, admission);
+      } finally {
+        this.mediaAdmissions.delete(admission);
+      }
+    } else {
+      await admitTask.call(this, ctx, turn, sessionId);
+    }
   });
+  return admission
+    ? queued.finally(() => { this.mediaAdmissions.delete(admission); })
+    : queued;
+}
+
+/** What the user is told when the media of a message could not be taken. */
+function mediaRefusal(error: unknown): string {
+  if (error instanceof WecomMediaError && error.reason === 'too_many') {
+    return `一条消息最多带 ${WECOM_MEDIA_MAX_ITEMS} 个图片或文件，请分开发送。`;
+  }
+  if (error instanceof WecomMediaError && error.reason === 'too_large') {
+    return `图片或文件太大，单个最多 ${Math.floor(WECOM_MEDIA_MAX_BYTES / 1024 / 1024)} MB。`;
+  }
+  return '图片或文件下载失败，请重新发送（企业微信的下载链接 5 分钟内有效）。';
 }
 
 /**
@@ -192,21 +265,38 @@ function stopBesideTheLane(this: WecomBridge, message: WecomInboundMessage): voi
   // Persist cancellation immediately even while the normal queue awaits network I/O.
   // JavaScript state writes are synchronous; no read-modify-write crosses this save.
   const eventKey = messageKey(this, message);
-  if (!this.halted
-    && !this.poisoned
-    && !this.state.seen[eventKey]
-    && !this.state.tasks[eventKey]
-    && this.allowed(message.userId)
-    && message.text.trim().toLowerCase() === '/stop') {
-    const route = this.routeForMessage(message);
-    const task = Object.values(this.state.tasks).find(item => item.route === route && !item.delivered);
-    if (task && task.message.userId === message.userId) {
-      task.stopRequested = true;
-      if (!task.dispatchAttempted && !task.sessionId) {
-        task.result = '任务已停止。';
-      }
-      this.save();
+  if (this.halted
+    || this.poisoned
+    || this.state.seen[eventKey]
+    || this.state.tasks[eventKey]
+    || message.text.trim().toLowerCase() !== '/stop') {
+    return;
+  }
+  const candidates = [...this.mediaAdmissions].filter(item => !item.stopKey
+    && item.userId === message.userId
+    && item.chatType === message.chatType
+    && item.conversationId === message.conversationId);
+  if (candidates.length && this.capability(message, false) !== 'denied') {
+    // Cancel every admission already received for this requester in this
+    // conversation, whether still queued or currently downloading. Messages
+    // received later are not in this snapshot and are unaffected.
+    for (const admission of candidates) {
+      admission.stopKey = eventKey;
+      admission.controller.abort();
     }
+    return;
+  }
+  if (!this.allowed(message.userId)) {
+    return;
+  }
+  const route = this.routeForMessage(message);
+  const task = Object.values(this.state.tasks).find(item => item.route === route && !item.delivered);
+  if (task && task.message.userId === message.userId) {
+    task.stopRequested = true;
+    if (!task.dispatchAttempted && !task.sessionId) {
+      task.result = '任务已停止。';
+    }
+    this.save();
   }
 }
 
@@ -387,7 +477,8 @@ const INBOUND_COMMANDS: readonly InboundCommand[] = [
   // /stop of a task someone else started.
   {
     when(ctx) {
-      return ctx.command === '/stop' && !!ctx.active && ctx.active.message.userId !== ctx.message.userId;
+      return ctx.command === '/stop' && !!ctx.active && ctx.active.message.userId !== ctx.message.userId
+        && !this.stopCancelledAdmissions.has(messageKey(this, ctx.message));
     },
     async handle(ctx) {
       await saveThenReply.call(this, ctx, '当前任务由其他成员发起，请由发起人停止任务。');
@@ -557,7 +648,13 @@ async function stopCommand(this: WecomBridge, ctx: InboundContext): Promise<void
   const { active } = ctx;
   this.admission('command', ctx.message);
   this.save();
-  if (active) {
+  let reply: string;
+  if (this.stopCancelledAdmissions.delete(messageKey(this, ctx.message))) {
+    // This very /stop cancelled a media message during its download, before
+    // its task existed. Checked first: a task or member that shows up on the
+    // route meanwhile does not take this receipt, nor is it stopped by it.
+    reply = '已停止该消息的处理。';
+  } else if (active) {
     active.stopRequested = true;
     this.save();
     if (!active.sessionId && !active.triggerId && !active.dispatchAttempted) {
@@ -568,8 +665,11 @@ async function stopCommand(this: WecomBridge, ctx: InboundContext): Promise<void
         await this.options.core.interrupt(active.sessionId, active.triggerId);
       } catch { /* poll authoritative terminal state */ }
     }
+    reply = '已请求停止当前任务。';
+  } else {
+    reply = '当前没有运行中的任务。';
   }
-  await this.options.transport.reply(ctx.message, active ? '已请求停止当前任务。' : '当前没有运行中的任务。');
+  await this.options.transport.reply(ctx.message, reply);
 }
 
 /** A configured CLI command, passed to the route's idle session at most once. */
@@ -626,17 +726,43 @@ function turnText(this: WecomBridge, ctx: InboundContext, passthrough: string[])
  * session: the task with its frozen request is saved before anything is sent,
  * then the "正在处理…" stream card opens.
  */
-async function admitTask(this: WecomBridge, ctx: InboundContext, turn: TurnText, sessionId: string | undefined): Promise<void> {
+async function admitTask(
+  this: WecomBridge,
+  ctx: InboundContext,
+  turn: TurnText,
+  sessionId: string | undefined,
+  attachments?: WecomLocalAttachment[],
+  admission?: WecomInflightMediaAdmission,
+): Promise<void> {
   const { message, route, key } = ctx;
-  const { summary, promptText } = turn;
+  const { summary } = turn;
+  const promptText = turn.promptText || (attachments?.length ? '（这条消息只有图片或文件，没有文字）' : turn.promptText);
   const policy = this.policy();
   const userText = policy.senderTag === false ? promptText : `[企业微信用户 ${message.userId}]\n${promptText}`;
   const repository = await turnRepository.call(this, { route, message, key, policy, sessionId });
+  // A /stop that arrived during the (possibly peer) repository lookup wins over
+  // admission: drop the files and stay silent; the queued stop command replies.
+  if (attachments?.length && admission?.stopKey) {
+    discardWecomAttachments(attachments);
+    this.stopCancelledAdmissions.add(admission.stopKey);
+    return;
+  }
+  // Session control (suspend / management confirm) can commit its lock while the
+  // media downloads or the repository is scanned; the pre-download check in
+  // receive() ran before that. Re-check the captured session before creating
+  // the task, otherwise a suspended session still gets a trigger.
+  if (sessionId && this.state.sessionLocks?.[sessionId]) {
+    if (attachments?.length) discardWecomAttachments(attachments);
+    await saveThenReply.call(this, ctx, '会话已暂停或管理操作尚未确认，请先在Dashboard恢复或检查会话。');
+    return;
+  }
   if ('refusal' in repository) {
+    if (attachments?.length) discardWecomAttachments(attachments);
     await saveThenReply.call(this, ctx, repository.refusal);
     return;
   }
   if (!nativeReserve(this.state.native!, policy, message, key, Date.now())) {
+    if (attachments?.length) discardWecomAttachments(attachments);
     await saveThenReply.call(this, ctx, '当前对话额度已用完。');
     return;
   }
@@ -647,6 +773,7 @@ async function admitTask(this: WecomBridge, ctx: InboundContext, turn: TurnText,
     policy,
     sessionId,
     selected: repository.selected,
+    attachments,
   });
   // The admission notice is recorded with the task, so the end of the turn
   // closes what was actually opened, whatever the policy is by then.
@@ -662,11 +789,14 @@ async function admitTask(this: WecomBridge, ctx: InboundContext, turn: TurnText,
     model: frozen.model,
     admissionNotice,
     workingDirectory: frozen.workingDirectory,
+    ...(attachments?.length ? { attachments } : {}),
   };
   if (summary?.cursor) {
     (this.state.summaryCursors ??= {})[route] = summary.cursor;
   }
   this.save();
+  // The task exists now: a /stop from here on finds and stops it like any task.
+  if (admission) this.mediaAdmissions.delete(admission);
   this.admission('accepted', message);
   // A failed acknowledgement must never remove durable admission.
   try {

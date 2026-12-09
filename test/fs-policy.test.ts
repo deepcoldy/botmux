@@ -707,6 +707,8 @@ describe('buildFsPolicy', () => {
     // own BOT_HOME rw + own attachments ro (allow-listed elsewhere)
     expect(accessForPath(p.rules, '/Users/u/.botmux/bots/cli_self/claude/x').access).toBe('readWrite');
     expect(accessForPath(p.rules, '/Users/u/.botmux/data/attachments/cli_self/m/f.pdf').access).toBe('readWrite'); // botmux quoted downloads here
+    expect(accessForPath(p.rules, '/Users/u/.botmux/data/host-attachments/cli_self/m/f.pdf').access).toBe('readOnly'); // host downloads are immutable in-sandbox
+    expect(accessForPath(p.rules, '/Users/u/.botmux/data/host-attachments/cli_other/m/f.pdf').access).toBe('deny');
     // ── everything else under ~/.botmux is DENY-BY-DEFAULT ('none') — no umbrella ──
     // credentials (codex critical finding): config.json voice keys, .env, webhook master key
     expect(accessForPath(p.rules, '/Users/u/.botmux/config.json').access).toBe('deny');
@@ -900,7 +902,16 @@ describe('buildFsPolicy', () => {
     expect(accessForPath(p.rules, '/Users/u/.botmux/data/session-stores/cli_other').access).toBe('deny');
     expect(accessForPath(p.rules, '/Users/u/.botmux/data/session-stores/cli_other/sessions.db').access).toBe('deny');
     expect(accessForPath(p.rules, '/Users/u/.botmux/data/attachments/cli_self/m1/f.pdf').access).toBe('readWrite');
+    expect(accessForPath(p.rules, '/Users/u/.botmux/data/host-attachments/cli_self/m1/f.pdf').access).toBe('readOnly');
+    expect(accessForPath(p.rules, '/Users/u/.botmux/data/host-attachments/cli_other/m1/f.pdf').access).toBe('deny');
     expect(accessForPath(p.rules, '/Users/u/.botmux/data/attachments/cli_other/m1/f.pdf').access).toBe('deny');
+  });
+
+  it('host attachments stay read-only even when user sandboxPaths try to reopen them writable', () => {
+    const p = buildFsPolicy(ctx({
+      userPaths: { readWrite: ['/Users/u/.botmux/data/host-attachments/cli_self/m'] },
+    }));
+    expect(accessForPath(p.rules, '/Users/u/.botmux/data/host-attachments/cli_self/m/f.pdf').access).toBe('readOnly');
   });
 
   it('own role-library subtree is rw (enumerate/switch/create roles + post-switch knowledge writes); sibling bots’ libraries stay uncovered', () => {
@@ -1531,6 +1542,14 @@ describe('no-Lark-transport credential profile (larkTransportEnabled=false)', ()
     authPaths: ['/Users/u/.codex'],               // REAL codex-app CLI login/state surface
     ...o,
   }));
+
+  it('grants host attachments read-only under no-transport, without allowing user paths to reopen them', () => {
+    const p = noTransport({
+      userPaths: { readWrite: ['/Users/u/.botmux/data/host-attachments/cli_self/m'] },
+    });
+    expect(accessForPath(p.rules, '/Users/u/.botmux/data/host-attachments/cli_self/m/f.pdf').access).toBe('readOnly');
+    expect(accessForPath(p.rules, '/Users/u/.botmux/data/host-attachments/cli_other/m/f.pdf').access).toBe('deny');
+  });
 
   it('grants the OWN statusline snapshot dir readWrite under no-transport too (siblings stay closed)', () => {
     const p = noTransport({ workingDir: '/Users/u/proj' });
@@ -2348,6 +2367,7 @@ describe('buildFsPolicy — assistant mode (per-owner USER_HOME)', () => {
     botHome: `${botHome}/users/${owner}`,
     workingDir: `${botHome}/users/${owner}/work`,
     attachmentsBucket: `${sd}/attachments/cli_self/u/${owner}`,
+    hostAttachmentsBucket: `${sd}/host-attachments/cli_self/u/${owner}`,
     assistantMode: true,
     // 助理模式不授角色库：worker 传 undefined（这里 ctx 默认就没有 roleLibrarySubtree）。
   });
@@ -2409,6 +2429,13 @@ describe('buildFsPolicy — assistant mode (per-owner USER_HOME)', () => {
     expect(accessForPath(p.rules, `${sd}/attachments/cli_self/u/${A}/om_1/a.png`).access).toBe('readWrite');
     expect(accessForPath(p.rules, `${sd}/attachments/cli_self/u/${B}/om_2/b.png`).access).toBe('deny');
     expect(accessForPath(p.rules, `${sd}/attachments/cli_self/om_3/c.png`).access).toBe('deny');
+  });
+
+  it('host attachments: only the owner host-only bucket is exposed, and always read-only', () => {
+    const p = buildFsPolicy(ownerCtx(A));
+    expect(accessForPath(p.rules, `${sd}/host-attachments/cli_self/u/${A}/om_1/a.png`).access).toBe('readOnly');
+    expect(accessForPath(p.rules, `${sd}/host-attachments/cli_self/u/${B}/om_2/b.png`).access).toBe('deny');
+    expect(accessForPath(p.rules, `${sd}/host-attachments/cli_self/om_3/c.png`).access).toBe('deny');
   });
 
   it('without attachmentsBucket the whole per-bot bucket stays readWrite (non-assistant behaviour unchanged)', () => {

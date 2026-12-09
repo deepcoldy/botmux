@@ -47983,8 +47983,10 @@ async function spawnCliBody(
     // 目录（记录是 tmp+rename 原子写，外加同目录的 .lock），先建好给 bwrap 当 bind 源。
     try { mkdirSync(turnSendLedgerSessionDir(dataDir, cfg.sessionId), { recursive: true, mode: 0o700 }); } catch { /* */ }
     try { mkdirSync(join(dataDir, 'attachments', cfg.larkAppId), { recursive: true }); } catch { /* */ }
+    try { mkdirSync(join(dataDir, 'host-attachments', cfg.larkAppId), { recursive: true, mode: 0o700 }); } catch { /* */ }
     if (assistantUserHomeDir !== undefined) {
       try { mkdirSync(assistantAttachmentsBucket(dataDir, cfg.larkAppId, assistantOwner!), { recursive: true, mode: 0o700 }); } catch { /* */ }
+      try { mkdirSync(join(dataDir, 'host-attachments', cfg.larkAppId, 'u', assistantOwner!), { recursive: true, mode: 0o700 }); } catch { /* */ }
     }
     // Adapter-declared whole-DIRECTORY state roots that the fs-policy bind-
     // mounts readWrite (cursor ~/.cursor, antigravity ~/.gemini). bwrap cannot
@@ -48332,7 +48334,11 @@ async function spawnCliBody(
       // 个人助理模式：owner 的 USER_HOME 当 botHome 授 rw；真 BOT_HOME 留在 botmux 根 deny 里。
       botHome: canonical(assistantUserHomeDir ?? ownBotHome!),
       ...(assistantUserHomeDir !== undefined
-        ? { attachmentsBucket: assistantAttachmentsBucket(canonical(dataDir), cfg.larkAppId, assistantOwner!), assistantMode: true }
+        ? {
+          attachmentsBucket: assistantAttachmentsBucket(canonical(dataDir), cfg.larkAppId, assistantOwner!),
+          hostAttachmentsBucket: join(canonical(dataDir), 'host-attachments', cfg.larkAppId, 'u', assistantOwner!),
+          assistantMode: true,
+        }
         : {}),
       // Resolved above (gated on larkTransportEnabled). roleLibrarySubtree() does
       // the existence + canonicalization + "must be a real dir, not a symlink"

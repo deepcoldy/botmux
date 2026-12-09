@@ -307,11 +307,14 @@ worker spawnCli
 - 判「这个 bot 的会话要不要扣密钥」统一走 `sandboxWithholdsBotSecret(botCfg)`（按 `resolveSandboxMode`
   含 env 强制后的实际沙盒档判），冻结、会议接收、工作流快照都用它。
 - 附件下载的目录校验在 mkdir **之前**做（否则 mkdir -p 会顺着被换的祖先建到外面），校验通过的目录
-  identity（dev/ino + 根内）一路带到最终 rename 前再核一次——等待网络那段是攻击窗口；macOS 另把
-  开关打开时 `attachments/<appId>` 对沙盒改成**只读**（两个平台）：这时桶的唯一写者是宿主（入站消息；
-  中转的 `quoted` 落在宿主私有的 relay-attachments），沙盒不再能在宿主「校验→open/rename」两个系统调用
-  之间换目录——这是路径式检查关不掉的跨进程竞态，只读直接消灭这一类。Range 下载的暂存文件在校验后
-  同步打开、暂存名与目标文件名无关（避免 NAME_MAX）。开关关着时桶仍可写（原有设计），上述守卫只是缩小窗口。
+  identity（dev/ino + 根内）一路带到最终 rename 前再核一次——等待网络那段是攻击窗口。宿主直接下载默认落在
+  独立的 `host-attachments/<appId>`，两个平台都对沙盒**强制只读**，用户 `sandboxPaths` 的更深可写授权也不能重新打开；
+  原 `attachments/<appId>` 只保留给沙盒内 `quoted` 等确实需要自己写桶的流程。宿主不再往这个可写桶下载，因而
+  「校验→open/rename」之间换目录的跨进程竞态在结构上不成立；relay 覆盖仍让两个根指向同一个宿主私有目录。
+  所有 direct sandbox 还统一 `cap-drop ALL + disable-userns`：命名空间 root 没有 `CAP_SYS_ADMIN`，不能把只读
+  bind remount 成可写（真实 bwrap 回归同时检查 remount 与宿主写回，不能只检查 argv 里有 `--ro-bind`）。
+  `sandboxWithholdBotSecret` 打开时共享桶也保持只读。Range 下载的暂存文件在校验后同步打开、暂存名与目标文件名无关
+  （避免 NAME_MAX）。
 
 **沙盒目录的生命周期**（oncall / scratch / 仅凭据隔离一致，`<数据目录>/sandboxes/<会话>`）：
 
@@ -493,7 +496,7 @@ fs-policy 模型下 agent 在 **readWrite 白名单区（含 workingDir）直接
 用户文档见 docs-site `assistant-mode.md`，设计见 `docs/design/2026-11-20-assistant-mode.md`。这里只记沙盒与凭证层的事实。
 
 - 只在 `sandbox: true`（oncall 白名单）下工作；`off` / `scratch` 一律拒绝 spawn（worker 侧 fail-closed，不退回共享目录）。worker-pool 每次 fork 前还会重新核对归属表：会话没有 owner、或归属已变（管理员换人 / 主人退群）→ 拒绝。
-- fs-policy 的 `botHome` 传的是主人的 `USER_HOME = <BOT_HOME>/users/<open_id>`，所以真 `BOT_HOME`（含 bot 级 `claude/` 与别人的 `users/*`）留在 botmux 根的 deny 里；`roleLibrarySubtree` 为空（不授角色库）；新增 ctx `attachmentsBucket`，把整 bot 的 `attachments/<appId>` readWrite 换成 `attachments/<appId>/u/<open_id>`。`session-stores/<appId>` **不授**（sessions.db 里存着每个会话最近一条用户输入，不是纯元数据）；CLI 经 `dashboard-daemons` 发现 daemon、走 IPC 解析会话，`botmux list` 在助理沙盒里为空；真 BOT_HOME（含明文 app secret 的 `send-cred.json`）与 lark-cli 自己的 `appsecret_<appId>.enc` + 主密钥都不给——拿到任一个就能自己换 tenant token，绕过下面的 IPC 闸。助理模式隐含 `sandboxWithholdBotSecret`（`sandboxWithholdsBotSecret()` 与 bot-registry 规范化两处都认 `assistantMode`）：`botmux send` / `history` / `quoted` 经 outbox 由宿主代执行（见上文 session-tool 中转），`quoted` 的附件在宿主上落 `relay-attachments/<appId>/u/<open_id>/…` 再回传；`botmux list` 要读会话库，仍不可用。
+- fs-policy 的 `botHome` 传的是主人的 `USER_HOME = <BOT_HOME>/users/<open_id>`，所以真 `BOT_HOME`（含 bot 级 `claude/` 与别人的 `users/*`）留在 botmux 根的 deny 里；`roleLibrarySubtree` 为空（不授角色库）；新增 ctx `attachmentsBucket`，把整 bot 的 `attachments/<appId>` readWrite 换成 `attachments/<appId>/u/<open_id>`；宿主下载另走 `hostAttachmentsBucket` 对应的 `host-attachments/<appId>/u/<open_id>`，该 owner 只读区与其它 owner 隔离且不能由用户路径重新打开写入。`session-stores/<appId>` **不授**（sessions.db 里存着每个会话最近一条用户输入，不是纯元数据）；CLI 经 `dashboard-daemons` 发现 daemon、走 IPC 解析会话，`botmux list` 在助理沙盒里为空；真 BOT_HOME（含明文 app secret 的 `send-cred.json`）与 lark-cli 自己的 `appsecret_<appId>.enc` + 主密钥都不给——拿到任一个就能自己换 tenant token，绕过下面的 IPC 闸。助理模式隐含 `sandboxWithholdBotSecret`（`sandboxWithholdsBotSecret()` 与 bot-registry 规范化两处都认 `assistantMode`）：`botmux send` / `history` / `quoted` 经 outbox 由宿主代执行（见上文 session-tool 中转），`quoted` 的附件在宿主上落 `relay-attachments/<appId>/u/<open_id>/…` 再回传；`botmux list` 要读会话库，仍不可用。
 - CLI 数据目录（`CLAUDE_CONFIG_DIR`）= `<USER_HOME>/claude`。凭证副本经 `stripRefreshToken()`：`claudeAiOauth.refreshToken` 替换成 `botmux-assistant-mode-no-refresh`。会话只拿 AT 干活；AT 过期时它自己刷新失败、只伤自己这份副本，永远碰不到共享账号的 RT。**中央刷新分发脚本要把 glob 扩到 `bots/*/users/*/claude/.credentials.json`**（本机是 `~/.cred-keeper/hooks/on-refreshed-default.sh`），否则主人副本在 AT 到期后全部失效。
 - `assistantTemplateDir`（缺省 = bot 默认工作目录）在每次 spawn 前覆盖同步进 `work/`：模板有的覆盖、模板没有的保留；源端符号链接跳过，**目标端**任何一层是链接先删再写（owner 可写 work/，能把文件链到别人目录，worker 在宿主上跑不受沙盒约束），文件经 O_EXCL 临时名 + rename 落盘；模板目录不存在 → 拒绝 spawn。同理，冷启动前清掉 `USER_HOME/claude`、`USER_HOME/codex` 顶层的符号链接，凭证副本以 O_NOFOLLOW 原子写——否则 owner 把 `.credentials.json` / `settings.json` 链到共享 `~/.claude/` 就能让宿主替他改写全机共享登录或 hooks。
 - 宿主侧闸：`lark-tool-identity` IPC 的 `mode=bot` 对助理模式会话回 403；角色切换 IPC 回 403；`/cd` `/repo` 回「目录固定」；`botmux history --session-id` / `quoted` 只接受同一主人的会话、`quoted` 只接受本群消息；`botmux list` 只列同一主人。
