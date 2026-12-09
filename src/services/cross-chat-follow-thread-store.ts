@@ -35,8 +35,9 @@ export function effectiveCrossChatFollowThreadMode(input: {
   // session's own topic root, and keep plain same-chat --top-level broadcasts
   // unfollowed unless --follow-thread-at is explicitly passed.
   if (input.sourceScope === 'chat') return undefined;
-  const targetsOtherSameChatTopic = input.topLevel === true
-    || (!!input.intoRootMessageId && input.intoRootMessageId !== input.sourceRootMessageId);
+  const targetsOtherSameChatTopic = input.intoRootMessageId
+    ? input.intoRootMessageId !== input.sourceRootMessageId
+    : input.topLevel === true;
   if (!targetsOtherSameChatTopic) return undefined;
   if (input.noFollowThread) return 'off';
   return input.followThreadAt ? 'at' : undefined;
@@ -112,6 +113,57 @@ export function ensureCrossChatFollowThreadAtBinding(input: {
         followThreadEpoch: input.followThreadEpoch,
         turnId: input.sourceTurnId,
       });
+    });
+  } catch {
+    return false;
+  }
+}
+
+/** Restore routing metadata for an existing delivery without giving a late
+ * upsert/replay the authority of a fresh send. Fresh first writes deliberately
+ * use recordCrossChatFollowThreadBinding() and append unconditionally. Here a
+ * newer decision for the same root always wins: an old at cannot revive an off,
+ * and an old off cannot close a newer at. At recovery retains the established
+ * same-receipt enrichment and off/timestamp guards in ensure*(). */
+export function recoverCrossChatFollowThreadBinding(
+  dataDir: string,
+  sessionId: string,
+  marker: BridgeSendMarker,
+): boolean {
+  if (marker.deliveryKind !== 'detoured_send' || !marker.crossChatFollowThread || !marker.targetChatId) return true;
+  if (!marker.messageId && !marker.targetRootMessageId) return true;
+  if (marker.crossChatFollowThread === 'at' && marker.messageId) {
+    return ensureCrossChatFollowThreadAtBinding({
+      dataDir, sessionId, sentAtMs: marker.sentAtMs, messageId: marker.messageId,
+      targetChatId: marker.targetChatId,
+      ...(marker.targetRootMessageId ? { targetRootMessageId: marker.targetRootMessageId } : {}),
+      followThreadEpoch: marker.followThreadEpoch,
+      sourceTurnId: marker.turnId,
+    });
+  }
+  const canonicalRoot = marker.targetRootMessageId ?? marker.messageId;
+  const filePath = crossChatFollowThreadPath(dataDir, sessionId);
+  try {
+    mkdirSync(crossChatFollowThreadDir(dataDir), { recursive: true });
+    return withFileLockSync(filePath, () => {
+      if (existsSync(filePath)) {
+        for (const line of readFileSync(filePath, 'utf-8').split('\n')) {
+          if (!line.trim()) continue;
+          let record: BridgeSendMarker;
+          try { record = JSON.parse(line) as BridgeSendMarker; } catch { continue; }
+          if (record.sessionId === sessionId
+            && record.deliveryKind === 'detoured_send'
+            && record.targetChatId === marker.targetChatId
+            && record.followThreadEpoch === marker.followThreadEpoch
+            && (record.messageId === canonicalRoot || record.targetRootMessageId === canonicalRoot)) {
+            // Any existing decision is authoritative against recovery. A fresh
+            // off was already persisted before its provider effect; a late off
+            // upsert/replay may only fill a completely missing root binding.
+            return true;
+          }
+        }
+      }
+      return appendCrossChatFollowThreadBindingUnlocked(dataDir, sessionId, marker);
     });
   } catch {
     return false;

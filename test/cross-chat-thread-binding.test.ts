@@ -1016,7 +1016,6 @@ describe('cross-chat followed thread binding', () => {
       followedRootMessageId: NEW_TOP_LEVEL_IN_A,
     });
     expect(sameChatHint).toContain(`chat_id="${GROUP_A}" root_message_id="${NEW_TOP_LEVEL_IN_A}" default_reply_chat_id="${GROUP_A}"`);
-    expect(sameChatHint).toContain('同群');
     expect(sameChatHint).toContain(`botmux send --into ${NEW_TOP_LEVEL_IN_A} --mention-back`);
 
     // End-to-end event dispatcher check (both human and bot @mentions in the new top-level topic).

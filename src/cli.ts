@@ -486,6 +486,8 @@ import {
   hasBridgeReplyMarker,
   recordBridgeReplyMarker,
   recordBridgeReplyMarkerSnapshot,
+  recoverBridgeReplyMarker,
+  recoverBridgeReplyMarkerSnapshot,
   upsertBridgeReplyMarker,
   withBridgeReplyMarkerLock,
 } from './services/bridge-reply-marker.js';
@@ -14070,12 +14072,12 @@ async function cmdSend(
         responseKind: 'final' as const,
       };
       if (final.marker) {
-        recordBridgeReplyMarkerSnapshot({ ...final.marker, ...identity });
+        recoverBridgeReplyMarkerSnapshot({ ...final.marker, ...identity });
         return;
       }
       // Pre-upgrade ledger rows have no marker snapshot. Keep their legacy
       // recovery path, but never relabel the old delivery as auxiliary/progress.
-      recordBridgeReplyMarker({
+      recoverBridgeReplyMarker({
         ...identity,
         deliveryKind: detoured ? 'detoured_send' : 'current_session_send',
         content: catchupContent,
@@ -15613,7 +15615,7 @@ async function cmdSend(
     const markerSessionId = originSessionId ?? sid;
     const markerTurnId = replayMarkerTurnId;
     if (final.marker) {
-      recordBridgeReplyMarkerSnapshot({
+      recoverBridgeReplyMarkerSnapshot({
         ...final.marker,
         dataDir: resolveDataDir(),
         sessionId: markerSessionId,
@@ -15633,7 +15635,7 @@ async function cmdSend(
     });
     const nonPatchable = asVoice || isOriginDocCommentTurn || (customCard && !customFinal)
       || pureFile || pureVideo;
-    recordBridgeReplyMarker({
+    recoverBridgeReplyMarker({
       dataDir: resolveDataDir(), sessionId: markerSessionId,
       sentAtMs: final.sentAtMs ?? final.deliveredAtMs, messageId: final.messageId,
       deliveryKind: detoured ? 'detoured_send' : 'current_session_send',
@@ -16131,11 +16133,11 @@ async function cmdSend(
               turnId: markerTurnId,
             };
             if (final?.marker) {
-              recordBridgeReplyMarkerSnapshot({
+              (voiceDelivery.replayed ? recoverBridgeReplyMarkerSnapshot : recordBridgeReplyMarkerSnapshot)({
                 ...final.marker, ...identity, responseKind: 'final',
               });
             } else {
-              recordBridgeReplyMarker({
+              (voiceDelivery.replayed ? recoverBridgeReplyMarker : recordBridgeReplyMarker)({
                 ...voiceMarkerMetadata(),
                 ...identity,
                 ...(final ? { responseKind: 'final' as const } : {}),
@@ -16307,11 +16309,11 @@ async function cmdSend(
             turnId: originTurnId ?? exactDocTarget.turnId,
           };
           if (final?.marker) {
-            recordBridgeReplyMarkerSnapshot({
+            (docDelivery.replayed ? recoverBridgeReplyMarkerSnapshot : recordBridgeReplyMarkerSnapshot)({
               ...final.marker, ...identity, responseKind: 'final',
             });
           } else {
-            recordBridgeReplyMarker({
+            (docDelivery.replayed ? recoverBridgeReplyMarker : recordBridgeReplyMarker)({
               ...docMarkerMetadata(),
               ...identity,
               ...(final ? { responseKind: 'final' as const } : {}),
