@@ -434,9 +434,13 @@ export function reasoningEffortsForCliModel(
     // model follows the user's MCode default, which may be M3 or a custom
     // provider; neither an alias nor a substring proves effort support.
     // The `#variant` suffix is part of the launchable name: new ACP ad values
-    // are `provider/model[#variant]`, and `thinking` / `none-thinking` are
-    // the verified variants for M3.1-Flash (see minimax-acp model selection).
-    return /^(?:minimax\/)?MiniMax-M3\.1-Flash(?:#(?:thinking|none-thinking))?$/.test(model?.trim() ?? '')
+    // are `provider/model[#variant]`, and `#thinking` is the verified
+    // thinking variant for M3.1-Flash (see minimax-acp model selection).
+    // `#none-thinking` is deliberately not matched: upstream
+    // @minimax-ai/code@0.8.4 declares variants["none-thinking"].thinking as
+    // disabled, so ACP offers no thinkingEffort for it and a level selected
+    // here would never take effect.
+    return /^(?:minimax\/)?MiniMax-M3\.1-Flash(?:#thinking)?$/.test(model?.trim() ?? '')
       ? MINIMAX_REASONING_EFFORTS : [];
   }
   return [];
