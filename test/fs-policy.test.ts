@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import {
   buildFsPolicy,
   mergeFsRules,
@@ -16,6 +17,8 @@ import {
   computeNoTransportAuthorityRoots,
   larkCliLinuxStorePath,
   larkCliChildDataRoot,
+  allowsLarkCliOwnKeys,
+  resolveSandboxLarkCliDataDirPin,
   resolveLarkCliLinuxStoreDir,
   cleanPosixAbsPath,
   FsPolicyConfigError,
@@ -47,6 +50,87 @@ const ctx = (o: Partial<FsPolicyContext> = {}): FsPolicyContext => ({
   botHome: '/Users/u/.botmux/bots/cli_self',
   redirectedCliData: true,
   ...o,
+});
+
+describe('Linux 沙箱 lark-cli 数据根', () => {
+  const sandboxHome = '/home/u';
+  const defaultRoot = sandboxHome + '/.local/share';
+  function pin(rawEnvDataDir: string | undefined, allowDefaultUnset = true) {
+    return resolveSandboxLarkCliDataDirPin({
+      rawEnvDataDir, canonicalStore: resolveLarkCliLinuxStoreDir(rawEnvDataDir, sandboxHome),
+      sandboxHome, allowDefaultUnset,
+    });
+  }
+
+  it.each([undefined, ''])('宿主值 %j 允许普通会话的 wrapper 选用数据根', raw => {
+    expect(pin(raw)).toEqual({ mode: 'unset', reason: 'default-unset' });
+  });
+
+  it('HOME 为根目录时默认数据根为 /.local/share', () => {
+    expect(resolveSandboxLarkCliDataDirPin({
+      rawEnvDataDir: undefined, canonicalStore: '/.local/share/lark-cli', sandboxHome: '/', allowDefaultUnset: true,
+    })).toEqual({ mode: 'unset', reason: 'default-unset' });
+  });
+
+  it.each([
+    [defaultRoot, defaultRoot], ['/data/custom', '/data/custom'], ['/data/other/../custom', '/data/custom'],
+    ['relative', defaultRoot], ['~/relative', defaultRoot], ['/invalid/\x01root', defaultRoot],
+  ])('显式宿主值 %j 固定为 %s', (raw, path) => {
+    expect(pin(raw)).toEqual({ mode: 'set', path });
+  });
+
+  it.each([
+    { larkTransportEnabled: false }, { withholdSendCredential: true }, { assistantMode: true },
+  ])('受限会话 %j 固定到默认根', flags => {
+    expect(pin(undefined, allowsLarkCliOwnKeys(flags))).toEqual({ mode: 'set', path: defaultRoot });
+  });
+
+  it('分别处理 HOME、默认数据根、自定义数据根及异名叶子的 symlink', () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'lark-pin-')));
+    const home = join(root, 'home');
+    const alias = join(root, 'home-link');
+    const share = join(home, '.local/share');
+    const data = join(root, 'data');
+    const decide = (rawEnvDataDir?: string) => resolveSandboxLarkCliDataDirPin({
+      rawEnvDataDir, sandboxHome: realpathSync(alias), allowDefaultUnset: true,
+      canonicalStore: realpathSync(resolveLarkCliLinuxStoreDir(rawEnvDataDir, alias)),
+    });
+    try {
+      mkdirSync(join(share, 'lark-cli'), { recursive: true });
+      symlinkSync(home, alias);
+      expect(decide()).toEqual({ mode: 'unset', reason: 'default-unset' });
+
+      mkdirSync(join(data, 'lark-cli'), { recursive: true });
+      rmSync(share, { recursive: true });
+      symlinkSync(data, share);
+      expect(decide()).toEqual({ mode: 'set', path: data });
+      expect(decide(share)).toEqual({ mode: 'set', path: data });
+
+      rmSync(join(data, 'lark-cli'), { recursive: true });
+      mkdirSync(join(root, 'keys'));
+      symlinkSync(join(root, 'keys'), join(data, 'lark-cli'));
+      expect(decide(share)).toEqual({ mode: 'unset', reason: 'non-lark-cli-leaf' });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([true, false])('自定义根与默认库物理路径同时受保护，transport=%s', larkTransportEnabled => {
+    const custom = '/data/custom/lark-cli';
+    const physicalDefault = '/data/share/lark-cli';
+    const policy = buildFsPolicy(ctx({
+      platform: 'linux', homeDir: sandboxHome, larkTransportEnabled,
+      larkCliLinuxStore: custom, larkCliLinuxDefaultStore: physicalDefault,
+      userPaths: { readOnly: ['/data'] },
+    }));
+    for (const store of [defaultRoot + '/lark-cli', physicalDefault, custom]) {
+      expect(accessForPath(policy.rules, store).access).toBe('deny');
+      expect(accessForPath(policy.rules, store + '/appsecret_cli_other.enc').access).toBe('deny');
+      for (const name of ['master.key', 'appsecret_cli_self.enc']) {
+        expect(accessForPath(policy.rules, store + '/' + name).access).toBe(larkTransportEnabled ? 'readOnly' : 'deny');
+      }
+    }
+  });
 });
 
 describe('ByteCloud protected ceilings', () => {
