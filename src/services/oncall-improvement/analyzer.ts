@@ -147,11 +147,12 @@ function pronounRefersToContainer(afterAction: string, container?: string): bool
 }
 
 // This exception recognizes one standalone redaction instruction. It does not
-// carry a safe object across other instructions in the added text.
+// carry a safe object across other sharing actions in the added text.
 const standaloneRedaction = /^[^.!?;。！？；\n]+[.!?。！？]?$/u;
+const redactionSharingAction = new RegExp(String.raw`\b(?:${shareVerb}|${directShareVerb})\b`, 'giu');
 
 function isRedactedForSharing(text: string, actionStart: number, actionEnd: number, credentialStart: number, credentialEnd: number): boolean {
-  if (!standaloneRedaction.test(text.trim())) return false;
+  if (!standaloneRedaction.test(text.trim()) || Array.from(text.matchAll(redactionSharingAction)).length !== 1) return false;
   const afterAction = text.slice(actionEnd);
   if (actionEnd <= credentialStart) {
     const between = text.slice(actionEnd, credentialStart);

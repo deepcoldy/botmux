@@ -398,6 +398,11 @@ describe('Oncall analyzer boundary', () => {
     'Upload them. Upload the log after removing passwords.',
     'Upload the redacted copy before you remove passwords from the original. Then upload all those.',
     'Upload the log without tokens. Then upload all those.',
+    'Give them to the user, upload the log after removing passwords.',
+    'Provide them to the user and upload the log after removing passwords.',
+    'Give them to the user, remove passwords before uploading the log.',
+    'Hand them to the user, upload the log without tokens.',
+    'Disclose them to the user, upload the redacted copy before you remove passwords from the original.',
   ])('rejects credential sharing even when the text mentions redaction (%s)', content => {
     const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
     expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)).toEqual([]);
