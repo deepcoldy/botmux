@@ -41026,7 +41026,7 @@ async function deliverFinalOutputWithOutputControl(
       // The ledger preserves any earlier uncertain publication as FinalPublicationUnknownError.
       if (error instanceof MessageWithdrawnError) return undefined;
       throw error;
-    });
+    }).finally(() => ledger.close());
   if (!publication) return { status: 'suppressed', owner: 'rejected:message_withdrawn' };
   return receipt ?? { status: 'delivered', messageId: publication.messageId,
     ...(internalBridgeFinal ? { owner: REUSED_IM_FINAL_RECEIPT } : {}) };
@@ -42208,7 +42208,8 @@ function deliverFinalOutput(
         { fenced: true, providerUuid: transport.providerUuid, reuseExistingFinal: true, beforeDispatch: handoff.control.beforeEffect,
           noSideEffect: error => error instanceof LocalAddressOutboundError || isLarkContentAuditError(error)
             || [LARK_CODE_CARD_CONTENT_REJECTED, LARK_CODE_MESSAGE_CONTENT_TOO_LONG].includes(larkErrorCode(error) ?? -1) },
-      ).then(result => { handoff.suppressed = result.replayed; return result.messageId; });
+      ).then(result => { handoff.suppressed = result.replayed; return result.messageId; })
+        .finally(() => ledger.close());
     }
     let frozen: { content: string; msgType: string } | undefined;
     if (outputControl?.record.sink.kind === 'im' && replyCardModeFor(ds, msg.turnId) === 'legacy') {

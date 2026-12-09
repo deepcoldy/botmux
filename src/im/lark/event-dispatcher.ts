@@ -39,6 +39,7 @@ import { stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, ex
 import { reportMentionDrop, type MentionDropReason } from './mention-drop-telemetry.js';
 import { matchesSubstituteKeywords } from '../../services/substitute-keywords.js';
 import { classifySubstituteIntent } from '../../core/plugins/substitute-intent/gateway.js';
+import { commitStagedCardRebind, rollbackStagedCardRebind } from '../../core/plugins/card-action-provenance.js';
 import { recordSubstituteRoute, type SubstituteRouteReason } from '../../services/substitute-route-audit.js';
 import { emitHookEvent, runGroupJoinCommand } from '../../services/hook-runner.js';
 import { isTraeLoginCallbackEvent } from '../../services/trae-login-message.js';
@@ -1902,18 +1903,47 @@ async function patchTimedOutCardActionResult(larkAppId: string, data: any, shape
   const card = shapedResult?.card ?? shapedResult?.deferredCard;
   if (!card) return;
   const raw = card.type === 'raw' ? card.data : card;
+  // Two-phase cross-plugin rebind token attached by the gateway on the raw
+  // envelope (not part of the Lark card body). Commit only after the update
+  // resolves; roll back (keep the old owner) on any failure or no-update.
+  const rebindToken = typeof (card as { provenanceRebindToken?: unknown })?.provenanceRebindToken === 'string'
+    ? (card as { provenanceRebindToken: string }).provenanceRebindToken
+    : undefined;
   const token = cardActionToken(data);
-  if (token) {
-    const delayedCard = delayedUpdateCardFromRaw(raw, cardActionOperatorOpenId(data));
-    if (delayedCard) {
-      await updateInteractiveCardByToken(larkAppId, token, delayedCard);
+  // The Lark update itself is the only condition that justifies discarding the
+  // staged rebind. Update failures roll the stage back (old owner stays).
+  try {
+    if (token) {
+      const delayedCard = delayedUpdateCardFromRaw(raw, cardActionOperatorOpenId(data));
+      if (delayedCard) {
+        await updateInteractiveCardByToken(larkAppId, token, delayedCard);
+      } else {
+        await patchMessageCard();
+      }
+    } else {
+      await patchMessageCard();
+    }
+  } catch (error) {
+    rollbackStagedCardRebind(rebindToken);
+    throw error;
+  }
+  // The card update is confirmed applied. Commit the rebind durably; if the
+  // provenance write fails, commitStagedCardRebind retains the stage and
+  // throws — do NOT roll back (the visible card is already the new content).
+  commitStagedCardRebind(rebindToken);
+
+  async function patchMessageCard(): Promise<void> {
+    if (!messageId) {
+      rollbackStagedCardRebind(rebindToken);
       return;
     }
+    const body = serializeRawCardForPatch(raw);
+    if (!body) {
+      rollbackStagedCardRebind(rebindToken);
+      return;
+    }
+    await updateMessage(larkAppId, messageId, body);
   }
-  if (!messageId) return;
-  const body = serializeRawCardForPatch(raw);
-  if (!body) return;
-  await updateMessage(larkAppId, messageId, body);
 }
 
 async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: EventHandlers): Promise<any> {
