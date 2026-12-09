@@ -82,7 +82,7 @@ import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskO
 import { createManagedAskControl, parseManagedAskControl } from './core/managed-ask-control.js';
 import { canSafelyReclaimWorkerForInstallChange, suspendWorkerAsync, cancelQueuedWorkerTurn } from './core/worker-pool.js';
 import { execFileSync, type ChildProcess } from 'node:child_process';
-import { SHARED_ROUTE, assertReplayWindow, createSharedRun, effectId, listSharedRuns, recordSharedReport, sharedKey, sharedEffectLock, sharedLaunchId, sharedRow, sharedSpec, sharedStatus, sharedTransaction } from './core/shared-dispatch.js';
+import { SHARED_ROUTE, assertReplayWindow, createSharedRun, effectId, listSharedRuns, mergeSharedErrorObservation, normalizeObservedError, normalizeSharedFailure, recordSharedReport, readSharedReport, sharedView, sharedKey, sharedEffectLock, sharedLaunchId, sharedRow, sharedSpec, sharedStatus, sharedTransaction } from './core/shared-dispatch.js';
 import { projectSharedRun } from './services/shared-dispatch-projection.js';
 import { acceptedDispatchBotAppIds } from './core/dispatch.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -104,7 +104,7 @@ import { normalizeSecretaryV2Action, SECRETARY_V2_ROUTE } from './secretary-v2/c
 import { SecretaryV2Error } from './secretary-v2/types.js';
 import { attestCurrentExecutionLoopbackPeer, resolveLoopbackPeerProcesses } from './core/current-actor-attestation.js';
 import { createBotProfileRefresher } from './services/bot-profile-refresh.js';
-import { lastKnownBotName } from './services/bot-display-name.js';
+import { createBotDisplayNameLookup, lastKnownBotName } from './services/bot-display-name.js';
 import { parseBotSteerDirective } from './core/bot-steer-directive.js';
 import {
   parseBotSessionDirective, findLatestClosedTopicSession, topicResumeBlockReason,
@@ -10706,6 +10706,16 @@ async function freezeV3RevisionArtifacts(
 function sharedDispatchStore() {
   return { dir: config.session.dataDir, secret: loadOrCreateDispatchReportBindingSecret(config.session.dataDir) };
 }
+/** Shared-card row names must follow the same priority as the rest of the UI:
+ *  bots.json displayName over the persisted Feishu name (the daemon has no
+ *  dashboard live-descriptor registry; profile refresh keeps bots-info current). */
+function sharedBotNameResolver(): (appId: string) => string | undefined {
+  try {
+    return createBotDisplayNameLookup({ configs: loadBotConfigsCached(), liveName: () => undefined, dataDir: config.session.dataDir });
+  } catch {
+    return () => undefined;
+  }
+}
 
 ipcRoute('POST', SHARED_ROUTE, async (req, res) => {
   let body: any;
@@ -10747,6 +10757,7 @@ ipcRoute('POST', SHARED_ROUTE, async (req, res) => {
         return { reportId: report.id, status: report.status, publication: report.publish.id ?? (report.publish.unknown ? 'unknown' : 'pending') };
       }
       if (run.sourceApp !== ds.larkAppId || run.sourceSession !== ds.session.sessionId || run.chat !== ds.chatId) throw new Error('source_mismatch');
+      if (body.op === 'read-report') return readSharedReport(run, body.row, body.reportId);
       if (!run.root.id && initial) {
         const beforeWrite = async () => { await fence(); assertReplayWindow(run.root); };
         run.root.id = await sendMessage(ds.larkAppId, ds.chatId, '📋 ' + run.title, 'text', effectId(run.id, 'root'), undefined, { beforeWrite });
@@ -10772,16 +10783,21 @@ ipcRoute('POST', SHARED_ROUTE, async (req, res) => {
             isWorkerAlive: isWorkflowWorkerAlive }).includes(row.target);
           row.timedOut = !row.accepted;
         }
-        if (typeof body.error === 'string') row.error = body.error.slice(0, 200);
-        else if (row.kickoff?.id) delete row.error;
+        if (typeof body.error === 'string') {
+          const errorText = normalizeObservedError(body.error);
+          const merged = mergeSharedErrorObservation(row, errorText, normalizeSharedFailure(body.failure, errorText));
+          row.error = merged.error;
+          row.failure = merged.failure;
+        } else if (row.kickoff?.id) {
+          delete row.error;
+          delete row.failure;
+        }
+        row.updatedAt = Date.now();
         save();
       } else if (!initial && body.op !== 'show') throw new Error('unknown_shared_operation');
-      return { runId: run.id, root: run.root.id, card: isDispatchTaskTreeCardEnabled() ? run.card?.id ?? 'pending' : 'disabled',
-        rows: run.rows.map(row => ({ target: row.target, startedAt: row.kickoff?.at, kickoff: row.kickoff?.id, accepted: row.accepted, timedOut: row.timedOut,
-          status: row.reports.at(-1)?.status, summary: row.reports.at(-1)?.content.slice(0, 200),
-          publications: row.reports.map(r => ({ reportId: r.id, messageId: r.publish.id, unknown: r.publish.unknown, error: r.publish.error, relay: r.relay })), error: row.error })) };
+      return sharedView(run, isDispatchTaskTreeCardEnabled(), turn);
     }, initial);
-    if (initial) await projectSharedRun(sharedDispatchStore(), initial.id, ds.larkAppId, getBot(ds.larkAppId).config.brand).catch(error => logger.warn(`[shared-dispatch] card: ${error}`));
+    if (initial) await projectSharedRun(sharedDispatchStore(), initial.id, ds.larkAppId, getBot(ds.larkAppId).config.brand, undefined, sharedBotNameResolver()).catch(error => logger.warn(`[shared-dispatch] card: ${error}`));
     return jsonRes(res, 200, { ok: true, ...result });
   } catch (e) { return jsonRes(res, 409, { ok: false, error: e instanceof Error ? e.message : 'shared_dispatch_failed' }); }
 });
@@ -38456,7 +38472,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     projectingSharedRuns = true;
     try {
       for (const id of listSharedRuns(config.session.dataDir, cfg.larkAppId)) {
-        try { if (!cfg.privateCard) await projectSharedRun(sharedDispatchStore(), id, cfg.larkAppId, cfg.brand); }
+        try { if (!cfg.privateCard) await projectSharedRun(sharedDispatchStore(), id, cfg.larkAppId, cfg.brand, undefined, sharedBotNameResolver()); }
         catch (error) { logger.warn(`[shared-dispatch:${id}] projection: ${error}`); }
       }
     } catch (error) { logger.warn(`[shared-dispatch] recovery: ${error}`); } finally { projectingSharedRuns = false; }
