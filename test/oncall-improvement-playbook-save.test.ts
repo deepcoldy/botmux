@@ -214,7 +214,7 @@ it.skipIf(process.platform !== 'linux').each(['owner', 'launch'] as const)('chec
   configPath = join(root, 'bots.json');
   const entry = {
     larkAppId: appId, larkAppSecret: 'fixture-secret', brand: 'feishu', cliId: 'codex', allowedUsers: [owner],
-    envPolicy: { mode: 'strict' },
+    envPolicy: { mode: 'strict' }, codexAuthSync: 'isolated',
     defaultOncall: { enabled: true, workingDir: root },
   };
   writeFileSync(configPath, JSON.stringify([entry]));
