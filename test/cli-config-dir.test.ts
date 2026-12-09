@@ -172,6 +172,26 @@ describe('resolveSessionCliConfigDir (daemon auxiliary entries)', () => {
     })).toBe("/pool home' with quote");
   });
 
+  it('keeps the bound Codex home authoritative over a /cli launch snapshot', () => {
+    // Worker spawn applies the adapter's snapshot-derived CODEX_HOME first and
+    // then applyCodexInstanceEnv overrides it with the binding home, so the
+    // auxiliary resume entries must resolve the same way.
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex',
+      agentFrozen: true,
+      cliLaunchSnapshot: { cliConfigDir: '/snapshot-dir' },
+      cliInstanceBinding: { codexHome: '/pool-home' },
+    })).toBe('/pool-home');
+    // An explicit snapshot null means "CLI default" for a plain /cli choice,
+    // but a pooled account binding still pins the account home.
+    expect(resolveSessionCliConfigDir({
+      cliId: 'codex',
+      agentFrozen: true,
+      cliLaunchSnapshot: { cliConfigDir: null },
+      cliInstanceBinding: { codexHome: '/pool-home' },
+    })).toBe('/pool-home');
+  });
+
   it('does not use a non-Codex binding as a config directory', () => {
     expect(resolveSessionCliConfigDir({
       cliId: 'claude-code',
