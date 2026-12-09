@@ -39110,6 +39110,36 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Dropped managed_turn_origin with mismatched sessionId`);
           break;
         }
+        // flushPrimary() can resume publications out of order across turns as
+        // well as within one execution. The authenticated contract sequence is
+        // worker-wide, so one generation-scoped high-water fences every older
+        // publication while per-execution revoke evidence fails closed on
+        // eviction. New turns and attempts naturally carry a higher sequence.
+        // Legacy workers without a contract remain on the ordered-IPC path.
+        const authenticatedContractSequence = Object.getOwnPropertyDescriptor(msg, 'botmuxAuthenticatedContractSequence');
+        const publicationSequence = authenticatedContractSequence?.enumerable === false
+          && typeof authenticatedContractSequence.value === 'number'
+          && Number.isSafeInteger(authenticatedContractSequence.value)
+          && authenticatedContractSequence.value >= 1
+          ? authenticatedContractSequence.value
+          : undefined;
+        if (publicationSequence !== undefined) {
+          let order = ds.managedTurnOriginContractOrder;
+          if (!order || order.workerGeneration !== workerGeneration) {
+            order = { workerGeneration, highestSequence: 0, publications: new Map() };
+            ds.managedTurnOriginContractOrder = order;
+          }
+          const executionPublication = order.publications.get(JSON.stringify([msg.turnId ?? null, msg.dispatchAttempt ?? null]));
+          if (publicationSequence <= order.highestSequence
+            || publicationSequence <= (executionPublication?.revokedSequence ?? 0)) {
+            logger.warn(`[${t}] Dropped managed_turn_origin with a non-increasing authenticated publication sequence`);
+            break;
+          }
+          // Advance at the authenticated boundary, before any later validation
+          // or file write can fail: an older delayed publication must not fill
+          // the gap left by a newer refused publication or a following revoke.
+          order.highestSequence = publicationSequence;
+        }
         // Async flushPrimary() can resume a managed_turn_origin after its own
         // revocation already ran (e.g. via the fail-closed backstop). Refuse to
         // reinstall a capability that this worker generation already revoked.
@@ -39220,6 +39250,18 @@ function setupWorkerHandlers(
             ? { preexistingProcessIdentities }
             : {}),
         };
+        if (publicationSequence !== undefined) {
+          ds.managedTurnOriginContractOrder!.current = {
+            capability: msg.capability,
+            ...(msg.turnId !== undefined ? { turnId: msg.turnId } : {}),
+            ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+            sequence: publicationSequence,
+          };
+        } else if (ds.managedTurnOriginContractOrder?.workerGeneration === (ds.workerGeneration ?? 0)) {
+          // A legacy installation has no authenticated order proof. Do not let
+          // metadata from an older contract origin describe this new token.
+          ds.managedTurnOriginContractOrder.current = undefined;
+        }
         ensureAutomaticTaskContinuationLease(ds, botCfg);
         const admitted = sessionController?.admittedExecution();
         if (admitted && admitted.turnId === identityTurnId
@@ -39237,6 +39279,20 @@ function setupWorkerHandlers(
         if (msg.sessionId !== ds.session.sessionId) {
           logger.warn(`[${t}] Dropped managed_turn_origin_revoked with mismatched sessionId`);
           break;
+        }
+        const authenticatedRevoke = Object.getOwnPropertyDescriptor(msg, 'botmuxAuthenticatedContractSequence');
+        const revokeSequence = authenticatedRevoke?.enumerable === false
+          && typeof authenticatedRevoke.value === 'number'
+          && Number.isSafeInteger(authenticatedRevoke.value)
+          && authenticatedRevoke.value >= 1
+          ? authenticatedRevoke.value
+          : undefined;
+        let contractOrder = ds.managedTurnOriginContractOrder;
+        if (revokeSequence !== undefined) {
+          if (!contractOrder || contractOrder.workerGeneration !== (ds.workerGeneration ?? 0)) {
+            contractOrder = { workerGeneration: ds.workerGeneration ?? 0, highestSequence: 0, publications: new Map() };
+            ds.managedTurnOriginContractOrder = contractOrder;
+          }
         }
         // Keep the daemon-authenticated schedule creator until the exact
         // turn_terminal edge. A fresh TUI can report its initial idle prompt
@@ -39269,6 +39325,25 @@ function setupWorkerHandlers(
             ds.revokedManagedOriginCapabilities.tokens.delete(ds.revokedManagedOriginCapabilities.tokens.values().next().value!);
           }
         }
+        const orderedCurrent = contractOrder?.workerGeneration === (ds.workerGeneration ?? 0)
+          ? contractOrder.current
+          : undefined;
+        const latestExecutionPublication = contractOrder?.workerGeneration === (ds.workerGeneration ?? 0)
+          ? contractOrder.publications.get(JSON.stringify([msg.turnId ?? null, msg.dispatchAttempt ?? null]))
+          : undefined;
+        // Record a current-token live revoke before any no-origin/channel early
+        // return, so delayed older publications cannot refill an empty slot.
+        const liveRevokeRequested = msg.capability !== undefined || (!msg.capability && !msg.policyCapability);
+        const revokeSupersedesLatest = revokeSequence !== undefined
+          && latestExecutionPublication !== undefined
+          && latestExecutionPublication.sequence < revokeSequence
+          && (msg.capability === undefined || msg.capability === latestExecutionPublication.capability)
+          && liveRevokeRequested;
+        if (revokeSupersedesLatest && latestExecutionPublication) {
+          latestExecutionPublication.revokedSequence = Math.max(
+            latestExecutionPublication.revokedSequence ?? 0, revokeSequence,
+          );
+        }
         // Same-worker IPC is ordered, but exact-match both authorities so a
         // delayed revoke can never clear a token already rotated by the next
         // turn. Live-send and policy authority are independent: a stale token
@@ -39295,7 +39370,19 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Ignored unbound stale managed turn origin revoke`);
           break;
         }
-        const revokeLive = unboundLiveRevoke
+        // A newer current-token revoke also retires an older installed origin
+        // even when the revoked capability was delayed and never installed.
+        const newerExecutionLiveRevoke = revokeSupersedesLatest
+          && orderedCurrent !== undefined
+          && latestExecutionPublication !== undefined
+          && orderedCurrent.sequence < latestExecutionPublication.sequence
+          && orderedCurrent.capability === origin.capability
+          && orderedCurrent.turnId === origin.turnId
+          && orderedCurrent.dispatchAttempt === origin.dispatchAttempt
+          && origin.turnId === msg.turnId
+          && origin.dispatchAttempt === msg.dispatchAttempt
+          && (msg.capability !== undefined || unboundLiveRevoke);
+        const revokeLive = unboundLiveRevoke || newerExecutionLiveRevoke
           || (msg.capability !== undefined && origin.capability === msg.capability);
         const revokePolicy = msg.policyCapability !== undefined
           && origin.policyCapability === msg.policyCapability;
@@ -39332,6 +39419,7 @@ function setupWorkerHandlers(
                 policyCapability: origin.policyCapability,
               }
             : undefined;
+          if (contractOrder?.current?.capability === origin.capability) contractOrder.current = undefined;
           // Reclaim proven identity material pinned by a background-held origin
           // whose foreground turn_terminal already ran.
           if (typeof collectSessionTurnGarbage === 'function') collectSessionTurnGarbage(ds);
@@ -40019,6 +40107,15 @@ function setupWorkerHandlers(
     const applyLiveWorkerRevokeBackstop = (reason: string): void => {
       if (msg.type !== 'managed_turn_origin_revoked') return;
       if (ds.worker !== worker || msg.sessionId !== ds.session.sessionId) return;
+      const revokeSequence = metadata?.version === 2 && Number.isSafeInteger(metadata.sequence)
+        && metadata.sequence >= 1 ? metadata.sequence : undefined;
+      let contractOrder = ds.managedTurnOriginContractOrder;
+      if (revokeSequence !== undefined) {
+        if (!contractOrder || contractOrder.workerGeneration !== (ds.workerGeneration ?? 0)) {
+          contractOrder = { workerGeneration: ds.workerGeneration ?? 0, highestSequence: 0, publications: new Map() };
+          ds.managedTurnOriginContractOrder = contractOrder;
+        }
+      }
       // Record revoked capability tombstone even if ds.managedTurnOrigin has
       // not been installed yet (e.g. an earlier managed_turn_origin is still
       // awaiting flushPrimary()).
@@ -40031,6 +40128,23 @@ function setupWorkerHandlers(
         if (ds.revokedManagedOriginCapabilities.tokens.size > 256) {
           ds.revokedManagedOriginCapabilities.tokens.delete(ds.revokedManagedOriginCapabilities.tokens.values().next().value!);
         }
+      }
+      const orderedCurrent = contractOrder?.workerGeneration === (ds.workerGeneration ?? 0)
+        ? contractOrder.current
+        : undefined;
+      const latestExecutionPublication = contractOrder?.workerGeneration === (ds.workerGeneration ?? 0)
+        ? contractOrder.publications.get(JSON.stringify([msg.turnId ?? null, msg.dispatchAttempt ?? null]))
+        : undefined;
+      const liveRevokeRequested = msg.capability !== undefined || (!msg.capability && !msg.policyCapability);
+      const revokeSupersedesLatest = revokeSequence !== undefined
+        && latestExecutionPublication !== undefined
+        && latestExecutionPublication.sequence < revokeSequence
+        && (msg.capability === undefined || msg.capability === latestExecutionPublication.capability)
+        && liveRevokeRequested;
+      if (revokeSupersedesLatest && latestExecutionPublication) {
+        latestExecutionPublication.revokedSequence = Math.max(
+          latestExecutionPublication.revokedSequence ?? 0, revokeSequence,
+        );
       }
       const origin = ds.managedTurnOrigin;
       if (!origin) {
@@ -40047,7 +40161,17 @@ function setupWorkerHandlers(
         && !!msg.turnId
         && origin.turnId === msg.turnId
         && origin.dispatchAttempt === msg.dispatchAttempt;
-      const revokeLive = unboundLiveRevoke
+      const newerExecutionLiveRevoke = revokeSupersedesLatest
+        && orderedCurrent !== undefined
+        && latestExecutionPublication !== undefined
+        && orderedCurrent.sequence < latestExecutionPublication.sequence
+        && orderedCurrent.capability === origin.capability
+        && orderedCurrent.turnId === origin.turnId
+        && orderedCurrent.dispatchAttempt === origin.dispatchAttempt
+        && origin.turnId === msg.turnId
+        && origin.dispatchAttempt === msg.dispatchAttempt
+        && (msg.capability !== undefined || unboundLiveRevoke);
+      const revokeLive = unboundLiveRevoke || newerExecutionLiveRevoke
         || (typeof msg.capability === 'string' && origin.capability === msg.capability);
       const revokePolicy = typeof msg.policyCapability === 'string'
         && origin.policyCapability === msg.policyCapability;
@@ -40066,6 +40190,7 @@ function setupWorkerHandlers(
               policyCapability: origin.policyCapability,
             }
           : undefined;
+        if (contractOrder?.current?.capability === origin.capability) contractOrder.current = undefined;
         if (typeof collectSessionTurnGarbage === 'function') collectSessionTurnGarbage(ds);
         if (!ds.activeInteractiveTurn && typeof cb !== 'undefined') cb?.onManagedTurnOriginRevoked?.(ds, matchTurnId ?? '');
         logger.warn(`[${t}] Applied fail-closed live-capability revoke backstop after contract reject (${reason}, turn=${matchTurnId ?? '-'})`);
@@ -40105,6 +40230,35 @@ function setupWorkerHandlers(
       }
     };
     if (admission.kind === 'defer') { logDeferred('ingest'); return; }
+    if (msg.type === 'managed_turn_origin' && metadata?.version === 2
+      && Number.isSafeInteger(metadata.sequence) && metadata.sequence >= 1) {
+      // Preserve the latest authenticated-ingest publication per execution
+      // BEFORE the primary-flush await. A following revoke needs to distinguish
+      // this newer delayed token from an old token revoked after a rotation.
+      // This bounded evidence never replaces the generation-wide origin fence.
+      let order = ds.managedTurnOriginContractOrder;
+      if (!order || order.workerGeneration !== workerGeneration) {
+        order = { workerGeneration, highestSequence: 0, publications: new Map() };
+        ds.managedTurnOriginContractOrder = order;
+      }
+      const key = JSON.stringify([msg.turnId ?? null, msg.dispatchAttempt ?? null]);
+      const previous = order.publications.get(key);
+      if ((!previous || metadata.sequence > previous.sequence)
+        && metadata.sequence > (previous?.revokedSequence ?? 0)) {
+        order.publications.delete(key);
+        order.publications.set(key, { capability: msg.capability, sequence: metadata.sequence });
+        while (order.publications.size > 512) {
+          const oldestKey = order.publications.keys().next().value;
+          if (oldestKey === undefined) break;
+          const oldest = order.publications.get(oldestKey)!;
+          // Never let eviction silently reopen a delayed older publication.
+          // Promote the lost evidence into the worker-wide conservative fence;
+          // genuinely new turns/attempts still carry a larger sequence.
+          order.highestSequence = Math.max(order.highestSequence, oldest.sequence, oldest.revokedSequence ?? 0);
+          order.publications.delete(oldestKey);
+        }
+      }
+    }
     await sessionController.flushPrimary();
     admission = sessionController.gateway.admit(msg.type, admission.context, contractWorker, recoveredOrigin, isStructuredNoticeProtocolMessage(msg));
     if (admission.kind === 'reject') {
@@ -40385,6 +40539,14 @@ function setupWorkerHandlers(
     const deliveryAdmission = admission;
     const deliver = async (): Promise<void> => {
       if (msg.type === 'turn_terminal' && msg.continuationFailure) enqueueContinuationFailureNotice(ds, msg.continuationFailure);
+      if (msg.type === 'managed_turn_origin' || msg.type === 'managed_turn_origin_revoked') {
+        // IPC cannot forge this non-enumerable marker. Carry the sequence that
+        // the gateway actually authenticated without changing the legacy
+        // handler's message shape or exposing a new self-asserted wire field.
+        Object.defineProperty(msg, 'botmuxAuthenticatedContractSequence', {
+          value: deliveryAdmission.context.sequence, enumerable: false,
+        });
+      }
       if (deliveryAdmission.kind === 'historical') {
         if (msg.type === 'turn_terminal') {
           await cb.onTurnTerminal?.(ds, msg, { workerGeneration: metadata!.producer.generation,
