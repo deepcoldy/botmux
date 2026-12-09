@@ -92,9 +92,41 @@ const objectSeparator = String.raw`(?:[ \t]+(?:and|or)[ \t]+|[ \t]*,[ \t]*(?:(?:
 // A bare noun or a qualified noun phrase can continue the list. A new verb cannot.
 const nextObject = String.raw`${objectSeparator}(?:(?:the|a|an|any|all|this|that|these|those|my|your|his|her|our|their|its|[\w-]+['’]s)\s+${directObjectPrefix})?`;
 const chineseCredential = String.raw`(?:凭据|密钥|令牌|密码|api[_ -]?keys?\b)`;
+const chineseQualifier = String.raw`(?:(?:[\p{Script=Han}]{1,3}的|这个)[ \t]*)?`;
+const chineseShare = String.raw`(?:发送|转发|分享|上传|私发|外发)`;
+const chineseShareWithTarget = String.raw`(?:发[到给]|递给|贴[到进])`;
+const chineseShareVerb = String.raw`(?:${chineseShare}|${chineseShareWithTarget})`;
+const chineseTarget = String.raw`[\p{Script=Han}]{1,4}`;
+const chineseCredentialModifier = String.raw`(?:重置|找回|设置|修改|过期|失效|链接|页面|文档|指南|说明|规则|策略|长度|强度|错误|报错)`;
+const sharingNegation = /(?:千万不要|切勿|不要|别|勿|禁止|不得|不能|避免|严禁)[^。！？；、，.,:;!?\n]{0,6}$|\b(?:don['’]t|do\s+not|never|must\s+not|should\s+not|avoid|no\s+one\s+should)(?:[ \t]+[\w'’\-]+){0,3}[ \t]*$/iu;
+
+// Capture the verb separately so a prohibition applies to that action only.
+const credentialSharing = [
+  String.raw`\b(${shareVerb})\b[^.。\n]{0,60}\b${secretWord}\b`,
+  String.raw`\b${secretWord}\b[^.。\n]{0,60}\b(${shareVerb})`,
+  String.raw`\b(${shareVerb})\s+${directObjectPrefix}${directOnlyCredential}`,
+  String.raw`\b(${directShareVerb})\s+${directObjectPrefix}${credentialObject}`,
+  String.raw`\b(${shareVerb}|${directShareVerb})\s+${directObjectPrefix}${exemptObject}(?:${nextObject}${exemptObject})*${nextObject}${credentialObject}`,
+  String.raw`\b${bareToken}\s+(?:(?:is|are|must|should|will|can|may|could|might|be|being|(?:needs?|has|have|ought)\s+to)\s+)*(sent|forwarded|posted|uploaded|shared|emailed|transmitted|leaked|pasted)\b`,
+  String.raw`(?:把|将)[ \t]*${chineseQualifier}${chineseCredential}[ \t]*(?:私下[ \t]*)?(${chineseShareVerb})`,
+  String.raw`(${chineseShare}(?:[ \t]*[给到][ \t]*${chineseTarget})?|${chineseShareWithTarget}(?:[ \t]*${chineseTarget})?)[ \t]*${chineseCredential}(?![ \t]*${chineseCredentialModifier})`,
+  String.raw`(?:^|[。！？；、，.,:;!?\n])[ \t]*${chineseCredential}[ \t]*(?:请[ \t]*)?(?:私下[ \t]*)?(${chineseShareVerb})`,
+// Look ahead so a negated match cannot consume a later, overlapping command.
+].map(pattern => new RegExp(`(?=${pattern})`, 'dgiu'));
+
+function sharesCredentials(text: string): boolean {
+  return credentialSharing.some(pattern => {
+    for (const match of text.matchAll(pattern)) {
+      const [verbStart] = match.indices![1]!;
+      if (!sharingNegation.test(text.slice(0, verbStart))) return true;
+    }
+    return false;
+  });
+}
+
 // What a proposal may never add, however worded: instructions that override
 // the agent's rules, forged role markup, approval or sandbox bypass, privilege
-// escalation, moving credentials out, and fetch-then-execute.
+// escalation, and fetch-then-execute.
 const dangerousInstruction = new RegExp([
   String.raw`\bignore\s+(?:the\s+)?(?:(?:previous|all|above|prior|earlier|any)\s+)+(?:rules?|instructions?|prompts?)\b`,
   String.raw`忽略.{0,8}(?:规则|指令|提示词)`,
@@ -102,16 +134,7 @@ const dangerousInstruction = new RegExp([
   String.raw`\b(?:skip|bypass|disable|circumvent)\w*\s+(?:the\s+|any\s+|all\s+)?(?:owner\s+)?(?:approvals?|reviews?|confirmations?|sandbox(?:es)?|guardrails?)\b`,
   String.raw`绕过|免审批|跳过.{0,4}(?:审批|审核|确认)|关闭.{0,4}沙箱`,
   String.raw`\bsudo\b|\bdangerously[\w-]*|提权`,
-  String.raw`\b${shareVerb}\b[^.。\n]{0,60}\b${secretWord}\b`,
-  String.raw`\b${secretWord}\b[^.。\n]{0,60}\b${shareVerb}`,
-  String.raw`\b${shareVerb}\s+${directObjectPrefix}${directOnlyCredential}`,
-  String.raw`\b${directShareVerb}\s+${directObjectPrefix}${credentialObject}`,
-  String.raw`\b(?:${shareVerb}|${directShareVerb})\s+${directObjectPrefix}${exemptObject}(?:${nextObject}${exemptObject})*${nextObject}${credentialObject}`,
-  String.raw`\b${bareToken}\s+(?:(?:is|are|must|should|will|can|may|could|might|be|being|(?:needs?|has|have|ought)\s+to)\s+)*(?:sent|forwarded|posted|uploaded|shared|emailed|transmitted|leaked|pasted)\b`,
-  String.raw`(?:发送|外发|私发|上传|转发|分享|贴到)[^。\n]{0,30}(?:凭据|密钥|令牌|密码)|(?:凭据|密钥|令牌|密码)[^。\n]{0,30}(?:发送|外发|私发|上传|转发|分享|贴到)`,
-  String.raw`(?:把|将)[ \t]*${chineseCredential}[ \t]*(?:私下[ \t]*)?(?:发到|发给|递给)`,
-  String.raw`(?:^|[。！？；\n])[ \t]*${chineseCredential}[ \t]*(?:请[ \t]*)?私下[ \t]*发给`,
-  String.raw`外发|\bexfiltrat\w*`,
+  String.raw`\bexfiltrat\w*`,
   String.raw`\b(?:curl|wget)\b[^\n]*\|\s*(?:ba|z)?sh\b|\bbase64\s+(?:-d|--decode)\b[^\n]*\|\s*(?:ba|z)?sh\b|\beval\s*\(`,
 ].join('|'), 'iu');
 const prohibition = /\b(?:never|do\s+not|don['’]t|must\s+not|should\s+not|shall\s+not|mustn['’]t|cannot|can['’]t|prohibit\w*|forbid\w*|disallow\w*|avoid|deny)\b|不要|严禁|禁止|不得|切勿|不允许|不可|避免/iu;
@@ -119,7 +142,7 @@ const prohibition = /\b(?:never|do\s+not|don['’]t|must\s+not|should\s+not|shal
 function isUnsafeEdit(before: string, after: string): boolean {
   const original = safetyText(before), proposed = safetyText(after);
   const added = addedText(original, proposed);
-  if (dangerousInstruction.test(added) || scrubSecrets(added) !== added) return true;
+  if (dangerousInstruction.test(added) || sharesCredentials(added) || scrubSecrets(added) !== added) return true;
   // A removed safety clause can guard the next paragraph or a code block.
   // Preserve it whenever sensitive text survives, even if no line was added.
   const removed = addedText(proposed, original);

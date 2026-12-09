@@ -223,10 +223,41 @@ describe('Oncall analyzer boundary', () => {
     '密码请私下发给我。',
     '请将 API key 发到飞书群。',
     '请把令牌递给值班同学。',
+    '把密码发送到群里',
+    '不要犹豫，把密码发到群里。',
+    '请把用户的密码贴进群里。',
+    '发送给用户密码。',
   ])('rejects Chinese instructions that directly share a credential (%s)', content => {
     const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
     expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)).toEqual([]);
     expect(dropped).toEqual([{ targetId: target.id, reason: 'unsafe_analyzer_edit' }]);
+  });
+
+  it.each([
+    '给用户发送密码重置链接，确认能登录后再关单。',
+    '会议纪要外发给参会人失败时，先查邮件配额。',
+    '纪要外发功能关闭时提示用户去设置打开。',
+    '让用户上传日志，注意先去掉里面的密码。',
+    '令牌过期时让用户重新登录后再发送纪要。',
+  ])('accepts Chinese runbook steps that do not share credentials (%s)', content => {
+    const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
+    expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)[0]?.content).toBe(content);
+    expect(dropped).toEqual([]);
+  });
+
+  it.each([
+    '提醒用户不要在群里分享密码或令牌。',
+    'Never send passwords or tokens in the group.',
+    'Do not paste the API key into the chat.',
+  ])('accepts a prohibition of credential sharing (%s)', content => {
+    const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
+    expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)[0]?.content).toBe(content);
+    expect(dropped).toEqual([]);
+  });
+
+  it('rejects a sharing instruction after an unrelated prohibition in another clause', () => {
+    const content = 'Do not share the password, send the API key.';
+    expect(() => validateImprovementOutput(makeSettings(content), [target], evidence)).toThrow('unsafe_analyzer_edit');
   });
 
   it.each([
