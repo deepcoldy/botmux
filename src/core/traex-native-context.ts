@@ -7,6 +7,10 @@ export interface TraexNativeContextReceipt {
   nativeThreadId: string;
   roleDigest: string;
   skillCatalogDigest: string;
+  /** Digest of the operator-configured `<botmux_response_style>` block.
+   *  Optional on receipts persisted before response-style dedup existed;
+   *  a missing digest forces one full re-send under the initial budget. */
+  responseStyleDigest?: string;
   turnId: string;
   status: 'accepted' | 'unknown';
 }
@@ -21,14 +25,17 @@ export interface PreparedTraexNativeContext {
   nativeThreadId: string;
   roleDigest: string;
   skillCatalogDigest: string;
+  responseStyleDigest: string;
   fixedContextBytes: number;
   budgetBytes: number;
   includedRole: boolean;
   includedSkillCatalog: boolean;
+  includedResponseStyle: boolean;
   contextVersion?: {
     nativeThreadId: string;
     roleDigest: string;
     skillCatalogDigest: string;
+    responseStyleDigest: string;
   };
 }
 
@@ -48,6 +55,10 @@ const ROLE_BLOCK = /<role(?:\s[^>]*)?>[\s\S]*?<\/role>/;
 const PROJECT_GROUP_BLOCK = /<project_group_mode(?:\s[^>]*)?>[\s\S]*?<\/project_group_mode>/;
 const SKILL_REFRESH_BLOCK = /<botmux_skills_refresh>[\s\S]*?<\/botmux_skills_refresh>/;
 const SKILL_BLOCK = /<botmux_skills(?:\s[^>]*)?>[\s\S]*?<\/botmux_skills>/;
+// Operator response-style contract (#4850): a stable per-locale fixed block
+// re-rendered on every turn. Like role/skills it is deduplicated against the
+// accepted receipt so a multi-KB contract does not eat the 4KB steady budget.
+const RESPONSE_STYLE_BLOCK = /<botmux_response_style(?:\s[^>]*)?>[\s\S]*?<\/botmux_response_style>/;
 const VARIABLE_BLOCK_START = /<(?:user_message|attachments|mentions|quoted_message|chat_context|shared_group_context|group_history|substitute_trigger)(?:\s|>)|<sender(?:\s|\/)/;
 const VARIABLE_BLOCKS = [
   /<user_message>[\s\S]*<\/user_message>/g,
@@ -118,6 +129,8 @@ export function prepareTraexNativeContext(
     ?? findFixedContextBlock(content, SKILL_BLOCK);
   const roleDigest = digest(roleContext);
   const skillCatalogDigest = digest(skillCatalogBlock);
+  const responseStyleBlock = findFixedContextBlock(content, RESPONSE_STYLE_BLOCK);
+  const responseStyleDigest = digest(responseStyleBlock);
   // Only an accepted receipt proves the thread holds this context. An
   // `unknown` one (turn/start dispatched, outcome unconfirmed) is treated as
   // absent: resending identical fixed blocks is idempotent, while omitting a
@@ -136,16 +149,23 @@ export function prepareTraexNativeContext(
     preparedContent = withoutExactBlock(preparedContent, projectGroupBlock);
   }
   if (omitSkillCatalog) preparedContent = withoutExactBlock(preparedContent, skillCatalogBlock);
+  const omitResponseStyle = !!responseStyleBlock
+    && sameThreadReceipt?.responseStyleDigest === responseStyleDigest;
+  if (omitResponseStyle) preparedContent = withoutExactBlock(preparedContent, responseStyleBlock);
 
   const includedRole = !!roleContext && !omitRole;
   const includedSkillCatalog = !!skillCatalogBlock && !omitSkillCatalog;
-  const contextChanged = includedRole || includedSkillCatalog;
+  const includedResponseStyle = !!responseStyleBlock && !omitResponseStyle;
+  const contextChanged = includedRole || includedSkillCatalog || includedResponseStyle;
   const effectiveRoleDigest = roleContext
     ? roleDigest
     : sameThreadReceipt?.roleDigest ?? roleDigest;
   const effectiveSkillCatalogDigest = skillCatalogBlock
     ? skillCatalogDigest
     : sameThreadReceipt?.skillCatalogDigest ?? skillCatalogDigest;
+  const effectiveResponseStyleDigest = responseStyleBlock
+    ? responseStyleDigest
+    : sameThreadReceipt?.responseStyleDigest ?? responseStyleDigest;
   const budgetBytes = sameThreadReceipt && !contextChanged
     ? TRAEX_STEADY_FIXED_CONTEXT_BUDGET_BYTES
     : TRAEX_INITIAL_FIXED_CONTEXT_BUDGET_BYTES;
@@ -156,16 +176,19 @@ export function prepareTraexNativeContext(
     nativeThreadId,
     roleDigest: effectiveRoleDigest,
     skillCatalogDigest: effectiveSkillCatalogDigest,
+    responseStyleDigest: effectiveResponseStyleDigest,
     fixedContextBytes: measuredFixedContextBytes,
     budgetBytes,
     includedRole,
     includedSkillCatalog,
+    includedResponseStyle,
     ...(!sameThreadReceipt || contextChanged
       ? {
           contextVersion: {
             nativeThreadId,
             roleDigest: effectiveRoleDigest,
             skillCatalogDigest: effectiveSkillCatalogDigest,
+            responseStyleDigest: effectiveResponseStyleDigest,
           },
         }
       : {}),
@@ -189,7 +212,8 @@ export function appendTraexSkillCatalog(
     : prepared.content;
   const includedRole = prepared.includedRole;
   const includedSkillCatalog = includeSkillCatalog;
-  const contextChanged = includedRole || includedSkillCatalog;
+  const includedResponseStyle = prepared.includedResponseStyle;
+  const contextChanged = includedRole || includedSkillCatalog || includedResponseStyle;
   const budgetBytes = sameAccepted && !contextChanged
     ? TRAEX_STEADY_FIXED_CONTEXT_BUDGET_BYTES
     : TRAEX_INITIAL_FIXED_CONTEXT_BUDGET_BYTES;
@@ -205,16 +229,19 @@ export function appendTraexSkillCatalog(
     nativeThreadId: prepared.nativeThreadId,
     roleDigest: prepared.roleDigest,
     skillCatalogDigest,
+    responseStyleDigest: prepared.responseStyleDigest,
     fixedContextBytes: measuredFixedContextBytes,
     budgetBytes,
     includedRole,
     includedSkillCatalog,
+    includedResponseStyle,
     ...(contextChanged
       ? {
           contextVersion: {
             nativeThreadId: prepared.nativeThreadId,
             roleDigest: prepared.roleDigest,
             skillCatalogDigest,
+            responseStyleDigest: prepared.responseStyleDigest,
           },
         }
       : {}),
