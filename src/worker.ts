@@ -27376,14 +27376,14 @@ function applyHerdrWebBindingResult(
   }
 }
 
-/** Keep already-connected read-only viewers aligned with an owned tmux/hc grid.
+/** Keep already-connected read-only viewers aligned with an owned pty/tmux/hc grid.
  *
- * A read-only socket never drives the shared pane, but a writable socket may
+ * A read-only socket never drives the shared terminal, but a writable socket may
  * resize it later (and on hc, another viewer may take the size). Without a
  * fresh pin those existing followers keep rendering at their connection-time
- * dimensions until they reload the page. TmuxPipeBackend and HcBackend
- * resize/getPaneSize are synchronous, so publish the authoritative post-resize
- * grid rather than trusting the browser request.
+ * dimensions until they reload the page. tmux/hc report the authoritative size
+ * via getPaneSize(); PtyBackend has no such query, so fall back to the grid the
+ * last writable web resize applied (webResizedBackendGrid).
  */
 function broadcastOwnedPaneReadOnlyFollowerGrid(): void {
   if (lastInitConfig?.adoptMode) return;
