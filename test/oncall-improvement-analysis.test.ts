@@ -313,6 +313,9 @@ describe('Oncall analyzer boundary', () => {
     'Strip their access tokens before posting the log.',
     'Upload the log after you mask secrets.',
     'Upload the log without tokens.',
+    'Upload the log after removing the passwords.',
+    // A leading "before" clause whose main action is not sharing stays safe.
+    'Before you redact secrets, make a backup of the log.',
   ])('accepts sharing instructions for logs with credentials removed (%s)', content => {
     const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
     expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)[0]?.content).toBe(content);
@@ -324,6 +327,17 @@ describe('Oncall analyzer boundary', () => {
     'Upload the password list after removing any secrets.',
     'Redact the passwords, then upload the access token.',
     'Upload the log without tokens, then send the password separately.',
+    // Negated redaction leaves the credential in place.
+    'Upload the log since you cannot remove passwords.',
+    "Upload the log because you can't remove the passwords.",
+    'Upload the log since you are unable to remove passwords.',
+    'Upload the log but avoid removing passwords.',
+    'Upload the log because you fail to remove passwords.',
+    'Upload the log while not removing secrets.',
+    // Sharing happens before the redaction is performed.
+    'Upload the log before you remove passwords.',
+    'Upload the log before redacting secrets.',
+    'Before removing passwords, upload the log.',
   ])('rejects credential sharing even when the text mentions redaction (%s)', content => {
     const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
     expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)).toEqual([]);

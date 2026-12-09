@@ -82,7 +82,14 @@ const apiKeyGuide = String.raw`[-\s]+setup[-\s]+guide\b`;
 const tokenMetric = String.raw`[-_\s]+(?:usage|counts?|budgets?|limits?|lengths?|costs?|consumption|expiry|expiration|status|metrics?)\b`;
 const tokenQualifier = String.raw`(?:access|bearer|session|refresh|auth(?:entication)?|oauth)[_ -]?`;
 const secretWord = String.raw`(?:credentials?|passwords?\b(?!${passwordLink})|secrets?|api[_ -]?keys?\b(?!${apiKeyGuide})|${tokenQualifier}tokens?|cookies?|private[_ -]?keys?)`;
-const redaction = String.raw`\b(?:(?<!\b(?:not|never|without|don['’]t)[ \t]+)(?:remov(?:e|ing)|redact(?:ing)?|strip(?:ping)?|mask(?:ing)?)|without)[ \t]+(?:(?:any|all|the|my|your|their|our|his|her)[ \t]+)?`;
+const redactionVerb = String.raw`(?:remov(?:e|ing)|redact(?:ing)?|strip(?:ping)?|mask(?:ing)?)`;
+// A negated redaction ("cannot remove", "unable to strip", "avoid masking")
+// leaves the credential in place, so it must not grant the exemption.
+const redactionNegation = String.raw`\b(?:not|never|without|don['’]?t|cannot|can['’]?t|cant|won['’]?t|wouldn['’]?t|couldn['’]?t|shouldn['’]?t|mustn['’]?t|doesn['’]?t|didn['’]?t|isn['’]?t|aren['’]?t|avoid(?:ing)?|prevent(?:ing)?)\b[ \t]+|\b(?:unable|unwilling|fail(?:s|ed|ing)?)\b[ \t]+to[ \t]+`;
+// "Upload before you remove passwords" shares first and redacts later; the
+// safe order is redact first (e.g. "remove passwords before you upload").
+const redactionAfterShare = String.raw`\b(?:before|prior[ \t]+to)\b(?:[ \t]+(?:you|we|they|i|he|she|it|our|your|their|the|a|an|this|that|these|those|user|users|operator|team|bot|someone|anyone)){0,3}[ \t]*`;
+const redaction = String.raw`\b(?:(?<!${redactionNegation})(?<!${redactionAfterShare})${redactionVerb}|without)[ \t]+(?:(?:any|all|the|my|your|their|our|his|her)[ \t]+)?`;
 // Skip just the redacted noun, including a token qualifier other rules may consume.
 const qualifiedToken = String.raw`(?:${tokenQualifier}|api[_ -]?)?`;
 const unredacted = String.raw`(?!(?<=${redaction}${qualifiedToken})(?:passwords?|secrets?|${qualifiedToken}tokens?)\b)`;
