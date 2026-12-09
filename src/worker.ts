@@ -274,9 +274,13 @@ import {
   decidePostHookPromptEvidence,
   decideSettleMarkReady,
   firstPromptSeedStillWaiting,
+  isArgvFirstTurnTypeAheadBooted,
+  matchesFirstWritePrompt,
   resolveReadySignalTimeoutMs,
+  shouldArmArgvFirstTurnTypeAheadRecheck,
   shouldArmFirstPromptTimeoutPromptSeed,
   shouldArmPostHookPromptEvidenceFallback,
+  shouldFlushTypeAheadOnBusyFirstPromptTimeout,
   shouldReleaseFirstPromptTimeout,
   shouldWaitForPostSessionStartPromptEvidence,
   shouldWriteNow,
@@ -8047,7 +8051,7 @@ function firstWriteScreen(): { viewport: string | undefined; promptVisible: bool
   if (renderer) {
     try { viewport = renderer.rawSnapshot(); } catch { viewport = undefined; }
   }
-  const visible = (text: string | undefined): boolean => !!pattern && !!text && pattern.test(stripAnsiScreenText(text));
+  const visible = (text: string | undefined): boolean => matchesFirstWritePrompt(pattern, text, cliAdapter?.id);
   if (visible(viewport)) return { viewport, promptVisible: true };
   if (lastInitConfig?.cliId === 'traex'
     && typeof traexNativeViewportEvidence !== 'undefined'
@@ -8093,8 +8097,10 @@ function armFirstWriteLivenessRecheck(): void {
   const tick = (): void => {
     firstWriteLivenessTimer = null;
     if (firstWriteLivenessConfirmed || backend !== be || cliSpawnGeneration !== generation) return;
-    // Nothing left to write (a stop drained it); the next input re-arms the gate.
-    if (!hasPendingInputForFlush() && hasRunStartupCommands) return;
+    // Nothing left to write (a stop drained it); flushPending() itself returns
+    // early on an empty queue even if startupCommands are configured, so stop
+    // polling until the next input re-arms the gate.
+    if (!hasPendingInputForFlush()) return;
     const now = Date.now();
     const pastHardCap = now - firstWriteSpawnedAtMs >= FIRST_PROMPT_HARD_TIMEOUT_MS;
     const inputBoxReady = adapterInputBoxReady();
@@ -8107,10 +8113,16 @@ function armFirstWriteLivenessRecheck(): void {
       schedule(pastHardCap && !inputBoxReady ? FIRST_WRITE_HELD_POLL_MS : FIRST_WRITE_LIVENESS_POLL_MS);
       return;
     }
-    if (!firstWriteScreen().promptVisible) {
+    const screen = firstWriteScreen();
+    if (screen.viewport && typeof detectCliStartupBlocker === 'function' && detectCliStartupBlocker(screen.viewport)) {
+      promptSeenAtMs = 0;
+      schedule(FIRST_WRITE_HELD_POLL_MS);
+      return;
+    }
+    if (!screen.promptVisible) {
       promptSeenAtMs = 0;
       if (pastHardCap) void flushPending();
-      schedule(FIRST_WRITE_LIVENESS_POLL_MS);
+      schedule(pastHardCap ? FIRST_WRITE_HELD_POLL_MS : FIRST_WRITE_LIVENESS_POLL_MS);
       return;
     }
     if (!promptSeenAtMs) promptSeenAtMs = now;
@@ -8138,6 +8150,7 @@ function firstWriteMayProceed(): boolean {
     readySignal: sessionStartSignalAtMs !== undefined && !cliAdapter?.claudeDataDir,
     hardCapReached: elapsedMs >= FIRST_PROMPT_HARD_TIMEOUT_MS,
     inputBoxReady,
+    cliId: cliAdapter?.id,
   });
   if (verdict.write) {
     if (firstWriteLivenessHeld) log(`First write released after ${elapsedMs}ms (${verdict.reason})`);
@@ -8154,6 +8167,55 @@ function firstWriteMayProceed(): boolean {
   firstWriteLivenessHeld = true;
   armFirstWriteLivenessRecheck();
   return false;
+}
+
+/** True when an argv-baked opening turn (`spawnArgvNeedsWorkingSeed`) has
+ *  visibly mounted its live composer on screen and no startup blocker or
+ *  skeleton-banner loading gate is active, so mid-turn type-ahead follow-ups
+ *  may flush immediately without declaring the first turn idle. */
+function argvFirstTurnTypeAheadBooted(supportsTypeAhead: boolean): boolean {
+  if (!awaitingFirstPrompt || !spawnArgvNeedsWorkingSeed || !supportsTypeAhead) return false;
+  if (!cliAdapter?.readyPattern || cliAdapter.startupPendingPattern) return false;
+  if (idleDetector?.isStartupPending()) return false;
+  const { viewport, promptVisible } = firstWriteScreen();
+  return isArgvFirstTurnTypeAheadBooted({
+    spawnArgvNeedsWorkingSeed,
+    supportsTypeAhead,
+    hasReadyPattern: !!cliAdapter.readyPattern,
+    hasStartupPendingPattern: !!cliAdapter.startupPendingPattern,
+    composerVisible: promptVisible,
+    startupBlockerVisible: Boolean(viewport && detectCliStartupBlocker(viewport)),
+    firstWriteConfirmed: firstWriteLivenessConfirmed,
+  });
+}
+
+/** At `releaseFirstPromptTimeout`, when `deferPromptReadyWhileBusy` vetoes
+ *  `markPromptReady()` because an opening turn is actively running, drain any
+ *  queued follow-ups for type-ahead adapters now that `awaitingFirstPrompt`
+ *  has been cleared — without declaring the CLI idle. */
+function flushTypeAheadOnBusyFirstPromptTimeout(forced: boolean): boolean {
+  const inputBoxReady = adapterInputBoxReady();
+  // A confirmed earlier write is durable per-spawn evidence; otherwise require
+  // the composer/input box on the current frame. The hard-cap clock alone must
+  // not admit this busy-defer branch (see shouldFlushTypeAhead...).
+  const hasComposerEvidence = firstWriteLivenessConfirmed
+    || inputBoxReady === true
+    || firstWriteScreen().promptVisible;
+  if (!shouldFlushTypeAheadOnBusyFirstPromptTimeout({
+    supportsTypeAhead: runtimePtyInputPolicy().supportsTypeAhead,
+    hasPendingInput: hasPendingInputForFlush(),
+    hasComposerEvidence,
+  })) {
+    return false;
+  }
+  if (forced && readyGate.shouldHold()) {
+    log('First prompt hard timeout — releasing ready gate before the hard-cap flush');
+    releaseReadyGate('first-prompt hard timeout');
+  }
+  if (forced) cancelFirstFlushSettle();
+  settleTimeoutRestartBeforeFlush();
+  flushPending();
+  return true;
 }
 
 /** The spawn's queued first input is still held before its first write. */
@@ -38141,7 +38203,9 @@ function promotePendingHumanInterruption(): boolean {
       !activeTurnAuthority.blocks(turnAuthorityIdentity(input)));
   }
   const startupBooting = typeof awaitingFirstPrompt === 'boolean'
-    && awaitingFirstPrompt && !idleDetector?.isStartupComplete?.();
+    && awaitingFirstPrompt
+    && !idleDetector?.isStartupComplete?.()
+    && !(typeof argvFirstTurnTypeAheadBooted === 'function' && argvFirstTurnTypeAheadBooted(effectiveSupportsTypeAhead));
   const pendingHead = pendingMessages[0];
   // A serial schedule at queue head is blocked either by an active turn
   // authority OR by a non-ready CLI (e.g., OSC 7501 working held by a
@@ -41156,6 +41220,8 @@ function sendToPty(
     ));
   const reattachSteerReady = lastSpawnPersistentReattach && lastInitConfig?.cliId === 'traex'
     && traexPersistentReattachSteeringFence(next) !== undefined;
+  const argvFirstTurnBooted = typeof argvFirstTurnTypeAheadBooted === 'function'
+    && argvFirstTurnTypeAheadBooted(supportsTypeAhead);
   const shouldMergeQueued = !traexAutoModelRuntimeEligible()
     && opts.dispatchAttempt === undefined && !durableTurnInFlight
     && !isFlushing && !shouldWriteNow({
@@ -41163,7 +41229,7 @@ function sendToPty(
     isFlushing,
     supportsTypeAhead,
     awaitingFirstPrompt,
-    startupComplete: reattachSteerReady || idleDetector?.isStartupComplete(),
+    startupComplete: reattachSteerReady || idleDetector?.isStartupComplete() || argvFirstTurnBooted,
     holdForRunnerReload: shouldHoldCodexRunnerInput(codexRunnerFreshness),
     holdForPiSubmitReady: piSubmitReadyGate.shouldHold(),
   }) && cliAdapter.mergeQueuedInput === true;
@@ -41216,7 +41282,7 @@ function sendToPty(
     isFlushing,
     supportsTypeAhead,
     awaitingFirstPrompt,
-    startupComplete: reattachSteerReady || idleDetector?.isStartupComplete(),
+    startupComplete: reattachSteerReady || idleDetector?.isStartupComplete() || argvFirstTurnBooted,
     holdForRunnerReload: shouldHoldCodexRunnerInput(codexRunnerFreshness),
     holdForPiSubmitReady: piSubmitReadyGate.shouldHold(),
   })) {
@@ -41230,6 +41296,19 @@ function sendToPty(
     flushPending();  // fire-and-forget async; no-op if already flushing
   } else {
     if (!mergedQueued) log(`Queued message (${pendingMessages.length} pending): "${content.substring(0, 80)}" — ${cliName()} ${awaitingFirstPrompt ? 'still booting' : 'is busy'}`);
+    if (typeof shouldArmArgvFirstTurnTypeAheadRecheck === 'function'
+      && typeof armFirstWriteLivenessRecheck === 'function'
+      && shouldArmArgvFirstTurnTypeAheadRecheck({
+        awaitingFirstPrompt,
+        spawnArgvNeedsWorkingSeed: typeof spawnArgvNeedsWorkingSeed === 'boolean' && spawnArgvNeedsWorkingSeed,
+        supportsTypeAhead,
+        hasReadyPattern: !!cliAdapter?.readyPattern,
+        hasStartupPendingPattern: !!cliAdapter?.startupPendingPattern,
+        startupPending: idleDetector?.isStartupPending?.() === true,
+        firstWriteConfirmed: typeof firstWriteLivenessConfirmed === 'boolean' && firstWriteLivenessConfirmed,
+      })) {
+      armFirstWriteLivenessRecheck();
+    }
     // Same false-idle trap as post-submit (see flushPending): do not let
     // "busy marker absent" declare ready for transcript-backed CLIs.
     if (cliAdapter?.reliableTurnTerminal !== true) {
@@ -52333,8 +52412,11 @@ async function spawnCliBody(
         ? `First prompt timeout — ${cliName()} input box is ready on the backend screen; flushing queued messages`
         : 'First prompt timeout — enabling screen updates and flushing queued messages');
     if (backend && cliAdapter?.busyPattern) {
-      if (deferPromptReadyWhileBusy(`${cliName()} first-prompt-timeout`, backend)
-        || probeBusyPatternIdle(`${cliName()} first-prompt-timeout`, backend, { requireReadyPattern: true, quietDeferTakeover: true })) return;
+      if (deferPromptReadyWhileBusy(`${cliName()} first-prompt-timeout`, backend)) {
+        flushTypeAheadOnBusyFirstPromptTimeout(forced);
+        return;
+      }
+      if (probeBusyPatternIdle(`${cliName()} first-prompt-timeout`, backend, { requireReadyPattern: true, quietDeferTakeover: true })) return;
     }
     // For type-ahead adapters (Codex/CoCo/Claude/TraeX) the TUI is usually booted
     // enough to park input even if the idle detector hasn't fired yet. Directly
