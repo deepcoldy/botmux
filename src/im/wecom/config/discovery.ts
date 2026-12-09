@@ -57,6 +57,12 @@ export function readWecomConfigPaths(root = wecomRoot(), strict = false): string
 export async function registerWecomConfig(file: string, root = wecomRoot()): Promise<void> {
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const index = join(root, 'config-registry.json');
+  // The locked section performs a durable atomic write (file fsync plus
+  // directory fsync). On a heavily loaded CI host one hold can take well over
+  // 100ms, and concurrent registrations then tripped FILE_LOCK_TIMEOUT even
+  // though the lock was healthy. Use withFileLock's default 5s wait (the same
+  // convention as the rest of the codebase); the critical section is one tiny
+  // registry write and the lock is never held across other work.
   await withFileLock(index, async () => {
     const paths = [...new Set([...readWecomConfigPaths(root, true), resolve(file)])];
     if (paths.length > 100) {
@@ -67,5 +73,5 @@ export async function registerWecomConfig(file: string, root = wecomRoot()): Pro
       durable: true,
       followTargetSymlink: false,
     });
-  }, { maxWaitMs: 100 });
+  });
 }

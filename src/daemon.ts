@@ -82,7 +82,7 @@ import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskO
 import { createManagedAskControl, parseManagedAskControl } from './core/managed-ask-control.js';
 import { canSafelyReclaimWorkerForInstallChange, suspendWorkerAsync, cancelQueuedWorkerTurn } from './core/worker-pool.js';
 import { execFileSync, type ChildProcess } from 'node:child_process';
-import { SHARED_ROUTE, assertReplayWindow, createSharedRun, effectId, listSharedRuns, recordSharedReport, sharedKey, sharedEffectLock, sharedLaunchId, sharedRow, sharedSpec, sharedStatus, sharedTransaction } from './core/shared-dispatch.js';
+import { SHARED_ROUTE, assertReplayWindow, createSharedRun, effectId, listSharedRuns, mergeSharedErrorObservation, normalizeObservedError, normalizeSharedFailure, recordSharedReport, readSharedReport, sharedView, sharedKey, sharedEffectLock, sharedLaunchId, sharedRow, sharedSpec, sharedStatus, sharedTransaction } from './core/shared-dispatch.js';
 import { projectSharedRun } from './services/shared-dispatch-projection.js';
 import { acceptedDispatchBotAppIds } from './core/dispatch.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -104,7 +104,7 @@ import { normalizeSecretaryV2Action, SECRETARY_V2_ROUTE } from './secretary-v2/c
 import { SecretaryV2Error } from './secretary-v2/types.js';
 import { attestCurrentExecutionLoopbackPeer, resolveLoopbackPeerProcesses } from './core/current-actor-attestation.js';
 import { createBotProfileRefresher } from './services/bot-profile-refresh.js';
-import { lastKnownBotName } from './services/bot-display-name.js';
+import { createBotDisplayNameLookup, lastKnownBotName } from './services/bot-display-name.js';
 import { parseBotSteerDirective } from './core/bot-steer-directive.js';
 import {
   parseBotSessionDirective, findLatestClosedTopicSession, topicResumeBlockReason,
@@ -1094,6 +1094,7 @@ import { resolveBotCodexRpcInput } from './services/codex-rpc-input-policy.js';
 import type { PersistentBackendTarget } from './adapters/backend/types.js';
 import { handleCardAction, resolveCardOperatorUnionId, runAutoWorktreeCommit } from './im/lark/card-handler.js';
 import { createPluginCardActionGateway } from './core/plugins/card-actions/gateway.js';
+import { getCardActionProvenanceStore, stageCardResponseRebind } from './core/plugins/card-action-provenance.js';
 import { createInputCaptureStore } from './core/plugins/input-capture/store.js';
 import { createInputCaptureRuntime, setInputCaptureRuntime, stopInputCaptureRuntimes } from './core/plugins/input-capture/runtime.js';
 import { deliverCapturedInput } from './core/plugins/input-capture/gateway.js';
@@ -8641,7 +8642,24 @@ async function executePluginSlashCommand(input: {
     canOperate: () => canOperateBotSender(larkAppId, chatId, input.senderOpenId, input.teamTrustUnionId, input.teamTrustAppId),
     onAdmitted: () => markIngressAdmitted(input.ctx),
     execute: pluginCommandGateway.execute,
-    reply: (content, msgType) => deps.sessionReply(anchor, content, msgType, larkAppId),
+    reply: async (content, msgType) => {
+      const replyResult = await deps.sessionReply(anchor, content, msgType, larkAppId);
+      // Record card-sender provenance for plugin command reply cards so the
+      // legacy action.name channel can be bound back to this plugin at click.
+      if (msgType === 'interactive' && typeof decision.pluginId === 'string') {
+        const messageId = typeof replyResult === 'string' ? replyResult.trim() : '';
+        if (messageId.startsWith('om_')) {
+          try {
+            getCardActionProvenanceStore().record({
+              messageId, larkAppId, pluginId: decision.pluginId, source: 'plugin-command',
+            });
+          } catch (err) {
+            logger.warn(`[card-provenance] plugin-command record failed: ${(err as Error)?.message ?? String(err)}`);
+          }
+        }
+      }
+      return replyResult;
+    },
     text: key => tr(key, { cmd: decision.cmd }, locale),
   });
 }
@@ -9740,6 +9758,7 @@ const cardDeps: CardHandlerDeps = {
 // Plugin routing is resolved from the persistent registry and current Bot
 // bindings for every callback. A service restart or Lark reconnect therefore
 // requires no process-local handler registration and no second WS connection.
+const cardActionProvenanceStore = getCardActionProvenanceStore();
 const cardActionPluginGateway = createPluginCardActionGateway({
   resolvePluginIds: (larkAppId) => resolveEffectivePluginIds(
     getBot(larkAppId).config,
@@ -9749,6 +9768,12 @@ const cardActionPluginGateway = createPluginCardActionGateway({
   // Identity comes only from the SDK-verified envelope operator and the
   // callback context's chat; card values never feed this decision.
   resolvePrivileges: resolvePluginCardPrivileges,
+  // Bind legacy action.name routing to the plugin that sent the card message.
+  readProvenance: messageId => cardActionProvenanceStore.get(messageId),
+  recordProvenance: input => cardActionProvenanceStore.record(input),
+  // Two-phase cross-plugin rebind: stage at HTTP-ack time; the event
+  // dispatcher commits after the real Lark card update succeeds.
+  stageResponseRebind: input => stageCardResponseRebind(input),
 });
 
 const LEGACY_WORKFLOW_API_RETIRED = {
@@ -10706,6 +10731,16 @@ async function freezeV3RevisionArtifacts(
 function sharedDispatchStore() {
   return { dir: config.session.dataDir, secret: loadOrCreateDispatchReportBindingSecret(config.session.dataDir) };
 }
+/** Shared-card row names must follow the same priority as the rest of the UI:
+ *  bots.json displayName over the persisted Feishu name (the daemon has no
+ *  dashboard live-descriptor registry; profile refresh keeps bots-info current). */
+function sharedBotNameResolver(): (appId: string) => string | undefined {
+  try {
+    return createBotDisplayNameLookup({ configs: loadBotConfigsCached(), liveName: () => undefined, dataDir: config.session.dataDir });
+  } catch {
+    return () => undefined;
+  }
+}
 
 ipcRoute('POST', SHARED_ROUTE, async (req, res) => {
   let body: any;
@@ -10747,6 +10782,7 @@ ipcRoute('POST', SHARED_ROUTE, async (req, res) => {
         return { reportId: report.id, status: report.status, publication: report.publish.id ?? (report.publish.unknown ? 'unknown' : 'pending') };
       }
       if (run.sourceApp !== ds.larkAppId || run.sourceSession !== ds.session.sessionId || run.chat !== ds.chatId) throw new Error('source_mismatch');
+      if (body.op === 'read-report') return readSharedReport(run, body.row, body.reportId);
       if (!run.root.id && initial) {
         const beforeWrite = async () => { await fence(); assertReplayWindow(run.root); };
         run.root.id = await sendMessage(ds.larkAppId, ds.chatId, '📋 ' + run.title, 'text', effectId(run.id, 'root'), undefined, { beforeWrite });
@@ -10772,16 +10808,21 @@ ipcRoute('POST', SHARED_ROUTE, async (req, res) => {
             isWorkerAlive: isWorkflowWorkerAlive }).includes(row.target);
           row.timedOut = !row.accepted;
         }
-        if (typeof body.error === 'string') row.error = body.error.slice(0, 200);
-        else if (row.kickoff?.id) delete row.error;
+        if (typeof body.error === 'string') {
+          const errorText = normalizeObservedError(body.error);
+          const merged = mergeSharedErrorObservation(row, errorText, normalizeSharedFailure(body.failure, errorText));
+          row.error = merged.error;
+          row.failure = merged.failure;
+        } else if (row.kickoff?.id) {
+          delete row.error;
+          delete row.failure;
+        }
+        row.updatedAt = Date.now();
         save();
       } else if (!initial && body.op !== 'show') throw new Error('unknown_shared_operation');
-      return { runId: run.id, root: run.root.id, card: isDispatchTaskTreeCardEnabled() ? run.card?.id ?? 'pending' : 'disabled',
-        rows: run.rows.map(row => ({ target: row.target, startedAt: row.kickoff?.at, kickoff: row.kickoff?.id, accepted: row.accepted, timedOut: row.timedOut,
-          status: row.reports.at(-1)?.status, summary: row.reports.at(-1)?.content.slice(0, 200),
-          publications: row.reports.map(r => ({ reportId: r.id, messageId: r.publish.id, unknown: r.publish.unknown, error: r.publish.error, relay: r.relay })), error: row.error })) };
+      return sharedView(run, isDispatchTaskTreeCardEnabled(), turn);
     }, initial);
-    if (initial) await projectSharedRun(sharedDispatchStore(), initial.id, ds.larkAppId, getBot(ds.larkAppId).config.brand).catch(error => logger.warn(`[shared-dispatch] card: ${error}`));
+    if (initial) await projectSharedRun(sharedDispatchStore(), initial.id, ds.larkAppId, getBot(ds.larkAppId).config.brand, undefined, sharedBotNameResolver()).catch(error => logger.warn(`[shared-dispatch] card: ${error}`));
     return jsonRes(res, 200, { ok: true, ...result });
   } catch (e) { return jsonRes(res, 409, { ok: false, error: e instanceof Error ? e.message : 'shared_dispatch_failed' }); }
 });
@@ -38456,7 +38497,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     projectingSharedRuns = true;
     try {
       for (const id of listSharedRuns(config.session.dataDir, cfg.larkAppId)) {
-        try { if (!cfg.privateCard) await projectSharedRun(sharedDispatchStore(), id, cfg.larkAppId, cfg.brand); }
+        try { if (!cfg.privateCard) await projectSharedRun(sharedDispatchStore(), id, cfg.larkAppId, cfg.brand, undefined, sharedBotNameResolver()); }
         catch (error) { logger.warn(`[shared-dispatch:${id}] projection: ${error}`); }
       }
     } catch (error) { logger.warn(`[shared-dispatch] recovery: ${error}`); } finally { projectingSharedRuns = false; }
@@ -40375,7 +40416,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // operator/supervisor sees it, rather than fail-open into an inconsistent state.
   let idempotencyQuarantinedSessionIds: Set<string>;
   try {
-    idempotencyQuarantinedSessionIds = await reconcileIdempotencyLeasesOnBoot(cfg.larkAppId, getDaemonBootId());
+    idempotencyQuarantinedSessionIds = await reconcileIdempotencyLeasesOnBoot(cfg.larkAppId, getDaemonBootId(),
+      sessionStore.getOwnedSession, durableCoordinationRuntime?.mode === 'primary' && !cfg.apiOnly
+        ? durableCoordinationRuntime.store : undefined);
   } catch (err) {
     logger.error(`[idempotency] boot reconcile failed to converge — aborting bot startup (fail-closed): ${err instanceof Error ? err.message : err}`);
     throw err instanceof Error ? err : new Error(String(err));
@@ -41573,7 +41616,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           registerSessionContractPrimary(cfg.larkAppId, primaryRuntime.session, sessionId => {
             const ds = [...activeSessions.values()].find(value => value.larkAppId === cfg.larkAppId && value.session.sessionId === sessionId);
             if (ds) { retireWorkerProcessOnly(ds, 'session_contract_primary_fenced'); if (activeSessions.get(activeSessionKey(ds)) === ds) activeSessions.delete(activeSessionKey(ds)); }
-          });
+          }, durableCoordinationRuntime.store);
           eventRuntime.connect();
           void primaryRuntime.ready.then(() => {
             logger.info(`[durable-primary:${cfg.larkAppId}] runtime ready`);

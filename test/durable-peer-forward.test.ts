@@ -431,6 +431,49 @@ describe('signed single-hop peer trigger forwarding transport', () => {
     expect(dispatchCount).toBe(0);
   });
 
+  it.each([true, false])('forwards request env only with signed host authority (%s)', async allowOwnerActor => {
+    const dispatched: TriggerRequest[] = [];
+    const handler = createPeerTriggerForwardHandler({
+      enabled: true,
+      secret: SECRET,
+      localReplicaId: 'replica-b',
+      isShuttingDown: () => false,
+      isDraining: () => false,
+      hasLocalLiveSession: () => false,
+      dispatchLocal: async request => {
+        dispatched.push(request);
+        return { status: 200, body: { ok: true } };
+      },
+    });
+    const { port } = await startServer(async (req, res) => {
+      await handler.handle(req, res, new URL(req.url ?? '/', 'http://127.0.0.1'));
+    });
+    const env = { PROVIDER_API_KEY: 'request-key' };
+    const result = await forwardTriggerToPeer({
+      sourceReplicaId: 'replica-a',
+      target: { replicaId: 'replica-b', host: '127.0.0.1', port },
+      secret: SECRET,
+      payload: samplePayload({
+        allowOwnerActor,
+        request: sampleTriggerRequest({
+          target: { kind: 'turn', botId: 'cli_bot_a' },
+          options: { asyncReturnSessionId: true, env },
+        }),
+      }),
+    });
+    expect(result.kind).toBe('responded');
+    if (result.kind !== 'responded') throw new Error('peer did not return a signed response');
+    if (allowOwnerActor) {
+      expect(result.status).toBe(200);
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]?.options?.env).toEqual(env);
+    } else {
+      expect(result.status).toBe(403);
+      expect(result.body.errorCode).toBe('trigger_env_not_allowed');
+      expect(dispatched).toHaveLength(0);
+    }
+  });
+
   it('classifies pre-connect ECONNREFUSED as unreachable, and timeout/reset/oversize as ambiguous', async () => {
     // Reject non-literal IP hostnames before dialing.
     const ssrfBlocked = await forwardTriggerToPeer({

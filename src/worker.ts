@@ -169,7 +169,7 @@ import {
   wrapperSandboxExitHint,
   type SandboxWrapperLaunch,
 } from './core/sandbox-wrapper-launch.js';
-import { buildFsPolicy, accessForPath, cleanPosixAbsPath, compileToSeatbelt, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, larkCliChildDataRoot, FsPolicyConfigError, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
+import { buildFsPolicy, accessForPath, cleanPosixAbsPath, compileToSeatbelt, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, resolveSandboxLarkCliDataDirPin, allowsLarkCliOwnKeys, FsPolicyConfigError, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
 import { botmuxInstallRootMaskPaths } from './adapters/cli/install-root-masks.js';
 import { plausibleConfiguredBotmuxHome } from './core/skills/snapshot.js';
 import { skillStoreDir } from './core/skills/registry-paths.js';
@@ -265,7 +265,7 @@ import {
   type ClaudeOpenTurnObservation,
   type ClaudeOpenTurnEvaluateAction,
 } from './services/claude-open-turn-watchdog.js';
-import { attributableBridgeReplyMarkers, attributableSupersededFinalMarkers, bridgeGateInputForTurn, bridgePostText, composeFailedBridgeFallbackContent, finalBridgeSendMarkerCoversOwnThread, hasDeliveredFinalBridgeMarker, hasTrailingBridgeSentinelLine, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, resolveAntigravityFoldedHostDeliveredFinalMarkers, shouldDeferAntigravitySupersededHostEmit, shouldSuppressBridgeEmit, shouldSuppressStructuredFallback, structuredFallbackKind, stripTrailingBridgeSentinelLine, type BridgeSendMarker } from './services/bridge-fallback-gate.js';
+import { antigravitySupersededHostDeferIndex, attributableBridgeReplyMarkers, attributableSupersededFinalMarkers, bridgeGateInputForTurn, bridgePostText, composeFailedBridgeFallbackContent, finalBridgeSendMarkerCoversOwnThread, hasDeliveredFinalBridgeMarker, hasTrailingBridgeSentinelLine, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, resolveAntigravityFoldedHostDeliveredFinalMarkers, shouldDeferAntigravitySupersededHostEmit, shouldSuppressBridgeEmit, shouldSuppressStructuredFallback, structuredFallbackKind, stripTrailingBridgeSentinelLine, type BridgeSendMarker } from './services/bridge-fallback-gate.js';
 import { resolveAbsorbedTurnCoverage, type AbsorbedTurnCoverage } from './core/turn-absorption.js';
 import { buildSubmitMessagePreview } from './services/submit-notification.js';
 import {
@@ -2219,6 +2219,8 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     // injects into the TUI — else a 3rd-party-provider bot's app-server silently
     // falls back to the default provider. Re-sanitized (crossed IPC).
     Object.assign(engineEnv, botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy));
+    // Merge request overrides before applying host-owned runtime and session identity rules.
+    Object.assign(engineEnv, validatedLaunchEnv(cfg));
     delete engineEnv.TRAEX_CODE_MODE_HOST_PATH;
     applySessionTagPathEnv(engineEnv, cfg.sessionTag);
     if (cfg.promptInjection === 'none') clearBotmuxPromptEnv(engineEnv);
@@ -2273,7 +2275,8 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
         : undefined);
     if (boundLark) prepareLarkToolEnv({ env: engineEnv, dataDir: process.env.SESSION_DATA_DIR!,
       sessionId: cfg.sessionId, appId: cfg.larkAppId, brand: cfg.brand, userNative: larkUserNative(cfg.triggerUserAuth) });
-    for (const key of protectedMcpRedactedEnvKeys(cfg.protectedMcpPolicy)) delete engineEnv[key];
+    const protectedKeys = protectedMcpRedactedEnvKeys(cfg.protectedMcpPolicy);
+    for (const key of protectedKeys) delete engineEnv[key];
     // The app-server stamps the level only on a fresh thread/start (a resume
     // sends none and restores the thread's own); judge it with this
     // app-server's binary and env before it gets there.
@@ -16422,7 +16425,9 @@ function observeThinkingAttribution(ev: TranscriptEvent, turn: BridgePendingTurn
 const absorbedReplyCollectors = new WeakMap<BridgePendingTurn, AbsorbedReplyCollector>();
 
 /** Opt-in per bot (followUpReply), as this worker process started with it.
- *  Off, a folded input is handled exactly as before: no reply of its own. */
+ *  Off, a folded input is handled exactly as before: no reply of its own
+ *  (one folded into a private terminal-typed turn is still answered once at
+ *  the host's end, see emitReadyTurns: that is its only reply). */
 function followUpReplyEnabled(): boolean {
   return lastInitConfig?.followUpReply === true;
 }
@@ -16834,6 +16839,8 @@ let ompQuietCandidateCompleteOffset: number | undefined;
  *  in `structuredBridgeDriverState`), same shape as OMP's. */
 let antigravityQuietCandidateKey: string | undefined;
 let antigravityQuietCandidateCompleteOffset: number | undefined;
+let antigravityQuietCandidateAgeKey: string | undefined;
+let antigravityQuietCandidateAgeOffset: number | undefined;
 let antigravityQuietCandidateFirstSeenAtMs: number | undefined;
 let antigravityObservedWorkingOwner: CodexPendingTurn | undefined;
 let antigravityWorkingScanTail = '';
@@ -21147,6 +21154,27 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       }
       continue;
     }
+    // Not adopted: a Lark message folded into a terminal-typed turn whose output
+    // stays out of the chat has no reply at all — everything after the fold is
+    // the host's, and the host's final is suppressed as local-typed. Answer it
+    // the way adopt does, with the model's first text after the fold, posted
+    // through the ordinary final path below. The rest of the terminal turn
+    // stays private: only the model's first response after the fold counts —
+    // text written after a tool call, or after a Stop hook made it continue,
+    // is the terminal task's. Any `botmux send` after the fold may already
+    // be the answer and is credited to the host, not to this turn, so it
+    // keeps the old silence. Not gated on followUpReply: this is the message's
+    // only reply, not an extra mid-turn one.
+    const privateHostFoldReply = !adoptMode && !zeroPromptTerminalSync() && !turn.isLocal
+      && turn.assistantUuids.length === 0 && turn.absorbedAtUuid && !turn.absorbedReplyAmbiguous
+      && absorbedHost?.isLocal === true && !absorbedHost.isScheduled && absorbedHost.isBackgroundWake !== true
+      && turn.markTimeMs !== undefined
+      && !markers.some(marker => marker.terminalIndependent !== true
+        && (marker.sessionId === undefined || marker.sessionId === sessionId)
+        && marker.sentAtMs >= turn.markTimeMs! && marker.sentAtMs < (nextBoundaryMs ?? Number.POSITIVE_INFINITY))
+      ? absorbedInputReplyText(drained.events, turn.absorbedAtUuid, { firstResponseOnly: true })
+      : undefined;
+    const foldReplyText = privateHostFoldReply?.source === 'text' ? privateHostFoldReply : undefined;
     const set = new Set(turn.assistantUuids);
     // Actual delivery is a historical fact: keep confirmed live text out even
     // if the switch has since been turned off. Unconfirmed replies have an empty
@@ -21165,7 +21193,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     // Transcript delivery also has no other channel: an answer written before
     // Claude Code's post-answer memory writes must not be cut down to the
     // postscript that follows them.
-    const assistantText = adoptMode
+    const assistantText = foldReplyText ? foldReplyText.text : adoptMode
       ? joinAssistantText(matched)
       : trailingAssistantText(drained.events, turn.assistantUuids, replyDeliveryMode() === 'transcript'
         ? { isHousekeepingToolUse: block => isClaudeMemoryToolUse(block, path), endsWithSentinel: hasTrailingBridgeSentinelLine }
@@ -21179,7 +21207,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       }
       continue;
     }
-    const lastUuid = turn.assistantUuids[turn.assistantUuids.length - 1];
+    const lastUuid = foldReplyText ? foldReplyText.lastUuid : turn.assistantUuids[turn.assistantUuids.length - 1];
 
     const gateTurn = sendDedupTurnId === turn.turnId ? turn : { ...turn, turnId: sendDedupTurnId };
     const gateInput = bridgeGateInputForTurn(sessionId, gateTurn, {
@@ -23026,6 +23054,9 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
   ompQuietCandidateCompleteOffset = undefined;
   antigravityQuietCandidateKey = undefined;
   antigravityQuietCandidateCompleteOffset = undefined;
+  antigravityQuietCandidateAgeKey = undefined;
+  antigravityQuietCandidateAgeOffset = undefined;
+  antigravityQuietCandidateFirstSeenAtMs = undefined;
   antigravityFullUpgradeAttemptKey = undefined;
   if (structuredBridgeIs('antigravity') && mode === 'baseline-existing') {
     rolloutPath = antigravityRecoveryAttachPath(rolloutPath);
@@ -23872,6 +23903,9 @@ function codexBridgeDetachFile(): void {
   ompQuietCandidateCompleteOffset = undefined;
   antigravityQuietCandidateKey = undefined;
   antigravityQuietCandidateCompleteOffset = undefined;
+  antigravityQuietCandidateAgeKey = undefined;
+  antigravityQuietCandidateAgeOffset = undefined;
+  antigravityQuietCandidateFirstSeenAtMs = undefined;
   antigravityFullUpgradeAttemptKey = undefined;
   antigravityPendingRebind = false;
   structuredMissingFinalWatchdog?.observe(undefined);
@@ -25011,6 +25045,17 @@ function codexBridgeIngest(opts: {
   // without releasing input or settling a held provider failure.
   if (hasAssistantFinal) {
     if (structuredBridgeIs('traex')) emitReadyCodexTurns();
+    if (structuredBridgeIs('antigravity')
+      && typeof emitReadyCodexTurns === 'function'
+      && codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined)) {
+      // A subsequent USER_INPUT confirmed the predecessor turn's `assistant_final`
+      // while the successor turn is already live and running. Emit the completed
+      // predecessor prefix now instead of stalling it behind the successor's
+      // prompt_ready (which can take minutes if the successor launches background
+      // tasks). Keep single-turn trailing flushes on the existing prompt_ready /
+      // subagent-idle probe path so turn authority is not released prematurely.
+      emitReadyCodexTurns();
+    }
     if (structuredBridgeIs('pi')) {
       const answers = codexBridgeQueue.drainEmittable(piAnswerCanPublishWhileBusy);
       if (answers.length) emitReadyCodexTurns(answers);
@@ -25150,6 +25195,9 @@ function maybeUpgradeAntigravityBridgeToFull(): void {
   codexBridgePendingTail = '';
   antigravityQuietCandidateKey = undefined;
   antigravityQuietCandidateCompleteOffset = undefined;
+  antigravityQuietCandidateAgeKey = undefined;
+  antigravityQuietCandidateAgeOffset = undefined;
+  antigravityQuietCandidateFirstSeenAtMs = undefined;
   antigravityFullUpgradeAttemptKey = undefined;
   try {
     codexBridgeWatcher = fsWatch(action.path, { persistent: false }, () => {
@@ -25223,6 +25271,8 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     antigravityInterruptedFallbackWatchdog.observe(undefined);
     antigravityQuietCandidateKey = undefined;
     antigravityQuietCandidateCompleteOffset = undefined;
+    antigravityQuietCandidateAgeKey = undefined;
+    antigravityQuietCandidateAgeOffset = undefined;
     antigravityQuietCandidateFirstSeenAtMs = undefined;
     return;
   }
@@ -25319,6 +25369,8 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   if (!candidate && !owner) {
     antigravityQuietCandidateKey = undefined;
     antigravityQuietCandidateCompleteOffset = undefined;
+    antigravityQuietCandidateAgeKey = undefined;
+    antigravityQuietCandidateAgeOffset = undefined;
     antigravityQuietCandidateFirstSeenAtMs = undefined;
     return;
   }
@@ -25392,6 +25444,8 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   if (!candidate) {
     antigravityQuietCandidateKey = undefined;
     antigravityQuietCandidateCompleteOffset = undefined;
+    antigravityQuietCandidateAgeKey = undefined;
+    antigravityQuietCandidateAgeOffset = undefined;
     antigravityQuietCandidateFirstSeenAtMs = undefined;
     return;
   }
@@ -25402,19 +25456,36 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   if (!quietCandidateStable) {
     antigravityQuietCandidateKey = key;
     antigravityQuietCandidateCompleteOffset = codexBridgeOffset;
+  }
+  const candidateAgeMatches = antigravityQuietCandidateFirstSeenAtMs !== undefined
+    && (quietCandidateStable
+      || (antigravityQuietCandidateAgeKey === key
+        && antigravityQuietCandidateAgeOffset === codexBridgeOffset));
+  if (!candidateAgeMatches) {
     antigravityQuietCandidateFirstSeenAtMs = now;
   }
+  antigravityQuietCandidateAgeKey = key;
+  antigravityQuietCandidateAgeOffset = codexBridgeOffset;
   if (codexBridgePendingTail || !screen || busy
     || !cliAdapter?.readyPattern?.test(stripAnsiScreenText(screen))) {
     antigravityQuietCandidateKey = undefined;
     antigravityQuietCandidateCompleteOffset = undefined;
+    antigravityQuietCandidateAgeKey = undefined;
+    antigravityQuietCandidateAgeOffset = undefined;
     antigravityQuietCandidateFirstSeenAtMs = undefined;
     return;
   }
+  const programStatusBlocked = !!idleDetector?.programStatusBlock();
+  const programStatusHeldWorking = idleDetector?.programStatusHeldWorking() === true;
   if (typeof shouldDeferAntigravityQuietFinalForProgramStatus === 'function'
     && shouldDeferAntigravityQuietFinalForProgramStatus({
-      blocked: !!idleDetector?.programStatusBlock(),
-      heldWorking: idleDetector?.programStatusHeldWorking() === true,
+      blocked: programStatusBlocked,
+      // While the transcript itself proves background work is still running,
+      // Antigravity intentionally keeps OSC 7501 `working` until those tasks
+      // settle — and the branch below NEVER flushes `assistant_final` (it only
+      // publishes a non-terminal background reply preview). Do not let the
+      // expected `working` hold block background-reply preview delivery.
+      heldWorking: transcriptWorkPending ? false : programStatusHeldWorking,
       programStatusQuietMs: idleDetector?.programStatusQuietMs(now) ?? Number.POSITIVE_INFINITY,
       candidateAgeMs: antigravityQuietCandidateFirstSeenAtMs !== undefined
         ? now - antigravityQuietCandidateFirstSeenAtMs
@@ -25423,7 +25494,14 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     })) {
     antigravityQuietCandidateKey = undefined;
     antigravityQuietCandidateCompleteOffset = undefined;
-    antigravityQuietCandidateFirstSeenAtMs = undefined;
+    // Preserve candidate age while deferring solely on a non-blocked OSC
+    // `working` hold so `candidateAgeMs` can actually reach `staleQuietMs` if
+    // the terminal OSC `idle` was lost; clear it on explicit block or other veto.
+    if (programStatusBlocked || !programStatusHeldWorking) {
+      antigravityQuietCandidateAgeKey = undefined;
+      antigravityQuietCandidateAgeOffset = undefined;
+      antigravityQuietCandidateFirstSeenAtMs = undefined;
+    }
     return;
   }
   // 原有任务终态守卫保留：屏幕 footer 的任务/子代理证据仍阻止提前释放真终态。
@@ -25442,6 +25520,8 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
       // 让随后到达的工具记录/真正终稿有机会替换等待文案。
       antigravityQuietCandidateKey = undefined;
       antigravityQuietCandidateCompleteOffset = undefined;
+      antigravityQuietCandidateAgeKey = undefined;
+      antigravityQuietCandidateAgeOffset = undefined;
       antigravityQuietCandidateFirstSeenAtMs = undefined;
     }
     return;
@@ -25449,6 +25529,8 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   if (!quietCandidateStable) return;
   antigravityQuietCandidateKey = undefined;
   antigravityQuietCandidateCompleteOffset = undefined;
+  antigravityQuietCandidateAgeKey = undefined;
+  antigravityQuietCandidateAgeOffset = undefined;
   antigravityQuietCandidateFirstSeenAtMs = undefined;
   let flushedCandidateFinal = false;
   codexBridgeIngest({
@@ -26563,7 +26645,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     }
   }
   const terminalAdoptMode = lastInitConfig?.adoptMode === true;
-  const remaining = codexBridgeQueue.peek();
+  let remaining = codexBridgeQueue.peek();
   // Adopt mode: model is the user's external Codex, no botmux send to
   // gate against — every assistant turn (Lark-driven OR locally typed)
   // should reach the thread. Skip marker IO entirely.
@@ -26571,30 +26653,52 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
   // PR #4161 renamed this parameter to `selectedTurns` (pre-selected FIFO
   // prefix from the Pi busy-screen path); #4133's Antigravity deferral gate
   // below keys off "a pre-selected turn array was passed", so follow the rename.
-  if (!selectedTurns
-    && ready.length > 0
-    && typeof shouldDeferAntigravitySupersededHostEmit === 'function'
-    && shouldDeferAntigravitySupersededHostEmit({
-      cliId: lastInitConfig?.cliId,
-      adoptMode: terminalAdoptMode,
-      endedWithError: (typeof antigravityBridgeState === 'function'
-        && antigravityBridgeState().endedWithError === true)
-        || ready.slice(1).some(turn => !turn.isLocal
-          && (turn.terminalStatus === 'failed'
-            || (turn.terminalStatus === 'ambiguous' && turn.terminalErrorCode === 'structured_turn_aborted'))),
-      ready: ready.map(turn => bridgeGateInputForTurn(sessionId, turn, {
-        markTimeMs: turn.markTimeMs,
-        isLocal: turn.isLocal,
-        forwardLocalFinal: zeroPromptTerminalSync(),
-        finalText: turn.finalText,
-        terminalStatus: turn.terminalStatus,
-        terminalErrorCode: turn.terminalErrorCode,
-      }, lastInitConfig?.chatId, lastInitConfig?.rootMessageId)),
-      remaining,
-      markers,
-    })) {
-    codexBridgeQueue.restoreDrained(ready);
-    return;
+  if (!selectedTurns && ready.length > 0) {
+    const gateReady = ready.map(turn => bridgeGateInputForTurn(sessionId, turn, {
+      markTimeMs: turn.markTimeMs,
+      isLocal: turn.isLocal,
+      forwardLocalFinal: zeroPromptTerminalSync(),
+      finalText: turn.finalText,
+      terminalStatus: turn.terminalStatus,
+      terminalErrorCode: turn.terminalErrorCode,
+    }, lastInitConfig?.chatId, lastInitConfig?.rootMessageId));
+    const bridgeEndedWithError = typeof antigravityBridgeState === 'function'
+      && antigravityBridgeState().endedWithError === true;
+    let deferIndex = -1;
+    if (typeof antigravitySupersededHostDeferIndex === 'function') {
+      deferIndex = antigravitySupersededHostDeferIndex({
+        cliId: lastInitConfig?.cliId,
+        adoptMode: terminalAdoptMode,
+        endedWithError: bridgeEndedWithError,
+        ready: gateReady,
+        remaining,
+        markers,
+      });
+    } else if (typeof shouldDeferAntigravitySupersededHostEmit === 'function') {
+      const deferred = shouldDeferAntigravitySupersededHostEmit({
+        cliId: lastInitConfig?.cliId,
+        adoptMode: terminalAdoptMode,
+        endedWithError: bridgeEndedWithError
+          || ready.slice(1).some(turn => !turn.isLocal
+            && (turn.terminalStatus === 'failed'
+              || (turn.terminalStatus === 'ambiguous' && turn.terminalErrorCode === 'structured_turn_aborted'))),
+        ready: gateReady,
+        remaining,
+        markers,
+      });
+      if (deferred) deferIndex = 0;
+    }
+    if (deferIndex === 0) {
+      codexBridgeQueue.restoreDrained(ready);
+      return;
+    }
+    if (deferIndex > 0) {
+      // Emit only the safe prefix ahead of the held superseded host so strict
+      // FIFO ordering and exact-final-receipt deferral are both preserved.
+      codexBridgeQueue.restoreDrained(ready.slice(deferIndex));
+      ready = ready.slice(0, deferIndex);
+      remaining = codexBridgeQueue.peek();
+    }
   }
   if (!universalOutputHandoff) { checkpointCodexAdoptRecovery(); checkpointStructuredBridgeRecovery(); }
   if (ready.length === 0) return;
@@ -26804,6 +26908,26 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     // already refuses to interpret the sentinel under adoptMode.
     const postContent = bridgePostText(content, adoptMode);
     if (!adoptMode && postContent.trim().length === 0) continue;
+    // Antigravity wakeup preservation may already have delivered this exact
+    // answer as an acknowledged background progress card. When the post-wakeup
+    // planner step restates the same conclusion verbatim it lands as a new
+    // assistant_final with a fresh uuid; skip the duplicate final_output while
+    // the completed terminal below still settles the turn. Different wording or
+    // another turn attempt misses the fingerprint and sends normally. The
+    // typeof/optional guards keep AST-extracted harness fixtures without the
+    // preview singleton on scope working.
+    if (lastInitConfig?.cliId === 'antigravity'
+      && !adoptMode
+      && !turn.isLocal
+      && typeof antigravityBackgroundReplyPreview !== 'undefined'
+      && antigravityBackgroundReplyPreview?.hasAcknowledgedText?.(
+        { turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt },
+        postContent,
+      )) {
+      log(`Antigravity final for turn ${turn.turnId.substring(0, 8)} duplicates an acknowledged wakeup preview; skipping duplicate final send`);
+      usageLimitTracker.noteTurnCompleted(turnOutcome);
+      continue;
+    }
     if (turn.isLocal && !zeroPromptTerminalSync()) {
       // Local turn (adopt only): user typed in iTerm. Surface both sides
       // so the Lark thread sees a complete exchange instead of an orphan
@@ -26955,6 +27079,9 @@ function stopCodexBridge(): void {
   ompQuietCandidateCompleteOffset = undefined;
   antigravityQuietCandidateKey = undefined;
   antigravityQuietCandidateCompleteOffset = undefined;
+  antigravityQuietCandidateAgeKey = undefined;
+  antigravityQuietCandidateAgeOffset = undefined;
+  antigravityQuietCandidateFirstSeenAtMs = undefined;
   ompRetiredTranscriptPaths.clear();
   ebsdRetiredTranscriptPaths.clear();
   hermesBridgeOffset = 0;
@@ -42546,10 +42673,22 @@ async function spawnCli(
   }, execution);
 }
 
+function validatedLaunchEnv(cfg: Extract<DaemonToWorker, { type: 'init' }>): Record<string, string> | undefined {
+  if (!cfg.triggerEnv) return undefined;
+  const allowed = botInjectedEnv(cfg.triggerEnv, cfg.envPolicy, cfg.protectedMcpPolicy);
+  if (cfg.bytedcliContainment) scrubBytedcliBrokerEnv(allowed);
+  if (Object.keys(allowed).length !== Object.keys(cfg.triggerEnv).length) {
+    throw new Error('Trigger environment overrides conflict with the model environment policy');
+  }
+  return allowed;
+}
+
 async function spawnCliBody(
   cfg: Extract<DaemonToWorker, { type: 'init' }>,
   opts: Parameters<typeof spawnCli>[1] = {},
 ): Promise<SpawnEffectiveInitialPrompt<CodexAppTurnInput>> {
+  const launchEnv = validatedLaunchEnv(cfg);
+  const harnessEnv = launchEnv ? { ...cfg.env, ...launchEnv } : cfg.env;
   resetAntigravityNativeQuotaLog();
   activeTransientRateLimit = undefined;
   lastUsageLimitCaptureTurn = undefined;
@@ -42620,7 +42759,7 @@ async function spawnCliBody(
   });
   // cfg.sandboxNetworkPolicy is the session's creation-time snapshot.
   if (networkError) throw new Error(networkError + FROZEN_NETWORK_POLICY_HINT);
-  const proxyError = await networkProxyLaunchError(effectiveSandboxNetworkPolicy, { ...process.env, ...cfg.env }, {
+  const proxyError = await networkProxyLaunchError(effectiveSandboxNetworkPolicy, { ...process.env, ...harnessEnv }, {
     protectedHttpEgress: !!cfg.protectedHttpEgressPolicy,
   });
   if (proxyError) throw new Error(proxyError + FROZEN_NETWORK_POLICY_HINT);
@@ -43017,7 +43156,7 @@ async function spawnCliBody(
     wrapperCli: cfg.wrapperCli,
     cliLaunchMode: cfg.cliLaunchMode,
   };
-  const agyTransport = effectiveCliId === 'antigravity' ? antigravityTransport(cfg.env) : undefined;
+  const agyTransport = effectiveCliId === 'antigravity' ? antigravityTransport(harnessEnv) : undefined;
   if (agyTransport === 'acp' && (cfg.wrapperCli || cfg.promptInjection === 'none' || cfg.startupCommands?.length)) {
     throw new Error('Antigravity ACP does not support wrapperCli, startupCommands or zero-injection terminal sessions.');
   }
@@ -45595,7 +45734,7 @@ async function spawnCliBody(
 
     }
   }
-  const perBotInjectEnv = botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy);
+  const perBotInjectEnv = botInjectedEnv(harnessEnv, cfg.envPolicy, cfg.protectedMcpPolicy);
   if (isolatedAtomcodeHome) delete perBotInjectEnv.ATOMCODE_HOME;
   if (isolatedQoderHome) {
     // Under read isolation, QODER_CONFIG_DIR is pinned to <BOT_HOME>/qoder;
@@ -47425,6 +47564,17 @@ async function spawnCliBody(
     );
     const traceWritePaths = sandboxOncallTraceDir && canonicalPolicyPath(sandboxOncallTraceDir) === sandboxOncallTraceDir
       && existsSync(sandboxOncallTraceDir) ? [sandboxOncallTraceDir] : [];
+    // Linux lark-cli 密钥库按 `<clean(LARKSUITE_CLI_DATA_DIR)>/lark-cli`（否则 `$HOME/.local/share/lark-cli`，
+    // lark-cli 不读 XDG_DATA_HOME）解析。先在 resolveLarkCliLinuxStoreDir 内做 lexical Clean，再用
+    // canonicalNearestAncestor 解析最近的物理祖先，避免含 `..` 或尚未创建的目录漏保护；默认库与宿主选中库
+    // 独立解析，确保自定义数据根与默认库祖先 symlink 同时受文件策略保护。
+    const rawEnvDataDir = process.env.LARKSUITE_CLI_DATA_DIR;
+    const defaultLarkStore = resolveLarkCliLinuxStoreDir(undefined, lexicalHome);
+    const selectedLarkStore = resolveLarkCliLinuxStoreDir(rawEnvDataDir, lexicalHome);
+    const canonicalDefaultLarkStore = canonicalNearestAncestor(defaultLarkStore);
+    const canonicalSelectedLarkStore = selectedLarkStore === defaultLarkStore
+      ? canonicalDefaultLarkStore
+      : canonicalNearestAncestor(selectedLarkStore);
     const fsPolicyCtx = {
       platform: process.platform as 'darwin' | 'linux',
       homeDir: sandboxHome,
@@ -47475,23 +47625,8 @@ async function spawnCliBody(
       // arbitrary parent dir (`/tmp`, `/etc`, a project root) and bricking the
       // core CLI (codex P1). Canonicalized so it shares the roots' namespace.
       loadedBotsConfigPath: cfg.loadedBotsConfigPath ? canonical(cfg.loadedBotsConfigPath) : undefined,
-      // Linux lark-cli keystore (holds every bot's appsecret ciphertext + the shared
-      // master key). Resolve it EXACTLY as the in-sandbox lark-cli will:
-      // `<clean(LARKSUITE_CLI_DATA_DIR)>/lark-cli` when that env var is a valid ABSOLUTE
-      // path (lexically Cleaned — `..`/`.`/`//` resolved, control chars rejected), else
-      // `$HOME/.local/share/lark-cli` — lark-cli does NOT read XDG_DATA_HOME (verified by
-      // strace on v1.0.76 + its keychain_other.go::StorageDir / SafeEnvDirPath). The
-      // Clean happens INSIDE resolveLarkCliLinuxStoreDir (a `..`-bearing value
-      // must be normalized here, or realpath throws on the nonexistent leaf, the raw `..`
-      // survives, normalizeFsPath rejects it, and the policy anchors the DEFAULT store
-      // while lark-cli opens the Clean'd real one → leak). canonicalNearestAncestor then
-      // resolves any SYMLINKED ancestor even when the store leaf does not exist yet (a
-      // full-path realpath would throw and skip symlink resolution → policy/CLI namespace
-      // divergence). bwrap has no --clearenv, so the child inherits this bot's
-      // LARKSUITE_CLI_DATA_DIR from the worker's own (frozen, non-agent-controllable)
-      // process.env, and sandbox.ts pins the child to the SAME cleaned resolution
-      // (--setenv/--unsetenv) so policy == CLI by construction. Ignored on darwin.
-      larkCliLinuxStore: canonicalNearestAncestor(resolveLarkCliLinuxStoreDir(process.env.LARKSUITE_CLI_DATA_DIR, lexicalHome)),
+      larkCliLinuxStore: canonicalSelectedLarkStore,
+      larkCliLinuxDefaultStore: canonicalDefaultLarkStore,
       // Prevent wrapper bypasses from reading host credentials without hiding
       // the exact files needed by an explicitly native sibling capability.
       maskHostBytedcliCredentials: sandboxHostBytedcliMask,
@@ -47733,21 +47868,14 @@ async function spawnCliBody(
       publishSandboxRelayCapability();
       log(`Sandbox REATTACH (${cfg.cliId}): live pane CLI kept, re-wired outbox=${att.outbox}`);
     } else {
-      // Canonical lark-cli data root pinned into the child so the in-sandbox lark-cli
-      // resolves the SAME physical keystore the policy denied/carved-out (avoiding a
-      // symlinked-data-root namespace split). fsPolicyCtx.larkCliLinuxStore is the FULLY-canonical store dir (leaf
-      // symlinks followed) — the physical location the policy protects. The child opens
-      // `<pin>/lark-cli`, so pin = dirname(store) is same-source ONLY when the canonical
-      // store's basename is still `lark-cli` (the common case, incl. a symlink that
-      // resolves to another `lark-cli` dir). If the `lark-cli` leaf was a symlink to a
-      // DIFFERENTLY-named dir (basename !== 'lark-cli'), dirname(store)+'/lark-cli' would
-      // NOT equal the canonical store → child would open an unbound path (auth breaks) OR
-      // a foreign one. There is no leak either way (the policy still denies the real dir,
-      // and both candidate stores are locked), so degrade SAFELY: pin nothing → child
-      // falls back to the default store (also locked), and log the exotic layout.
+      // 仅在宿主显式指定、默认库发生物理偏移或受限会话时向子进程 pin 规范数据根；
+      // 若物理库目录名不再是 `lark-cli`（异名叶子 symlink），无法通过 LARKSUITE_CLI_DATA_DIR 表达，安全退化为 unset 并记录日志。
       const canonStore = fsPolicyCtx.larkCliLinuxStore;
-      const childLarkDataRoot = larkCliChildDataRoot(canonStore);
-      if (canonStore && childLarkDataRoot === null) {
+      const pin = resolveSandboxLarkCliDataDirPin({
+        rawEnvDataDir, canonicalStore: canonStore, sandboxHome,
+        allowDefaultUnset: allowsLarkCliOwnKeys(fsPolicyCtx),
+      });
+      if (canonStore && pin.mode === 'unset' && pin.reason === 'non-lark-cli-leaf') {
         log(`[sandbox] lark-cli keystore ${canonStore} does not end in 'lark-cli' (symlinked leaf?) — `
           + `not pinning a custom LARKSUITE_CLI_DATA_DIR into the sandbox; the in-sandbox lark-cli will `
           + `use the default store. The real keystore is still denied/carve-out'd by policy (no leak).`);
@@ -47788,7 +47916,7 @@ async function spawnCliBody(
             forwardHeaders: [...service.forwardHeaders],
             ...(service.attestProcessPeer ? { attestProcessPeer: true } : {}),
           })),
-        larkCliDataDir: childLarkDataRoot,
+        larkCliDataDir: pin.mode === 'set' ? pin.path : null,
         useBwrapArgsFile: effectiveBackendType === 'tmux' || effectiveBackendType === 'hc',
         minimaxDataDir: cliAdapter.id === 'minimax' ? cliAdapter.authPaths?.[0] : undefined,
         childTarOptions: perBotInjectEnv.TAR_OPTIONS ?? childEnv.TAR_OPTIONS,
@@ -48867,6 +48995,9 @@ async function spawnCliBody(
       scrubBytedcliBrokerEnv(childEnv, true);
       scrubBytedcliBrokerEnv(perBotInjectEnv);
     }
+    if (launchEnv && Object.entries(launchEnv).some(([key, value]) => perBotInjectEnv[key] !== value)) {
+      throw new Error('Trigger environment overrides conflict with the harness launch configuration');
+    }
     const protectedSpawnEnvKeys = [
       ...appliedAdapterSpawnEnvKeys,
       ...(isolatedAtomcodeHome ? ['ATOMCODE_HOME'] : []),
@@ -48916,7 +49047,7 @@ async function spawnCliBody(
         binResolver: (b) => locateOnPath(b) ?? b,
         ttadkModel: cfg.model,
       });
-      capturedSpawnCommand = cfg.envPolicy?.mode === 'strict' ? null : buildReproduceCommand({
+      capturedSpawnCommand = cfg.triggerEnv || cfg.envPolicy?.mode === 'strict' ? null : buildReproduceCommand({
         backendType: effectiveBackendType,
         bin: reproduceLaunch.bin,
         args: reproduceLaunch.args,

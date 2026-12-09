@@ -123,7 +123,10 @@ import { plannedOpeningBackendType } from '../src/core/opening-backend.js';
 import { prepareHookEnvelopeForReplay } from '../src/core/prompt-hook-replay.js';
 import { DEFAULT_CLAUDE_DATA_DIR, sanitizeClaudeInput } from '../src/adapters/cli/claude-code.js';
 import { claimPromptContext, claimPromptContextAmongTurns, fingerprintPromptText, prefixOf } from '../src/services/prompt-context-store.js';
+import { setResponseStyle, invalidateCustomizationCache } from '../src/services/customization-store.js';
 import { t } from '../src/i18n/index.js';
+
+const RESPONSE_STYLE_CONTRACT = 'Lead with the result. Number only multi-step work.';
 
 const SESSION_ID = 'hook-session-789';
 const LARK_APP_ID = 'app_test';
@@ -217,6 +220,25 @@ describe('buildFollowUpCliInput — hook 注入模式', () => {
     // hook 模式用描述式文案（命令式原文只出现在 inline 路径）
     expect(envelope).toContain('本会话通过 botmux 桥接飞书');
     expect(envelope).not.toContain('至少 botmux send 回应一次');
+  });
+
+  it('response-style 契约在续轮 hook 模式进 sidecar envelope，不进 PTY 文本', () => {
+    setResponseStyle('en', RESPONSE_STYLE_CONTRACT);
+    invalidateCustomizationCache();
+    try {
+      const result = buildFollowUpCliInput('风格追问', SESSION_ID, followUpOpts({
+        locale: 'en',
+        whiteboardId: undefined,
+      }));
+      expect(result.content).toBe('风格追问');
+      expect(result.content).not.toContain('botmux_response_style');
+      expect(result.hookEnvelope).toContain(`<botmux_response_style>${RESPONSE_STYLE_CONTRACT}</botmux_response_style>`);
+      const envelope = claimByPrompt(SESSION_ID, TURN_ID, result.content);
+      expect(envelope).toContain(`<botmux_response_style>${RESPONSE_STYLE_CONTRACT}</botmux_response_style>`);
+    } finally {
+      setResponseStyle('en', null);
+      invalidateCustomizationCache();
+    }
   });
 
   it('keeps the attention-negative reminder in PTY text when the channel is unsupported', () => {
@@ -800,6 +822,32 @@ describe('buildNewTopicCliInput — hook 注入模式（opening）', () => {
     expect(envelope).toContain('<sender ');
     expect(envelope).toContain('<mentions>');
     expect(envelope).toContain('<available_bots');
+  });
+
+  it('response-style 契约在首轮 hook 模式进 sidecar envelope，PTY 文本不含该块', () => {
+    setResponseStyle('en', RESPONSE_STYLE_CONTRACT);
+    invalidateCustomizationCache();
+    try {
+      const result = buildNewTopicCliInput(
+        '首轮风格追问', SESSION_ID, 'claude-code', undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        'en',
+        { openId: 'ou_sender', type: 'user' as const, name: 'Sender' },
+        openingOpts(),
+      );
+      expect(result.content).toBe('首轮风格追问');
+      expect(result.content).not.toContain('botmux_response_style');
+      expect(result.hookEnvelope).toContain(`<botmux_response_style>${RESPONSE_STYLE_CONTRACT}</botmux_response_style>`);
+      const envelope = claimByPrompt(SESSION_ID, TURN_ID, result.content);
+      expect(envelope).toContain(`<botmux_response_style>${RESPONSE_STYLE_CONTRACT}</botmux_response_style>`);
+    } finally {
+      setResponseStyle('en', null);
+      invalidateCustomizationCache();
+    }
   });
 
   it('缺 turnId：回退 inline（有 user_message 外壳，无 sidecar）', () => {

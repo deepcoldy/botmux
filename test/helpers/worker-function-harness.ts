@@ -86,7 +86,7 @@ import {
 import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel } from '../../src/core/model-removal-interrupt.js';
 import { takeCodexModelPinApply } from '../../src/core/worker-launch-model.js';
 import { CODEX_MODEL_UNAVAILABLE_ERROR_CODE } from '../../src/services/codex-transcript.js';
-import { attributableSupersededFinalMarkers, finalBridgeSendMarkerCoversOwnThread, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, stripTrailingBridgeSentinelLine } from '../../src/services/bridge-fallback-gate.js';
+import { antigravitySupersededHostDeferIndex, attributableSupersededFinalMarkers, finalBridgeSendMarkerCoversOwnThread, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, stripTrailingBridgeSentinelLine } from '../../src/services/bridge-fallback-gate.js';
 import { resolveAbsorbedTurnCoverage } from '../../src/core/turn-absorption.js';
 import { compatibleAuthorityPrincipal } from '../../src/core/active-turn-authority.js';
 import { bytecloudBrokerEnabled } from '../../src/core/identity-policy.js';
@@ -348,6 +348,7 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'resolveInitEffectivePrompt') return resolveInitEffectivePrompt;
   if (key === 'compatibleAuthorityPrincipal') return compatibleAuthorityPrincipal;
   if (key === 'bytecloudBrokerEnabled') return bytecloudBrokerEnabled;
+  if (key === 'antigravitySupersededHostDeferIndex') return antigravitySupersededHostDeferIndex;
   if (key === 'attributableSupersededFinalMarkers') return attributableSupersededFinalMarkers;
   // Queue/terminal fixtures that do not model bridge delivery have no final
   // evidence. Focused marker suites inject the real reader explicitly.
@@ -495,6 +496,12 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'shouldArmPiSubmitReadyGate') return shouldArmPiSubmitReadyGate;
     if (key === 'ClaudePermissionNoticeTracker') return ClaudePermissionNoticeTracker;
     if (key === 'captureClaudePermissionNoticeScreen' || key === 'settleTimeoutRestartBeforeFlush' || key === 'settleRestartAtFirstPrompt' || key === 'retireStartedCarryForConfirmedPrompt') {
+      if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
+      return dependencies.get(key);
+    }
+    // Real spawn paths validate request env even when no overrides are present.
+    // Share the caller's scope so environment policy checks stay executable.
+    if (key === 'validatedLaunchEnv') {
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
       return dependencies.get(key);
     }

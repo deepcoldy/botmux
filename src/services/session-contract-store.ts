@@ -277,11 +277,16 @@ export class SessionContractStore {
   resultDelivery(ref: ContractSessionRef, turnId: string, dispatchAttempt?: number): { output: TurnResult['output']; receipt: TurnDeliveryReceipt } | undefined {
     return this.entity(ref, 'result_delivery', JSON.stringify([turnId, dispatchAttempt ?? null]));
   }
+  executionsForTurn(ref: ContractSessionRef, turnId: string): ExecutionContract[] {
+    const rows = this.db.prepare("SELECT value FROM entities WHERE session_key=? AND kind='execution' AND json_extract(value,'$.ref.turnId')=?")
+      .all(sessionKey(ref), turnId) as Array<{ value: string }>;
+    return rows.map(row => JSON.parse(row.value) as ExecutionContract);
+  }
   executions(ref: ContractSessionRef, turnId?: string, dispatchAttempt?: number): ExecutionContract[] {
-    const rows = (turnId === undefined
-      ? this.db.prepare("SELECT value FROM entities WHERE session_key=? AND kind='execution'").all(sessionKey(ref))
-      : this.db.prepare("SELECT value FROM entities WHERE session_key=? AND kind='execution' AND json_extract(value,'$.ref.turnId')=?").all(sessionKey(ref), turnId)) as Array<{ value: string }>;
-    return rows.map(row => JSON.parse(row.value) as ExecutionContract).filter(value => !turnId || (value.ref.turnId === turnId && value.ref.dispatchAttempt === dispatchAttempt));
+    if (turnId !== undefined) return this.executionsForTurn(ref, turnId).filter(value => value.ref.dispatchAttempt === dispatchAttempt);
+    const rows = this.db.prepare("SELECT value FROM entities WHERE session_key=? AND kind='execution'")
+      .all(sessionKey(ref)) as Array<{ value: string }>;
+    return rows.map(row => JSON.parse(row.value) as ExecutionContract);
   }
   pendingOperations(ref: ContractSessionRef): ControlOperation[] {
     return (this.db.prepare("SELECT value FROM entities WHERE session_key=? AND kind='operation' AND phase IN ('planned','applying','uncertain')").all(sessionKey(ref)) as Array<{ value: string }>).map(row => JSON.parse(row.value));

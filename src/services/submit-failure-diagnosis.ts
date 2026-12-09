@@ -123,7 +123,7 @@ function claudeComposerDraftMatch(screen: string): string | undefined {
   // Only the last input box, bounded by two full-width rules, is evidence.
   // Assistant transcript text or an idle suggestion outside it is not a draft.
   for (const { body } of claudeComposerBodies(screen)) {
-    if (/<\/?(?:user_message|role|attachments|substitute_trigger|chat_context|chat_context_policy|shared_group_context|project_group_mode|available_bots|summary_memory|botmux_(?:group_join|skills|skills_refresh|link_refs|steward|credentials|reminder|formatting|task|headless_session|http_response_mode|silent_schedule|lead_dispatch|collab))(?:\s|>)/.test(body)) {
+    if (/<\/?(?:user_message|role|attachments|substitute_trigger|chat_context|chat_context_policy|shared_group_context|project_group_mode|available_bots|summary_memory|botmux_(?:group_join|skills|skills_refresh|link_refs|steward|credentials|reminder|formatting|response_style|task|headless_session|http_response_mode|silent_schedule|lead_dispatch|collab))(?:\s|>)/.test(body)) {
       return 'draft_parked:claude_composer';
     }
     if (CLAUDE_PASTED_TEXT_CHIP.test(body)) return 'draft_parked:claude_pasted_chip';
