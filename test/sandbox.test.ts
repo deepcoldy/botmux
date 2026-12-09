@@ -13,7 +13,7 @@ import { dirname, join } from 'node:path';
 import { mkdtempSync, existsSync, writeFileSync, readFileSync, symlinkSync, realpathSync, mkdirSync, rmSync, statSync, lstatSync, chmodSync, utimesSync } from 'node:fs';
 import { createServer, type Server } from 'node:net';
 import { once } from 'node:events';
-import { buildCredentialOnlySandboxArgs, buildRelayHostArgs, buildRelayHostEnv, validateRelayRequest, materializeOutboxFile, prepareDirectSandbox, sandboxTarOptions, attachSandboxOutbox, sandboxTreeSurvivesWorkerExit, sweepOrphanSandboxes, coreOnlyPidNamespaceDegrade, coreOnlyPidNamespaceDegradeDecision, bwrapCanUnsharePid, pidNsDualProbeCanUnshare, __testOnly_resetPidNamespaceProbe } from '../src/adapters/backend/sandbox.js';
+import { bwrapLarkCliDataDirArgs, buildCredentialOnlySandboxArgs, buildRelayHostArgs, buildRelayHostEnv, validateRelayRequest, materializeOutboxFile, prepareDirectSandbox, sandboxTarOptions, attachSandboxOutbox, sandboxTreeSurvivesWorkerExit, sweepOrphanSandboxes, coreOnlyPidNamespaceDegrade, coreOnlyPidNamespaceDegradeDecision, bwrapCanUnsharePid, pidNsDualProbeCanUnshare, __testOnly_resetPidNamespaceProbe } from '../src/adapters/backend/sandbox.js';
 import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
 import { usePlanOnlyBwrap } from './helpers/plan-only-bwrap.js';
 import { createCodexAppAdapter } from '../src/adapters/cli/codex-app.js';
@@ -35,6 +35,13 @@ describe('codex-app sandboxExtraExecPaths', () => {
     const extra = adapter.sandboxExtraExecPaths?.();
     expect(extra).toEqual([runCodex]);
     expect(extra).not.toContain('/run/user/1001/proj');
+  });
+});
+
+describe('bwrap 的 LARKSUITE_CLI_DATA_DIR 参数', () => {
+  it('清除继承值或固定到指定绝对路径', () => {
+    expect(bwrapLarkCliDataDirArgs(null)).toEqual(['--unsetenv', 'LARKSUITE_CLI_DATA_DIR']);
+    expect(bwrapLarkCliDataDirArgs('/data/personal tools')).toEqual(['--setenv', 'LARKSUITE_CLI_DATA_DIR', '/data/personal tools']);
   });
 });
 
