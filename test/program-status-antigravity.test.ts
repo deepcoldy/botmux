@@ -855,17 +855,17 @@ describe('Antigravity non-modal Approve plan OSC 7501 normalization', () => {
     const adapter = createAntigravityAdapter('/bin/agy');
     expect(adapter.normalizeProgramStatusEvent).toBe(normalizeAntigravityProgramStatusEvent);
 
-    // Non-modal artifact review hint on idle composer -> root clear.
+    // Non-modal artifact review hint on idle composer -> root-only clear action.
     expect(normalizeAntigravityProgramStatusEvent(
       { state: 'blocked', kind: 'permission', msg: 'Approve plan', app: 'antigravity' },
       { getCurrentScreen: () => ARTIFACT_REVIEW_SCREEN },
-    )).toEqual({ state: 'clear', app: 'antigravity' });
+    )).toEqual({ action: 'clear-root', app: 'antigravity' });
 
-    // Even if screen capture throws, falls back to clear (never synthesizes idle directly).
+    // Even if screen capture throws, falls back to clear-root (never synthesizes idle directly).
     expect(normalizeAntigravityProgramStatusEvent(
       { state: 'blocked', kind: 'permission', msg: 'Approve plan', app: 'antigravity' },
       { getCurrentScreen: () => { throw new Error('capture failed'); } },
-    )).toEqual({ state: 'clear', app: 'antigravity' });
+    )).toEqual({ action: 'clear-root', app: 'antigravity' });
 
     // Defense in depth: if a future agy build renders a real blocking modal with
     // msg="Approve plan", keep blocked intact.
@@ -916,7 +916,14 @@ describe('Antigravity non-modal Approve plan OSC 7501 normalization', () => {
           const normalized = adapter.normalizeProgramStatusEvent?.(part.event, {
             getCurrentScreen: () => liveScreen,
           }) ?? part.event;
-          if (normalized) detector.observeProgramStatus(normalized);
+          if (!normalized) continue;
+          if ('action' in normalized) {
+            if (normalized.action === 'clear-root') {
+              detector.clearRootProgramStatus(normalized.app ? { app: normalized.app } : undefined);
+            }
+          } else {
+            detector.observeProgramStatus(normalized);
+          }
         } else if (part.type === 'data') {
           detector.feed(part.text);
         }
@@ -949,7 +956,7 @@ describe('Antigravity non-modal Approve plan OSC 7501 normalization', () => {
     expect(detector.programStatusActive()).toBe(false);
     expect(detector.programStatusBlock()).toBeNull();
     expect(programStatusBlockHoldsTypeAhead(detector.programStatusBlock())).toBe(false);
-    expect(edges).toEqual([]); // clear does not synthesize instant idle
+    expect(edges).toEqual([]); // clear-root does not synthesize instant idle
     vi.advanceTimersByTime(3_500);
     expect(edges).toEqual([{ edge: 'idle', source: 'screen' }]);
 
@@ -967,5 +974,112 @@ describe('Antigravity non-modal Approve plan OSC 7501 normalization', () => {
     feedWire(ARTIFACT_REVIEW_SCREEN);
     vi.advanceTimersByTime(3_500);
     expect(edges).toEqual([{ edge: 'idle', source: 'screen' }]);
+  });
+
+  it('preserves active child working, child blocked/permission, and evictedBusyIds when root Approve plan is cleared, then exits authority once children finish', () => {
+    vi.useFakeTimers({ now: 0 });
+    const adapter = createAntigravityAdapter('/bin/agy');
+    const stream = new ProgramStatusFramingStream();
+    const detector = new IdleDetector(adapter);
+    const edges: Array<{ edge: 'idle' | 'busy'; source?: string }> = [];
+    let liveScreen = ARTIFACT_REVIEW_SCREEN;
+    detector.onIdle((source) => edges.push({ edge: 'idle', source }));
+    detector.onBusy(() => edges.push({ edge: 'busy' }));
+
+    const feedWire = (chunk: string) => {
+      for (const part of stream.feed(chunk)) {
+        if (part.type === 'status') {
+          const normalized = adapter.normalizeProgramStatusEvent?.(part.event, {
+            getCurrentScreen: () => liveScreen,
+          }) ?? part.event;
+          if (!normalized) continue;
+          if ('action' in normalized) {
+            if (normalized.action === 'clear-root') {
+              detector.clearRootProgramStatus(normalized.app ? { app: normalized.app } : undefined);
+            }
+          } else {
+            detector.observeProgramStatus(normalized);
+          }
+        } else if (part.type === 'data') {
+          detector.feed(part.text);
+        }
+      }
+    };
+
+    // Boot cleanly to first idle.
+    feedWire(osc('state=idle:app=antigravity') + ARTIFACT_REVIEW_SCREEN);
+    vi.advanceTimersByTime(3_500);
+    expect(edges).toEqual([{ edge: 'idle', source: 'screen' }]);
+
+    // Case A: Root working + active child working -> root Approve plan MUST keep authority
+    // and busy hold until the child finishes, then cleanly hand back to screen quiescence.
+    edges.length = 0;
+    detector.reset({ inputCycle: true });
+    feedWire(osc('state=working:app=antigravity'));
+    feedWire(osc('state=working:id=agent-1:app=antigravity'));
+    feedWire(ARTIFACT_REVIEW_SCREEN + osc(`state=blocked:kind=permission:app=antigravity:msg=${b64('Approve plan')}`));
+    expect(detector.programStatusActive()).toBe(true);
+    expect(detector.programStatusHeldBusy()).toBe(true);
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(detector.programStatusBlock()).toBeNull();
+    vi.advanceTimersByTime(4_000);
+    expect(edges).toEqual([]); // child working still blocks idle!
+
+    // Once the child completes (`done`), authority drops cleanly (no strand!) and settles.
+    feedWire(osc('state=done:id=agent-1:app=antigravity'));
+    expect(detector.programStatusActive()).toBe(false);
+    expect(detector.programStatusHeldBusy()).toBe(false);
+    vi.advanceTimersByTime(3_500);
+    expect(edges).toEqual([{ edge: 'idle', source: 'screen' }]);
+
+    // Case B: Root working + active child blocked/permission -> root Approve plan MUST
+    // preserve the child's blocked gate (`fireIdle` vetoed, type-ahead held, no screen idle).
+    edges.length = 0;
+    detector.reset({ inputCycle: true });
+    feedWire(osc('state=working:app=antigravity'));
+    feedWire(osc(`state=blocked:kind=permission:id=agent-1:app=antigravity:msg=${b64('Approve subagent command')}`));
+    feedWire(ARTIFACT_REVIEW_SCREEN + osc(`state=blocked:kind=permission:app=antigravity:msg=${b64('Approve plan')}`));
+    expect(detector.programStatusActive()).toBe(true);
+    expect(detector.programStatusHeldBusy()).toBe(true);
+    expect(detector.programStatusBlock()).toEqual({ kind: 'permission', msg: 'Approve subagent command' });
+    expect(programStatusBlockHoldsTypeAhead(detector.programStatusBlock())).toBe(true);
+    detector.fireIdle(); // must be vetoed by child's blocked record
+    vi.advanceTimersByTime(4_000);
+    expect(edges).toEqual([]);
+
+    // Approving child (working -> done) releases the block and exits authority cleanly.
+    feedWire(osc('state=working:id=agent-1:app=antigravity'));
+    expect(detector.programStatusBlock()).toBeNull();
+    expect(detector.programStatusHeldBusy()).toBe(true);
+    feedWire(osc('state=done:id=agent-1:app=antigravity'));
+    expect(detector.programStatusActive()).toBe(false);
+    vi.advanceTimersByTime(3_500);
+    expect(edges).toEqual([{ edge: 'idle', source: 'screen' }]);
+
+    // Case C: Already-finished child (`done`) in table when root Approve plan arrives ->
+    // no busy children remain, so clear-root immediately drops authority and settles cleanly.
+    edges.length = 0;
+    detector.reset({ inputCycle: true });
+    feedWire(osc('state=working:app=antigravity'));
+    feedWire(osc('state=working:id=agent-done:app=antigravity'));
+    feedWire(osc('state=done:id=agent-done:app=antigravity'));
+    feedWire(ARTIFACT_REVIEW_SCREEN + osc(`state=blocked:kind=permission:app=antigravity:msg=${b64('Approve plan')}`));
+    expect(detector.programStatusActive()).toBe(false);
+    expect(detector.programStatusHeldBusy()).toBe(false);
+    vi.advanceTimersByTime(3_500);
+    expect(edges).toEqual([{ edge: 'idle', source: 'screen' }]);
+
+    // Case D: Overflowed busy children (`evictedBusyIds`) survive root Approve plan clear-root.
+    edges.length = 0;
+    detector.reset({ inputCycle: true });
+    feedWire(osc('state=working:app=antigravity'));
+    for (let i = 0; i < 70; i++) {
+      feedWire(osc(`state=working:id=worker-${i}:app=antigravity`));
+    }
+    feedWire(ARTIFACT_REVIEW_SCREEN + osc(`state=blocked:kind=permission:app=antigravity:msg=${b64('Approve plan')}`));
+    expect(detector.programStatusActive()).toBe(true);
+    expect(detector.programStatusHeldBusy()).toBe(true);
+    vi.advanceTimersByTime(4_000);
+    expect(edges).toEqual([]);
   });
 });

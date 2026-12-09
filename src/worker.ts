@@ -34380,14 +34380,27 @@ function onPtyData(data: string, isLiveStream = true): void {
       }
       const rawEvent = part.event;
       const activeBackend = backend;
-      const statusEvent = cliAdapter?.normalizeProgramStatusEvent
+      const normalized = cliAdapter?.normalizeProgramStatusEvent
         ? cliAdapter.normalizeProgramStatusEvent(rawEvent, {
             getCurrentScreen: activeBackend && backendScreenEvidenceIsAuthoritativeForMutation()
               ? () => captureBackendScreen(activeBackend)
               : undefined,
           })
         : rawEvent;
-      if (!statusEvent) continue;
+      if (!normalized) continue;
+      if ('action' in normalized) {
+        if (normalized.action === 'clear-root') {
+          const wasAuthoritative = idleDetector?.programStatusActive() ?? false;
+          idleDetector?.clearRootProgramStatus(normalized.app ? { app: normalized.app } : undefined);
+          if (wasAuthoritative && !idleDetector?.programStatusActive()) {
+            log(`[program-status] normalized non-modal ${rawEvent.state} (${rawEvent.msg ?? rawEvent.kind ?? 'unknown'}) to clear-root; handing idle back to screen/transcript`);
+          } else if (wasAuthoritative) {
+            log(`[program-status] cleared non-modal root ${rawEvent.state} (${rawEvent.msg ?? rawEvent.kind ?? 'unknown'}); keeping authority for active child record(s)`);
+          }
+        }
+        continue;
+      }
+      const statusEvent = normalized;
       if (spawnArgvNeedsWorkingSeed && !spawnArgvTurnStartEvidenceSeen && statusEvent.state === 'working') {
         spawnArgvTurnStartEvidenceSeen = true;
         spawnArgvTurnStartBusyScanTail = '';

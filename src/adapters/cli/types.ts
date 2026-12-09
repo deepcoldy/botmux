@@ -1166,11 +1166,13 @@ export interface CliAdapter {
    *  Translates CLI-specific protocol quirks (such as a non-modal footer hint
    *  emitted as `blocked`) into canonical botmux program-status semantics
    *  without leaking CLI-private phrasing into `IdleDetector` or downstream
-   *  worker gates. Returning `null` ignores the event. */
+   *  worker gates. Returning `{ action: 'clear-root' }` retracts only the root
+   *  record (preserving any active child/subtask records and `evictedBusyIds`);
+   *  returning `null` ignores the event. */
   normalizeProgramStatusEvent?(
     event: ProgramStatusEvent,
     ctx?: { getCurrentScreen?: () => string },
-  ): ProgramStatusEvent | null;
+  ): ProgramStatusEvent | { readonly action: 'clear-root'; readonly app?: string } | null;
 
   /** A structured terminal closes the business turn but does not by itself
    *  prove the PTY composer is writable. On an authoritative local screen,

@@ -107,9 +107,10 @@ const ANTIGRAVITY_NON_MODAL_ARTIFACT_REVIEW_MSG = 'Approve plan';
 
 /**
  * Translate Antigravity CLI's non-modal artifact-review OSC 7501 report
- * (`state=blocked:kind=permission:msg="Approve plan"`) into a root `clear` so
- * IdleDetector drops OSC authority and hands turn settlement back to the
- * authoritative screen + transcript path.
+ * (`state=blocked:kind=permission:msg="Approve plan"`) into a root-only
+ * `clear-root` action so IdleDetector retracts only the root record and hands
+ * turn settlement back to the authoritative screen + transcript path when no
+ * child records remain busy.
  *
  * In `agy` (`termstatus.Derive`), any artifact created with
  * `RequestFeedback: true` causes the turn to end with `blocked / permission /
@@ -120,20 +121,22 @@ const ANTIGRAVITY_NON_MODAL_ARTIFACT_REVIEW_MSG = 'Approve plan';
  * `--resume` startup, and follow-up input.
  *
  * Fail-closed guards:
- * - Root reports only (`event.id === undefined`) — never wipes sibling/child state.
+ * - Root reports only (`event.id === undefined`) — never normalizes child events,
+ *   and `clear-root` preserves any active child records (`working`/`blocked`)
+ *   and `evictedBusyIds` instead of wiping the whole status table.
  * - Exact `blocked` + `kind === 'permission'` + trimmed `msg === 'Approve plan'`
  *   (real tool approvals `"Approve ..."`, `"Approve subagent action"`,
  *   `"Trust this folder?"`, `auth`, `question`, and bare `permission` without
  *   `msg` stay `blocked`).
  * - If an authoritative screen capture shows an actual blocking modal page
  *   (`matchAntigravityBlockingPage(screen)`), keep `blocked` intact.
- * - Translates to `clear` (not `done`), so no synthetic `idle` edge fires
- *   before the screen/transcript proves the turn actually settled.
+ * - Retracts root authority (never synthesizes `done`/`idle`), so no premature
+ *   `idle` edge fires before the screen/transcript proves the turn settled.
  */
 export function normalizeAntigravityProgramStatusEvent(
   event: ProgramStatusEvent,
   ctx?: { getCurrentScreen?: () => string },
-): ProgramStatusEvent {
+): ProgramStatusEvent | { readonly action: 'clear-root'; readonly app?: string } {
   if (
     event.id !== undefined
     || event.state !== 'blocked'
@@ -148,10 +151,10 @@ export function normalizeAntigravityProgramStatusEvent(
       return event;
     }
   } catch {
-    // Capture failure falls through to `clear`, which still requires
-    // screen/transcript settlement rather than synthesizing `idle`.
+    // Capture failure falls through to `clear-root`, which still preserves
+    // active child records and requires screen/transcript settlement.
   }
-  return { state: 'clear', ...(event.app ? { app: event.app } : {}) };
+  return { action: 'clear-root', ...(event.app ? { app: event.app } : {}) };
 }
 
 /** First agy release whose OSC 7501 reports are enabled by botmux:

@@ -40,7 +40,7 @@ interface RunHandle {
 interface WorkerFixtureOptions {
   backendType: 'pty' | 'tmux';
   cliVersion: string;
-  mode: 'approval' | 'artifact-review' | 'cold-start-delayed-transcript' | 'simple';
+  mode: 'approval' | 'artifact-review' | 'artifact-review-with-child-block' | 'cold-start-delayed-transcript' | 'simple';
   delayedTranscriptMs?: number;
   promptInjection?: 'default' | 'none';
   botEnv?: Record<string, string>;
@@ -79,6 +79,9 @@ async function withAntigravityWorker(
     working: osc('state=working:app=antigravity'),
     blockedPerm: osc(`state=blocked:kind=permission:app=antigravity:msg=${b64('Approve Bash')}`),
     blockedPlan: osc(`state=blocked:kind=permission:app=antigravity:msg=${b64('Approve plan')}`),
+    childBlockedPerm: osc(`state=blocked:kind=permission:id=agent-1:app=antigravity:msg=${b64('Approve subagent command')}`),
+    childWorking: osc('state=working:id=agent-1:app=antigravity'),
+    childDone: osc('state=done:id=agent-1:app=antigravity'),
     done: osc(`state=done:app=antigravity:msg=${b64('Task complete')}`),
   };
 
@@ -189,6 +192,30 @@ process.stdin.on('data', chunk => {
         appendTranscript({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: turn === 1 ? 'design proposal ready' : 'followup reply ' + turn });
         draw('turn-' + turn + '-artifact-review', ARTIFACT_READY + (emitOsc ? OSC.blockedPlan : ''));
       }, 300);
+    } else if (mode === 'artifact-review-with-child-block') {
+      writeStreamLog();
+      draw('turn-' + turn + '-working', (emitOsc ? OSC.working : '') + '\\r\\nesc to cancel\\r\\n');
+      if (turn === 1) {
+        setTimeout(() => {
+          appendTranscript({ source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\\n' + payload + '\\n</USER_REQUEST>' });
+          appendTranscript({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'design proposal ready' });
+          // Child permission block precedes root Approve plan; clearing root
+          // must NOT wipe the child permission gate.
+          draw('turn-1-child-blocked-and-plan', ARTIFACT_READY + (emitOsc ? OSC.childBlockedPerm + OSC.blockedPlan : ''));
+          globalThis.finishFirst = () => {
+            draw('turn-1-child-approved', emitOsc ? OSC.childWorking : '\\r\\nesc to cancel\\r\\n');
+            setTimeout(() => {
+              draw('turn-1-child-done', (emitOsc ? OSC.childDone : '') + ARTIFACT_READY);
+            }, 200);
+          };
+        }, 300);
+      } else {
+        setTimeout(() => {
+          appendTranscript({ source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\\n' + payload + '\\n</USER_REQUEST>' });
+          appendTranscript({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'followup reply ' + turn });
+          draw('turn-' + turn + '-done', (emitOsc ? OSC.done : '') + READY);
+        }, 300);
+      }
     } else {
       writeStreamLog();
       draw('turn-' + turn + '-working', (emitOsc ? OSC.working : '') + '\\r\\nesc to cancel\\r\\n');
@@ -412,7 +439,7 @@ describe('Antigravity OSC 7501 worker integration', () => {
             'first-turn final_output delivered despite OSC 7501 blocked(Approve plan)',
             EVENT_TIMEOUT_MS,
           );
-          expect(h.logs()).toContain('[program-status] normalized non-modal blocked (Approve plan) to clear');
+          expect(h.logs()).toContain('[program-status] normalized non-modal blocked (Approve plan) to clear-root');
           expect(h.logs()).not.toContain('program status authoritatively reports blocked');
 
           // Follow-up user turn must NOT deadlock behind the unreviewed artifact hint.
@@ -424,6 +451,50 @@ describe('Antigravity OSC 7501 worker integration', () => {
           );
           expect(h.pastesTotal()).toBe(2);
           expect(h.logs()).not.toContain('program status authoritatively reports blocked');
+        });
+      },
+      CASE_TIMEOUT_MS,
+    );
+
+    it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
+      `antigravity ${backendType}: clearing root Approve plan preserves an active child blocked/permission gate until the child settles`,
+      async () => {
+        await withAntigravityWorker({
+          backendType,
+          cliVersion: '1.5.27',
+          mode: 'artifact-review-with-child-block',
+          promptInjection: 'none',
+        }, async h => {
+          await h.waitFor(
+            () => h.pastesAt('turn-1-child-blocked-and-plan') !== undefined,
+            'child blocked + root Approve plan reached',
+            WORKER_BOOT_TIMEOUT_MS,
+          );
+          await h.waitFor(
+            () => h.logs().includes('[program-status] cleared non-modal root blocked (Approve plan); keeping authority for active child record(s)'),
+            'worker kept authority for active child record',
+            EVENT_TIMEOUT_MS,
+          );
+
+          // Queue follow-up while child permission gate is still live: must stay held!
+          h.send({ type: 'message', content: 'second-prompt', turnId: 'om_second' });
+          await new Promise(r => setTimeout(r, 4_500));
+          expect(h.messages.some(m => m.type === 'final_output' && m.turnId === 'om_first')).toBe(false);
+          expect(h.pastesTotal()).toBe(1);
+
+          // Approve child -> child finishes -> Turn 1 delivers and Turn 2 runs to completion.
+          h.signal();
+          await h.waitFor(
+            () => h.messages.some(m => m.type === 'final_output' && m.turnId === 'om_first' && m.content.includes('design proposal ready')),
+            'first-turn final_output delivered once child settled',
+            EVENT_TIMEOUT_MS,
+          );
+          await h.waitFor(
+            () => h.messages.some(m => m.type === 'final_output' && m.turnId === 'om_second' && m.content.includes('followup reply 2')),
+            'follow-up turn delivered after child permission gate cleared',
+            EVENT_TIMEOUT_MS,
+          );
+          expect(h.pastesTotal()).toBe(2);
         });
       },
       CASE_TIMEOUT_MS,
