@@ -9614,8 +9614,8 @@ const SEND_HELP_BODY = [
   '       --top-level                     发顶层消息（不回复进当前话题）',
   '       --chat-id <oc_xxx>              指定目标群（默认当前话题所在群）',
   '       --into <om_xxx>                 指定回复进目标群的话题根消息（root_id）',
-  '       --follow-thread-at              跨群发送时追踪该消息话题内的 @本bot 回复回源会话（默认开启）',
-  '       --no-follow-thread              跨群发送时不追踪该消息话题内的回复回源会话',
+  '       --follow-thread-at              跨群默认开启；同群发新顶层/其他话题时显式传此项，追踪其话题内 @本bot 回复回源会话',
+  '       --no-follow-thread              关闭本次发送话题内的 @本bot 回复追踪回源会话',
   '       --attention[=kind]              举手：发消息的同时把本会话标进 dashboard',
   '                                       「需要你」列并通知你——撞到只有你能解的硬阻碍',
   '                                       （授权/拍板/缺权限）无法继续时用。消息正文即看板',
@@ -14085,7 +14085,14 @@ async function cmdSend(
           ?? (target && target.mode !== 'plain' ? target.rootMessageId : undefined),
         targetSessionId: sid,
         crossChatFollowThread: effectiveCrossChatFollowThreadMode({
-          targetChatId, sourceChatId: (originSession ?? s).chatId, noFollowThread,
+          targetChatId,
+          sourceChatId: (originSession ?? s).chatId,
+          noFollowThread,
+          followThreadAt,
+          topLevel: sendTopLevel,
+          intoRootMessageId: sendInto,
+          sourceScope: (originSession ?? s).scope,
+          sourceRootMessageId: (originSession ?? s).rootMessageId,
         }),
         followThreadEpoch: (originSession ?? s).followThreadEpoch,
       });
@@ -14939,7 +14946,7 @@ async function cmdSend(
   const sendingToOriginSessionChat = (!overrideChatId || overrideChatId === s.chatId) && !sendInto;
   const replyingToFollowedThread = !!currentTurnId?.startsWith('om_') && originSessionId === sid
     && !!currentTurnCrossChatOrigin && !sendTopLevel && explicitQuote === undefined
-    && overrideChatId === currentTurnCrossChatOrigin.followedChatId
+    && (overrideChatId ?? s.chatId) === currentTurnCrossChatOrigin.followedChatId
     && sendInto === currentTurnCrossChatOrigin.followedRootMessageId;
   const followedThreadRequester = replyingToFollowedThread && currentTurnId
     ? pickTurnReplyRequester(s, currentTurnId) : undefined;
@@ -15200,6 +15207,11 @@ async function cmdSend(
     targetChatId: followThreadTargetChatId,
     sourceChatId: (originSession ?? s).chatId,
     noFollowThread,
+    followThreadAt,
+    topLevel: sendTopLevel,
+    intoRootMessageId: sendInto,
+    sourceScope: (originSession ?? s).scope,
+    sourceRootMessageId: (originSession ?? s).rootMessageId,
   });
   const turnRequestIdentityInput: TurnRequestIdentityInput = {
     content: expectedLinkRenderedContent,
@@ -15945,6 +15957,11 @@ async function cmdSend(
         targetChatId: voicePrimaryOutputChatId,
         sourceChatId: (originSession ?? s).chatId,
         noFollowThread,
+        followThreadAt,
+        topLevel: sendTopLevel,
+        intoRootMessageId: sendInto,
+        sourceScope: (originSession ?? s).scope,
+        sourceRootMessageId: (originSession ?? s).rootMessageId,
       });
       const voiceMarkerMetadata = (): import('./services/turn-send-ledger.js').TurnSendLedgerMarkerInput => {
         const markerSessionId = originSessionId ?? sid;

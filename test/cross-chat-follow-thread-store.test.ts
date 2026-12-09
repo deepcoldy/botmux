@@ -158,6 +158,52 @@ describe('cross-chat follow store failure and replay semantics', () => {
     expect(resolve()).not.toBeNull();
   });
 
+  it('requires explicit --follow-thread-at for same-chat detoured thread sends and blocks self-binding or chat-scope', () => {
+    // Cross-chat keeps default-on and opt-out behavior.
+    expect(effectiveCrossChatFollowThreadMode({
+      targetChatId: 'oc_followed', sourceChatId: 'oc_origin', noFollowThread: false,
+    })).toBe('at');
+    expect(effectiveCrossChatFollowThreadMode({
+      targetChatId: 'oc_followed', sourceChatId: 'oc_origin', noFollowThread: true,
+    })).toBe('off');
+
+    // Same-chat thread-scope --top-level is opt-in.
+    expect(effectiveCrossChatFollowThreadMode({
+      targetChatId: 'oc_topic', sourceChatId: 'oc_topic', noFollowThread: false,
+      topLevel: true, sourceScope: 'thread', sourceRootMessageId: 'om_source_root',
+    })).toBeUndefined();
+    expect(effectiveCrossChatFollowThreadMode({
+      targetChatId: 'oc_topic', sourceChatId: 'oc_topic', noFollowThread: false,
+      followThreadAt: true, topLevel: true, sourceScope: 'thread', sourceRootMessageId: 'om_source_root',
+    })).toBe('at');
+
+    // Same-chat thread-scope --into another topic supports both explicit opt-in and opt-out tombstone.
+    expect(effectiveCrossChatFollowThreadMode({
+      targetChatId: 'oc_topic', sourceChatId: 'oc_topic', noFollowThread: false,
+      followThreadAt: true, intoRootMessageId: 'om_other_root', sourceScope: 'thread', sourceRootMessageId: 'om_source_root',
+    })).toBe('at');
+    expect(effectiveCrossChatFollowThreadMode({
+      targetChatId: 'oc_topic', sourceChatId: 'oc_topic', noFollowThread: true,
+      intoRootMessageId: 'om_other_root', sourceScope: 'thread', sourceRootMessageId: 'om_source_root',
+    })).toBe('off');
+
+    // Never self-bind the session's own topic root or ordinary in-thread replies.
+    expect(effectiveCrossChatFollowThreadMode({
+      targetChatId: 'oc_topic', sourceChatId: 'oc_topic', noFollowThread: false,
+      followThreadAt: true, intoRootMessageId: 'om_source_root', sourceScope: 'thread', sourceRootMessageId: 'om_source_root',
+    })).toBeUndefined();
+    expect(effectiveCrossChatFollowThreadMode({
+      targetChatId: 'oc_topic', sourceChatId: 'oc_topic', noFollowThread: false,
+      followThreadAt: true, sourceScope: 'thread', sourceRootMessageId: 'om_source_root',
+    })).toBeUndefined();
+
+    // Regular group chat-scope sessions never bind same-chat follow-thread.
+    expect(effectiveCrossChatFollowThreadMode({
+      targetChatId: 'oc_group', sourceChatId: 'oc_group', noFollowThread: false,
+      followThreadAt: true, topLevel: true, sourceScope: 'chat', sourceRootMessageId: 'oc_group',
+    })).toBeUndefined();
+  });
+
   it('aborts a no-turn off send before provider when the tombstone cannot persist', async () => {
     fsControl.failHostAppend = true;
     const dispatch = vi.fn(async () => 'om_root_b');

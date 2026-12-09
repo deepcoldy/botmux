@@ -922,4 +922,193 @@ describe('cross-chat followed thread binding', () => {
       messageId: 'om_native_topic_root', opensTopic: true,
     }))).toBe('<message_location message_id="om_native_topic_root" placement="thread" root_message_id="om_native_topic_root" />');
   });
+
+  it('resolves same-chat topic-group top-level sends with explicit --follow-thread-at back to the origin thread session', async () => {
+    const SOURCE_ROOT_IN_A = 'om_source_topic_a';
+    const NEW_TOP_LEVEL_IN_A = 'om_new_top_level_in_a';
+    const originSession: CrossChatCandidateSession = {
+      sessionId: 'sess-topic-a',
+      larkAppId: APP_ID,
+      chatId: GROUP_A,
+      rootMessageId: SOURCE_ROOT_IN_A,
+      scope: 'thread',
+      status: 'active',
+    };
+
+    // Same-chat binding without explicit 'at' is ignored (fail-closed).
+    writeHostBindings('sess-topic-a', [
+      {
+        sentAtMs: 900,
+        messageId: NEW_TOP_LEVEL_IN_A,
+        deliveryKind: 'detoured_send',
+        targetChatId: GROUP_A,
+      },
+    ]);
+    expect(resolveCrossChatFollowedThread({
+      dataDir: tempDir,
+      larkAppId: APP_ID,
+      chatId: GROUP_A,
+      candidateRootIds: [NEW_TOP_LEVEL_IN_A],
+      sessions: [originSession],
+    })).toBeNull();
+
+    // Explicit 'at' binding from a thread-scope session in GROUP_A resolves back to SOURCE_ROOT_IN_A.
+    recordBridgeReplyMarker({
+      dataDir: tempDir,
+      sessionId: 'sess-topic-a',
+      sentAtMs: 1000,
+      messageId: NEW_TOP_LEVEL_IN_A,
+      deliveryKind: 'detoured_send',
+      content: '同群新顶层 MR 卡片',
+      targetChatId: GROUP_A,
+      crossChatFollowThread: 'at',
+      turnId: 'om_origin_turn_a',
+    });
+    expect(resolveCrossChatFollowedThread({
+      dataDir: tempDir,
+      larkAppId: APP_ID,
+      chatId: GROUP_A,
+      candidateRootIds: [NEW_TOP_LEVEL_IN_A],
+      sessions: [originSession],
+    })).toEqual({
+      sourceSessionId: 'sess-topic-a',
+      sourceTurnId: 'om_origin_turn_a',
+      sourceReceiptMessageId: NEW_TOP_LEVEL_IN_A,
+      sourceChatId: GROUP_A,
+      scope: 'thread',
+      anchor: SOURCE_ROOT_IN_A,
+      followedChatId: GROUP_A,
+      followedRootMessageId: NEW_TOP_LEVEL_IN_A,
+    });
+
+    // A chat-scope session in the same chat is excluded.
+    expect(resolveCrossChatFollowedThread({
+      dataDir: tempDir,
+      larkAppId: APP_ID,
+      chatId: GROUP_A,
+      candidateRootIds: [NEW_TOP_LEVEL_IN_A],
+      sessions: [{ ...originSession, scope: 'chat', rootMessageId: GROUP_A }],
+    })).toBeNull();
+
+    // A local active thread session anchored at NEW_TOP_LEVEL_IN_A still wins.
+    expect(resolveCrossChatFollowedThread({
+      dataDir: tempDir,
+      larkAppId: APP_ID,
+      chatId: GROUP_A,
+      candidateRootIds: [NEW_TOP_LEVEL_IN_A],
+      sessions: [
+        originSession,
+        {
+          sessionId: 'sess-local-new-topic',
+          larkAppId: APP_ID,
+          chatId: GROUP_A,
+          rootMessageId: NEW_TOP_LEVEL_IN_A,
+          scope: 'thread',
+          status: 'active',
+        },
+      ],
+    })).toBeNull();
+
+    // Same-chat reply hint tells the model to reply via `--into <root> --mention-back`.
+    const sameChatHint = renderCrossChatReplyHint({
+      sourceChatId: GROUP_A,
+      followedChatId: GROUP_A,
+      followedRootMessageId: NEW_TOP_LEVEL_IN_A,
+    });
+    expect(sameChatHint).toContain(`chat_id="${GROUP_A}" root_message_id="${NEW_TOP_LEVEL_IN_A}" default_reply_chat_id="${GROUP_A}"`);
+    expect(sameChatHint).toContain('同群');
+    expect(sameChatHint).toContain(`botmux send --into ${NEW_TOP_LEVEL_IN_A} --mention-back`);
+
+    // End-to-end event dispatcher check (both human and bot @mentions in the new top-level topic).
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      allowedUsers: [OWNER_OPEN_ID],
+    });
+    const bot = getBot(APP_ID);
+    bot.botOpenId = BOT_OPEN_ID;
+    bot.botName = 'zzh-美国豆包';
+    bot.resolvedAllowedUsers = [OWNER_OPEN_ID];
+
+    const handleThreadReply = vi.fn(async (_data: any, ctx: any) => {
+      ctx.ingressAdmission = { admitted: true };
+    });
+    const handleNewTopic = vi.fn(async () => {});
+    startLarkEventDispatcher(APP_ID, 'secret', {
+      handleNewTopic,
+      handleThreadReply,
+      handleCardAction: vi.fn(async () => ({})),
+      isSessionOwner: vi.fn((anchor: string) => anchor === SOURCE_ROOT_IN_A),
+      hasAnySessionAtAnchor: vi.fn(() => false),
+      resolveCrossChatFollowedThread: vi.fn((topicReply: LarkTopicReply, chatId: string) =>
+        resolveCrossChatFollowedThread({
+          dataDir: tempDir,
+          larkAppId: APP_ID,
+          chatId,
+          candidateRootIds: crossChatFollowCandidateRoots(topicReply),
+          sessions: [originSession],
+        }),
+      ),
+    });
+    markForwardFollowupsSessionsReady(APP_ID);
+    const onMessage = capturedHandlers['im.message.receive_v1'];
+    const mentions = [{ key: '@_user_1', name: 'zzh-美国豆包', id: { open_id: BOT_OPEN_ID } }];
+
+    for (const [senderId, senderType, messageId] of [
+      [OWNER_OPEN_ID, 'user', 'om_same_chat_human_reply'],
+      ['ou_peer_bot_in_a', 'app', 'om_same_chat_bot_reply'],
+    ] as const) {
+      handleThreadReply.mockClear();
+      handleNewTopic.mockClear();
+      await onMessage({
+        sender: { sender_id: { open_id: senderId }, sender_type: senderType },
+        message: {
+          message_id: messageId,
+          root_id: NEW_TOP_LEVEL_IN_A,
+          parent_id: NEW_TOP_LEVEL_IN_A,
+          thread_id: 'omt_new_topic_in_a',
+          chat_id: GROUP_A,
+          chat_type: 'group',
+          message_type: 'text',
+          content: JSON.stringify({ text: '@_user_1 请修改这个 MR' }),
+          mentions,
+        },
+      });
+      await new Promise(r => setTimeout(r, 10));
+      expect(handleThreadReply).toHaveBeenCalledTimes(1);
+      expect(handleNewTopic).not.toHaveBeenCalled();
+      expect(handleThreadReply.mock.calls[0]![1]).toMatchObject({
+        chatId: GROUP_A,
+        scope: 'thread',
+        anchor: SOURCE_ROOT_IN_A,
+        crossChatThreadFollowUp: {
+          sourceSessionId: 'sess-topic-a',
+          sourceChatId: GROUP_A,
+          followedChatId: GROUP_A,
+          followedRootMessageId: NEW_TOP_LEVEL_IN_A,
+        },
+      });
+    }
+
+    // Opt-out tombstone ('off') stops same-chat tracking.
+    recordBridgeReplyMarker({
+      dataDir: tempDir,
+      sessionId: 'sess-topic-a',
+      sentAtMs: 2000,
+      messageId: 'om_unfollow_msg',
+      targetRootMessageId: NEW_TOP_LEVEL_IN_A,
+      deliveryKind: 'detoured_send',
+      content: '停止追踪',
+      targetChatId: GROUP_A,
+      crossChatFollowThread: 'off',
+    });
+    expect(resolveCrossChatFollowedThread({
+      dataDir: tempDir,
+      larkAppId: APP_ID,
+      chatId: GROUP_A,
+      candidateRootIds: [NEW_TOP_LEVEL_IN_A],
+      sessions: [originSession],
+    })).toBeNull();
+  });
 });

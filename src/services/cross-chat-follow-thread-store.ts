@@ -20,8 +20,26 @@ export function effectiveCrossChatFollowThreadMode(input: {
   targetChatId: string;
   sourceChatId: string;
   noFollowThread: boolean;
+  followThreadAt?: boolean;
+  topLevel?: boolean;
+  intoRootMessageId?: string;
+  sourceScope?: 'thread' | 'chat';
+  sourceRootMessageId?: string;
 }): BridgeSendMarker['crossChatFollowThread'] {
-  return input.targetChatId !== input.sourceChatId ? (input.noFollowThread ? 'off' : 'at') : undefined;
+  if (input.targetChatId !== input.sourceChatId) {
+    return input.noFollowThread ? 'off' : 'at';
+  }
+  // Same-chat follow-thread is opt-in and only applies when a thread-scope
+  // source session sends to another topic in the same chat (--top-level opens a
+  // fresh topic; --into <otherRoot> targets another topic). Never self-bind the
+  // session's own topic root, and keep plain same-chat --top-level broadcasts
+  // unfollowed unless --follow-thread-at is explicitly passed.
+  if (input.sourceScope === 'chat') return undefined;
+  const targetsOtherSameChatTopic = input.topLevel === true
+    || (!!input.intoRootMessageId && input.intoRootMessageId !== input.sourceRootMessageId);
+  if (!targetsOtherSameChatTopic) return undefined;
+  if (input.noFollowThread) return 'off';
+  return input.followThreadAt ? 'at' : undefined;
 }
 
 /** Backfill a missing at binding after a replayed provider success. Existing
