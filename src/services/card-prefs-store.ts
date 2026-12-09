@@ -182,6 +182,8 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   autoStartOnGroupJoinPrompt: string;
   /** 主动开工 — 场景① custom join seed message ('' = built-in i18n text). */
   autoStartOnGroupJoinSeed: string;
+  groupJoinStatusCard: boolean;
+  groupJoinStatusCardBody: string;
   /** 主动开工 — 场景②: auto-start on every new topic in a topic group. */
   autoStartOnNewTopic: boolean;
   /** 群负责人（默认接待者）开关，默认关。 */
@@ -261,6 +263,8 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       autoStartOnGroupJoin: c.autoStartOnGroupJoin === true,
       autoStartOnGroupJoinPrompt: typeof c.autoStartOnGroupJoinPrompt === 'string' ? c.autoStartOnGroupJoinPrompt : '',
       autoStartOnGroupJoinSeed: typeof c.autoStartOnGroupJoinSeed === 'string' ? c.autoStartOnGroupJoinSeed : '',
+      groupJoinStatusCard: c.groupJoinStatusCard === true,
+      groupJoinStatusCardBody: c.groupJoinStatusCardBody ?? '',
       autoStartOnNewTopic: c.autoStartOnNewTopic === true,
       chatManagerEnabled: c.chatManagerEnabled === true,
       chatManagerSharedTopic: c.chatManagerSharedTopic === true,
@@ -322,6 +326,8 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       autoStartOnGroupJoin: false,
       autoStartOnGroupJoinPrompt: '',
       autoStartOnGroupJoinSeed: '',
+      groupJoinStatusCard: false,
+      groupJoinStatusCardBody: '',
       autoStartOnNewTopic: false,
       chatManagerEnabled: false,
       chatManagerSharedTopic: false,
@@ -374,6 +380,7 @@ async function updateBotCardPrefsInternal(
   // Validate the whole submitted pair before entering the write transaction.
   // Omitted fields never clear existing (including legacy/custom) values.
   patch = { ...patch };
+  if (patch.groupJoinStatusCardBody !== undefined) patch.groupJoinStatusCardBody = patch.groupJoinStatusCardBody.trim();
   for (const key of REACTION_EMOJI_KEYS) {
     if (patch[key] === undefined) continue;
     const parsed = parseReactionEmoji(patch[key]);
@@ -525,6 +532,8 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'autoStartOnGroupJoin', patch.autoStartOnGroupJoin);
     applyStr(entry, 'autoStartOnGroupJoinPrompt', patch.autoStartOnGroupJoinPrompt);
     applyStr(entry, 'autoStartOnGroupJoinSeed', patch.autoStartOnGroupJoinSeed);
+    apply(entry, 'groupJoinStatusCard', patch.groupJoinStatusCard);
+    applyStr(entry, 'groupJoinStatusCardBody', patch.groupJoinStatusCardBody);
     apply(entry, 'autoStartOnNewTopic', patch.autoStartOnNewTopic);
     apply(entry, 'chatManagerEnabled', patch.chatManagerEnabled);
     apply(entry, 'chatManagerSharedTopic', patch.chatManagerSharedTopic);
@@ -602,6 +611,8 @@ async function updateBotCardPrefsInternal(
         autoStartOnGroupJoin: entry.autoStartOnGroupJoin === true,
         autoStartOnGroupJoinPrompt: typeof entry.autoStartOnGroupJoinPrompt === 'string' ? entry.autoStartOnGroupJoinPrompt : '',
         autoStartOnGroupJoinSeed: typeof entry.autoStartOnGroupJoinSeed === 'string' ? entry.autoStartOnGroupJoinSeed : '',
+        groupJoinStatusCard: entry.groupJoinStatusCard === true,
+        groupJoinStatusCardBody: typeof entry.groupJoinStatusCardBody === 'string' ? entry.groupJoinStatusCardBody : '',
         autoStartOnNewTopic: entry.autoStartOnNewTopic === true,
         chatManagerEnabled: entry.chatManagerEnabled === true,
         chatManagerSharedTopic: entry.chatManagerSharedTopic === true,
@@ -770,6 +781,12 @@ async function updateBotCardPrefsInternal(
   }
   if (patch.autoStartOnGroupJoinSeed !== undefined) {
     bot.config.autoStartOnGroupJoinSeed = patch.autoStartOnGroupJoinSeed.trim() ? patch.autoStartOnGroupJoinSeed : undefined;
+  }
+  if (patch.groupJoinStatusCard !== undefined) {
+    bot.config.groupJoinStatusCard = patch.groupJoinStatusCard || undefined;
+  }
+  if (patch.groupJoinStatusCardBody !== undefined) {
+    bot.config.groupJoinStatusCardBody = patch.groupJoinStatusCardBody || undefined;
   }
   if (patch.autoStartExcludedChats !== undefined) bot.config.autoStartExcludedChats = patch.autoStartExcludedChats;
   if (patch.autoStartOnNewTopic !== undefined) {

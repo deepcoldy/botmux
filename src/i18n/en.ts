@@ -175,6 +175,13 @@ export const messages: Record<string, string> = {
   // ─── Card buttons ────────────────────────────────────────────────────────
   'card.btn.open_terminal': '🖥️ Open Web Terminal',
   'card.btn.open_writable_terminal': '🖥️ Open Writable Web Terminal',
+  'card.group_join.title': 'Initial triage',
+  'card.group_join.working': 'Initial triage · In progress',
+  'card.group_join.completed': 'Initial triage · Completed',
+  'card.group_join.incomplete': 'Initial triage · Incomplete',
+  'card.group_join.assistant': 'the assistant',
+  'card.group_join.body_working': 'The assistant has joined the group and is reviewing existing information. To add more details, @{botName} in the group.',
+  'card.group_join.body': 'To add more details, @{botName} in the group.',
   'card.btn.open_local_cli': '💻 Open {cliName}',
   'card.btn.open_local_codex': 'Open Codex',
   'card.btn.open_local_trae': 'Open TRAE',

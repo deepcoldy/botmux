@@ -522,6 +522,27 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
     expect(putCardPref).toHaveBeenLastCalledWith({ groupJoinCommandEnabled: true });
   });
 
+  it('AutoStartControls saves and clears the status-card text separately from the kickoff message', async () => {
+    const putCardPref = vi.fn(async () => ({ ok: true, status: 200, body: { ok: true } }));
+    const defaultBody = 'Default: @{botName}';
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(createElement(AutoStartControls, {
+        bot: { larkAppId: 'app_a', groupJoinStatusCardBodyDefault: defaultBody }, putCardPref,
+      }));
+    });
+    activeRenderers.push(renderer);
+    const input = () => renderer.root.findByProps({ 'data-input': 'groupJoinStatusCardBody' });
+    const save = () => renderer.root.findByProps({ 'data-action': 'save-group-join-status-card-body' }).props.onClick();
+    expect(input().props.value).toBe('');
+    expect(input().props.placeholder).toBe(defaultBody);
+    for (const body of ['Custom: @{botName}', '']) {
+      act(() => input().props.onChange({ currentTarget: { value: body } }));
+      await act(async () => { save(); });
+      expect(putCardPref).toHaveBeenLastCalledWith({ groupJoinStatusCardBody: body });
+    }
+  });
+
   it('AutoStartControls discards an unsaved seed draft when switching Bot with identical default copy', () => {
     // Isolates the bot.larkAppId dependency of the seed-sync effect: the
     // dynamic default copy is unchanged across the switch, so only the Bot id

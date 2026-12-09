@@ -897,6 +897,8 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     botToBotSameDir: body.botToBotSameDir,
     autoInviteOwnerOnGroupAdd: body.autoInviteOwnerOnGroupAdd,
     autoStartOnGroupJoin: body.autoStartOnGroupJoin,
+    groupJoinStatusCard: body.groupJoinStatusCard,
+    groupJoinStatusCardBody: body.groupJoinStatusCardBody,
     autoStartOnGroupJoinPrompt: body.autoStartOnGroupJoinPrompt,
     autoStartOnGroupJoinSeed: body.autoStartOnGroupJoinSeed,
     groupJoinCommandEnabled: body.groupJoinCommandEnabled,
@@ -7965,6 +7967,8 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   const { bot, putCardPref } = props;
   const [inviteOwner, setInviteOwner] = useState(bot.autoInviteOwnerOnGroupAdd !== false);
   const [onJoin, setOnJoin] = useState(bot.autoStartOnGroupJoin === true);
+  const [joinStatusCard, setJoinStatusCard] = useState(bot.groupJoinStatusCard === true);
+  const [joinStatusCardBody, setJoinStatusCardBody] = useState(bot.groupJoinStatusCardBody ?? '');
   const [onTopic, setOnTopic] = useState(bot.autoStartOnNewTopic === true);
   const [showExcluded, setShowExcluded] = useState(false);
   const [excluded, setExcluded] = useState((bot.autoStartExcludedChats ?? []).join('\n'));
@@ -7981,6 +7985,8 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   useEffect(() => {
     setInviteOwner(bot.autoInviteOwnerOnGroupAdd !== false);
     setOnJoin(bot.autoStartOnGroupJoin === true);
+    setJoinStatusCard(bot.groupJoinStatusCard === true);
+    setJoinStatusCardBody(bot.groupJoinStatusCardBody ?? '');
     setOnTopic(bot.autoStartOnNewTopic === true);
     setExcluded((bot.autoStartExcludedChats ?? []).join('\n'));
     setPrompt(typeof bot.autoStartOnGroupJoinPrompt === 'string' ? bot.autoStartOnGroupJoinPrompt : '');
@@ -7991,6 +7997,8 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
     bot.larkAppId,
     bot.autoInviteOwnerOnGroupAdd,
     bot.autoStartOnGroupJoin,
+    bot.groupJoinStatusCard,
+    bot.groupJoinStatusCardBody,
     bot.autoStartOnGroupJoinPrompt,
     bot.autoStartOnGroupJoinSeed,
     bot.autoStartOnGroupJoinSeedDefault,
@@ -8047,6 +8055,36 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
           void savePatch({ autoStartOnGroupJoin: checked }, 'join');
         }}
       />
+      <ToggleRow
+        checked={joinStatusCard}
+        disabled={busy === 'joinStatusCard'}
+        dataAction="toggle-group-join-status-card"
+        title={tr('botDefaults.groupJoinStatusCard')}
+        help={tr('botDefaults.groupJoinStatusCardHelp')}
+        onChange={checked => {
+          setJoinStatusCard(checked);
+          void savePatch({ groupJoinStatusCard: checked }, 'joinStatusCard');
+        }}
+      />
+      <div className="bd-row">
+        <label>
+          <FieldTitle help={tr('botDefaults.groupJoinStatusCardBodyHelp')}>{tr('botDefaults.groupJoinStatusCardBody')}</FieldTitle>
+          <textarea
+            data-input="groupJoinStatusCardBody"
+            rows={2}
+            placeholder={bot.groupJoinStatusCardBodyDefault}
+            value={joinStatusCardBody}
+            onChange={event => setJoinStatusCardBody(event.currentTarget.value)}
+          />
+        </label>
+        <div className="actions">
+          <button type="button" data-action="save-group-join-status-card-body" disabled={busy === 'joinStatusCardBody'}
+            onClick={() => void savePatch({ groupJoinStatusCardBody: joinStatusCardBody }, 'joinStatusCardBody')}>
+            {tr('botDefaults.save')}
+          </button>
+          {statusKey === 'joinStatusCardBody' && <StatusSpan status={status} />}
+        </div>
+      </div>
       <div className="bd-row">
         <label>
           <span>{tr('botDefaults.autoStartJoinPrompt')}</span>
@@ -8095,7 +8133,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
             {tr('botDefaults.autoStartJoinSeedReset')}
           </button>
         ) : null}
-        {statusKey === 'excluded' || statusKey?.startsWith('joincmd') ? null : <StatusSpan status={status} attr={{ 'data-auto-start-status': '' }} />}
+        {statusKey === 'excluded' || statusKey === 'joinStatusCardBody' || statusKey?.startsWith('joincmd') ? null : <StatusSpan status={status} attr={{ 'data-auto-start-status': '' }} />}
       </div>
       <ToggleRow
         checked={joinCmdOn}

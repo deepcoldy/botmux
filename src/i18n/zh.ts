@@ -178,6 +178,13 @@ export const messages: Record<string, string> = {
   // ─── Card buttons ────────────────────────────────────────────────────────
   'card.btn.open_terminal': '🖥️ 打开 Web 终端',
   'card.btn.open_writable_terminal': '🖥️ 打开可操作 Web 终端',
+  'card.group_join.title': '入群预排查',
+  'card.group_join.working': '入群预排查 · 进行中',
+  'card.group_join.completed': '入群预排查 · 已完成',
+  'card.group_join.incomplete': '入群预排查 · 未完成',
+  'card.group_join.assistant': '智能助手',
+  'card.group_join.body_working': '智能助手已加入本群，正在查看已有线索。要补充信息，可以在群里 @{botName}。',
+  'card.group_join.body': '要补充信息，可以在群里 @{botName}。',
   'card.btn.open_local_cli': '💻 打开 {cliName}',
   'card.btn.open_local_codex': '打开 Codex',
   'card.btn.open_local_trae': '打开 TRAE',
