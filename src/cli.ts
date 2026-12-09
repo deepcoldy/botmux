@@ -282,6 +282,7 @@ import {
   recordUnifiedReplyCardProvenance,
   hasPersistedFinalDeliveryEvidence,
   getPersistedCardSenderPluginId,
+  selectUnifiedTransportProvenanceOwner,
 } from './core/plugins/card-action-provenance.js';
 import { buildTurnReplyCard, replyCardPresentation } from './im/lark/turn-reply-card.js';
 import { readRenderableSessionTaskProgress } from './core/task-progress-display.js';
@@ -17956,19 +17957,15 @@ async function cmdSend(
         const persistedFinalDelivery = !unifiedContentPublished
           && effectiveResponseKind === 'final'
           && hasPersistedFinalDeliveryEvidence(delivered);
-        // The authoritative owner is the one persisted with the delivered card
-        // in the reply-store record. This covers both the finalDelivered
-        // early-return recovery AND a pendingCreate replay (the transport
-        // callback fires while re-sending the ORIGINAL create body, so the
-        // transport flag alone cannot prove this process published new content;
-        // Kimi 6252876691 P2-2). For a live transport delivery the record
-        // owner equals this invocation's plugin; fall back to the flag only
-        // for records that predate the owner field. The no-transport recovery
-        // path fails closed when no durable owner exists.
-        const durableOwnerPluginId = getPersistedCardSenderPluginId(delivered);
+        // Owner selection follows the content actually published (Kimi
+        // 6252876691 P2-A/P2-B): the store delivery evidence distinguishes a
+        // fresh create, an original pendingCreate replay (owner preserved), a
+        // legacy ownerless replay (fail closed), and a real replacement PATCH
+        // by the current plugin (owner switches). The no-transport
+        // finalDelivered recovery path uses only the durable record owner.
         const provenancePluginId = unifiedContentPublished
-          ? (durableOwnerPluginId ?? pluginCardActionId)
-          : durableOwnerPluginId;
+          ? selectUnifiedTransportProvenanceOwner(delivered, pluginCardActionId)
+          : getPersistedCardSenderPluginId(delivered);
         if (effectiveResponseKind === 'final'
             && (unifiedContentPublished || persistedFinalDelivery)
             && provenancePluginId) {

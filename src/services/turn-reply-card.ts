@@ -27,6 +27,23 @@ export interface TurnReplyCardKey {
   dispatchAttempt?: number;
 }
 
+/**
+ * Evidence about what the transport actually published during one
+ * `TurnReplyCardStore.update` call, consumed by the CLI provenance wiring to
+ * choose the durable card owner. It distinguishes a fresh create, a replay of
+ * an unresolved pendingCreate (whose body/owner belong to the original
+ * attempt), and a subsequent replacement PATCH that genuinely publishes a
+ * different card under the current event's plugin (Kimi reviews
+ * 6252876691 P2-A/P2-B).
+ */
+export interface ReplyCardDeliveryEvidence {
+  action: 'created' | 'create-replayed' | 'patched' | 'none';
+  /** Owner plugin of the content actually published, when known. */
+  senderPluginId?: string;
+  /** A pre-owner-field legacy pendingCreate was replayed with no known owner. */
+  legacyReplayWithoutOwner?: boolean;
+}
+
 export type ReplyCardPhase = 'queued' | 'working' | 'waiting' | 'stopping' | 'completed' | 'failed' | 'cancelled' | 'ambiguous' | 'superseded';
 export interface ReplyCardTool { id: string; name: string; subject: string; completed?: boolean; result?: string }
 export type ReplyCardActivity =
@@ -745,11 +762,14 @@ export class TurnReplyCardStore {
           return effect(body);
         }, imageFallback);
 
+      const delivery: ReplyCardDeliveryEvidence = { action: 'none' };
       try {
         if (!record.messageId) {
           // Reuse the exact first POST body and provider UUID after an unknown
           // send result. Beyond Feishu's dedupe window we fail rather than mint
           // a second message whose predecessor may already be visible.
+          const replayingPendingCreate = !!record.pendingCreate;
+          const pendingOwner = record.pendingCreate?.senderPluginId;
           record.pendingCreate ??= {
             content: card,
             atMs: Date.now(),
@@ -764,15 +784,35 @@ export class TurnReplyCardStore {
           const createdTarget = io.deliveredTarget?.();
           if (createdTarget) record.deliveredTarget = createdTarget;
           record.lastCard = record.pendingCreate.content;
+          const createOwner = pendingOwner ?? record.senderPluginId;
           delete record.pendingCreate;
+          delivery.action = replayingPendingCreate ? 'create-replayed' : 'created';
+          delivery.senderPluginId = createOwner;
+          if (replayingPendingCreate && !createOwner) delivery.legacyReplayWithoutOwner = true;
           this.write(key, record);
         }
-        if (record.lastCard !== card || io.forcePatch || record.forceRepublish) {
+        const contentChanged = record.lastCard !== card;
+        if (contentChanged || io.forcePatch || record.forceRepublish) {
           const messageId = record.messageId;
           record.pendingPatch = { content: card, final: !!record.finalCard && !(event.kind === 'terminal' && event.disconnected) };
           this.write(key, record);
           await publish(card, body => io.patch(messageId, body));
           record.lastCard = card;
+          if (contentChanged) {
+            // A genuinely different card was successfully PATCHed by this
+            // event's sender: ownership follows the new visible content.
+            const eventOwner = (event as { senderPluginId?: unknown }).senderPluginId;
+            const nextOwner = typeof eventOwner === 'string' && eventOwner.trim()
+              ? eventOwner.trim()
+              : undefined;
+            record.senderPluginId = nextOwner;
+            delivery.action = 'patched';
+            delivery.senderPluginId = nextOwner;
+            delete delivery.legacyReplayWithoutOwner;
+          } else {
+            // Force/republish of the same content: keep the durable owner.
+            delivery.senderPluginId = record.senderPluginId;
+          }
         }
         delete record.pendingPatch;
         delete record.publishPending;
@@ -786,7 +826,7 @@ export class TurnReplyCardStore {
           }
         }
         this.write(key, record);
-        return { messageId: record.messageId, delivered: true, card, record };
+        return { messageId: record.messageId, delivered: true, card, record, delivery };
       } catch (error) {
         if (record.messageId && io.isWithdrawn(error)) {
           record.withdrawn = true;

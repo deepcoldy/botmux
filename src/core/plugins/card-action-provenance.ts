@@ -397,6 +397,39 @@ export function getPersistedCardSenderPluginId(delivered: unknown): string | und
 }
 
 /**
+ * Choose the provenance owner for a unified-branch delivery whose transport
+ * callbacks fired (`unifiedContentPublished`). The reply-store delivery
+ * evidence already encodes replay-vs-replacement semantics:
+ *  - a successful replacement PATCH reports the current event's owner;
+ *  - a pendingCreate replay reports the original create owner;
+ *  - a legacy ownerless pendingCreate replay is an explicit fail-closed case
+ *    (the transport only re-sends an old create; the retry plugin must not
+ *    claim it — Kimi 6252876691 P2-B).
+ * Falls back to the durable record owner, then the invocation flag (fresh
+ * deliveries whose record predates the owner field).
+ */
+export function selectUnifiedTransportProvenanceOwner(
+  delivered: unknown,
+  invocationPluginId?: string,
+): string | undefined {
+  const d = delivered as {
+    delivery?: { action?: string; senderPluginId?: string; legacyReplayWithoutOwner?: boolean };
+  } | null | undefined;
+  const delivery = d?.delivery;
+  if (delivery?.action === 'create-replayed' && delivery.legacyReplayWithoutOwner === true) {
+    return undefined;
+  }
+  if (typeof delivery?.senderPluginId === 'string' && delivery.senderPluginId.trim()) {
+    return delivery.senderPluginId.trim();
+  }
+  const recordOwner = getPersistedCardSenderPluginId(delivered);
+  if (recordOwner) return recordOwner;
+  return typeof invocationPluginId === 'string' && invocationPluginId.trim()
+    ? invocationPluginId.trim()
+    : undefined;
+}
+
+/**
  * Record card-sender provenance for the unified reply-card lifecycle
  * (`replyStore` create/PATCH branch in cli.ts). This is the tested seam for
  * the wiring that previously lived as an inline

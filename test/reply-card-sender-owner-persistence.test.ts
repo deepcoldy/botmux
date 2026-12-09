@@ -15,6 +15,7 @@ import { TurnReplyCardStore, type TurnReplyCardKey } from '../src/services/turn-
 import {
   getPersistedCardSenderPluginId,
   hasPersistedFinalDeliveryEvidence,
+  selectUnifiedTransportProvenanceOwner,
 } from '../src/core/plugins/card-action-provenance.js';
 
 describe('TurnReplyCardStore durable senderPluginId', () => {
@@ -122,5 +123,99 @@ describe('TurnReplyCardStore durable senderPluginId', () => {
     expect(result.record.pendingCreate).toBeUndefined();
     expect(result.record.senderPluginId).toBe('plugin-a');
     expect(getPersistedCardSenderPluginId(result)).toBe('plugin-a');
+  });
+
+  it('switches owner to B when the pendingCreate replay is followed by a real replacement PATCH of card-B (P2-A)', async () => {
+    // Kimi 6253011519 P2-A: A's create is lost after acceptance (pending
+    // create body = card-A). B retries with a DIFFERENT rendered card; the
+    // store first replays A's create (om_A), then PATCHes the new card-B.
+    // Ownership must follow the successfully published replacement (B), not
+    // stay pinned to the pending-create owner A for the whole update.
+    const cardABody = '{"marker":"card-A"}';
+    const cardBBody = '{"marker":"card-B"}';
+
+    const storeA = preparedStore();
+    const lostSendA = vi.fn(async () => { throw new Error('response lost'); });
+    await expect(storeA.update(
+      key,
+      { kind: 'final', text: 'same answer', card: 'card-A', source: 'explicit', senderPluginId: 'plugin-a' },
+      {
+        render: () => cardABody,
+        beforeEffect: vi.fn(async () => undefined),
+        isWithdrawn: () => false,
+        send: lostSendA,
+        patch: vi.fn(async () => undefined),
+      },
+    )).rejects.toThrow(/response lost/);
+    expect(new TurnReplyCardStore(dir).read(key)?.pendingCreate?.content).toBe(cardABody);
+
+    const storeB = new TurnReplyCardStore(dir);
+    const sendB = vi.fn(async () => 'om_A');
+    const patchB = vi.fn(async () => undefined);
+    const result = await storeB.update(
+      key,
+      { kind: 'final', text: 'same answer', card: 'card-B', source: 'explicit', senderPluginId: 'plugin-b' },
+      {
+        render: () => cardBBody,
+        beforeEffect: vi.fn(async () => undefined),
+        isWithdrawn: () => false,
+        send: sendB,
+        patch: patchB,
+      },
+    );
+
+    expect(sendB).toHaveBeenCalledOnce(); // replays A's pending create
+    expect(patchB).toHaveBeenCalledOnce(); // then publishes B's replacement
+    expect(String(patchB.mock.calls[0]![1])).toContain('card-B');
+    expect(result.messageId).toBe('om_A');
+    expect(result.delivery.action).toBe('patched');
+    expect(result.delivery.senderPluginId).toBe('plugin-b');
+    expect(result.record.senderPluginId).toBe('plugin-b');
+    expect(selectUnifiedTransportProvenanceOwner(result, 'plugin-b')).toBe('plugin-b');
+  });
+
+  it('fails closed for a legacy ownerless pendingCreate replayed by retry party B (P2-B)', async () => {
+    // Kimi 6253011519 P2-B: a pre-owner-field record has no
+    // senderPluginId on either the record or pendingCreate. Replaying its
+    // create under plugin-b must NOT let B claim the old card; the selector
+    // returns undefined and the cli skips the provenance write.
+    const legacyBody = '{"marker":"legacy"}';
+    const storeA = preparedStore();
+    const lostSend = vi.fn(async () => { throw new Error('response lost'); });
+    await expect(storeA.update(
+      key,
+      { kind: 'final', text: 'legacy answer', card: 'legacy-card', source: 'explicit' },
+      {
+        render: () => legacyBody,
+        beforeEffect: vi.fn(async () => undefined),
+        isWithdrawn: () => false,
+        send: lostSend,
+        patch: vi.fn(async () => undefined),
+      },
+    )).rejects.toThrow(/response lost/);
+    const seeded = new TurnReplyCardStore(dir).read(key);
+    expect(seeded?.senderPluginId).toBeUndefined();
+    expect(seeded?.pendingCreate?.senderPluginId).toBeUndefined();
+
+    const storeB = new TurnReplyCardStore(dir);
+    const replaySend = vi.fn(async () => 'om_legacy');
+    const result = await storeB.update(
+      key,
+      { kind: 'final', text: 'legacy answer', card: 'legacy-card', source: 'explicit', senderPluginId: 'plugin-b' },
+      {
+        render: () => legacyBody, // same content -> create replay only, no replacement PATCH
+        beforeEffect: vi.fn(async () => undefined),
+        isWithdrawn: () => false,
+        send: replaySend,
+        patch: vi.fn(async () => undefined),
+      },
+    );
+
+    expect(replaySend).toHaveBeenCalledOnce();
+    expect(result.delivery.action).toBe('create-replayed');
+    expect(result.delivery.legacyReplayWithoutOwner).toBe(true);
+    expect(result.delivery.senderPluginId).toBeUndefined();
+    expect(result.record.senderPluginId).toBeUndefined();
+    expect(selectUnifiedTransportProvenanceOwner(result, 'plugin-b')).toBeUndefined();
   });
 });
