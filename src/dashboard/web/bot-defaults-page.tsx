@@ -6539,6 +6539,7 @@ function skillInjectionResolved(bot: BotDefaultsRow): string {
 interface ImprovementView {
   config: OncallSelfImprovementConfig | null;
   available: boolean;
+  botCliEligible?: boolean;
   readiness: ImprovementReadiness | null;
   nextAt: number | null;
   diagnostics?: AuthorizationDiagnostics;
@@ -7042,6 +7043,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     { id: 'rules', label: tV2('Rules'), help: tV2('RulesHelp') },
   ] as const;
   const analyzerLabel = tr(draft.analyzer.kind === 'isolated-cli' ? 'botDefaults.oncallV2LocalAnalyzer'
+    : draft.analyzer.kind === 'bot-cli' ? 'botDefaults.oncallImproveCurrentBotCli'
     : draft.analyzer.kind === 'unsupported' ? 'botDefaults.oncallImproveUnsupportedAnalyzer' : 'botDefaults.oncallImproveHttp');
   const switchToHttpAnalyzer = () => {
     setDraft(current => (current.analyzer.kind === 'openai-compatible'
@@ -7066,7 +7068,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const canSwitchToHttp = Boolean(
     latestRun?.state === 'failed'
     && isolatedCliRunErrors.has(latestRun.error ?? '')
-    && draft.analyzer.kind === 'isolated-cli',
+    && (draft.analyzer.kind === 'isolated-cli' || draft.analyzer.kind === 'bot-cli'),
   );
   const run = () => { const key = manualKey ?? oncallRequestId(); setManualKey(key); void action('run', { key }); };
   const authorize = () => void action('authorize', { config: draft });
@@ -7295,14 +7297,18 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
             <select value={draft.analyzer.kind} disabled={disabled} onChange={event => {
               const kind = event.currentTarget.value;
               setDraft({ ...draft, analyzer: kind === 'isolated-cli' ? { kind: 'isolated-cli' }
+                : kind === 'bot-cli' ? { kind: 'bot-cli', scope: 'current-bot' }
                 : { kind: 'openai-compatible', endpoint: '', model: '' } });
             }}>
               <option value="isolated-cli">{tr('botDefaults.oncallImproveIsolated')}</option>
+              <option value="bot-cli" disabled={!view?.botCliEligible}>{tr('botDefaults.oncallImproveCurrentBotCli')}</option>
               {draft.analyzer.kind === 'unsupported' && <option value="unsupported" disabled>
                 {tr('botDefaults.oncallImproveUnsupportedAnalyzer')}
               </option>}
               <option value="openai-compatible">{tr('botDefaults.oncallImproveHttp')}</option>
-            </select></label>
+            </select>
+            {draft.analyzer.kind === 'bot-cli' && <small>{tr('botDefaults.oncallImproveCurrentBotCliHelp')}</small>}
+          </label>
         </div>
         {draft.analyzer.kind === 'openai-compatible' && <div className="oncall-improve-fields">
           {(['endpoint', 'model', 'apiKeyEnv'] as const).map(key => <label key={key}><FieldTitle>{tr(key === 'endpoint' ? 'botDefaults.oncallImproveEndpoint'
