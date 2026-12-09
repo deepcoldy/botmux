@@ -1,3 +1,4 @@
+import { busyProbeRegion } from './busy-probe.js';
 import { stripAnsiScreenText } from './idle-detector.js';
 
 /**
@@ -471,6 +472,25 @@ export function decideHardTimeoutAction(supportsTypeAhead: boolean): 'flush' | '
  * ready signal or the hard cap would only turn a held first message into a
  * rejected one. It stays queued until the box is ready.
  */
+/**
+ * Single source of truth for checking whether a rendered viewport shows a
+ * CLI's mounted prompt/composer for first-write liveness and argv-baked
+ * opening-turn type-ahead. For Cursor, scope the check to the bottom composer
+ * region (`busyProbeRegion`) so quoted prompt text higher up in scrollback
+ * never falsely counts as a mounted composer.
+ */
+export function matchesFirstWritePrompt(
+  readyPattern: RegExp | undefined,
+  viewport: string | undefined,
+  cliId?: string,
+): boolean {
+  if (!readyPattern || !viewport) return false;
+  const region = cliId === 'cursor'
+    ? busyProbeRegion(viewport, 'cursor')
+    : stripAnsiScreenText(viewport);
+  return readyPattern.test(region);
+}
+
 export function decideFirstWriteLiveness(state: {
   readyPattern: RegExp | undefined;
   /** Rendered viewport text; undefined when no screen is available. */
@@ -482,6 +502,8 @@ export function decideFirstWriteLiveness(state: {
   /** The adapter's verdict on the backend's own input state; undefined when
    *  the adapter or backend cannot judge it. */
   inputBoxReady?: boolean;
+  /** Adapter id used to scope composer matching (e.g. Cursor bottom region). */
+  cliId?: string;
 }): { write: boolean; reason: 'input-box-ready' | 'input-box-not-ready' | 'no-ready-pattern' | 'no-viewport' | 'ready-signal' | 'prompt-visible' | 'hard-cap' | 'prompt-not-visible' } {
   if (state.inputBoxReady !== undefined) {
     return state.inputBoxReady
@@ -491,7 +513,70 @@ export function decideFirstWriteLiveness(state: {
   if (!state.readyPattern) return { write: true, reason: 'no-ready-pattern' };
   if (state.readySignal) return { write: true, reason: 'ready-signal' };
   if (state.viewport === undefined) return { write: true, reason: 'no-viewport' };
-  if (state.readyPattern.test(stripAnsiScreenText(state.viewport))) return { write: true, reason: 'prompt-visible' };
+  if (matchesFirstWritePrompt(state.readyPattern, state.viewport, state.cliId)) return { write: true, reason: 'prompt-visible' };
   if (state.hardCapReached) return { write: true, reason: 'hard-cap' };
   return { write: false, reason: 'prompt-not-visible' };
+}
+
+/**
+ * For a CLI whose opening prompt was baked into launch argv
+ * (`spawnArgvNeedsWorkingSeed`), the TUI boots straight into a busy first turn
+ * and never emits an opening idle edge before that turn finishes. When the
+ * adapter supports type-ahead and has no skeleton-banner `startupPendingPattern`
+ * gate (Codex/TraeX own their own banner latch), observing its real composer
+ * (`readyPattern`) on screen proves the TUI has booted far enough to accept
+ * mid-turn follow-ups without declaring the first turn idle.
+ */
+export function isArgvFirstTurnTypeAheadBooted(state: {
+  spawnArgvNeedsWorkingSeed: boolean;
+  supportsTypeAhead: boolean;
+  hasReadyPattern: boolean;
+  hasStartupPendingPattern: boolean;
+  composerVisible: boolean;
+  startupBlockerVisible?: boolean;
+}): boolean {
+  if (!state.spawnArgvNeedsWorkingSeed) return false;
+  if (!state.supportsTypeAhead) return false;
+  if (!state.hasReadyPattern) return false;
+  if (state.hasStartupPendingPattern) return false;
+  if (state.startupBlockerVisible) return false;
+  return state.composerVisible;
+}
+
+/**
+ * When a follow-up arrives during an argv-baked opening turn BEFORE the CLI's
+ * composer has rendered (`isArgvFirstTurnTypeAheadBooted` is still false),
+ * arm the first-write liveness poll so the queued message flushes as soon as
+ * the composer appears instead of sitting until the first turn finishes.
+ */
+export function shouldArmArgvFirstTurnTypeAheadRecheck(state: {
+  awaitingFirstPrompt: boolean;
+  spawnArgvNeedsWorkingSeed: boolean;
+  supportsTypeAhead: boolean;
+  hasReadyPattern: boolean;
+  hasStartupPendingPattern: boolean;
+  startupPending: boolean;
+  firstWriteConfirmed: boolean;
+}): boolean {
+  if (!state.awaitingFirstPrompt) return false;
+  if (!state.spawnArgvNeedsWorkingSeed) return false;
+  if (!state.supportsTypeAhead) return false;
+  if (!state.hasReadyPattern) return false;
+  if (state.hasStartupPendingPattern || state.startupPending) return false;
+  if (state.firstWriteConfirmed) return false;
+  return true;
+}
+
+/**
+ * At `releaseFirstPromptTimeout`, `deferPromptReadyWhileBusy` correctly vetoes
+ * `markPromptReady()` while an opening turn is actively running. However, for
+ * type-ahead adapters `awaitingFirstPrompt` has already been cleared and any
+ * queued follow-ups can still drain via `flushPending()` without falsely
+ * marking the CLI idle.
+ */
+export function shouldFlushTypeAheadOnBusyFirstPromptTimeout(state: {
+  supportsTypeAhead: boolean;
+  hasPendingInput: boolean;
+}): boolean {
+  return decideHardTimeoutAction(state.supportsTypeAhead) === 'flush' && state.hasPendingInput;
 }
