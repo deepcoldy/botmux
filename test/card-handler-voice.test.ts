@@ -16,6 +16,8 @@ import * as sessionStore from '../src/services/session-store.js';
 import * as types from '../src/core/types.js';
 import * as registry from '../src/bot-registry.js';
 import * as handler from '../src/im/lark/card-handler.js';
+import { beginReplyTargetTurn } from '../src/core/reply-target.js';
+import { rememberLastCliInput } from '../src/core/session-manager.js';
 
 const deps = { activeSessions: new Map(), sessionReply: vi.fn(async () => 'mid'), lastRepoScan: new Map() } as any;
 
@@ -64,7 +66,10 @@ beforeEach(() => {
   vi.stubEnv('SESSION_DATA_DIR', dir);
   deps.activeSessions = new Map();
 });
-afterEach(() => { registry.__testOnly_resetBotRegistry(); vi.unstubAllEnvs(); vi.restoreAllMocks(); });
+afterEach(() => {
+  sessionStore.__testOnly_setBeforeRowPersist(undefined);
+  registry.__testOnly_resetBotRegistry(); vi.unstubAllEnvs(); vi.restoreAllMocks();
+});
 
 describe('card-handler voice_summary', () => {
   it('injects a condense+speak instruction and returns the "please wait" toast', async () => {
@@ -192,6 +197,102 @@ describe('card-handler voice_summary', () => {
     expect(msg.codexAppInput.text).not.toContain('botmux send --voice');
     expect(Object.values(msg.codexAppInput.additionalContext).map((entry: any) => entry.value).join(''))
       .toContain('botmux send --voice');
+  });
+
+  // Runner-framed CLIs (Antigravity ACP) refuse an input without a turn id, so
+  // the click must open a turn of its own; `botmux send --voice` then resolves
+  // that turn's destination from the session file.
+  it('opens its own turn and persists the summarised turn\'s reply destination for it', async () => {
+    const { types, handler } = await fresh();
+    const send = vi.fn();
+    const ds = fakeSession(send);
+    ds.lastCliInputTurnId = 'om_question';
+    ds.session.turnReplyContexts = {
+      om_question: { target: { mode: 'thread', rootMessageId: 'om_root' }, quoteTargetId: 'om_question' },
+    };
+    deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+
+    const res = await handler.handleCardAction(voiceAction('om_card_own_turn'), deps, 'h1');
+
+    expect(res?.toast?.type).toBe('success');
+    const turnId = send.mock.calls[0][0].turnId;
+    expect(turnId).toEqual(expect.any(String));
+    expect(turnId).not.toBe('om_question');
+    expect(sessionStore.getSessionFresh('sess1')?.turnReplyContexts?.[turnId]).toEqual({
+      target: { mode: 'thread', rootMessageId: 'om_root' }, quoteTargetId: 'om_question',
+    });
+  });
+
+  it('in a chat-scope session follows the reply being summarised, not an older thread', async () => {
+    const { types, handler } = await fresh();
+    const send = vi.fn();
+    const ds = fakeSession(send);
+    ds.scope = 'chat';
+    deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+
+    // A question asked in thread om_A: the voice joins that thread.
+    beginReplyTargetTurn(ds, 'om_A', 'om_A', new Date().toISOString(),
+      { senderOpenId: 'ou_user', inThread: true, sourceMessageId: 'om_A' });
+    rememberLastCliInput(ds, '在话题里问的问题', '在话题里问的问题', 'om_A');
+    await handler.handleCardAction(voiceAction('om_card_thread_answer'), deps, 'h1');
+    const threadVoice = send.mock.calls[0][0].turnId;
+    expect(ds.session.turnReplyContexts[threadVoice]?.target).toEqual({ mode: 'thread', rootMessageId: 'om_A' });
+
+    // Then a scheduled fire without a shared topic answers at the top level.
+    // It records its input but leaves the latest chat turn on om_A.
+    rememberLastCliInput(ds, '早报', '早报', 'schedule:task1:run1');
+    await handler.handleCardAction(voiceAction('om_card_scheduled_answer'), deps, 'h1');
+    const scheduledVoice = send.mock.calls[1][0].turnId;
+    expect(ds.session.turnReplyContexts[scheduledVoice]?.target).toEqual({ mode: 'plain', chatId: 'oc_1' });
+  });
+
+  it('removes the voice turn\'s routing again when the worker refuses it', async () => {
+    const { types, handler } = await fresh();
+    const send = vi.fn(() => { throw new Error('worker exited'); });
+    const ds = fakeSession(send);
+    ds.lastCliInputTurnId = 'om_question';
+    ds.session.turnReplyContexts = { om_question: { target: { mode: 'thread', rootMessageId: 'om_root' } } };
+    deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+
+    const res = await handler.handleCardAction(voiceAction('om_card_refused_turn'), deps, 'h1');
+
+    expect(res?.toast?.type).toBe('warning');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(Object.keys(ds.session.turnReplyContexts)).toEqual(['om_question']);
+    expect(ds.session.replyTargets).toBeUndefined();
+  });
+
+  it('delivers nothing while the voice turn\'s destination cannot be saved, and stays clickable', async () => {
+    const { types, handler } = await fresh();
+    const send = vi.fn();
+    const ds = fakeSession(send);
+    ds.lastCliInputTurnId = 'om_question';
+    ds.session.turnReplyContexts = { om_question: { target: { mode: 'thread', rootMessageId: 'om_root' } } };
+    deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+    sessionStore.__testOnly_setBeforeRowPersist(() => { throw new Error('disk full'); });
+
+    const failed = await handler.handleCardAction(voiceAction('om_card_unsaved'), deps, 'h1');
+
+    expect(failed?.toast?.type).toBe('warning');
+    expect(send).not.toHaveBeenCalled();
+    expect(Object.keys(ds.session.turnReplyContexts)).toEqual(['om_question']);
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    expect((await handler.handleCardAction(voiceAction('om_card_unsaved'), deps, 'h1'))?.toast?.type).toBe('success');
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('still answers a refused click when its routing cannot be dropped from the session file', async () => {
+    const { types, handler } = await fresh();
+    let refused = false;
+    const send = vi.fn(() => { refused = true; throw new Error('worker exited'); });
+    const ds = fakeSession(send);
+    ds.lastCliInputTurnId = 'om_question';
+    deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+    sessionStore.__testOnly_setBeforeRowPersist(() => { if (refused) throw new Error('disk full'); });
+
+    const res = await handler.handleCardAction(voiceAction('om_card_refused_unsaved'), deps, 'h1');
+
+    expect(res?.toast?.type).toBe('warning');
   });
 });
 
