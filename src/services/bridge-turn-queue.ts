@@ -415,6 +415,23 @@ export const BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS = 10_000;
  *  even less often — but not never: an in-pane `/clear` while the input waits
  *  moves it to another file. Must stay strictly larger than the normal gap. */
 export const BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS = 60_000;
+/** Age at which a pending turn gets its first fingerprint scan WITHOUT the
+ *  mtime pre-filter. The routine scans pass `minMtimeMs = markTime - 5s`,
+ *  which is only safe when the filesystem clock that assigns mtime matches
+ *  the clock Claude stamps `timestamp` with; network filesystems (NFS/SSHFS)
+ *  can assign mtime from a lagging server clock, so a file holding the valid
+ *  fresh event could be pruned. 30s is past Claude's ~20s deferred recheck/
+ *  flush window and well inside the 120s base pending TTL. */
+export const BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS = 30_000;
+/** Cadence for subsequent mtime-unbounded completeness scans of the same
+ *  turn. The first complete scan can still precede a late-written event, and
+ *  no fixed mtime window survives an arbitrary server-clock offset, so an
+ *  unmatched turn is re-scanned without the mtime floor at this cadence until
+ *  it leaves pending. 30s keeps at least two complete sweeps inside the 120s
+ *  base TTL while leaving the frequent (10s) routine scans cheap. Held turns
+ *  are themselves rate-limited to 60s, so they pay at most one full scan per
+ *  held tick — no worse than the pre-mtime-floor behaviour. */
+export const BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS = 30_000;
 
 /** The mark is being held past the normal TTL: either Claude's transcript shows
  *  the input in its queue, or it was pending while an earlier turn was still
@@ -1558,8 +1575,15 @@ export class BridgeTurnQueue {
    *  the model takes. The same goes for a mark whose input Claude holds in its
    *  own queue, up to {@link CLI_QUEUE_HOLD_MAX_MS}, for one whose input
    *  the worker is still writing ({@link holdForWrite}), or that was written
-   *  while an earlier turn is still running. */
-  pruneExpired(maxAgeMs: number, now: number = Date.now()): BridgePendingTurn[] {
+   *  while an earlier turn is still running.
+   *
+   *  `onlyTurn` scopes the sweep to one exact object from {@link peekExpired},
+   *  so the worker can settle a no-match rescue before advancing to the next
+   *  FIFO mark. A conflict member still expires its whole group atomically.
+   *  `skipFingerprintBearing` is used only for the final sweep after FIFO
+   *  rescue: unprocessed fingerprint turns must survive for a later rescue,
+   *  while marks without a recovery anchor still expire normally. */
+  pruneExpired(maxAgeMs: number, now: number = Date.now(), onlyTurn?: BridgePendingTurn, skipFingerprintBearing = false): BridgePendingTurn[] {
     const dropped: BridgePendingTurn[] = [];
     // An earlier turn is still running: type-ahead input waits behind it.
     const busy = !!this.collecting && !this.collecting.terminalObserved;
@@ -1571,10 +1595,14 @@ export class BridgeTurnQueue {
       // hold: retaining only the writer would erase the conflict and let a
       // competitor's late line become its legacy full-content proof.
       if (conflict) {
+        if (skipFingerprintBearing && this.queue.some(turn => conflict.turns.has(turn) && !!turn.contentFingerprint)) return true;
+        if (onlyTurn && !conflict.turns.has(onlyTurn)) return true;
         if (now - conflict.sinceMs <= CLI_QUEUE_HOLD_MAX_MS) return true;
         dropped.push(t);
         return false;
       }
+      if (skipFingerprintBearing && t.contentFingerprint) return true;
+      if (onlyTurn && t !== onlyTurn) return true;
       if (t.writeInFlight) return true;
       if (isHeldInCliQueue(t) && now - t.cliQueuedAtMs! <= CLI_QUEUE_HOLD_MAX_MS) return true;
       if (busy && now - t.markTimeMs <= CLI_QUEUE_HOLD_MAX_MS) { t.heldWhileBusyAtMs = now; return true; }
@@ -1591,6 +1619,38 @@ export class BridgeTurnQueue {
     for (const turn of dropped) this.resolveResidueConflictFor(turn);
     this.discardInactiveResidueConflictGroups();
     return dropped;
+  }
+
+  /** Read-only, FIFO-ordered preview of exactly the unstarted turns that
+   *  {@link pruneExpired} would drop for the SAME `now`, including an expired
+   *  residue-conflict group (whose cap is {@link CLI_QUEUE_HOLD_MAX_MS}).
+   *  The worker uses this for its last mtime-unbounded fingerprint rescue.
+   *  Pass the same timestamp to both methods: a turn not yet expired during
+   *  the preview then survives this ingest and gets its rescue on the next.
+   *  The busy branch's `heldWhileBusyAtMs` extension is not mutated here, so a
+   *  busy turn may be over-included; an extra rescue scan is harmless. */
+  peekExpired(maxAgeMs: number, now: number = Date.now()): BridgePendingTurn[] {
+    const busy = !!this.collecting && !this.collecting.terminalObserved;
+    const out: BridgePendingTurn[] = [];
+    for (const t of this.queue) {
+      if (t.started || t.markTimeMs === undefined) continue;
+      const conflict = this.residueConflictGroupFor(t);
+      if (conflict) {
+        if (now - conflict.sinceMs > CLI_QUEUE_HOLD_MAX_MS) out.push(t);
+        continue;
+      }
+      if (t.writeInFlight) continue;
+      if (isHeldInCliQueue(t) && now - t.cliQueuedAtMs! <= CLI_QUEUE_HOLD_MAX_MS) continue;
+      if (busy && now - t.markTimeMs <= CLI_QUEUE_HOLD_MAX_MS) continue;
+      const ttlStartMs = Math.max(
+        t.markTimeMs,
+        t.cliQueueReleasedAtMs ?? 0,
+        t.writeSettledAtMs ?? 0,
+        t.heldWhileBusyAtMs ?? 0,
+      );
+      if (now - ttlStartMs > maxAgeMs) out.push(t);
+    }
+    return out;
   }
 
   private orderManagedHttpRead(

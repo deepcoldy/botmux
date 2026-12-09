@@ -15,7 +15,10 @@ import type { BotAdminUnions } from './bot-admin-unions-store.js';
 import { larkGet } from '../im/lark/lark-get.js';
 import { normalizeBrand } from '../im/lark/lark-hosts.js';
 
-type ProbeConfig = Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'apiOnly' | 'allowedUsers' | 'clientAssertion'>;
+type ProbeConfig = Pick<BotConfig,
+  'larkAppId' | 'larkAppSecret' | 'brand' | 'apiOnly' | 'allowedUsers'
+  | 'clientAssertion' | 'openApiBaseUrl' | 'larkTransport'
+>;
 
 /**
  * 同 owner：沿用同 owner 同机 Bot 互信的判定（isTrustedSameOwnerSiblingBot），连同它的上位闸——管家
@@ -49,7 +52,8 @@ export function siblingChatProbeConfigs<T extends ProbeConfig>(
   const out: T[] = [];
   for (const cfg of configs) {
     if (!cfg.larkAppId || seen.has(cfg.larkAppId)) continue;
-    if (cfg.apiOnly === true || (!cfg.larkAppSecret && !cfg.clientAssertion)) continue;
+    const hostedCredential = cfg.larkTransport?.mode === 'hosted' && !!cfg.larkTransport.credentialRef;
+    if (cfg.apiOnly === true || (!cfg.larkAppSecret && !cfg.clientAssertion && !hostedCredential)) continue;
     if (normalizeBrand(cfg.brand) !== brand) continue;
     if (!sameOwner(cfg)) continue;
     seen.add(cfg.larkAppId);
@@ -79,7 +83,10 @@ export interface BoardChatProbeDeps {
 export function createBoardChatProbes(deps: BoardChatProbeDeps): () => ChatProbe[] {
   const cache = new Map<string, { fingerprint: string; client: Lark.Client }>();
   const clientFor = (cfg: ProbeConfig): Lark.Client => {
-    const fingerprint = createHash('sha256').update(`${normalizeBrand(cfg.brand)}\0${cfg.clientAssertion ? JSON.stringify(cfg.clientAssertion) : cfg.larkAppSecret}`).digest('hex');
+    const credentialIdentity = cfg.larkTransport?.mode === 'hosted'
+      ? JSON.stringify(cfg.larkTransport)
+      : cfg.clientAssertion ? JSON.stringify(cfg.clientAssertion) : cfg.larkAppSecret;
+    const fingerprint = createHash('sha256').update(`${normalizeBrand(cfg.brand)}\0${credentialIdentity}`).digest('hex');
     const cached = cache.get(cfg.larkAppId);
     if (cached?.fingerprint === fingerprint) return cached.client;
     const client = deps.createClient(cfg);

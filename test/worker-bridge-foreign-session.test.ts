@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
-import { BridgeTurnQueue, makeFingerprint, normaliseForFingerprint } from '../src/services/bridge-turn-queue.js';
+import { BridgeTurnQueue, BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS, makeFingerprint, normaliseForFingerprint } from '../src/services/bridge-turn-queue.js';
 import { BLIND_TURN_MIN_BUSY_MS, BridgeBlindTurnWatch } from '../src/services/claude-bridge-blind-turn.js';
 import { decideFingerprintSwitch, foreignNativeSessionIds, SESSION_ID_FILENAME_RE, sessionIdFromJsonlPath } from '../src/services/bridge-rotation-policy.js';
 import { findJsonlContainingFingerprint, findJsonlsContainingExactContent, ClaudeModelRequestClock } from '../src/services/claude-transcript.js';
@@ -40,7 +40,10 @@ function fixture(rows: () => Array<Record<string, unknown>>, trust: {
     bridgeJsonlPath: join(dir, `${trust.watching ?? OWN}.jsonl`),
     bridgeQueue: queue,
     bridgeFingerprintScanLastMs: new Map<string, number>(),
+    bridgeFingerprintLastFullScanMs: new Map<string, number>(),
+    bridgeFingerprintLastAbstain: new Map(),
     BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS: 10_000,
+    BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS,
     bridgeKnownSessionIds: new Set(trust.known ?? [OWN]),
     bridgeCliProvenSessionIds: new Set(trust.proven ?? [OWN]),
     // Present on the queued-input branch; kept here so both changes can land in either order.
@@ -348,6 +351,8 @@ describe('proven trust-set: the whole pid/fd producer chain', () => {
       bridgeStalePidStateSessionId: undefined,
       bridgeSecondaryPaths: new Map(), orcaClaudeWebHistorySignature: undefined,
       bridgeFingerprintScanLastMs: new Map(),
+      bridgeFingerprintLastFullScanMs: new Map(),
+      bridgeFingerprintLastAbstain: new Map(),
       bridgeBlindTurnWatch: { reset: () => {} },
       settleUnreadClaudeTurnLookOnTeardown: () => {},
       bridgeQueue: { clearPending: () => {} },
@@ -377,6 +382,8 @@ describe('proven trust-set: the whole pid/fd producer chain', () => {
       bridgeStalePidStateSessionId: undefined,
       bridgeSecondaryPaths: new Map(), orcaClaudeWebHistorySignature: undefined,
       bridgeFingerprintScanLastMs: new Map(),
+      bridgeFingerprintLastFullScanMs: new Map(),
+      bridgeFingerprintLastAbstain: new Map(),
       bridgeBlindTurnWatch: watch,
       bridgeQueue: { clearPending: () => {} },
       beginNewBridgeTranscriptGeneration: () => {},

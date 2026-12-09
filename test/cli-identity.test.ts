@@ -452,9 +452,46 @@ describe('clearSessionIdentity', () => {
 describe('tmux env passthrough covers the identity vars', () => {
   it('forwards the shim and git-attribution vars into a pane', async () => {
     const { BOTMUX_INJECTED_ENV_KEYS } = await import('../src/utils/child-env.js');
-    for (const key of ['BOTMUX_IDENTITY_BIN', 'BOTMUX_WRAPPER_BIN', 'ZDOTDIR', 'BASH_ENV', 'GIT_ASKPASS', 'GIT_CONFIG_COUNT']) {
+    for (const key of ['BOTMUX_IDENTITY_BIN', 'BOTMUX_IDENTITY_ORIG_SHELL', 'BOTMUX_WRAPPER_BIN', 'ZDOTDIR', 'BASH_ENV', 'GIT_ASKPASS', 'GIT_CONFIG_COUNT']) {
       expect(BOTMUX_INJECTED_ENV_KEYS).toContain(key);
     }
+    // SHELL must NOT be in BOTMUX_INJECTED_ENV_KEYS (which drives the pane unset
+    // clause on non-identity panes); it is forwarded selectively only when managed.
+    expect(BOTMUX_INJECTED_ENV_KEYS).not.toContain('SHELL');
+  });
+
+  it('forwards SHELL per pane only when it points to the session cli-identity bash shim', async () => {
+    const { buildBotmuxEnvAssignments } = await import('../src/adapters/backend/tmux-backend.js');
+    const shimShell = '/tmp/data/cli-identity/sess-1.bin/shell/bash';
+    const managedAssignments = buildBotmuxEnvAssignments({
+      SHELL: shimShell,
+      BOTMUX_IDENTITY_ORIG_SHELL: '/bin/bash',
+    });
+    expect(managedAssignments).toContain(`SHELL=${shimShell}`);
+    expect(managedAssignments).toContain('BOTMUX_IDENTITY_ORIG_SHELL=/bin/bash');
+
+    const userAssignments = buildBotmuxEnvAssignments({ SHELL: '/bin/bash' });
+    expect(userAssignments).not.toContain('SHELL=/bin/bash');
+  });
+
+  it('scrubCliIdentityEnv restores the original SHELL from BOTMUX_IDENTITY_ORIG_SHELL', async () => {
+    const { scrubCliIdentityEnv } = await import('../src/utils/child-env.js');
+    const binDir = '/tmp/data/cli-identity/sess-1.bin';
+    const env: NodeJS.ProcessEnv = {
+      BOTMUX_IDENTITY_BIN: binDir,
+      BOTMUX_IDENTITY_ORIG_SHELL: '/bin/bash',
+      SHELL: `${binDir}/shell/bash`,
+      ZDOTDIR: `${binDir}/shell`,
+      BASH_ENV: `${binDir}/shell/bash_env.sh`,
+      PATH: `${binDir}:/usr/bin:/bin`,
+    };
+    scrubCliIdentityEnv(env);
+    expect(env.SHELL).toBe('/bin/bash');
+    expect(env.BOTMUX_IDENTITY_ORIG_SHELL).toBeUndefined();
+    expect(env.BOTMUX_IDENTITY_BIN).toBeUndefined();
+    expect(env.ZDOTDIR).toBeUndefined();
+    expect(env.BASH_ENV).toBeUndefined();
+    expect(env.PATH).toBe('/usr/bin:/bin');
   });
 
   // The numbered git-config keys are no longer a static pane allowlist: the
@@ -869,6 +906,29 @@ describe('installLoginShellPathShim', () => {
     const { zdotdir } = installLoginShellPathShim(wrapperDir);
     const resolved = runLogin('zsh', { PATH: loginShellPath(wrapperDir, realDir), HOME: dir, ZDOTDIR: zdotdir });
     expect(resolved).toBe(join(realDir, 'faketool'));
+  });
+
+  it.skipIf(!shellAvailable('bash'))('applyLoginShellPathShim wraps SHELL only for bash and is idempotent across repeated calls', async () => {
+    const { applyLoginShellPathShim } = await import('../src/core/cli-identity.js');
+    const wrapperDir = join(dir, 'cli-identity', 'sess-bash.bin');
+    mkdirSync(wrapperDir, { recursive: true });
+
+    const bashEnvObj: NodeJS.ProcessEnv = { SHELL: '/bin/bash', PATH: process.env.PATH };
+    const first = applyLoginShellPathShim(bashEnvObj, wrapperDir);
+    expect(first.bashShim).toBe(join(wrapperDir, 'shell', 'bash'));
+    expect(bashEnvObj.SHELL).toBe(join(wrapperDir, 'shell', 'bash'));
+    expect(bashEnvObj.BOTMUX_IDENTITY_ORIG_SHELL).toBe('/bin/bash');
+
+    // Second call (e.g. prepareLarkToolEnv after prepareTriggerUserCliEnv) must keep the original shell.
+    applyLoginShellPathShim(bashEnvObj, wrapperDir, { effectiveShell: bashEnvObj.SHELL });
+    expect(bashEnvObj.SHELL).toBe(join(wrapperDir, 'shell', 'bash'));
+    expect(bashEnvObj.BOTMUX_IDENTITY_ORIG_SHELL).toBe('/bin/bash');
+
+    // Non-bash shells (e.g. zsh) must not have SHELL overwritten.
+    const zshEnvObj: NodeJS.ProcessEnv = { SHELL: '/bin/zsh', PATH: process.env.PATH };
+    applyLoginShellPathShim(zshEnvObj, wrapperDir);
+    expect(zshEnvObj.SHELL).toBe('/bin/zsh');
+    expect(zshEnvObj.BOTMUX_IDENTITY_ORIG_SHELL).toBeUndefined();
   });
 });
 

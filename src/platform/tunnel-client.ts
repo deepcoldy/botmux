@@ -7,6 +7,7 @@ import { WebSocket, type RawData } from 'ws';
 import { setPlatformTeams, removePlatformBinding, type PlatformBinding, type PlatformTeam } from './binding.js';
 import { registerPlatformTunnelBridge } from './tunnel-peers.js';
 import { registerWebhookUserKey, clearWebhookUserKey } from './webhook-user.js';
+import { clearHostedLarkIdentityKey, registerHostedLarkIdentityKey } from './hosted-lark-identity.js';
 import { applyPlatformClientDefaults } from './client-defaults.js';
 
 /** 本机一个 botmux bot 的概要（上报给平台，供团队页「人→机器→bot」展示 + 拉群）。 */
@@ -245,6 +246,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
     ws = sock;
     dataEncoding = 'binary';
     registerWebhookUserKey(sock, opts.binding.machineId, undefined);
+    clearHostedLarkIdentityKey(sock);
     controlDials = null;
     backoff = BACKOFF_MIN_MS;
     opts.log('隧道已连接平台');
@@ -268,7 +270,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
     }, CONTROL_PING_MS);
 
     sock.on('message', (data) => {
-      let msg: { type?: string; streamId?: string; teamId?: string; teamName?: string; rev?: string; teams?: unknown[]; machineId?: string; webhookIdentityKey?: string; dataEncoding?: string; clientDefaults?: unknown };
+      let msg: { type?: string; streamId?: string; teamId?: string; teamName?: string; rev?: string; teams?: unknown[]; machineId?: string; webhookIdentityKey?: string; hostedLarkIdentityKey?: string; dataEncoding?: string; clientDefaults?: unknown };
       try {
         msg = JSON.parse(data.toString());
       } catch {
@@ -279,6 +281,10 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
       if (stopped || ws !== sock) return;
       if (msg.type === 'registered' && msg.machineId === opts.binding.machineId) {
         registerWebhookUserKey(sock, opts.binding.machineId, msg.webhookIdentityKey);
+        registerHostedLarkIdentityKey(sock, {
+          machineId: opts.binding.machineId,
+          platformUrl: opts.binding.platformUrl,
+        }, msg.hostedLarkIdentityKey);
         dataEncoding = msg.dataEncoding === 'base64' ? 'base64' : 'binary';
         // Absent means an older/no-defaults server; an explicit empty value
         // clears platform-owned state. Never merge this into user config.json.
@@ -312,6 +318,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
 
     sock.on('close', () => {
       clearWebhookUserKey(sock);
+      clearHostedLarkIdentityKey(sock);
       cleanupSock();
       scheduleReconnect();
     });
@@ -346,6 +353,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
       type: 'register',
       webhookIdentityV1: true,
       webhookToolCredentialV1: true,
+      hostedLarkV1: true,
       name: opts.binding.name || hostname(),
       botmuxVersion: opts.getVersion(),
       dashboardToken: opts.getDashboardToken() || '',
@@ -392,6 +400,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
   // dashboard 进程本身不退出——本机 bot 照常跑，只是不再对平台暴露；下次 `botmux bind` 即可重新绑定。
   function handleUnbound(sock: WebSocket): void {
     clearWebhookUserKey(sock);
+    clearHostedLarkIdentityKey(sock);
     opts.log('平台已解绑本机，清除本地绑定并停止隧道');
     stopped = true; // 必须先置位：下面 close 会触发 scheduleReconnect，stopped 让它早退、不再重连
     cleanupSock();
@@ -527,6 +536,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         controlDials = null;
       }
       try {
+        if (ws) clearHostedLarkIdentityKey(ws);
         ws?.close();
       } catch {
         /* ignore */

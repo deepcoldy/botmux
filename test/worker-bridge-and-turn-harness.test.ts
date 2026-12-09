@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -7,16 +7,22 @@ import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-f
 import {
   BridgeTurnQueue,
   BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+  BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS,
+  BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS,
   BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+  CLI_QUEUE_HOLD_MAX_MS,
   isHeldInCliQueue,
   isHeldPendingMark,
   makeFingerprint,
   normaliseForFingerprint,
 } from '../src/services/bridge-turn-queue.js';
+import { decideFingerprintSwitch, foreignNativeSessionIds } from '../src/services/bridge-rotation-policy.js';
 import type { BridgeSendMarker } from '../src/services/bridge-fallback-gate.js';
 import {
   ClaudeGoalAbortWatch,
   drainTranscript,
+  findJsonlContainingFingerprint,
+  findJsonlsContainingExactContent,
   splitTranscriptEventsByCutoff,
   type TranscriptEvent,
 } from '../src/services/claude-transcript.js';
@@ -51,7 +57,11 @@ describe('worker fingerprint fallback and queue hold events', () => {
     const scope: Record<string, unknown> = {
       bridgeJsonlDir: '/nowhere', bridgeJsonlPath: '/nowhere/own.jsonl', bridgeQueue: queue,
       bridgeFingerprintScanLastMs: new Map<string, number>(),
+      bridgeFingerprintLastFullScanMs: new Map<string, number>(),
+      bridgeFingerprintLastAbstain: new Map(),
       BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS,
       BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
       isHeldPendingMark, bridgeKnownSessionIds: new Set<string>(),
       decideFingerprintSwitch: () => { scans += 1; return { action: 'no-match' }; },
@@ -78,6 +88,791 @@ describe('worker fingerprint fallback and queue hold events', () => {
   it('keeps the held interval strictly wider than the normal interval', () => {
     expect(BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS)
       .toBeGreaterThan(BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS);
+  });
+
+  it('bounds the full-directory fallback with an mtime floor so stale jsonls are never opened', () => {
+    // Regression: maybeSwitchBridgeJsonl used to pass only minEventTimestampMs.
+    // The scanner applies that floor AFTER reading+parsing each file's 1MB tail,
+    // so every jsonl in a long-lived project dir was opened on each scan. The
+    // mtime floor must track the event floor exactly; the 5s skew itself is an
+    // internal constant pinned elsewhere by the cutoff-boundary tests.
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const markTimeMs = Date.now() - 2_000;
+    const queue = new BridgeTurnQueue();
+    queue.mark('t1', makeFingerprint(TEXT), markTimeMs, normaliseForFingerprint(TEXT));
+    const substringOpts: unknown[] = [];
+    const exactOpts: unknown[] = [];
+    const scope: Record<string, unknown> = {
+      bridgeJsonlDir: '/proj', bridgeJsonlPath: '/proj/own.jsonl', bridgeQueue: queue,
+      bridgeFingerprintScanLastMs: new Map<string, number>(),
+      bridgeFingerprintLastFullScanMs: new Map<string, number>(),
+      bridgeFingerprintLastAbstain: new Map(),
+      BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS,
+      BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      isHeldPendingMark, bridgeKnownSessionIds: new Set<string>(),
+      // Drive both finders the way the real policy does so we can inspect the
+      // options the worker builds, while keeping the decision a non-switch.
+      decideFingerprintSwitch: (input: {
+        findSubstring: (accept: (p: string) => boolean) => unknown;
+        findExact: (accept: (p: string) => boolean) => unknown;
+      }) => { input.findSubstring(() => true); input.findExact(() => true); return { action: 'no-match' }; },
+      findJsonlContainingFingerprint: (_d: string, _f: string, opts: unknown) => {
+        substringOpts.push(opts); return null;
+      },
+      findJsonlsContainingExactContent: (_d: string, _n: string, opts: unknown) => {
+        exactOpts.push(opts); return [];
+      },
+      bridgeApplyFingerprintSwitch: () => {}, log: () => {},
+    };
+    loadWorkerFunction<() => boolean>('maybeSwitchBridgeJsonl', scope)();
+    expect(substringOpts).toHaveLength(1);
+    expect(exactOpts).toHaveLength(1);
+    for (const opts of [substringOpts[0], exactOpts[0]] as Array<Record<string, unknown>>) {
+      expect(typeof opts.minEventTimestampMs).toBe('number');
+      expect(opts.minMtimeMs).toBe(opts.minEventTimestampMs);
+    }
+  });
+
+  it('alternates cheap mtime-bounded scans with periodic unbounded completeness sweeps', () => {
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const markTimeMs = Date.now();
+    const queue = new BridgeTurnQueue();
+    queue.mark('turn-cadence', makeFingerprint(TEXT), markTimeMs, normaliseForFingerprint(TEXT));
+    const substringOpts: Array<Record<string, unknown>> = [];
+    const lastFull = new Map<string, number>();
+    const scope: Record<string, unknown> = {
+      bridgeJsonlDir: '/proj', bridgeJsonlPath: '/proj/own.jsonl', bridgeQueue: queue,
+      bridgeFingerprintScanLastMs: new Map<string, number>(),
+      bridgeFingerprintLastFullScanMs: lastFull,
+      bridgeFingerprintLastAbstain: new Map(),
+      BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS,
+      BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      isHeldPendingMark, bridgeKnownSessionIds: new Set<string>(),
+      decideFingerprintSwitch: (input: { findSubstring: (a: (p: string) => boolean) => unknown }) => {
+        input.findSubstring(() => true);
+        return { action: 'no-match' };
+      },
+      findJsonlContainingFingerprint: (_d: string, _f: string, opts: Record<string, unknown>) => {
+        substringOpts.push(opts); return null;
+      },
+      findJsonlsContainingExactContent: () => [],
+      bridgeApplyFingerprintSwitch: () => {}, log: () => {},
+    };
+    const scan = loadWorkerFunction<() => boolean>('maybeSwitchBridgeJsonl', scope);
+    const bounded = (o: Record<string, unknown>) => typeof o.minMtimeMs === 'number';
+    scan(); // age 0 -> bounded
+    vi.advanceTimersByTime(BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS + 1_000);
+    scan(); // age 11s -> still before first-full age -> bounded
+    vi.advanceTimersByTime(20_000); // age ~31s -> first unbounded sweep
+    scan();
+    vi.advanceTimersByTime(BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS + 1_000); // 11s after full
+    scan(); // within full interval -> bounded again
+    vi.advanceTimersByTime(BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS + 1_000); // past interval
+    scan(); // periodic unbounded sweep
+    expect(substringOpts).toHaveLength(5);
+    expect(substringOpts.map(o => o.minMtimeMs === undefined)).toEqual([false, false, true, false, true]);
+    expect(lastFull.has('turn-cadence')).toBe(true);
+    // Every bounded scan still carries the event floor.
+    for (const o of substringOpts) expect(typeof o.minEventTimestampMs).toBe('number');
+  });
+
+  it('keeps sweeping for a late-written cross-clock event after the first full scan found nothing', () => {
+    // R2 P2-1: the first full sweep can precede the event write. A later event
+    // with a large server-clock lag must still be recovered by a periodic full
+    // sweep rather than being permanently hidden by the mtime floor.
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const now = Date.now();
+    const markTimeMs = now;
+    const lateText = 'late event charlie delta cross clock 4927';
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-p2-1-'));
+    tempDirs.push(dir);
+    const target = join(dir, '11111111-2222-3333-4444-555555555555.jsonl');
+    const own = join(dir, 'own.jsonl');
+    writeFileSync(own, '');
+    const queue = new BridgeTurnQueue();
+    queue.mark('t-late', makeFingerprint(lateText), markTimeMs, normaliseForFingerprint(lateText));
+    let appliedPath: string | undefined;
+    const scope: Record<string, unknown> = {
+      bridgeJsonlDir: dir, bridgeJsonlPath: own, bridgeQueue: queue,
+      bridgeFingerprintScanLastMs: new Map<string, number>(),
+      bridgeFingerprintLastFullScanMs: new Map<string, number>(),
+      bridgeFingerprintLastAbstain: new Map(),
+      BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS,
+      BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      isHeldPendingMark, bridgeKnownSessionIds: new Set<string>(),
+      bridgeCliProvenSessionIds: new Set<string>(),
+      decideFingerprintSwitch, findJsonlContainingFingerprint, findJsonlsContainingExactContent,
+      bridgeApplyFingerprintSwitch: (p: string) => { appliedPath = p; }, log: () => {},
+    };
+    const scan = loadWorkerFunction<() => boolean>('maybeSwitchBridgeJsonl', scope);
+    // First full sweep at age 30s: no event on disk yet.
+    vi.advanceTimersByTime(BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS + 1_000);
+    expect(scan()).toBe(false);
+    // Event lands at ~31s with a 37s server lag -> mtime T-6s < floor T-5s.
+    writeFileSync(target, JSON.stringify({
+      type: 'user', timestamp: new Date(markTimeMs + 31_000).toISOString(),
+      message: { role: 'user', content: lateText },
+    }) + '\n');
+    utimesSync(target, new Date(markTimeMs - 6_000), new Date(markTimeMs - 6_000));
+    // Bounded ticks miss it (advance past rate gap but not full interval).
+    vi.advanceTimersByTime(BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS + 1_000);
+    expect(scan()).toBe(false);
+    expect(appliedPath).toBeUndefined();
+    // Next periodic full sweep recovers it.
+    vi.advanceTimersByTime(BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS);
+    expect(scan()).toBe(true);
+    expect(appliedPath).toBe(target);
+  });
+
+  it('verifies a bounded unknown-sid exact switch against the full directory to preserve abstention', () => {
+    // R2 P2-2: two unknown-sid transcripts hold the same text; the mtime floor
+    // hides the lagging one on a young scan, so the bounded decision would
+    // wrongly switch to the visible sibling. A full re-scan before applying
+    // must see both and abstain.
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const now = Date.now();
+    const text = 'ambiguous shared phrase alpha bravo 4927';
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-p2-2-'));
+    tempDirs.push(dir);
+    const lagging = join(dir, '11111111-2222-3333-4444-555555555555.jsonl');
+    const fresh = join(dir, '66666666-7777-8888-9999-aaaaaaaaaaaa.jsonl');
+    for (const p of [lagging, fresh]) {
+      writeFileSync(p, JSON.stringify({
+        type: 'user', timestamp: new Date(now + 1_000).toISOString(),
+        message: { role: 'user', content: text },
+      }) + '\n');
+    }
+    utimesSync(lagging, new Date(now - 9_000), new Date(now - 9_000));
+    utimesSync(fresh, new Date(now + 1_000), new Date(now + 1_000));
+    const own = join(dir, 'own.jsonl'); writeFileSync(own, '');
+    const queue = new BridgeTurnQueue();
+    queue.mark('t-amb', makeFingerprint(text), now, normaliseForFingerprint(text));
+    let appliedPath: string | undefined;
+    const logs: string[] = [];
+    const scope: Record<string, unknown> = {
+      bridgeJsonlDir: dir, bridgeJsonlPath: own, bridgeQueue: queue,
+      bridgeFingerprintScanLastMs: new Map<string, number>(),
+      bridgeFingerprintLastFullScanMs: new Map<string, number>(),
+      bridgeFingerprintLastAbstain: new Map(),
+      BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS,
+      BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      isHeldPendingMark, bridgeKnownSessionIds: new Set<string>(),
+      bridgeCliProvenSessionIds: new Set<string>(),
+      decideFingerprintSwitch, findJsonlContainingFingerprint, findJsonlsContainingExactContent,
+      bridgeApplyFingerprintSwitch: (p: string) => { appliedPath = p; },
+      log: (m: string) => logs.push(m),
+    };
+    expect(loadWorkerFunction<() => boolean>('maybeSwitchBridgeJsonl', scope)()).toBe(false);
+    expect(appliedPath).toBeUndefined();
+    expect(logs.some(m => m.includes('ABSTAINED'))).toBe(true);
+  });
+
+  it('runs a forced mtime-unbounded rescue scan for a turn the TTL sweep is about to drop', () => {
+    // R4 P2-1: event lands late and its file mtime is skewed far behind the
+    // event clock, so every bounded scan misses it and the 120s prune would
+    // remove the mark before the next periodic full sweep. peekExpired must
+    // select it and the forced rescue scan must still switch to the file.
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const T = Date.now();
+    const lateText = 'expiry rescue final window phrase golf 4927';
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-p2-1-rescue-'));
+    tempDirs.push(dir);
+    const target = join(dir, '11111111-2222-3333-4444-555555555555.jsonl');
+    const own = join(dir, 'own.jsonl');
+    writeFileSync(own, '');
+    const queue = new BridgeTurnQueue();
+    queue.mark('t-expiry', makeFingerprint(lateText), T, normaliseForFingerprint(lateText));
+    // Advance to just past the base TTL, then write the late event (T+95s) with
+    // a 101s server-clock lag -> mtime T-6s, older than the T-5s floor.
+    vi.advanceTimersByTime(120_001);
+    writeFileSync(target, JSON.stringify({
+      type: 'user', timestamp: new Date(T + 95_000).toISOString(),
+      message: { role: 'user', content: lateText },
+    }) + '\n');
+    utimesSync(target, new Date(T - 6_000), new Date(T - 6_000));
+
+    const expiring = queue.peekExpired(120_000);
+    expect(expiring.some(t => t.turnId === 't-expiry')).toBe(true);
+
+    let appliedPath: string | undefined;
+    const scope: Record<string, unknown> = {
+      bridgeJsonlDir: dir, bridgeJsonlPath: own, bridgeQueue: queue,
+      bridgeFingerprintScanLastMs: new Map<string, number>(),
+      // A full sweep ran 10s ago, so the normal 30s cadence would NOT scan
+      // unbounded now; only the forced expiry rescue does.
+      bridgeFingerprintLastFullScanMs: new Map<string, number>([['t-expiry', T + 110_000]]),
+      bridgeFingerprintLastAbstain: new Map<string, unknown>(),
+      BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS,
+      BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      isHeldPendingMark, bridgeKnownSessionIds: new Set<string>(),
+      bridgeCliProvenSessionIds: new Set<string>(),
+      decideFingerprintSwitch, findJsonlContainingFingerprint, findJsonlsContainingExactContent,
+      bridgeApplyFingerprintSwitch: (p: string) => { appliedPath = p; }, log: () => {},
+    };
+    const scan = loadWorkerFunction<(c?: unknown, force?: boolean) => boolean>('maybeSwitchBridgeJsonl', scope);
+    const candidate = expiring.find(t => t.turnId === 't-expiry')!;
+    // Without forceFullScan the recent full sweep makes this a bounded scan,
+    // which prunes the skewed file and misses; the rescue forces the full one.
+    expect(scan(candidate, false)).toBe(false);
+    expect(appliedPath).toBeUndefined();
+    expect(scan(candidate, true)).toBe(true);
+    expect(appliedPath).toBe(target);
+  });
+
+  it('runs the expiry rescue before pruneExpired in bridgeIngest', () => {
+    const queue = new BridgeTurnQueue();
+    queue.mark('t-wired', makeFingerprint('wired rescue prompt'), Date.now() - 300_000, 'wired rescue prompt');
+    const order: string[] = [];
+    const rescue = vi.fn((_t: unknown, force?: boolean) => { if (force) order.push('rescue'); return false; });
+    const originalPrune = queue.pruneExpired.bind(queue);
+    queue.pruneExpired = ((...args: unknown[]) => { order.push('prune'); return originalPrune(...(args as [number, number?])); }) as typeof queue.pruneExpired;
+    const scope: Record<string, unknown> = {
+      bridgeQueue: queue,
+      BRIDGE_PENDING_TURN_TTL_MS: 120_000,
+      bridgeFingerprintScanLastMs: new Map(),
+      bridgeFingerprintLastFullScanMs: new Map(),
+      bridgeFingerprintLastAbstain: new Map(),
+      journalBridgeTurnClear: vi.fn(),
+      drainSecondaryPaths: vi.fn(),
+      bridgeProbeOpenSessionIds: vi.fn(),
+      maybeFollowSessionRotationViaPid: () => 'unavailable',
+      maybeSwitchBridgeJsonl: rescue,
+      shouldRunQuietRotation: () => false,
+      bridgeJsonlPath: undefined,
+      send: vi.fn(),
+      log: vi.fn(),
+    };
+    loadWorkerFunction<() => void>('bridgeIngest', scope)();
+    expect(order.slice(0, 2)).toEqual(['rescue', 'prune']);
+    expect(queue.peek()).toHaveLength(0);
+    expect(rescue).toHaveBeenCalledWith(expect.objectContaining({ turnId: 't-wired' }), true);
+  });
+
+  function realExpiryHarness(
+    queue: BridgeTurnQueue,
+    dir: string,
+    own: string,
+    apply: (path: string) => void,
+    send = vi.fn(),
+  ) {
+    const ownSid = '11111111-1111-4111-8111-111111111111';
+    const scope: Record<string, unknown> = {
+      bridgeJsonlDir: dir,
+      bridgeJsonlPath: own,
+      bridgeBaselineDone: false,
+      existsSyncSafe: () => false,
+      bridgeQueue: queue,
+      BRIDGE_PENDING_TURN_TTL_MS: 120_000,
+      bridgeFingerprintScanLastMs: new Map<string, number>(),
+      bridgeFingerprintLastFullScanMs: new Map<string, number>(),
+      bridgeFingerprintLastAbstain: new Map<string, unknown>(),
+      BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS,
+      BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      isHeldPendingMark,
+      bridgeKnownSessionIds: new Set<string>(),
+      bridgeCliProvenSessionIds: new Set<string>(),
+      lastInitConfig: { sessionId: ownSid, larkAppId: 'cli_app' },
+      sessionStore: { loadAllSessionsSnapshot: () => new Map([[ownSid, { sessionId: ownSid, status: 'active' }]]) },
+      decideFingerprintSwitch,
+      foreignNativeSessionIds,
+      findJsonlContainingFingerprint,
+      findJsonlsContainingExactContent,
+      bridgeApplyFingerprintSwitch: apply,
+      journalBridgeTurnClear: () => {},
+      drainSecondaryPaths: () => {},
+      bridgeProbeOpenSessionIds: () => {},
+      maybeFollowSessionRotationViaPid: () => 'unavailable',
+      shouldRunQuietRotation: () => false,
+      send,
+      log: () => {},
+    };
+    scope.bridgeForeignSessionIds = loadWorkerFunction('bridgeForeignSessionIds', scope);
+    scope.maybeSwitchBridgeJsonl = loadWorkerFunction('maybeSwitchBridgeJsonl', scope);
+    return { scope, send };
+  }
+
+  it('rejects forced expiry candidates that started or left the queue after preview', () => {
+    const T = Date.parse('2026-11-02T10:00:00Z');
+    const queue = new BridgeTurnQueue();
+    const text = 'stale forced candidate guard';
+    const event = {
+      type: 'user', uuid: 'u-stale', timestamp: new Date(T + 1_000).toISOString(),
+      message: { role: 'user', content: text },
+    };
+    queue.mark('t-started', makeFingerprint(text), T, normaliseForFingerprint(text));
+    const started = queue.peek()[0];
+    queue.ingest([event] as never);
+    queue.mark('t-removed', makeFingerprint('removed candidate'), T, normaliseForFingerprint('removed candidate'));
+    const removed = queue.peek().find(t => t.turnId === 't-removed')!;
+    queue.dropPendingTurn('t-removed');
+
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-stale-forced-'));
+    tempDirs.push(dir);
+    const { scope } = realExpiryHarness(queue, dir, join(dir, 'own.jsonl'), () => {});
+    let finderCalls = 0;
+    scope.findJsonlContainingFingerprint = () => { finderCalls++; return null; };
+    scope.findJsonlsContainingExactContent = () => { finderCalls++; return []; };
+    const scan = scope.maybeSwitchBridgeJsonl as (candidate?: unknown, force?: boolean) => boolean;
+
+    expect(started.started).toBe(true);
+    expect(scan(started, true)).toBe(false);
+    expect(scan(removed, true)).toBe(false);
+    expect(finderCalls).toBe(0);
+  });
+
+  it('re-reads the queue after a successful rescue instead of switching a stale started preview', () => {
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const T = Date.now();
+    const textA = '<user_message>first expired broadcast input</user_message>';
+    const textB = '<user_message>second expired broadcast input</user_message>';
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-multi-rescue-'));
+    tempDirs.push(dir);
+    const target = join(dir, '44444444-4444-4444-8444-444444444444.jsonl');
+    const sibling = join(dir, '55555555-5555-4555-8555-555555555555.jsonl');
+    const userA = { type: 'user', uuid: 'u-a', timestamp: new Date(T + 95_000).toISOString(), message: { role: 'user', content: textA } };
+    const userB = { type: 'user', uuid: 'u-b', timestamp: new Date(T + 95_000).toISOString(), message: { role: 'user', content: textB } };
+    const assistantA = {
+      type: 'assistant', uuid: 'a-a', timestamp: new Date(T + 96_000).toISOString(),
+      message: { role: 'assistant', content: [{ type: 'text', text: 'answer A' }] },
+    };
+    writeFileSync(target, [userA, assistantA, userB].map(ev => JSON.stringify(ev)).join('\n') + '\n');
+    writeFileSync(sibling, JSON.stringify(userB) + '\n');
+    utimesSync(target, new Date(T - 6_000), new Date(T - 6_000));
+    utimesSync(sibling, new Date(T + 95_000), new Date(T + 95_000));
+
+    const queue = new BridgeTurnQueue();
+    queue.mark('turn-a', makeFingerprint(textA), T, normaliseForFingerprint(textA));
+    queue.mark('turn-b', makeFingerprint(textB), T, normaliseForFingerprint(textB));
+    const switches: string[] = [];
+    const { scope, send } = realExpiryHarness(queue, dir, join(dir, 'own.jsonl'), path => {
+      switches.push(path);
+      scope.bridgeJsonlPath = path;
+      queue.ingest((path === target ? [userA, assistantA, userB] : [userB]) as never);
+    });
+    vi.advanceTimersByTime(120_001);
+    loadWorkerFunction<() => void>('bridgeIngest', scope)();
+
+    expect(switches).toEqual([target]);
+    expect(queue.peek().map(t => ({ turnId: t.turnId, started: t.started }))).toEqual([
+      { turnId: 'turn-a', started: true }, { turnId: 'turn-b', started: true },
+    ]);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('settles an unmatched expiry head before rescuing the next FIFO mark', () => {
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const T = Date.now();
+    const text1 = '<user_message>first expired input with no transcript match</user_message>';
+    const text2 = '<user_message>second expired input with one transcript match</user_message>';
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-fifo-rescue-'));
+    tempDirs.push(dir);
+    const target = join(dir, '44444444-4444-4444-8444-444444444444.jsonl');
+    const event2 = {
+      type: 'user', uuid: 'u-second', timestamp: new Date(T + 95_000).toISOString(),
+      message: { role: 'user', content: text2 },
+    };
+    writeFileSync(target, JSON.stringify(event2) + '\n');
+    utimesSync(target, new Date(T - 6_000), new Date(T - 6_000));
+
+    const queue = new BridgeTurnQueue();
+    queue.mark('turn-first-unmatched', makeFingerprint(text1), T, normaliseForFingerprint(text1));
+    queue.mark('turn-second-matched', makeFingerprint(text2), T, normaliseForFingerprint(text2));
+    const switches: string[] = [];
+    const { scope, send } = realExpiryHarness(queue, dir, join(dir, 'own.jsonl'), path => {
+      switches.push(path);
+      scope.bridgeJsonlPath = path;
+      queue.ingest([event2] as never);
+    });
+    vi.advanceTimersByTime(120_001);
+    loadWorkerFunction<() => void>('bridgeIngest', scope)();
+
+    expect(switches).toEqual([target]);
+    expect(queue.peek().map(t => ({ turnId: t.turnId, started: t.started }))).toEqual([
+      { turnId: 'turn-second-matched', started: true },
+    ]);
+    expect(queue.peek().some(t => t.isLocal)).toBe(false);
+    expect(send).toHaveBeenCalledWith({
+      type: 'turn_input_superseded', turnId: 'turn-first-unmatched',
+      reason: 'bridge_mark_expired', rememberTerminal: false,
+    });
+  });
+
+  it('keeps later expired marks after a queue-only rescue until the held head settles', () => {
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const T = Date.now();
+    const textA = '<user_message>queue only rescued head</user_message>';
+    const textB = '<user_message>later expired user turn</user_message>';
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-queue-only-final-prune-'));
+    tempDirs.push(dir);
+    const targetA = join(dir, '44444444-4444-4444-8444-444444444444.jsonl');
+    const targetB = join(dir, '55555555-5555-4555-8555-555555555555.jsonl');
+    const queueA = {
+      type: 'queue-operation', operation: 'enqueue', uuid: 'queue-a',
+      timestamp: new Date(T + 95_000).toISOString(), content: textA,
+    };
+    const userB = {
+      type: 'user', uuid: 'u-b', timestamp: new Date(T + 95_000).toISOString(),
+      message: { role: 'user', content: textB },
+    };
+    writeFileSync(targetA, JSON.stringify(queueA) + '\n');
+    writeFileSync(targetB, JSON.stringify(userB) + '\n');
+    utimesSync(targetA, new Date(T - 6_000), new Date(T - 6_000));
+    utimesSync(targetB, new Date(T - 6_000), new Date(T - 6_000));
+
+    const queue = new BridgeTurnQueue();
+    queue.mark('turn-a', makeFingerprint(textA), T, normaliseForFingerprint(textA));
+    queue.mark('turn-b', makeFingerprint(textB), T, normaliseForFingerprint(textB));
+    const switches: string[] = [];
+    const { scope, send } = realExpiryHarness(queue, dir, join(dir, 'own.jsonl'), path => {
+      switches.push(path);
+      scope.bridgeJsonlPath = path;
+      queue.ingest((path === targetA ? [queueA] : [userB]) as never);
+    });
+    vi.advanceTimersByTime(120_001);
+    const ingest = loadWorkerFunction<() => void>('bridgeIngest', scope);
+    ingest();
+
+    expect(switches).toEqual([targetA]);
+    expect(queue.peek().map(t => ({ turnId: t.turnId, started: t.started }))).toEqual([
+      { turnId: 'turn-a', started: false }, { turnId: 'turn-b', started: false },
+    ]);
+    expect(send).not.toHaveBeenCalled();
+
+    // Settle the held head out of the queue; the preserved B can then be rescued.
+    queue.dropPendingTurn('turn-a');
+    ingest();
+    expect(switches).toEqual([targetA, targetB]);
+    expect(queue.peek().map(t => ({ turnId: t.turnId, started: t.started }))).toEqual([
+      { turnId: 'turn-b', started: true },
+    ]);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('settles a queue-only head whose hold cap expired before rescuing the next mark', () => {
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const T = Date.now();
+    const textA = '<user_message>queue only head beyond hold cap</user_message>';
+    const textB = '<user_message>successor after capped queue head</user_message>';
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-capped-queue-only-'));
+    tempDirs.push(dir);
+    const targetA = join(dir, '44444444-4444-4444-8444-444444444444.jsonl');
+    const targetB = join(dir, '55555555-5555-4555-8555-555555555555.jsonl');
+    const queueA = {
+      type: 'queue-operation', operation: 'enqueue', uuid: 'queue-cap-a',
+      timestamp: new Date(T + 95_000).toISOString(), content: textA,
+    };
+    const userB = {
+      type: 'user', uuid: 'u-cap-b', timestamp: new Date(T + 95_000).toISOString(),
+      message: { role: 'user', content: textB },
+    };
+    writeFileSync(targetA, JSON.stringify(queueA) + '\n');
+    writeFileSync(targetB, JSON.stringify(userB) + '\n');
+    utimesSync(targetA, new Date(T - 6_000), new Date(T - 6_000));
+    utimesSync(targetB, new Date(T - 6_000), new Date(T - 6_000));
+
+    const queue = new BridgeTurnQueue();
+    queue.mark('turn-a', makeFingerprint(textA), T, normaliseForFingerprint(textA));
+    queue.mark('turn-b', makeFingerprint(textB), T, normaliseForFingerprint(textB));
+    const switches: string[] = [];
+    const { scope, send } = realExpiryHarness(queue, dir, join(dir, 'own.jsonl'), path => {
+      switches.push(path);
+      scope.bridgeJsonlPath = path;
+      queue.ingest((path === targetA ? [queueA] : [userB]) as never);
+    });
+    const attempts: string[] = [];
+    const realScan = scope.maybeSwitchBridgeJsonl as (candidate?: unknown, force?: boolean) => boolean;
+    scope.maybeSwitchBridgeJsonl = (candidate?: unknown, force?: boolean) => {
+      if (force) attempts.push((candidate as { turnId: string }).turnId);
+      return realScan(candidate, force);
+    };
+    vi.advanceTimersByTime(CLI_QUEUE_HOLD_MAX_MS + 120_001);
+    loadWorkerFunction<() => void>('bridgeIngest', scope)();
+
+    expect(attempts).toEqual(['turn-a', 'turn-b']);
+    expect(switches).toEqual([targetA, targetB]);
+    expect(queue.peek().map(t => ({ turnId: t.turnId, started: t.started }))).toEqual([
+      { turnId: 'turn-b', started: true },
+    ]);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith({
+      type: 'turn_input_superseded', turnId: 'turn-a',
+      reason: 'bridge_mark_expired', rememberTerminal: false,
+    });
+  });
+
+  it('does not rescue or batch-expire a later mark behind a write-held FIFO head', () => {
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const T = Date.now();
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-write-held-head-'));
+    tempDirs.push(dir);
+    const targetB = join(dir, '55555555-5555-4555-8555-555555555555.jsonl');
+    const textB = '<user_message>expired successor behind writer</user_message>';
+    const userB = {
+      type: 'user', uuid: 'u-b-writer', timestamp: new Date(T + 95_000).toISOString(),
+      message: { role: 'user', content: textB },
+    };
+    writeFileSync(targetB, JSON.stringify(userB) + '\n');
+    utimesSync(targetB, new Date(T - 6_000), new Date(T - 6_000));
+
+    const queue = new BridgeTurnQueue();
+    queue.mark('head-writing', makeFingerprint('head still writing'), T, normaliseForFingerprint('head still writing'));
+    queue.mark('later-expired', makeFingerprint(textB), T, normaliseForFingerprint(textB));
+    queue.holdForWrite('head-writing');
+    const switches: string[] = [];
+    const { scope, send } = realExpiryHarness(queue, dir, join(dir, 'own.jsonl'), path => {
+      switches.push(path);
+      scope.bridgeJsonlPath = path;
+      queue.ingest([userB] as never);
+    });
+    vi.advanceTimersByTime(120_001);
+    const ingest = loadWorkerFunction<() => void>('bridgeIngest', scope);
+    ingest();
+
+    expect(switches).toEqual([]);
+    expect(queue.peek().map(t => t.turnId)).toEqual(['head-writing', 'later-expired']);
+    expect(send).not.toHaveBeenCalled();
+
+    queue.dropPendingTurn('head-writing');
+    ingest();
+    expect(switches).toEqual([targetB]);
+    expect(queue.peek().map(t => ({ turnId: t.turnId, started: t.started }))).toEqual([
+      { turnId: 'later-expired', started: true },
+    ]);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('uses one expiry timestamp for preview and prune so boundary turns survive until the next tick', () => {
+    const T = Date.parse('2026-11-02T10:00:00Z');
+    const queue = new BridgeTurnQueue();
+    queue.mark('turn-clock-race', makeFingerprint('clock race prompt'), T, normaliseForFingerprint('clock race prompt'));
+    const send = vi.fn();
+    const scan = vi.fn(() => false);
+    const scope: Record<string, unknown> = {
+      bridgeQueue: queue,
+      BRIDGE_PENDING_TURN_TTL_MS: 120_000,
+      bridgeFingerprintScanLastMs: new Map(),
+      bridgeFingerprintLastFullScanMs: new Map(),
+      bridgeFingerprintLastAbstain: new Map(),
+      journalBridgeTurnClear: () => {},
+      drainSecondaryPaths: () => {},
+      bridgeProbeOpenSessionIds: () => {},
+      maybeFollowSessionRotationViaPid: () => 'unavailable',
+      maybeSwitchBridgeJsonl: scan,
+      shouldRunQuietRotation: () => false,
+      bridgeJsonlPath: undefined,
+      send,
+      log: () => {},
+    };
+    const ingest = loadWorkerFunction<() => void>('bridgeIngest', scope);
+    const nowSpy = vi.spyOn(Date, 'now')
+      .mockReturnValueOnce(T + 119_999)
+      .mockReturnValueOnce(T + 120_001);
+    try {
+      ingest();
+      expect(nowSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      nowSpy.mockRestore();
+    }
+    expect(queue.peek().map(t => t.turnId)).toEqual(['turn-clock-race']);
+    expect(send).not.toHaveBeenCalled();
+    expect(scan).toHaveBeenCalledWith();
+  });
+
+  it('reuses a recent full-scan abstain instead of re-scanning the full directory every tick', () => {
+    // R4 P2-2: persistent ambiguity must throttle the full verification to the
+    // cadence window rather than paying two full reads on every 10s tick.
+    const now = Date.now();
+    const text = 'persistent ambiguity echo foxtrot throttle 4927';
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-p2-2-throttle-'));
+    tempDirs.push(dir);
+    const lagging = join(dir, '11111111-2222-3333-4444-555555555555.jsonl');
+    const fresh = join(dir, '66666666-7777-8888-9999-aaaaaaaaaaaa.jsonl');
+    for (const p of [lagging, fresh]) {
+      writeFileSync(p, JSON.stringify({
+        type: 'user', timestamp: new Date(now + 1_000).toISOString(),
+        message: { role: 'user', content: text },
+      }) + '\n');
+    }
+    utimesSync(lagging, new Date(now - 9_000), new Date(now - 9_000));
+    utimesSync(fresh, new Date(now + 1_000), new Date(now + 1_000));
+    writeFileSync(join(dir, 'own.jsonl'), '');
+
+    const queue = new BridgeTurnQueue();
+    queue.mark('t-throttle', makeFingerprint(text), now, normaliseForFingerprint(text));
+    const rateMap = new Map<string, number>();
+    let unboundedFinderCalls = 0;
+    const countSubstring = ((d: string, f: string, opts: Record<string, unknown>) => {
+      if (opts?.minMtimeMs === undefined) unboundedFinderCalls++;
+      return findJsonlContainingFingerprint(d, f, opts);
+    }) as typeof findJsonlContainingFingerprint;
+    const countExact = ((d: string, n: string, opts: Record<string, unknown>) => {
+      if (opts?.minMtimeMs === undefined) unboundedFinderCalls++;
+      return findJsonlsContainingExactContent(d, n, opts);
+    }) as typeof findJsonlsContainingExactContent;
+    const scope: Record<string, unknown> = {
+      bridgeJsonlDir: dir, bridgeJsonlPath: join(dir, 'own.jsonl'), bridgeQueue: queue,
+      bridgeFingerprintScanLastMs: rateMap,
+      bridgeFingerprintLastFullScanMs: new Map<string, number>(),
+      bridgeFingerprintLastAbstain: new Map<string, unknown>(),
+      BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS,
+      BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      isHeldPendingMark, bridgeKnownSessionIds: new Set<string>(),
+      bridgeCliProvenSessionIds: new Set<string>(),
+      decideFingerprintSwitch,
+      findJsonlContainingFingerprint: countSubstring,
+      findJsonlsContainingExactContent: countExact,
+      bridgeApplyFingerprintSwitch: () => {}, log: () => {},
+    };
+    const scan = loadWorkerFunction<() => boolean>('maybeSwitchBridgeJsonl', scope);
+    for (let tick = 0; tick < 4; tick++) {
+      expect(scan()).toBe(false); // always abstain, never switch
+      rateMap.clear(); // simulate the next 10s rate-window opening
+    }
+    // Only the first tick's switch-verification ran an unbounded full scan
+    // (two finders); the following ticks reused the cached abstain.
+    expect(unboundedFinderCalls).toBe(2);
+  });
+
+  it('retires per-turn full-scan/abstain bookkeeping when a ready turn is drained', () => {
+    // Human review P3: normal drainEmittable() pop must release the turnId-keyed
+    // maps so a long-lived worker doesn't accumulate keys (abstain retains paths).
+    const queue = new BridgeTurnQueue();
+    const turnId = 'om_drained_turn';
+    queue.mark(turnId, makeFingerprint('drained prompt cleanup 4927'), 100, normaliseForFingerprint('drained prompt cleanup 4927'));
+    queue.ingest([
+      { type: 'user', uuid: 'u1', message: { role: 'user', content: 'drained prompt cleanup 4927' } },
+      { type: 'assistant', uuid: 'a1', message: { role: 'assistant', content: [{ type: 'text', text: 'answer' }] } },
+      { type: 'system', subtype: 'turn_duration', uuid: 'd1' },
+    ] as never[], '/tmp/claude.jsonl');
+    // Sanity: the turn is emittable before emitReadyTurns runs.
+    expect(queue.drainEmittable({ terminalBoundary: true }).map(t => t.turnId)).toContain(turnId);
+    // Re-arm the same ready turn for emitReadyTurns to pop and settle.
+    queue.mark(turnId, makeFingerprint('drained prompt cleanup 4927'), 100, normaliseForFingerprint('drained prompt cleanup 4927'));
+    queue.ingest([
+      { type: 'user', uuid: 'u2', message: { role: 'user', content: 'drained prompt cleanup 4927' } },
+      { type: 'assistant', uuid: 'a2', message: { role: 'assistant', content: [{ type: 'text', text: 'answer' }] } },
+      { type: 'system', subtype: 'turn_duration', uuid: 'd2' },
+    ] as never[], '/tmp/claude.jsonl');
+
+    const fullScan = new Map<string, number>([[turnId, Date.now()]]);
+    const abstain = new Map<string, unknown>([[turnId, { at: Date.now(), reason: 'multiple-unknown-exact', candidates: ['/a.jsonl'] }]]);
+    const scope: Record<string, unknown> = {
+      bridgeQueue: queue,
+      bridgeFingerprintScanLastMs: new Map(),
+      bridgeFingerprintLastFullScanMs: fullScan,
+      bridgeFingerprintLastAbstain: abstain,
+      journalBridgeTurnClear: () => {},
+      dropQueuedTurnRecord: vi.fn(() => false),
+      writeCliPidMarker: vi.fn(),
+      lastInitConfig: { adoptMode: false, cliId: 'claude-code' },
+      workerFinalOutputHandoff: undefined,
+      bridgeTurnJournalFilePath: () => undefined,
+      readBridgeTurnJournal: () => [],
+      finalHandoffAdmissionEnabled: false,
+      universalOutputHandoff: undefined,
+      readSendMarkers: () => [],
+      rememberTurnLinkRefMode: vi.fn(),
+      zeroPromptTerminalSync: () => false,
+      replyDeliveryMode: () => 'send',
+      shouldSuppressBridgeEmit: () => false,
+      attributableExplicitReplyMarkersForTurnWindow: () => [],
+      isFinalBridgeSendMarker: () => false,
+      notifyExplicitRepliesObserved: vi.fn(),
+      drainTranscript: () => ({ events: [] }),
+      followUpReplyEnabled: () => false,
+      joinAssistantText: () => '',
+      trailingAssistantText: () => '',
+      isClaudeMemoryToolUse: () => false,
+      hasTrailingBridgeSentinelLine: () => false,
+      bridgeGateInputForTurn: () => ({}),
+      usageLimitTracker: { noteTurnCompleted: vi.fn() },
+      isBridgeNothingToSendFinal: () => false,
+      bridgePostText: vi.fn(),
+      noteHostFinalCarried: vi.fn(),
+      liveFoldedReplyUuids: new Set(),
+      emitTurnTerminal: vi.fn(),
+      send: vi.fn(),
+      log: vi.fn(),
+    };
+    loadWorkerFunction<() => void>('emitReadyTurns', scope)();
+    expect(fullScan.has(turnId)).toBe(false);
+    expect(abstain.has(turnId)).toBe(false);
+  });
+
+
+  it('recovers a fresh event whose file mtime lags the event clock on a cross-clock filesystem', () => {
+    // P2 regression: NFS/SSHFS may assign mtime from a server clock behind the
+    // Claude-process clock that stamps `timestamp`. The tight mtime floor then
+    // prunes the only valid post-/clear transcript on routine scans; the one
+    // mtime-unbounded scan after the flush window must still switch to it.
+    vi.useFakeTimers({ now: Date.parse('2026-11-02T10:00:00Z') });
+    const now = Date.now();
+    const markTimeMs = now;
+    const crossClockText = 'cross clock recovery unique phrase alpha 4927 zulu';
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-cross-clock-'));
+    tempDirs.push(dir);
+    const uuid = '11111111-2222-3333-4444-555555555555';
+    const target = join(dir, `${uuid}.jsonl`);
+    writeFileSync(target, JSON.stringify({
+      type: 'user',
+      timestamp: new Date(markTimeMs + 1_000).toISOString(),
+      message: { role: 'user', content: crossClockText },
+    }) + '\n');
+    // Server clock 10s behind: mtime T-9s is older than the T-5s floor.
+    utimesSync(target, new Date(markTimeMs - 9_000), new Date(markTimeMs - 9_000));
+    const own = join(dir, 'own-current.jsonl');
+    writeFileSync(own, JSON.stringify({
+      type: 'user',
+      timestamp: new Date(markTimeMs - 60_000).toISOString(),
+      message: { role: 'user', content: 'old unrelated line' },
+    }) + '\n');
+
+    const queue = new BridgeTurnQueue();
+    queue.mark('t-cross', makeFingerprint(crossClockText), markTimeMs, normaliseForFingerprint(crossClockText));
+    let appliedPath: string | undefined;
+    const scope: Record<string, unknown> = {
+      bridgeJsonlDir: dir,
+      bridgeJsonlPath: own,
+      bridgeQueue: queue,
+      bridgeFingerprintScanLastMs: new Map<string, number>(),
+      bridgeFingerprintLastFullScanMs: new Map<string, number>(),
+      bridgeFingerprintLastAbstain: new Map(),
+      BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS,
+      BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS,
+      BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS,
+      isHeldPendingMark,
+      bridgeKnownSessionIds: new Set<string>(),
+      bridgeCliProvenSessionIds: new Set<string>(),
+      decideFingerprintSwitch,
+      findJsonlContainingFingerprint,
+      findJsonlsContainingExactContent,
+      bridgeApplyFingerprintSwitch: (p: string) => { appliedPath = p; },
+      log: () => {},
+    };
+    const scan = loadWorkerFunction<() => boolean>('maybeSwitchBridgeJsonl', scope);
+    // While young, the routine mtime-bounded scan prunes the lagging file.
+    expect(scan()).toBe(false);
+    expect(appliedPath).toBeUndefined();
+    // Past the flush window (and the scan rate gap), the one unbounded scan
+    // finds the same valid transcript and switches to it.
+    vi.advanceTimersByTime(BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS + 5_000);
+    expect(scan()).toBe(true);
+    expect(appliedPath).toBe(target);
   });
 
   it('ends queue hold when Claude returns to its prompt', () => {
