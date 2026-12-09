@@ -5,6 +5,7 @@ import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CliAdapter, CliId } from '../adapters/cli/types.js';
 import { decorateResumeForCliLaunchMode } from '../core/cli-launch-mode.js';
+import { resolveSessionCliConfigDir } from '../core/cli-config-dir.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import { withResumeCommandEnv } from '../adapters/cli/resume-command-env.js';
 import { getBot } from '../bot-registry.js';
@@ -427,8 +428,15 @@ function buildLocalCliResumeCommand(
 
   const runtimeExecutable = frozenRuntimeExecutable(ds, cliId);
   const adapter = opts.adapterFactory?.(cliId) ?? createCliAdapterSync(cliId, runtimeExecutable, {
-    configDir: ds.session.adoptedFrom || ds.adoptedFrom ? undefined : ds.session.cliConfigDir
-      ?? (cliId === 'codex' ? ds.session.codexProfileHome : undefined),
+    configDir: resolveSessionCliConfigDir({
+      cliId,
+      agentFrozen: ds.session.agentFrozen,
+      sessionCliConfigDir: ds.session.cliConfigDir,
+      codexProfileHome: ds.session.codexProfileHome,
+      adoptedFrom: ds.session.adoptedFrom || ds.adoptedFrom,
+      cliLaunchSnapshot: ds.session.cliLaunchSnapshot,
+      cliInstanceBinding: ds.session.cliInstanceBinding,
+    }),
   });
   const rawResume = adapter.buildResumeCommand?.({
     sessionId: ds.session.sessionId,

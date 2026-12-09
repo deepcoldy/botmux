@@ -73,23 +73,56 @@ export interface SessionCliConfigDirInput {
   cliInstanceBinding?: unknown;
 }
 
+function bindingCodexHome(binding: unknown): string | undefined {
+  if (!binding || typeof binding !== 'object') return undefined;
+  const codexHome = (binding as { codexHome?: unknown }).codexHome;
+  return typeof codexHome === 'string' && codexHome ? codexHome : undefined;
+}
+
+/**
+ * Explicit instance bindings (`pool`/`default`/`goal`) are account allocations
+ * born with the session, so their home is the durable authority. A `legacy`
+ * binding is only a best-effort backfill synthesized from the bot's default
+ * home by `legacyCodexInstanceBinding`; it does not read the session's real
+ * frozen `cliConfigDir`. Letting it win would redirect a migrated custom-home
+ * session away from the home that actually owns its history, so legacy
+ * bindings keep the historical frozen-dir/profile fallback order.
+ */
+function explicitBindingCodexHome(input: SessionCliConfigDirInput): string | undefined {
+  if (input.cliId !== 'codex') return undefined;
+  const binding = input.cliInstanceBinding;
+  if (!binding || typeof binding !== 'object') return undefined;
+  if ((binding as { source?: unknown }).source === 'legacy') return undefined;
+  return bindingCodexHome(binding);
+}
+
 /**
  * Resolve the effective config/profile directory for daemon-side auxiliary
  * entries that build commands or discover files outside the worker spawn path
  * (local terminal opener, `/list-slash-command` discovery).
  *
- * Precedence mirrors the worker launch/freeze semantics in worker-pool: a
- * per-session launch snapshot's own dir (or its explicit null) is the
+ * Precedence mirrors the worker launch/freeze semantics in worker-pool: an
+ * explicit Codex instance binding's frozen home is the account authority, then
+ * a per-session launch snapshot's own dir (or its explicit null) is the
  * authority for `/cli`/Entry-Agent choices; the explicitly frozen session dir
- * and frozen Codex profile home follow; a session that already froze its
- * launch identity keeps the root it froze (an unset dir means the CLI default
- * was frozen for a default-home session and must stay the default); only a
- * never-frozen ordinary session inherits the live Bot config dir. Adopted
- * sessions and pooled instance bindings never inherit the Bot dir.
+ * and frozen Codex profile home follow. A `legacy` migration binding is not
+ * used as a home source here at all: it is synthesized from the bot default
+ * home rather than frozen with the session, so legacy sessions keep the
+ * pre-change fallback order (the binding still only disables the Bot-dir
+ * inheritance); a session that already froze its launch identity keeps the
+ * root it froze (an unset dir means the CLI default was frozen for a
+ * default-home session and must stay the default); only a never-frozen
+ * ordinary session inherits the live Bot config dir. Adopted sessions and
+ * pooled instance bindings never inherit the Bot dir.
  */
 export function resolveSessionCliConfigDir(input: SessionCliConfigDirInput): string | undefined {
   if (!cliSupportsConfigDir(input.cliId)) return undefined;
   if (input.adoptedFrom) return undefined;
+
+  // An explicit pool/goal/default Codex binding is the durable account routing
+  // for the session and outranks the frozen directory and the ambient host home.
+  const boundCodexHome = explicitBindingCodexHome(input);
+  if (boundCodexHome) return boundCodexHome;
 
   // A per-session launch snapshot is the frozen authority for its CLI choice.
   if (input.cliLaunchSnapshot) {
