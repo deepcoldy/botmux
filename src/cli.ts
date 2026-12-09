@@ -281,6 +281,7 @@ import { buildTurnRequestIdentity, buildLegacyTurnRequestIdentity, type TurnRequ
 import {
   recordUnifiedReplyCardProvenance,
   hasPersistedFinalDeliveryEvidence,
+  getPersistedCardSenderPluginId,
 } from './core/plugins/card-action-provenance.js';
 import { buildTurnReplyCard, replyCardPresentation } from './im/lark/turn-reply-card.js';
 import { readRenderableSessionTaskProgress } from './core/task-progress-display.js';
@@ -17850,7 +17851,9 @@ async function cmdSend(
         const replyDelivery = await executeTurnPrimary(turnRequestIdentity, async providerUuid => {
           delivered = await replyStore.update(replyKey, effectiveResponseKind === 'final'
             ? { kind: 'final', text, card: replyCardJson, source: 'explicit',
-                ...(feedbackPolicy ? { feedback: { policy: feedbackPolicy, requesterSubjectId: feedbackRequesterSubjectId } } : {}) }
+                ...(feedbackPolicy ? { feedback: { policy: feedbackPolicy, requesterSubjectId: feedbackRequesterSubjectId } } : {}),
+                // Durable owner evidence for crash-recovery attribution (R26 P2-2).
+                ...(pluginCardActionId ? { senderPluginId: pluginCardActionId } : {}) }
             : { kind: 'progress', text }, {
             beforeEffect: async () => { await revalidateIsolatedOriginBeforeEffect(); revalidateVcMeetingManagedSend(); },
             beforeCreate: async () => {
@@ -17953,11 +17956,22 @@ async function cmdSend(
         const persistedFinalDelivery = !unifiedContentPublished
           && effectiveResponseKind === 'final'
           && hasPersistedFinalDeliveryEvidence(delivered);
-        if (effectiveResponseKind === 'final' && (unifiedContentPublished || persistedFinalDelivery)) {
+        // Crash-recovery attribution must use the owner persisted with the
+        // originally delivered card, NOT this retry's plugin argument: a
+        // same-text/different-card retry hits the finalDelivered early-return
+        // while the visible card (and its owner) is unchanged (Kimi review
+        // 6252471190 P2-2). Pre-feature records lack the persisted owner and
+        // fail closed (no provenance write -> built-in fallback at click).
+        const persistedOwnerPluginId = persistedFinalDelivery
+          ? getPersistedCardSenderPluginId(delivered)
+          : undefined;
+        if (effectiveResponseKind === 'final'
+            && (unifiedContentPublished
+              || (persistedFinalDelivery && !!persistedOwnerPluginId))) {
           try {
             recordUnifiedReplyCardProvenance({
               messageId,
-              pluginId: pluginCardActionId,
+              pluginId: unifiedContentPublished ? pluginCardActionId : persistedOwnerPluginId,
               larkAppId: appId ?? s.larkAppId ?? '',
               responseKind: effectiveResponseKind,
               legacyBridge: replyDelivery.matchedLegacy === true,

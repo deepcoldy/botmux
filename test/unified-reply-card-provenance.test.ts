@@ -13,6 +13,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   MemoryCardActionProvenanceStore,
+  getPersistedCardSenderPluginId,
   hasPersistedFinalDeliveryEvidence,
   recordUnifiedReplyCardProvenance,
 } from '../src/core/plugins/card-action-provenance.js';
@@ -236,5 +237,21 @@ describe('recordUnifiedReplyCardProvenance (unified reply-card final rebind)', (
     expect(hasPersistedFinalDeliveryEvidence({ messageId: 'om_x' })).toBe(false);
     expect(hasPersistedFinalDeliveryEvidence(undefined)).toBe(false);
     expect(hasPersistedFinalDeliveryEvidence(null)).toBe(false);
+  });
+
+  it('extracts the durable original sender owner for crash-recovery attribution (Kimi 6252471190 P2-2)', () => {
+    const earlyReturn = {
+      messageId: MESSAGE,
+      record: { finalDelivered: true, finalCard: 'card-A', senderPluginId: 'plugin-a' },
+    };
+    expect(getPersistedCardSenderPluginId(earlyReturn)).toBe('plugin-a');
+    // Whitespace is trimmed.
+    expect(getPersistedCardSenderPluginId({ record: { senderPluginId: '  plugin-a ' } })).toBe('plugin-a');
+    // Pre-feature records / malformed shapes fail closed (undefined -> cli skips write).
+    expect(getPersistedCardSenderPluginId({ record: { finalDelivered: true, finalCard: 'x' } })).toBeUndefined();
+    expect(getPersistedCardSenderPluginId({ record: { senderPluginId: '   ' } })).toBeUndefined();
+    expect(getPersistedCardSenderPluginId({ record: {} })).toBeUndefined();
+    expect(getPersistedCardSenderPluginId(undefined)).toBeUndefined();
+    expect(getPersistedCardSenderPluginId(null)).toBeUndefined();
   });
 });

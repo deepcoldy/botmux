@@ -596,13 +596,13 @@ describe('plugin card action gateway', () => {
     expect(provenance.get('om_null_elements')?.pluginId).toBe('plugin-a');
   });
 
-  it('rebinds on a validated Card 2.0 template replacement card (type=template + template_id)', async () => {
-    // Kimi R21-addendum 6251917980 P2-2: the dispatcher has a real update
-    // path for `{type:'template', template_id, template_variable}` cards
-    // (delayedUpdateCardFromRaw routes type==='template' off the legacy
-    // Card 1.0 recipient handling), but the R21 renderable predicate only
-    // looked at elements arrays and skipped the rebind, leaving name-only
-    // clicks on the template's controls routed to the old owner A.
+  it('rebinds on the canonical nested template replacement card ({type:template,data:{template_id}})', async () => {
+    // Kimi R21-addendum 6251917980 P2-2 / follow-up 6252471190 P2-3: the
+    // real deferred-update wire shape (test/card-action-deferred-update
+    // .test.ts) nests the template id under `data`; the R23 predicate only
+    // read a root-level template_id and the fixture used the wrong shape, so
+    // a real template replacement never rebound and name-only clicks stayed
+    // on the old owner A.
     const a = makeRecord('plugin-a', { actions: ['a.old'] });
     const b = makeRecord('plugin-b', { actions: ['shared.next', 'b.tpl.confirm'] });
     const provenance = new MemoryCardActionProvenanceStore();
@@ -611,8 +611,7 @@ describe('plugin card action gateway', () => {
 
     const templateCard = {
       type: 'template',
-      template_id: 'tpl_confirm_demo',
-      template_variable: { order_id: 'o-1', confirmed: true },
+      data: { template_id: 'tpl_confirm_demo', template_variable: { order_id: 'o-1', confirmed: true } },
     };
     const request = vi.fn(async () => new Response(JSON.stringify({
       schemaVersion: 1, ack: { card: templateCard },
@@ -682,6 +681,40 @@ describe('plugin card action gateway', () => {
     expect(ack).toMatchObject({ card: { type: 'raw' } });
     expect(recordProvenance).not.toHaveBeenCalled();
     expect(provenance.get('om_template_bad')?.pluginId).toBe('plugin-a');
+  });
+
+  it('also rebinds on the root-level template_id shape used by some plugin probes', async () => {
+    // Dual-shape compatibility: Kimi's first template probe used
+    // `{type:'template', template_id}` at the card root; the canonical
+    // dispatcher shape nests it under `data`. Both must be recognized.
+    const a = makeRecord('plugin-a', { actions: ['a.old'] });
+    const b = makeRecord('plugin-b', { actions: ['shared.next'] });
+    const provenance = new MemoryCardActionProvenanceStore();
+    provenance.record({ messageId: 'om_template_root', larkAppId: 'cli_a', pluginId: 'plugin-a', source: 'cli-send' });
+    const recordProvenance = vi.fn((input: any) => provenance.record(input));
+    const request = vi.fn(async () => new Response(JSON.stringify({
+      schemaVersion: 1,
+      ack: { card: { type: 'template', template_id: 'tpl_root' } },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    const gateway = createPluginCardActionGateway({
+      resolvePluginIds: () => ['plugin-a', 'plugin-b'],
+      readRegistry: () => registryOf(a, b),
+      readServiceState: pluginId => onlineState(pluginId, pluginId === 'plugin-b' ? 43211 : 43210),
+      readToken: () => 'secret',
+      request,
+      fallback: vi.fn(async () => ({ fallback: true })),
+      readProvenance: messageId => provenance.get(messageId),
+      recordProvenance,
+    });
+
+    await gateway.dispatch(
+      { action: { value: { action: 'shared.next' } }, open_message_id: 'om_template_root' } as any,
+      'cli_a',
+    );
+    expect(recordProvenance).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: 'om_template_root', pluginId: 'plugin-b', source: 'plugin-card-response', rebind: true,
+    }));
+    expect(provenance.get('om_template_root')?.pluginId).toBe('plugin-b');
   });
 
   it('does not route form-control name events through the action.name fallback', async () => {

@@ -37,7 +37,7 @@
  * boundary as provenance; host-side outbox-relay re-execution uses the host
  * data dir.
  */
-import { chmodSync, existsSync, mkdirSync, renameSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, renameSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import {
@@ -212,6 +212,22 @@ export class MemoryProviderUuidRegistry implements ProviderUuidRegistryStore {
   }
 }
 
+/**
+ * Classify an open/setup failure as genuine SQLite corruption (the file is
+ * not a database or the image is malformed). Only corruption may trigger
+ * quarantine-and-recreate: permission (EACCES/EPERM), busy (SQLITE_BUSY),
+ * I/O or "unable to open" errors must NOT rename a healthy registry, because
+ * doing so splits the lineage across processes (independent adversarial
+ * P2-1 on review 6252471190: an unreadable-but-healthy DB opened by another
+ * uid was replaced by an empty DB and two processes then minted different
+ * UUIDs for the same lineage).
+ */
+export function isCorruptSqliteOpenError(err: unknown): boolean {
+  const message = (err as { message?: unknown } | null)?.message;
+  const text = typeof message === 'string' ? message : String(err ?? '');
+  return /file is not a database|SQLITE_NOTADB|database disk image is malformed|SQLITE_CORRUPT|database is malformed|not a database/i.test(text);
+}
+
 /** SQLite-backed durable registry shared by CLI/daemon processes under one data dir. */
 export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
   private readonly stmts = new Map<string, StatementLike>();
@@ -224,12 +240,20 @@ export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
     try {
       return SqliteProviderUuidRegistry.openHealthy(path);
     } catch (err) {
-      // A corrupt/unreadable registry must not permanently veto every send:
-      // quarantine the sidecar files and recreate an empty registry once. The
-      // ledger record (publication/final) remains the authoritative in-record
-      // recovery path; lineage bindings are a cross-record enhancement.
+      // Only quarantine a genuine corruption of an actual regular DB file.
+      // A directory path, missing path, permission/busy/IO error must be
+      // rethrown without renaming anything (Kimi 6252471190 P2-1).
+      let isRegularFile = false;
+      try { isRegularFile = existsSync(path) && statSync(path).isFile(); } catch { isRegularFile = false; }
+      if (!isCorruptSqliteOpenError(err) || !isRegularFile) {
+        throw err;
+      }
+      // Genuine corruption: quarantine the sidecar files and recreate an empty
+      // registry once. The ledger record (publication/final) remains the
+      // authoritative in-record recovery path; lineage bindings are a
+      // cross-record enhancement.
       const message = (err as Error)?.message ?? String(err);
-      logger.warn(`[provider-uuid-registry] open failed (${message}); quarantining and recreating`);
+      logger.warn(`[provider-uuid-registry] corrupt registry (${message}); quarantining and recreating`);
       const stamp = Date.now();
       for (const suffix of ['', '-wal', '-shm']) {
         const file = `${path}${suffix}`;

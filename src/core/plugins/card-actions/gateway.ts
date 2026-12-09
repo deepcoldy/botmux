@@ -350,20 +350,33 @@ const hasRenderableElements = (value: unknown): boolean =>
 const hasRenderableI18nElements = (value: unknown): boolean =>
   isCardRecord(value) && Object.values(value).some(localeElements => hasRenderableElements(localeElements));
 /**
- * Card 2.0 template replacement cards carry `{ type: 'template', template_id,
- * template_variable? }` at the card root. The event dispatcher's update path
- * (`delayedUpdateCardFromRaw`) explicitly routes `type === 'template'` cards
+ * Card 2.0 template replacement cards. The canonical wire shape used by the
+ * dispatcher's deferred update path (see test/card-action-deferred-update
+ * .test.ts) is `{ type: 'template', data: { template_id, template_variable? } }`
+ * — the template id is NESTED under `data`. The dispatcher's
+ * `delayedUpdateCardFromRaw` explicitly routes `type === 'template'` cards
  * through the token/message update instead of the legacy Card 1.0 recipient
  * handling, so a well-formed template ack is a real visible replacement and
- * must move provenance like an elements card (Kimi R21-addendum review
- * 6251917980). The template id is the wire identifier; Lark validates the
- * template at render/PATCH time (the update failure is logged by the
- * dispatcher), matching the ack-time rebind semantics of element-shape checks.
+ * must move provenance like an elements card (Kimi reviews 6251478789 /
+ * 6252471190 P2-3). A root-level `template_id` (the shape used by some
+ * plugin probes) is accepted too. The template id is the wire identifier;
+ * Lark validates the template at render/PATCH time, matching the ack-time
+ * rebind semantics of the element-shape checks.
  */
+const readTemplateId = (data: Record<string, unknown>): string | undefined => {
+  if (typeof data.template_id === 'string' && data.template_id.trim().length > 0) {
+    return data.template_id.trim();
+  }
+  const nested = data.data;
+  if (isCardRecord(nested)
+      && typeof nested.template_id === 'string'
+      && nested.template_id.trim().length > 0) {
+    return nested.template_id.trim();
+  }
+  return undefined;
+};
 const hasRenderableTemplate = (data: Record<string, unknown>): boolean =>
-  data.type === 'template'
-  && typeof data.template_id === 'string'
-  && data.template_id.trim().length > 0;
+  data.type === 'template' && readTemplateId(data) !== undefined;
 const isRenderableCardData = (data: unknown): boolean => {
   if (!isCardRecord(data)) return false;
   if (hasRenderableElements(data.elements) || hasRenderableI18nElements(data.i18n_elements)) return true;

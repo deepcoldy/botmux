@@ -66,6 +66,17 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
   finalCard?: string;
   finalText?: string;
   finalSource?: 'explicit' | 'bridge';
+  /**
+   * Plugin attribution (`--plugin-card-action`) of the process that actually
+   * published the authoritative final card. Persisted in the same record commit
+   * as finalCard/finalDelivered so a crash-recovery retry that hits the
+   * finalDelivered early-return can recover the REAL card owner from durable
+   * evidence instead of trusting the retry invocation's plugin argument
+   * (Kimi review 6252471190 P2-2: a same-text/different-card retry must not
+   * attribute the still-visible old card to the retry party). Absent for
+   * pre-feature records; recovery then fails closed (no provenance write).
+   */
+  senderPluginId?: string;
   feedback?: { policy: import('./feedback-policy.js').FeedbackPolicy; requesterSubjectId?: string };
   finalDelivered?: boolean;
   /** Persist a provider-confirmed image rejection across publishers/retries. */
@@ -125,7 +136,7 @@ export type TurnReplyCardEvent =
   | { kind: 'tools'; tools: ReplyCardTool[]; activity?: ReplyCardActivity[]; allowWhileTerminal?: boolean }
   | { kind: 'ask'; entry: ReplyCardAsk }
   | { kind: 'progress'; text: string }
-  | { kind: 'final'; text: string; card: string; source: 'explicit' | 'bridge'; feedback?: TurnReplyCardRecord['feedback'] }
+  | { kind: 'final'; text: string; card: string; source: 'explicit' | 'bridge'; feedback?: TurnReplyCardRecord['feedback']; /** Attributed sending plugin for the authoritative final delivery (crash-recovery owner evidence). */ senderPluginId?: string }
   | { kind: 'phase'; phase: 'working' | 'waiting' | 'stopping' }
   | { kind: 'terminal'; phase: 'completed' | 'failed' | 'cancelled' | 'ambiguous' | 'superseded'; notice?: string; durationMs?: number; completedAtMs?: number; disconnected?: boolean; orphanAskIds?: string[]; silent?: boolean; unprocessedQueuedCount?: number }
   | { kind: 'display_retired'; notice?: string; silent?: boolean; phase?: 'completed' | 'failed' | 'cancelled' | 'ambiguous'; durationMs?: number; completedAtMs?: number }
@@ -504,6 +515,14 @@ export class TurnReplyCardStore {
           record.finalText = event.text;
           record.finalSource = event.source;
           record.feedback = event.feedback;
+          // Bind the durable owner to the authoritative final card commit. A
+          // later retry that reaches the finalDelivered early-return (same
+          // text, different card/plugin) does NOT re-apply this event, so the
+          // original owner survives and crash recovery can attribute the
+          // visible card correctly (Kimi 6252471190 P2-2).
+          record.senderPluginId = typeof event.senderPluginId === 'string' && event.senderPluginId.trim()
+            ? event.senderPluginId.trim()
+            : undefined;
           if (record.displayRetired && record.phase === 'ambiguous') {
             record.phase = 'completed';
             delete record.disconnected;

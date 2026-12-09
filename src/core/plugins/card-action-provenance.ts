@@ -380,6 +380,23 @@ export function hasPersistedFinalDeliveryEvidence(delivered: unknown): boolean {
 }
 
 /**
+ * Extract the durable sending-plugin owner persisted alongside the
+ * authoritative final card in the reply-store record. Crash-recovery
+ * attribution MUST use this original owner rather than the retry invocation's
+ * `--plugin-card-action` argument: a same-text/different-card retry that hits
+ * the finalDelivered early-return leaves the previously visible card (and its
+ * owner) unchanged (Kimi review 6252471190 P2-2). Returns undefined for
+ * pre-feature records; callers then fail closed (no provenance write).
+ */
+export function getPersistedCardSenderPluginId(delivered: unknown): string | undefined {
+  if (!delivered || typeof delivered !== 'object') return undefined;
+  const record = (delivered as Record<string, unknown>).record;
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return undefined;
+  const id = (record as Record<string, unknown>).senderPluginId;
+  return typeof id === 'string' && id.trim().length > 0 ? id.trim() : undefined;
+}
+
+/**
  * Record card-sender provenance for the unified reply-card lifecycle
  * (`replyStore` create/PATCH branch in cli.ts). This is the tested seam for
  * the wiring that previously lived as an inline

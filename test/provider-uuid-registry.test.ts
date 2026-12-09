@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -7,6 +7,7 @@ import {
   PROVIDER_UUID_REGISTRY_TTL_MS,
   SqliteProviderUuidRegistry,
   buildProviderLineageKey,
+  isCorruptSqliteOpenError,
   lineageKeyForRenderedContent,
 } from '../src/services/provider-uuid-registry.js';
 import {
@@ -76,6 +77,23 @@ describe('provider UUID lineage key (version-independent, plugin-aware)', () => 
     // A JSON array (worker bridge content) is not an identity envelope.
     const arrKey = lineageKeyForRenderedContent('L1', JSON.stringify(['target', 'interactive', 'card']));
     expect(arrKey).toMatch(/^[0-9a-f]{64}$/);
+  });
+});
+
+describe('isCorruptSqliteOpenError (quarantine scoping, Kimi 6252471190 P2-1)', () => {
+  it('recognizes genuine corruption signatures', () => {
+    expect(isCorruptSqliteOpenError(new Error('file is not a database'))).toBe(true);
+    expect(isCorruptSqliteOpenError(new Error('SQLITE_NOTADB: file is not a database'))).toBe(true);
+    expect(isCorruptSqliteOpenError(new Error('SQLITE_CORRUPT: database disk image is malformed'))).toBe(true);
+  });
+
+  it('does not classify permission/busy/path/IO errors as corruption', () => {
+    expect(isCorruptSqliteOpenError(new Error('unable to open database file'))).toBe(false);
+    expect(isCorruptSqliteOpenError(new Error('EACCES: permission denied, open'))).toBe(false);
+    expect(isCorruptSqliteOpenError(new Error('SQLITE_BUSY: database is locked'))).toBe(false);
+    expect(isCorruptSqliteOpenError(new Error('disk I/O error'))).toBe(false);
+    expect(isCorruptSqliteOpenError(undefined)).toBe(false);
+    expect(isCorruptSqliteOpenError('plain string error')).toBe(false);
   });
 });
 
@@ -155,5 +173,16 @@ describe('SqliteProviderUuidRegistry', () => {
     const removed = store.prune(now, PROVIDER_UUID_REGISTRY_TTL_MS);
     expect(removed).toBe(1);
     expect(store.get('fresh', now)?.providerUuid).toBe('bts_fresh');
+  });
+
+  it('does not quarantine/rename the path on a non-corruption open failure (directory path)', async () => {
+    // P2-1: pointing the DB path at an existing directory fails to open with a
+    // path error that is NOT corruption; open() must rethrow without renaming
+    // anything (the directory stays in place and no .corrupt- marker appears).
+    const dirPath = dir;
+    // open() is synchronous and rethrows the non-corruption path error.
+    expect(() => SqliteProviderUuidRegistry.open(dirPath)).toThrow();
+    expect(existsSync(dirPath)).toBe(true);
+    expect(readdirSync(dir).some(name => name.includes('.corrupt-'))).toBe(false);
   });
 });
