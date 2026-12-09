@@ -23,7 +23,14 @@ type ReportStatus = z.infer<typeof sharedStatus>;
 interface Delivery { at: number; id?: string; unknown?: boolean; error?: string }
 interface OutboxEffect { queuedAt: number; at?: number; id?: string; unknown?: boolean; error?: string }
 interface SharedReport { session: string; relay?: OutboxEffect; id: string; content: string; status: ReportStatus; publish: OutboxEffect }
+export const sharedFailure = z.object({
+  stage: z.enum(['prepare', 'start', 'resume', 'dispatch']),
+  reason: z.string().min(1).max(200),
+  recovery: z.enum(['new_batch', 'retry_same_turn', 'verify_delivery']),
+});
+export type SharedFailure = z.infer<typeof sharedFailure>;
 export interface SharedRow {
+  updatedAt?: number; failure?: SharedFailure;
   target: string; role?: string; kickoff?: Delivery; launchTurn?: string; kickoffHash?: string;
   accepted?: boolean; timedOut?: boolean; error?: string; reports: SharedReport[];
 }
@@ -34,7 +41,7 @@ export interface SharedRun {
 }
 export interface SharedView {
   runId: string; root: string; card: string;
-  rows: Array<{ target: string; startedAt?: number; kickoff?: string; accepted?: boolean; timedOut?: boolean; status?: ReportStatus; error?: string }>;
+  rows: Array<{ target: string; failure?: SharedFailure; startedAt?: number; kickoff?: string; accepted?: boolean; timedOut?: boolean; status?: ReportStatus; error?: string }>;
 }
 export interface SharedStore { dir: string; secret: string }
 export function effectId(...parts: string[]) {
@@ -48,6 +55,13 @@ export function createSharedRun(sourceApp: string, sourceSession: string, chat: 
     delivery: spec.delivery, digest: computeInputHash(spec), root: { at: Date.now() }, cardGeneration: 0,
     rows: spec.targets.map(t => ({ target: t.id, role: t.role, reports: [] })) };
 }
+export function readSharedReport(run: SharedRun, target: string, id: string) {
+  const reportId = sharedKey.parse(id);
+  const report = sharedRow(run, target).reports.find(r => r.id === reportId);
+  if (!report) throw new Error('unknown_report');
+  return { reportId, status: report.status, content: report.content };
+}
+
 function directory(dir: string, owner: string) { return join(dir, 'shared-dispatch-v1', owner); }
 export function listSharedRuns(dir: string, owner: string) {
   if (!app.test(owner)) return [];
@@ -108,11 +122,27 @@ export function recordSharedReport(run: SharedRun, actor: { session: string; app
   row.accepted = true;
   return report;
 }
-export function sharedCard(run: SharedRun, brand?: Brand) {
+export function sharedView(run: SharedRun, cardEnabled: boolean) {
+  return { runId: run.id, root: run.root.id, topicCreated: !!run.root.id,
+    acceptedCount: run.rows.filter(row => row.accepted).length,
+    card: cardEnabled ? run.card?.id ?? 'pending' : 'disabled',
+    rows: run.rows.map(row => {
+      const latest = row.reports.at(-1);
+      return { target: row.target, role: row.role, startedAt: row.kickoff?.at, kickoff: row.kickoff?.id,
+        accepted: row.accepted ?? false, timedOut: row.timedOut, status: latest?.status,
+        state: latest?.status ?? (row.accepted ? 'in_progress' : row.error ? 'failed' : 'unaccepted'),
+        updatedAt: Math.max(row.updatedAt ?? 0, latest?.publish.queuedAt ?? 0, row.kickoff?.at ?? run.root.at),
+        summary: latest?.content.slice(0, 200), error: row.error, failure: row.failure,
+        reportRef: latest && { runId: run.id, row: row.target, reportId: latest.id },
+        publications: row.reports.map(r => ({ reportId: r.id, messageId: r.publish.id, unknown: r.publish.unknown, error: r.publish.error, relay: r.relay })) };
+    }) };
+}
+
+export function sharedCard(run: SharedRun, brand?: Brand, names?: ReadonlyMap<string, string>) {
   const states: Record<ReportStatus, TaskTreeNodeState> = { in_progress: 'running', blocked: 'waiting', completed: 'done', failed: 'failed' };
   return renderDispatchTaskTreeCard({ orchSessionId: run.sourceSession, title: run.title, nodes: run.rows.map(row => {
     const last = row.reports.at(-1);
-    return { dispatchRoot: run.root.id!, title: [row.target, row.role].filter(Boolean).join(' · '), kind: 'task',
+    return { dispatchRoot: run.root.id!, title: [names?.get(row.target) ?? row.target, row.role].filter(Boolean).join(' · '), kind: 'task',
       state: last ? states[last.status] : row.accepted ? 'running' : row.timedOut || row.error ? 'waiting' : 'dispatched',
       lastLine: last ? reportDisplayLine(last.content) : row.error ?? (row.accepted ? '已接单' : row.timedOut ? '等待接单确认' : row.kickoff?.id ? '已发送' : '待派发'),
       otherMachine: row.target.startsWith('ou_'), targetChatId: run.chat, threadId: run.thread };

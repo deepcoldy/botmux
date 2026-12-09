@@ -192,7 +192,8 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     if (targetDefaults && (targetPolicy || created.kickoff.payload.topicStart?.shared) &&
         (!targetPolicy?.enabled || !targetPolicy.allowedSourceAppIds.includes(request.source.larkAppId))) {
       failOperation(created, 'POLICY_DENIED');
-      return fail('POLICY_DENIED', 'target launch policy does not allow this source');
+      return fail('POLICY_DENIED', !targetPolicy ? 'dispatchLaunchPolicy is not configured'
+        : !targetPolicy.enabled ? 'dispatchLaunchPolicy is disabled' : 'source is not in dispatchLaunchPolicy.allowedSourceAppIds');
     }
     const resolved = request.requestedOverride === null ? { ok: true as const, effective: null } : resolveDispatchLaunchOverride({
       cliId: deps.target.cliId, requested: request.requestedOverride,

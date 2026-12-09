@@ -82,7 +82,7 @@ import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskO
 import { createManagedAskControl, parseManagedAskControl } from './core/managed-ask-control.js';
 import { canSafelyReclaimWorkerForInstallChange, suspendWorkerAsync, cancelQueuedWorkerTurn } from './core/worker-pool.js';
 import { execFileSync, type ChildProcess } from 'node:child_process';
-import { SHARED_ROUTE, assertReplayWindow, createSharedRun, effectId, listSharedRuns, recordSharedReport, sharedKey, sharedEffectLock, sharedLaunchId, sharedRow, sharedSpec, sharedStatus, sharedTransaction } from './core/shared-dispatch.js';
+import { SHARED_ROUTE, assertReplayWindow, createSharedRun, effectId, listSharedRuns, recordSharedReport, readSharedReport, sharedView, sharedFailure, sharedKey, sharedEffectLock, sharedLaunchId, sharedRow, sharedSpec, sharedStatus, sharedTransaction } from './core/shared-dispatch.js';
 import { projectSharedRun } from './services/shared-dispatch-projection.js';
 import { acceptedDispatchBotAppIds } from './core/dispatch.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -10747,6 +10747,7 @@ ipcRoute('POST', SHARED_ROUTE, async (req, res) => {
         return { reportId: report.id, status: report.status, publication: report.publish.id ?? (report.publish.unknown ? 'unknown' : 'pending') };
       }
       if (run.sourceApp !== ds.larkAppId || run.sourceSession !== ds.session.sessionId || run.chat !== ds.chatId) throw new Error('source_mismatch');
+      if (body.op === 'read-report') return readSharedReport(run, body.row, body.reportId);
       if (!run.root.id && initial) {
         const beforeWrite = async () => { await fence(); assertReplayWindow(run.root); };
         run.root.id = await sendMessage(ds.larkAppId, ds.chatId, '📋 ' + run.title, 'text', effectId(run.id, 'root'), undefined, { beforeWrite });
@@ -10772,14 +10773,17 @@ ipcRoute('POST', SHARED_ROUTE, async (req, res) => {
             isWorkerAlive: isWorkflowWorkerAlive }).includes(row.target);
           row.timedOut = !row.accepted;
         }
-        if (typeof body.error === 'string') row.error = body.error.slice(0, 200);
-        else if (row.kickoff?.id) delete row.error;
+        if (typeof body.error === 'string') {
+          row.error = body.error.slice(0, 200);
+          row.failure = sharedFailure.parse(body.failure ?? { stage: 'dispatch', reason: row.error, recovery: 'retry_same_turn' });
+        } else if (row.kickoff?.id) {
+          delete row.error;
+          delete row.failure;
+        }
+        row.updatedAt = Date.now();
         save();
       } else if (!initial && body.op !== 'show') throw new Error('unknown_shared_operation');
-      return { runId: run.id, root: run.root.id, card: isDispatchTaskTreeCardEnabled() ? run.card?.id ?? 'pending' : 'disabled',
-        rows: run.rows.map(row => ({ target: row.target, startedAt: row.kickoff?.at, kickoff: row.kickoff?.id, accepted: row.accepted, timedOut: row.timedOut,
-          status: row.reports.at(-1)?.status, summary: row.reports.at(-1)?.content.slice(0, 200),
-          publications: row.reports.map(r => ({ reportId: r.id, messageId: r.publish.id, unknown: r.publish.unknown, error: r.publish.error, relay: r.relay })), error: row.error })) };
+      return sharedView(run, isDispatchTaskTreeCardEnabled());
     }, initial);
     if (initial) await projectSharedRun(sharedDispatchStore(), initial.id, ds.larkAppId, getBot(ds.larkAppId).config.brand).catch(error => logger.warn(`[shared-dispatch] card: ${error}`));
     return jsonRes(res, 200, { ok: true, ...result });

@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { assertReplayWindow, createSharedRun, recordSharedReport, sharedLaunchId, sharedSpec, sharedTransaction, type SharedRun } from '../src/core/shared-dispatch.js';
+import { assertReplayWindow, createSharedRun, recordSharedReport, sharedLaunchId, sharedView, readSharedReport, sharedCard, sharedSpec, sharedTransaction, type SharedRun } from '../src/core/shared-dispatch.js';
 import { projectSharedRun } from '../src/services/shared-dispatch-projection.js';
 import { computeInputHash } from '../src/utils/canonical-input-hash.js';
 import { parseDispatchArgs } from '../src/cli/dispatch-args.js';
@@ -120,4 +120,21 @@ it('commits a new report while a previous publication is waiting and starts repl
   await projectSharedRun(store, run.id, run.sourceApp, undefined, io);
   expect(io.replyMessage).toHaveBeenCalledTimes(2);
   expect(io.sendMessage).not.toHaveBeenCalled();
+});
+
+it('polls mixed rows with the card disabled and resolves an unpublished full report', async () => {
+  const content = 'x'.repeat(500);
+  await report('cli_a', 'r1', 'in_progress', content);
+  await sharedTransaction(store, run.id, async current => {
+    const before = JSON.stringify(current);
+    const view = sharedView(current, false);
+    expect(sharedView(current, false)).toEqual(view);
+    expect(view).toMatchObject({ topicCreated: true, acceptedCount: 1, card: 'disabled',
+      rows: [{ target: 'cli_a', state: 'in_progress', updatedAt: expect.any(Number) }, { target: 'cli_b', state: 'unaccepted' }] });
+    const ref = view.rows[0]!.reportRef!;
+    expect(readSharedReport(current, ref.row, ref.reportId).content).toEqual(content);
+    expect(JSON.stringify(sharedCard(current, undefined, new Map([['cli_a', 'Review Bot']])))).toContain('Review Bot');
+    expect(JSON.stringify(sharedCard(current))).toContain('cli_b');
+    expect(JSON.stringify(current)).toBe(before);
+  });
 });

@@ -1,3 +1,4 @@
+import { readPersistedBotNameMap } from './bot-display-name.js';
 import { assertReplayWindow, effectId, sharedCard, sharedEffectLock, sharedRow, sharedTransaction, type SharedStore } from '../core/shared-dispatch.js';
 import { computeInputHash } from '../utils/canonical-input-hash.js';
 import { getMessageThreadId, updateMessage, replyMessage, sendMessage } from '../im/lark/client.js';
@@ -88,11 +89,12 @@ export async function projectSharedRun(store: SharedStore, id: string, app: stri
       current.checkedAt = run.checkedAt;
       commit();
     });
-    const digest = computeInputHash([run.title, run.thread ?? null, run.rows.map(row => [row.target, row.role ?? '', row.kickoff?.id ?? '',
+    const names = readPersistedBotNameMap(store.dir);
+    const digest = computeInputHash([run.title, run.thread ?? null, run.rows.map(row => [row.target, names.get(row.target) ?? row.target, row.role ?? '', row.kickoff?.id ?? '',
       row.accepted ?? false, row.timedOut ?? false, row.error ?? '', row.reports.at(-1)?.id ?? ''])]);
     if (run.card?.id && run.cardDigest === digest && Date.now() - (run.checkedAt ?? 0) < TASK_TREE_CARD_VERIFY_MS) return;
     if (!run.thread) run.thread = await io.getMessageThreadId(app, root, { timeoutMs: 2000 }).catch(() => null) ?? undefined;
-    const content = JSON.stringify(sharedCard(run, brand));
+    const content = JSON.stringify(sharedCard(run, brand, names));
     if (run.card?.id) {
       try { await io.updateMessage(app, run.card.id, content); }
       catch (err) {

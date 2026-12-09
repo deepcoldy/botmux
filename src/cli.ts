@@ -201,7 +201,7 @@ import { scheduleTimeZone } from './utils/timezone.js';
 import { expandHomePath, invalidWorkingDirs } from './utils/working-dir.js';
 import { firstPositional, unknownFlags } from './cli/arg-utils.js';
 import { defaultStatFile, parseSendInvocation, validateClientSendInvocation, type ClientSendPlan } from './cli/send-invocation.js';
-import { SHARED_ROUTE, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
+import { SHARED_ROUTE, sharedRunId, type SharedFailure, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
 import { computeInputHash } from './utils/canonical-input-hash.js';
 import { decodeDispatchBriefBase64, dispatchRelayTimeoutMs, parseDispatchArgs, topicDispatchDirectory, type DispatchArgs } from './cli/dispatch-args.js';
 import { renderDispatchTaskTreeText, safeRequirementUrl, type TaskTree } from './core/dispatch-task-tree.js';
@@ -19124,6 +19124,8 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
 用法:
   botmux dispatch tree [--task-id <需求id>] [--task-url <需求链接>] [--session-id <id>]
                        [--root <派发根消息id>] [--json]
+  botmux dispatch tree --shared-run <派发回执 runId> [--row <目标ID> --report-id <报告ID>] [--json]
+  共享查询固定输出 JSON，可在原会话的 schedule 中调用。仅读取批次或完整报告，卡片关闭时也可用。
 
 说明:
   任务树卡片默认关闭，先在 Dashboard「全局设置 → 多话题编排 → 任务树卡片」开启。
@@ -19137,7 +19139,7 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
   }
   const wantsJson = dispatchTreeWantsJson(rest);
   const flags = new Map<string, string>();
-  const valueFlags = new Set(['--task-id', '--task-url', '--session-id', '--root']);
+  const valueFlags = new Set(['--task-id', '--task-url', '--session-id', '--root', '--shared-run', '--row', '--report-id']);
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i]!;
     const eq = token.indexOf('=');
@@ -19158,6 +19160,13 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
       dispatchTreeFail(wantsJson, 2, 'missing_value', `${flag} 需要一个值。`);
     }
     flags.set(flag, value);
+  }
+  const runId = flags.get('--shared-run');
+  const row = flags.get('--row');
+  const reportId = flags.get('--report-id');
+  if (runId && (!sharedRunId.safeParse(runId).success || ['--root', '--task-id', '--task-url'].some(flag => flags.has(flag)))
+    || (row || reportId) && (!runId || !row || !sharedKey.safeParse(reportId).success)) {
+    dispatchTreeFail(wantsJson, 2, 'invalid_shared_query', '用法见 botmux dispatch tree --help');
   }
   const taskUrl = flags.get('--task-url');
   if (taskUrl !== undefined && !safeRequirementUrl(taskUrl)) {
@@ -19189,6 +19198,18 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
   if (!resolved.ok) dispatchTreeFail(wantsJson, 1, 'session_not_found', resolved.message);
   const s = resolved.session as unknown as SessionData;
   if (!s.larkAppId) dispatchTreeFail(wantsJson, 1, 'session_missing_lark_app_id', `session ${sid} 缺少 larkAppId`);
+  if (runId) {
+    try {
+      const response = await postCurrentSessionDaemonRoute({ path: SHARED_ROUTE, sessionId: sid, larkAppId: s.larkAppId,
+        originClaim, requireOriginClaim: true, body: { op: reportId ? 'read-report' : 'show', runId, row, reportId } });
+      const receipt = await response.json();
+      if (!response.ok || !receipt.ok) throw new Error(receipt.error ?? 'shared_query_failed');
+      console.log(JSON.stringify(receipt));
+    } catch (error) {
+      dispatchTreeFail(wantsJson, 1, 'shared_query_failed', error instanceof Error ? error.message : String(error));
+    }
+    return;
+  }
   if (isSilentMessageListenerSession(s)) {
     if (wantsJson) {
       dispatchTreeFail(true, 1, 'silent_message_listener', '来源群已设置静默执行，不能在来源群更新任务树卡片。');
@@ -19978,10 +19999,10 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       now: () => new Date(),
     });
     const prepared = await coordinator.prepare(request);
-    if (!prepared.ok) return { success: false, taskSent: false, targetAppIds: [target.appId], dispatchId, ...prepared };
+    if (!prepared.ok) return { success: false, taskSent: false, targetAppIds: [target.appId], dispatchId, stage: 'prepare' as const, ...prepared };
     if (startTopic) await assertDispatchOriginLive();
     const started = await coordinator.start(dispatchId);
-    if (!started.ok) return { success: false, targetAppIds: [target.appId], dispatchId, ...started };
+    if (!started.ok) return { success: false, targetAppIds: [target.appId], dispatchId, stage: 'start' as const, ...started };
     const operation = started.operation;
     return {
       success: operation.state === 'awaiting_proof',
@@ -20034,8 +20055,9 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     const { getChatModeStrict } = await import('./im/lark/client.js');
     const chatMode = await getChatModeStrict(appId, targetChatId);
     const { resolveRegularGroupMode } = await import('./services/chat-reply-mode-store.js');
-    const failures: Array<{ row: string; error: string }> = [];
+    const failures: Array<{ row: string; error: string; failure?: SharedFailure }> = [];
     for (const target of targets) {
+      let failure: SharedFailure | undefined;
       try {
         const row = run.rows.find(r => r.target === target.id)!;
         if (row.accepted || row.status || (target.id.startsWith('ou_') && row.kickoff)) continue;
@@ -20054,7 +20076,18 @@ async function cmdDispatch(rest: string[]): Promise<void> {
         if (!turnId && repo) {
           const reservation: SharedView = await request(SHARED_ROUTE, { op: 'reserve-launch', runId: run.runId, row: target.id });
           const receipt = await launchTarget({ appId: target.id, role: target.role }, { runId: run.runId, root: run.root, brief: instruction, launchedAt: reservation.rows.find(r => r.target === target.id)!.startedAt! });
-          if (!receipt.success) throw new Error(receipt.errorCode ?? 'launch_failed');
+          if (!receipt.success) {
+            const code = receipt.errorCode ?? 'launch_failed';
+            const stage = 'stage' in receipt ? receipt.stage : 'resume';
+            const prior = row.failure;
+            const reason = 'message' in receipt && ['POLICY_DENIED', 'WORKDIR_REQUIRED'].includes(code)
+              ? receipt.message : code;
+            failure = stage === 'resume' && prior && row.error === code ? prior : {
+              stage, reason, recovery: code === 'DELIVERY_UNKNOWN' ? 'verify_delivery'
+                : code === 'INTERNAL_ERROR' ? 'retry_same_turn' : 'new_batch',
+            };
+            throw new Error(code);
+          }
           turnId = findAncestorSessionContext()?.turnId;
         } else if (!turnId) {
           let openId = target.id;
@@ -20075,9 +20108,16 @@ async function cmdDispatch(rest: string[]): Promise<void> {
         if (exact && turnId) await waitForExactDispatchAcceptance({ targetAppIds: [target.id], chatId: targetChatId, threadRootId: run.root, turnId, sentAtMs: 0 });
         await request(SHARED_ROUTE, { op: 'observe', runId: run.runId, row: target.id });
       } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        failures.push({ row: target.id, error: detail });
-        await request(SHARED_ROUTE, { op: 'observe', runId: run.runId, row: target.id, error: detail }).catch(() => {});
+        let detail = error instanceof Error ? error.message : String(error);
+        const previous = run.rows.find(r => r.target === target.id);
+        if (detail === 'launch_origin_changed' && previous?.failure?.recovery === 'new_batch' && previous.error) {
+          detail = previous.error;
+          failure = previous.failure;
+        }
+        failure ??= { stage: 'dispatch', reason: detail.slice(0, 200), recovery: detail === 'launch_origin_changed' ? 'new_batch'
+          : detail === 'delivery_unknown' ? 'verify_delivery' : 'retry_same_turn' };
+        failures.push({ row: target.id, error: detail, failure });
+        await request(SHARED_ROUTE, { op: 'observe', runId: run.runId, row: target.id, error: detail, failure }).catch(() => {});
       }
     }
     const result: SharedView = await request(SHARED_ROUTE, { op: 'show', runId: run.runId });

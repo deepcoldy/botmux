@@ -143,7 +143,7 @@ describe('dispatch launch target coordinator', () => {
     req.kickoff = canonicalizeDispatchLaunchKickoff({ ...req.kickoff.payload,
       topicStart: { ...req.kickoff.payload.topicStart!, shared: true } });
     const { coordinator, effects } = setup(async () => ({ ok: true as const, workingDir: '/canonical/b' }), true);
-    expect(await coordinator.prepare(req, { sourceProofVerified: true })).toMatchObject({ ok: false, errorCode: 'POLICY_DENIED' });
+    expect(await coordinator.prepare(req, { sourceProofVerified: true })).toMatchObject({ ok: false, errorCode: 'POLICY_DENIED', message: 'dispatchLaunchPolicy is not configured' });
     expect(effects.worker).not.toHaveBeenCalled();
   });
 
@@ -170,14 +170,14 @@ describe('dispatch launch target coordinator', () => {
     const disabledReq = topicRequest().req;
     disabledReq.requestedOverride = null;
     expect(await disabled.coordinator.prepare(disabledReq, { sourceProofVerified: true }))
-      .toMatchObject({ ok: false, errorCode: 'POLICY_DENIED' });
+      .toMatchObject({ ok: false, errorCode: 'POLICY_DENIED', message: 'dispatchLaunchPolicy is disabled' });
     expect(disabled.effects.worker).not.toHaveBeenCalled();
 
     const excluded = setup(check, true, { enabled: true, allowedSourceAppIds: ['cli_other'] });
     const excludedReq = topicRequest().req;
     excludedReq.requestedOverride = null;
     expect(await excluded.coordinator.prepare(excludedReq, { sourceProofVerified: true }))
-      .toMatchObject({ ok: false, errorCode: 'POLICY_DENIED' });
+      .toMatchObject({ ok: false, errorCode: 'POLICY_DENIED', message: 'source is not in dispatchLaunchPolicy.allowedSourceAppIds' });
     expect(excluded.effects.worker).not.toHaveBeenCalled();
   });
 
