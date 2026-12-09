@@ -6,9 +6,9 @@ import { join, resolve } from 'node:path';
 import { prepareLarkToolEnv, larkToolBindingPath, type LarkToolBinding } from '../src/core/lark-tool-binding.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 import { LARK_TOOL_HELP } from './helpers/lark-tool-help.js';
-let dir: string, server: Server, binding: LarkToolBinding, bodies: any[], enabled: boolean, status: string;
+let dir: string, server: Server, binding: LarkToolBinding, bodies: any[], enabled: boolean, status: string, requiredUnverified: boolean;
 beforeEach(async () => {
-  dir = mkdtempSync(join(tmpdir(), 'document-runner-')); bodies = []; enabled = true; status = 'verified';
+  dir = mkdtempSync(join(tmpdir(), 'document-runner-')); bodies = []; enabled = true; status = 'verified'; requiredUnverified = false;
   const cli = join(dir, 'lark-cli');
   const metadata = { ...LARK_TOOL_HELP, docs: LARK_TOOL_HELP.docs.replace('+fetch      command', '+fetch      command\n  +create      command\n  +update      command'),
     'docs +create': 'Usage:\n  lark-cli docs +create [flags]\nFlags:\n      --as string   identity\n      --content string   content\n      --title string   title\n      --doc-format string   format\n      --dry-run   preview\n  -h, --help   help\n',
@@ -16,10 +16,14 @@ beforeEach(async () => {
     'docs +update': 'Usage:\n  lark-cli docs +update [flags]\nFlags:\n      --as string   identity\n      --doc string   document\n      --command string   edit\n      --content string   content\n  -h, --help   help\n' };
   writeFileSync(cli, `#!${process.execPath}\nconst help=${JSON.stringify(metadata)}; if(process.argv.includes('--help')){process.stdout.write(help[process.argv.slice(2).filter(a=>a!=='--help').join(' ')]||help['']);process.exit(0)} process.stdout.write(JSON.stringify({native:true,args:process.argv.slice(2)}));`); chmodSync(cli, 0o700);
   server = createServer((req, res) => { let data = ''; req.on('data', c => data += c); req.on('end', () => {
-    const body = JSON.parse(data); bodies.push(body); res.setHeader('content-type', 'application/json');
-    const result = body.policyOnly ? { ok: true, policyOnly: true, documentDelivery: enabled, documentDeliveryTurn: 'om_turn', ...(body.documentId ? { documentIdentity: body.documentId === 'doc_tracked' ? 'bot' : 'user' } : {}) }
+    let body: any;
+    try { body = JSON.parse(data || '{}'); }
+    catch { res.statusCode = 400; res.end(JSON.stringify({ ok: false, error: 'invalid_json' })); return; }
+    bodies.push(body); res.setHeader('content-type', 'application/json');
+    const deliveryActive = requiredUnverified ? false : enabled;
+    const result = body.policyOnly ? { ok: true, policyOnly: true, documentDelivery: deliveryActive, documentDeliveryTurn: 'om_turn', ...(body.documentId ? { documentIdentity: requiredUnverified ? 'user' : body.documentId === 'doc_tracked' ? 'bot' : 'user' } : {}) }
       : body.documentRequest ? { ok: true, result: { ok: true, identity: 'bot', data: { document: { document_id: 'doc_tracked' } }, document_delivery: { status, document_id: 'doc_tracked' } } }
-      : { ok: true, appId: binding.appId, mode: body.mode, credentialType: body.mode === 'bot' ? 'tenant_access_token' : 'user_access_token', credential: 'test-token', documentDelivery: enabled };
+      : { ok: true, appId: binding.appId, mode: body.mode, credentialType: body.mode === 'bot' ? 'tenant_access_token' : 'user_access_token', credential: 'test-token', documentDelivery: deliveryActive, ...(requiredUnverified ? { documentDeliveryRequired: true } : {}) };
     res.end(JSON.stringify(result));
   }); });
   await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
@@ -59,6 +63,38 @@ describe('managed document runner routing', () => {
     expect(alias.code, alias.stderr).toBe(77); expect(alias.stderr).toContain('unsupported');
     enabled = false; const old = await run(['docs', '+create', '--title', 'R', '--profile', 'other']);
     expect(old.code, old.stderr).toBe(0); expect(JSON.parse(old.stdout)).toMatchObject({ native: true });
+  });
+  it('keeps unregistered documents on the ordinary path when delivery is required but the execution is unverified', async () => {
+    // Policy is eligible (documentDeliveryRequired) but this host/execution
+    // cannot attest the turn (e.g. macOS): an unregistered read must not 77.
+    requiredUnverified = true;
+    const result = await run(['docs', '+fetch', '--doc', 'doc_other']);
+    expect(result.code, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ native: true });
+    expect(bodies.some(b => b.documentRequest)).toBe(false);
+    expect(bodies.some(b => b.policyOnly && b.documentId === 'doc_other')).toBe(true);
+  });
+  it('does not let BOTMUX_AS block an unregistered read before classification', async () => {
+    requiredUnverified = true;
+    process.env.BOTMUX_AS = 'ou_override';
+    try {
+      const result = await run(['docs', '+fetch', '--doc', 'doc_other']);
+      expect(result.code, result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout)).toMatchObject({ native: true });
+      expect(bodies.some(b => b.documentRequest)).toBe(false);
+    } finally { delete process.env.BOTMUX_AS; }
+  });
+  it('falls back to native create when delivery cannot attest this execution', async () => {
+    requiredUnverified = true;
+    const result = await run(['docs', '+create', '--title', 'Report']);
+    expect(result.code, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ native: true });
+    expect(bodies.some(b => b.documentRequest)).toBe(false);
+  });
+  it('still takes the managed path for a tracked document when attestation is valid', async () => {
+    const tracked = await run(['docs', '+fetch', '--doc', 'doc_tracked']);
+    expect(tracked.code, tracked.stderr).toBe(0);
+    expect(bodies.some(b => b.documentRequest?.command === 'docs +fetch')).toBe(true);
   });
 
 });

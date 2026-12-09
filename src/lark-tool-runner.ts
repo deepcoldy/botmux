@@ -68,11 +68,18 @@ async function main(): Promise<void> {
     if (canonicalCreate && command !== 'docs +create' && (result.documentDelivery === true || result.documentDeliveryRequired === true)) throw new Error('document_delivery_unsupported_create_alias');
     const documentCandidate = command === 'docs +create' || !!target;
     if (!isPassthrough && documentCandidate && (result.documentDelivery === true || result.documentDeliveryRequired === true)) {
-      if (process.env.BOTMUX_AS) throw new Error('BOTMUX_AS cannot select the document owner; delivery uses the authenticated requester of this turn');
-      if (result.documentDelivery !== true) throw new Error('document_delivery_current_execution_unverified');
+      // Classify a target before imposing delivery-only restrictions. When the
+      // policy is eligible but this execution cannot be attested (macOS, degraded
+      // peer proof), policyOnly reports documentIdentity=user; such unregistered
+      // documents must keep their ordinary identity path instead of failing the
+      // whole command. Only a proven managed classification takes over.
       const policy = target ? await request(JSON.stringify({ mode: 'bot', policyOnly: true, documentId: target })) : undefined;
-      const managed = command === 'docs +create' || policy?.documentIdentity === 'bot';
+      const managed = command === 'docs +create'
+        ? result.documentDelivery === true
+        : policy?.documentIdentity === 'bot';
       if (managed) {
+        if (process.env.BOTMUX_AS) throw new Error('BOTMUX_AS cannot select the document owner; delivery uses the authenticated requester of this turn');
+        if (command === 'docs +create' && result.documentDelivery !== true) throw new Error('document_delivery_current_execution_unverified');
         if (policy && policy.documentDelivery !== true) throw new Error('document_delivery_policy_changed');
         if (hostLarkDocumentCommand(command)) {
           const readBytes = async (path: string, limit: number) => {
