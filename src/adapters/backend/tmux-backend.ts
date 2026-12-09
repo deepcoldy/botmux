@@ -3,7 +3,7 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { SessionProbe } from './types.js';
 import { probeTmuxFunctional, scrubTmuxServerGlobalEnv, tmuxEnv, getTmuxVersionCached, tmuxVersionAtLeast } from '../../setup/ensure-tmux.js';
-import { ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS, ATOMCODE_HOME_TRANSPORT_ENV_KEYS, QODER_CONFIG_DIR_TRANSPORT_ENV_KEYS, BOTMUX_INJECTED_ENV_KEYS, CA_BUNDLE_ENV_KEYS, GIT_CONFIG_PAIR_ENV_KEY, GIT_CONFIG_PAIR_ENV_SHELL_PATTERN, PROXY_ENV_KEYS, REDACTED_CHILD_ENV_KEYS, SESSION_TEMP_ENV_KEYS, WORKFLOW_WORKER_ENV_KEYS } from '../../utils/child-env.js';
+import { ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS, ATOMCODE_HOME_TRANSPORT_ENV_KEYS, QODER_CONFIG_DIR_TRANSPORT_ENV_KEYS, BOTMUX_INJECTED_ENV_KEYS, CA_BUNDLE_ENV_KEYS, GIT_CONFIG_PAIR_ENV_KEY, GIT_CONFIG_PAIR_ENV_SHELL_PATTERN, isCliIdentityPath, PROXY_ENV_KEYS, REDACTED_CHILD_ENV_KEYS, SESSION_TEMP_ENV_KEYS, WORKFLOW_WORKER_ENV_KEYS } from '../../utils/child-env.js';
 import { sanitizePerBotEnv } from '../../core/per-bot-env.js';
 import { sessionEnvUnsetFlags, trustedSessionEnvUnsetFlags } from '../../core/session-env.js';
 import { logger } from '../../utils/logger.js';
@@ -969,6 +969,13 @@ export function buildBotmuxEnvAssignments(
     // only when present, so production (unfenced) panes emit nothing.
     if (env.BOTMUX_FENCED_RUN !== undefined) {
       out.push(`BOTMUX_FENCED_RUN=${env.BOTMUX_FENCED_RUN}`);
+    }
+    // Interactive-bash identity shim (`<identityBin>/shell/bash`): SHELL is
+    // deliberately NOT in BOTMUX_INJECTED_ENV_KEYS (which drives the pane unset
+    // clause and would clear the user's own SHELL on non-identity panes). Emit
+    // it per pane only when it points to this session's generated shim.
+    if (isCliIdentityPath(env.SHELL)) {
+      out.push(`SHELL=${env.SHELL}`);
     }
   }
   // Per-bot env (bots.json `env`): appended AFTER the botmux-managed keys so a

@@ -453,14 +453,17 @@ export function resolveLoginShellPath(
 ): string | undefined {
   if (process.platform === 'win32') return undefined;
   let passwdShell = '';
-  if (!process.env.SHELL) {
+  const envShell = isCliIdentityPath(process.env.SHELL)
+    ? (process.env.BOTMUX_IDENTITY_ORIG_SHELL?.trim() ?? '')
+    : (process.env.SHELL ?? '');
+  if (!envShell) {
     try { passwdShell = userInfo().shell ?? ''; } catch { passwdShell = ''; }
   }
   // Probe full user shells before `/bin/sh`: on Debian/Ubuntu `/bin/sh` is dash,
   // which ignores `~/.bashrc` / `~/.zshrc` and would otherwise seed system dirs
   // ahead of user toolchains when $SHELL is unset (e.g. inside systemd).
-  const shells = [process.env.SHELL ?? '', passwdShell, '/bin/bash', '/bin/zsh', '/bin/sh']
-    .filter((sh, i, all) => sh && all.indexOf(sh) === i);
+  const shells = [envShell, passwdShell, '/bin/bash', '/bin/zsh', '/bin/sh']
+    .filter((sh, i, all) => sh && !isCliIdentityPath(sh) && all.indexOf(sh) === i);
   const separator = ':';
   // Start from a clean system baseline PATH rather than inheriting a potentially
   // inverted daemon/unit PATH (`...:/usr/bin:/bin:~/miniconda3/bin`), which would
@@ -475,6 +478,12 @@ export function resolveLoginShellPath(
   delete probeEnv.BOTMUX_IDENTITY_BIN;
   if (isCliIdentityPath(probeEnv.ZDOTDIR)) delete probeEnv.ZDOTDIR;
   if (isCliIdentityPath(probeEnv.BASH_ENV)) delete probeEnv.BASH_ENV;
+  if (isCliIdentityPath(probeEnv.SHELL)) {
+    const origShell = probeEnv.BOTMUX_IDENTITY_ORIG_SHELL?.trim();
+    if (origShell && !isCliIdentityPath(origShell)) probeEnv.SHELL = origShell;
+    else delete probeEnv.SHELL;
+  }
+  delete probeEnv.BOTMUX_IDENTITY_ORIG_SHELL;
 
   const deadline = totalBudgetMs !== undefined ? Date.now() + Math.max(0, totalBudgetMs) : undefined;
   const perShellPaths: string[] = [];

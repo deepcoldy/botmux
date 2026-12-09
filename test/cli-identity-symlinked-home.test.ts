@@ -14,7 +14,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -34,6 +34,7 @@ import {
 import { prepareLarkToolEnv } from '../src/core/lark-tool-binding.js';
 import { ensureSessionTempDir } from '../src/core/session-temp.js';
 import { CLI_AUTH_EPOCH_ROOT } from '../src/services/cli-auth-epoch.js';
+import { execEntriesWithCliIdentityShell } from '../src/utils/child-env.js';
 
 const SESSION = 'sess-symlink-home';
 const HOST = 'code.example.test';
@@ -83,10 +84,11 @@ afterEach(() => {
   rmSync(layout.root, { recursive: true, force: true });
 });
 
-function prepare(canonicalPaths: boolean, model: 'single' | 'proven' = 'single'): NodeJS.ProcessEnv {
+function prepare(canonicalPaths: boolean, model: 'single' | 'proven' = 'single', shell?: string): NodeJS.ProcessEnv {
   // PATH names the stub through the alias, as a login shell on such a host would.
   const env: NodeJS.ProcessEnv = {
     PATH: `${join(layout.alias, '.local', 'bin')}:/usr/bin:/bin`,
+    ...(shell ? { SHELL: shell } : {}),
   };
   prepareTriggerUserCliEnv(
     env, layout.lexicalDataDir, SESSION, POLICY, () => {}, model,
@@ -249,12 +251,13 @@ describe('managed lark-cli wrapper on a symlinked home', () => {
 });
 
 describe.skipIf(!canRunBwrap)('identity helper inside a bwrap root that only mounts canonical paths', () => {
-  function policyFor(env: NodeJS.ProcessEnv): FsPolicy {
+  function policyFor(env: NodeJS.ProcessEnv, execFiles: readonly string[] = []): FsPolicy {
     // Mirrors what the worker grants: this session's identity dir and the real
     // tool's directory, by canonical path. Nothing under the home root.
+    const execDirs = execFiles.map(file => dirname(realpathSync(file)));
     return {
       rules: [
-        ...['/usr', '/etc', realpathSync(env.BOTMUX_IDENTITY_BIN!), layout.stubBin]
+        ...['/usr', '/etc', realpathSync(env.BOTMUX_IDENTITY_BIN!), layout.stubBin, ...execDirs]
           .map(path => ({ path, access: 'readOnly' as const, source: 'internal' as const })),
         { path: join(layout.root, 'work'), access: 'readWrite' as const, source: 'internal' as const },
       ],
@@ -263,16 +266,25 @@ describe.skipIf(!canRunBwrap)('identity helper inside a bwrap root that only mou
     };
   }
 
-  function runInSandbox(env: NodeJS.ProcessEnv, script: string) {
+  function runInSandbox(
+    env: NodeJS.ProcessEnv,
+    script: string,
+    options: { execFiles?: readonly string[]; includeIdentityShell?: boolean } = {},
+  ) {
     mkdirSync(join(layout.root, 'work'), { recursive: true });
     const plan = prepareDirectSandbox({
       sessionId: SESSION,
       dataDir: layout.lexicalDataDir,
-      policy: policyFor(env),
+      policy: policyFor(env, options.execFiles),
       chdir: join(layout.root, 'work'),
       home: layout.home,
       cliBin: '/bin/sh',
       cliArgs: ['-c', script],
+      ...(options.includeIdentityShell ? {
+        extraExecEntries: execEntriesWithCliIdentityShell([], env),
+        identityBin: env.BOTMUX_IDENTITY_BIN,
+        effectivePath: env.PATH,
+      } : {}),
     });
     expect(plan).not.toBeNull();
     try {
@@ -372,6 +384,27 @@ describe.skipIf(!canRunBwrap)('identity helper inside a bwrap root that only mou
     } finally {
       if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
     }
+  });
+
+  it('grants an out-of-baseline real Bash through the same exec entries used by the worker', () => {
+    const customBin = join(layout.root, 'out-of-baseline', 'bin');
+    const customBash = join(customBin, 'bash');
+    mkdirSync(customBin, { recursive: true });
+    copyFileSync('/bin/bash', customBash);
+    chmodSync(customBash, 0o755);
+    const env = prepare(true, 'single', customBash);
+    const execFiles = execEntriesWithCliIdentityShell([], env);
+    expect(execFiles).toEqual([customBash]);
+    const script = '"$SHELL" -ic \'printf "shell-ok:%s\\n" "$0"\'';
+
+    // Link reconstruction alone cannot make the binary visible in a fresh root.
+    const withoutGrant = runInSandbox(env, script, { includeIdentityShell: true });
+    expect(withoutGrant.out.status).toBe(127);
+    expect(withoutGrant.out.stderr).toMatch(/not found|No such file/);
+
+    const withGrant = runInSandbox(env, script, { execFiles, includeIdentityShell: true });
+    expect(withGrant.out.status, withGrant.out.stderr).toBe(0);
+    expect(withGrant.out.stdout).toBe(`shell-ok:${customBash}\n`);
   });
 
   it('does not widen the readable set: the home root and ssh key stay invisible', () => {
