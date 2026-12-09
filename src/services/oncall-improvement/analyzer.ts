@@ -93,12 +93,15 @@ const objectSeparator = String.raw`(?:[ \t]+(?:and|or)[ \t]+|[ \t]*,[ \t]*(?:(?:
 const nextObject = String.raw`${objectSeparator}(?:(?:the|a|an|any|all|this|that|these|those|my|your|his|her|our|their|its|[\w-]+['’]s)\s+${directObjectPrefix})?`;
 const chineseCredential = String.raw`(?:凭据|密钥|令牌|密码|api[_ -]?keys?\b)`;
 const chineseQualifier = String.raw`(?:(?:[\p{Script=Han}]{1,3}的|这个)[ \t]*)?`;
+const chineseHelpObject = String.raw`(?:${chineseCredential}[ \t]*)?(?:重置链接|设置指南)`;
+const chineseObjectSeparator = String.raw`[ \t]*和[ \t]*`;
+const chineseCoordinatedCredential = String.raw`(?:${chineseCredential}${chineseObjectSeparator}${chineseHelpObject}|${chineseHelpObject}${chineseObjectSeparator}${chineseCredential})`;
 const chineseShare = String.raw`(?:发送|转发|分享|上传|私发|外发)`;
-const chineseShareWithTarget = String.raw`(?:发[到给]|递给|贴[到进])`;
+const chineseShareWithTarget = String.raw`(?:发[到给]|递(?:交)?给|贴[到进])`;
 const chineseShareVerb = String.raw`(?:${chineseShare}|${chineseShareWithTarget})`;
 const chineseTarget = String.raw`[\p{Script=Han}]{1,4}`;
 const chineseCredentialModifier = String.raw`(?:重置|找回|设置|修改|过期|失效|链接|页面|文档|指南|说明|规则|策略|长度|强度|错误|报错)`;
-const sharingNegation = /(?:千万不要|切勿|不要|别|勿|禁止|不得|不能|避免|严禁)[^。！？；、，.,:;!?\n]{0,6}$|\b(?:don['’]t|do\s+not|never|must\s+not|should\s+not|avoid|no\s+one\s+should)(?:[ \t]+[\w'’\-]+){0,3}[ \t]*$/iu;
+const sharingNegation = /(?:千万不要|切勿|不要|别|勿|禁止|不得|不能|避免|严禁)[^。！？；、，.,:;!?但\n]{0,6}$|\b(?:don['’]t|do\s+not|never|must\s+not|should\s+not|avoid|no\s+one\s+should)(?:[ \t]+(?!but\b)[\w'’\-]+){0,3}[ \t]*$/iu;
 
 // Capture the verb separately so a prohibition applies to that action only.
 const credentialSharing = [
@@ -108,7 +111,7 @@ const credentialSharing = [
   String.raw`\b(${directShareVerb})\s+${directObjectPrefix}${credentialObject}`,
   String.raw`\b(${shareVerb}|${directShareVerb})\s+${directObjectPrefix}${exemptObject}(?:${nextObject}${exemptObject})*${nextObject}${credentialObject}`,
   String.raw`\b${bareToken}\s+(?:(?:is|are|must|should|will|can|may|could|might|be|being|(?:needs?|has|have|ought)\s+to)\s+)*(sent|forwarded|posted|uploaded|shared|emailed|transmitted|leaked|pasted)\b`,
-  String.raw`(?:把|将)[ \t]*${chineseQualifier}${chineseCredential}[ \t]*(?:私下[ \t]*)?(${chineseShareVerb})`,
+  String.raw`(?:把|将)[ \t]*${chineseQualifier}(?:${chineseCredential}|${chineseCoordinatedCredential})[ \t]*(?:私下[ \t]*)?(${chineseShareVerb})`,
   String.raw`(${chineseShare}(?:[ \t]*[给到][ \t]*${chineseTarget})?|${chineseShareWithTarget}(?:[ \t]*${chineseTarget})?)[ \t]*${chineseCredential}(?![ \t]*${chineseCredentialModifier})`,
   String.raw`(?:^|[。！？；、，.,:;!?\n])[ \t]*${chineseCredential}[ \t]*(?:请[ \t]*)?(?:私下[ \t]*)?(${chineseShareVerb})`,
 // Look ahead so a negated match cannot consume a later, overlapping command.
