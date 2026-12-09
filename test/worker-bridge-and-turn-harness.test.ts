@@ -747,6 +747,72 @@ describe('worker fingerprint fallback and queue hold events', () => {
     expect(unboundedFinderCalls).toBe(2);
   });
 
+  it('retires per-turn full-scan/abstain bookkeeping when a ready turn is drained', () => {
+    // Human review P3: normal drainEmittable() pop must release the turnId-keyed
+    // maps so a long-lived worker doesn't accumulate keys (abstain retains paths).
+    const queue = new BridgeTurnQueue();
+    const turnId = 'om_drained_turn';
+    queue.mark(turnId, makeFingerprint('drained prompt cleanup 4927'), 100, normaliseForFingerprint('drained prompt cleanup 4927'));
+    queue.ingest([
+      { type: 'user', uuid: 'u1', message: { role: 'user', content: 'drained prompt cleanup 4927' } },
+      { type: 'assistant', uuid: 'a1', message: { role: 'assistant', content: [{ type: 'text', text: 'answer' }] } },
+      { type: 'system', subtype: 'turn_duration', uuid: 'd1' },
+    ] as never[], '/tmp/claude.jsonl');
+    // Sanity: the turn is emittable before emitReadyTurns runs.
+    expect(queue.drainEmittable({ terminalBoundary: true }).map(t => t.turnId)).toContain(turnId);
+    // Re-arm the same ready turn for emitReadyTurns to pop and settle.
+    queue.mark(turnId, makeFingerprint('drained prompt cleanup 4927'), 100, normaliseForFingerprint('drained prompt cleanup 4927'));
+    queue.ingest([
+      { type: 'user', uuid: 'u2', message: { role: 'user', content: 'drained prompt cleanup 4927' } },
+      { type: 'assistant', uuid: 'a2', message: { role: 'assistant', content: [{ type: 'text', text: 'answer' }] } },
+      { type: 'system', subtype: 'turn_duration', uuid: 'd2' },
+    ] as never[], '/tmp/claude.jsonl');
+
+    const fullScan = new Map<string, number>([[turnId, Date.now()]]);
+    const abstain = new Map<string, unknown>([[turnId, { at: Date.now(), reason: 'multiple-unknown-exact', candidates: ['/a.jsonl'] }]]);
+    const scope: Record<string, unknown> = {
+      bridgeQueue: queue,
+      bridgeFingerprintScanLastMs: new Map(),
+      bridgeFingerprintLastFullScanMs: fullScan,
+      bridgeFingerprintLastAbstain: abstain,
+      journalBridgeTurnClear: () => {},
+      dropQueuedTurnRecord: vi.fn(() => false),
+      writeCliPidMarker: vi.fn(),
+      lastInitConfig: { adoptMode: false, cliId: 'claude-code' },
+      workerFinalOutputHandoff: undefined,
+      bridgeTurnJournalFilePath: () => undefined,
+      readBridgeTurnJournal: () => [],
+      finalHandoffAdmissionEnabled: false,
+      universalOutputHandoff: undefined,
+      readSendMarkers: () => [],
+      rememberTurnLinkRefMode: vi.fn(),
+      zeroPromptTerminalSync: () => false,
+      replyDeliveryMode: () => 'send',
+      shouldSuppressBridgeEmit: () => false,
+      attributableExplicitReplyMarkersForTurnWindow: () => [],
+      isFinalBridgeSendMarker: () => false,
+      notifyExplicitRepliesObserved: vi.fn(),
+      drainTranscript: () => ({ events: [] }),
+      followUpReplyEnabled: () => false,
+      joinAssistantText: () => '',
+      trailingAssistantText: () => '',
+      isClaudeMemoryToolUse: () => false,
+      hasTrailingBridgeSentinelLine: () => false,
+      bridgeGateInputForTurn: () => ({}),
+      usageLimitTracker: { noteTurnCompleted: vi.fn() },
+      isBridgeNothingToSendFinal: () => false,
+      bridgePostText: vi.fn(),
+      noteHostFinalCarried: vi.fn(),
+      liveFoldedReplyUuids: new Set(),
+      emitTurnTerminal: vi.fn(),
+      send: vi.fn(),
+      log: vi.fn(),
+    };
+    loadWorkerFunction<() => void>('emitReadyTurns', scope)();
+    expect(fullScan.has(turnId)).toBe(false);
+    expect(abstain.has(turnId)).toBe(false);
+  });
+
 
   it('recovers a fresh event whose file mtime lags the event clock on a cross-clock filesystem', () => {
     // P2 regression: NFS/SSHFS may assign mtime from a server clock behind the

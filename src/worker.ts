@@ -21445,6 +21445,13 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
   // if the worker dies in between, the answer is lost rather than duplicated
   // (the daemon-side dedupe key does not survive restarts).
   for (const turn of ready) {
+    // The turn is popped and terminal: retire its per-turn full-scan/abstain
+    // bookkeeping so a long-lived worker doesn't accumulate turnId keys (the
+    // abstain map also retains candidate path arrays). The fingerprint-keyed
+    // scan-time map is intentionally left: identical-text pending turns share
+    // that cadence and it is reaped on expiry/drop.
+    bridgeFingerprintLastFullScanMs.delete(turn.turnId);
+    bridgeFingerprintLastAbstain.delete(turn.turnId);
     if (!universalOutputHandoff && !turn.isLocal && !handoffTurnIds.has(turn.turnId)) journalBridgeTurnClear(turn.turnId, turn.dispatchAttempt);
   }
   const adoptMode = lastInitConfig?.adoptMode === true;
