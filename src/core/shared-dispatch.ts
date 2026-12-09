@@ -87,63 +87,82 @@ export function crossTurnRecovery(code: string): SharedFailure['recovery'] {
   return 'new_batch';
 }
 
-/** A cross-turn reserve rejection masks the original actionable refusal.
- *  Restore the persisted precise diagnosis (with cross-turn-valid recovery)
- *  so the receipt tells the operator what to fix instead of the generic origin
- *  error. */
-export function restorePriorOriginFailure(
-  detail: string,
-  previous: { error?: string; failure?: SharedFailure } | undefined,
-): { detail: string; failure?: SharedFailure } {
-  if (detail === 'launch_origin_changed' && previous?.error && previous.error !== 'launch_origin_changed') {
-    const base = previous.failure ?? sharedFailureFromDispatchError(previous.error);
-    return { detail: previous.error, failure: { ...base, recovery: crossTurnRecovery(previous.error) } };
-  }
-  return { detail };
+/** A reason carries actionable detail beyond the bare error code. */
+export function isSpecificFailureReason(failure: SharedFailure | undefined, code: string): boolean {
+  const reason = failure?.reason?.trim();
+  return !!reason && reason !== code && reason !== 'dispatch_failed';
 }
 
-/** Server-side merge for an observe error. A cross-turn `launch_origin_changed`
- *  rejection can arrive after the turn that owns the row already persisted the
- *  concrete refusal (concurrent/overlapping dispatch). The generic origin code
- *  must not downgrade that precise diagnosis, regardless of the caller's stale
- *  snapshot or CLI version; the recovery advice is re-derived for the later
- *  turn so it never contradicts the row. Returns the pair to persist. */
+/** Snapshot-only cross-turn guidance for a local receipt. The persisted code is
+ *  never substituted with the restored code (stale-snapshot hazard): the caller
+ *  keeps sending the real origin error so the server merges against the live row. */
+export function originSnapshotFailure(
+  previous: { error?: string; failure?: SharedFailure } | undefined,
+): SharedFailure | undefined {
+  if (!previous?.error || previous.error === 'launch_origin_changed') return undefined;
+  const base = previous.failure ?? sharedFailureFromDispatchError(previous.error);
+  return { ...base, recovery: crossTurnRecovery(previous.error) };
+}
+
+/** Normalize an observe error string at the persistence boundary. An empty
+ *  error is a real (if uninformative) failure, never a clear: clearing happens
+ *  only on the no-error branch. */
+export function normalizeObservedError(raw: unknown): string {
+  if (typeof raw !== 'string') return 'dispatch_failed';
+  const trimmed = raw.trim();
+  return trimmed ? trimmed.slice(0, 200) : 'dispatch_failed';
+}
+
+/** Server-side merge for an observe error.
+ *  - A cross-turn `launch_origin_changed` rejection never replaces the live
+ *    concrete diagnosis; the owner-stored recovery is kept and per-viewer
+ *    recovery is derived in the read view (P2-H), not globally rewritten.
+ *  - For the same code, a low-information code-only/resume observation must
+ *    not downgrade a more specific stored diagnosis; a descriptive fresh
+ *    prepare/start observation upgrades a code-only stored one. */
 export function mergeSharedErrorObservation(
   stored: { error?: string; failure?: SharedFailure },
   incomingError: string,
   incomingFailure: SharedFailure,
 ): { error: string; failure: SharedFailure } {
   if (incomingError === 'launch_origin_changed' && stored.error && stored.error !== 'launch_origin_changed') {
-    const base = stored.failure ?? sharedFailureFromDispatchError(stored.error);
-    return { error: stored.error, failure: { ...base, recovery: crossTurnRecovery(stored.error) } };
+    return { error: stored.error, failure: stored.failure ?? sharedFailureFromDispatchError(stored.error) };
+  }
+  if (stored.error && stored.error === incomingError && stored.failure) {
+    const storedSpecific = isSpecificFailureReason(stored.failure, stored.error);
+    const incomingSpecific = isSpecificFailureReason(incomingFailure, incomingError);
+    if (storedSpecific && !incomingSpecific) {
+      return { error: stored.error, failure: stored.failure };
+    }
   }
   return { error: incomingError, failure: incomingFailure };
 }
 
-/** Reconcile the CLI's per-target failure list with the authoritative final
- *  server view so the top-level `failures[]` can never contradict the inline
- *  `rows[].failure`.
- *  - server still carries an error: use it; keep the local structured failure
- *    when an older daemon returns error-only rows.
- *  - server error is gone but a report now exists: the diagnostic was cleared
- *    by an authenticated report (resolved) → drop the local entry.
- *  - server has neither error nor report: the observe may not have persisted →
- *    keep the local diagnostic so a real failure is not hidden. */
+/** Reconcile the CLI failure list with the authoritative final server view.
+ *  Every server row carrying an error is authoritative (including one written
+ *  by an overlapping call that this invocation never saw); local entries that
+ *  did not persist are retained; a local error whose server row now has a
+ *  report is considered resolved and dropped. Error-only old-daemon rows keep
+ *  the local structured failure. */
 export function authoritativeSharedFailures(
   local: ReadonlyArray<{ row: string; error: string; failure?: SharedFailure }>,
   rows: ReadonlyArray<{ target: string; error?: string; failure?: SharedFailure; status?: ReportStatus }>,
 ): Array<{ row: string; error: string; failure?: SharedFailure }> {
   const byTarget = new Map(rows.map(row => [row.target, row]));
+  const localByTarget = new Map(local.map(entry => [entry.row, entry]));
   const out: Array<{ row: string; error: string; failure?: SharedFailure }> = [];
+  const serverErrorTargets = new Set<string>();
+  for (const row of rows) {
+    if (!row.error) continue;
+    serverErrorTargets.add(row.target);
+    const localEntry = localByTarget.get(row.target);
+    out.push({ row: row.target, error: row.error, failure: row.failure ?? localEntry?.failure });
+  }
   for (const entry of local) {
+    if (serverErrorTargets.has(entry.row)) continue;
     const server = byTarget.get(entry.row);
-    if (server?.error) {
-      out.push({ row: entry.row, error: server.error, failure: server.failure ?? entry.failure });
-    } else if (server?.status) {
-      continue;
-    } else {
-      out.push({ row: entry.row, error: entry.error, failure: entry.failure });
-    }
+    if (server?.status) continue; // an authenticated report superseded the launch error
+    out.push({ row: entry.row, error: entry.error, failure: entry.failure });
   }
   return out;
 }
@@ -280,7 +299,18 @@ export function recordSharedReport(run: SharedRun, actor: { session: string; app
   delete row.failure;
   return report;
 }
-export function sharedView(run: SharedRun, cardEnabled: boolean) {
+/** Recovery advice for a specific viewer. The stored diagnosis belongs to the
+ *  turn that launched the row; that owner may still retry within its turn. A
+ *  later turn observes the origin pin and must use cross-turn advice. The
+ *  persisted failure is never rewritten with this derived value. */
+export function effectiveFailureForViewer(row: SharedRow, viewerTurn?: string): SharedFailure | undefined {
+  if (!row.failure) return undefined;
+  const crossTurn = !!viewerTurn && !!row.launchTurn && viewerTurn !== row.launchTurn;
+  if (!crossTurn) return row.failure;
+  return { ...row.failure, recovery: crossTurnRecovery(row.error ?? row.failure.reason) };
+}
+
+export function sharedView(run: SharedRun, cardEnabled: boolean, viewerTurn?: string) {
   return { runId: run.id, root: run.root.id, topicCreated: !!run.root.id,
     acceptedCount: run.rows.filter(row => row.accepted).length,
     card: cardEnabled ? run.card?.id ?? 'pending' : 'disabled',
@@ -305,7 +335,7 @@ export function sharedView(run: SharedRun, cardEnabled: boolean) {
         accepted: row.accepted ?? false, timedOut: row.timedOut, status: latest?.status,
         state,
         updatedAt: Math.max(...effectTimes),
-        summary: latest?.content.slice(0, 200), error: row.error, failure: row.failure,
+        summary: latest?.content.slice(0, 200), error: row.error, failure: effectiveFailureForViewer(row, viewerTurn),
         reportRef: latest && { runId: run.id, row: row.target, reportId: latest.id },
         publications: row.reports.map(r => ({ reportId: r.id, messageId: r.publish.id, unknown: r.publish.unknown, error: r.publish.error, relay: r.relay })) };
     }) };

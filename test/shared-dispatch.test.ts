@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { assertReplayWindow, authoritativeSharedFailures, createSharedRun, crossTurnRecovery, invalidSharedTreeQuery, mergeSharedErrorObservation, normalizeSharedFailure, recordSharedReport, restorePriorOriginFailure, sharedFailureFromDispatchError, sharedFailureFromLaunch, sharedLaunchId, sharedLaunchStage, sharedRow, sharedView, readSharedReport, sharedCard, sharedSpec, sharedTransaction, type SharedRun } from '../src/core/shared-dispatch.js';
+import { assertReplayWindow, authoritativeSharedFailures, createSharedRun, crossTurnRecovery, effectiveFailureForViewer, invalidSharedTreeQuery, isSpecificFailureReason, mergeSharedErrorObservation, normalizeObservedError, normalizeSharedFailure, originSnapshotFailure, recordSharedReport, sharedFailureFromDispatchError, sharedFailureFromLaunch, sharedLaunchId, sharedLaunchStage, sharedRow, sharedView, readSharedReport, sharedCard, sharedSpec, sharedTransaction, type SharedRun } from '../src/core/shared-dispatch.js';
 import { projectSharedRun } from '../src/services/shared-dispatch-projection.js';
 import { computeInputHash } from '../src/utils/canonical-input-hash.js';
 import { parseDispatchArgs } from '../src/cli/dispatch-args.js';
@@ -262,38 +262,59 @@ describe('shared failure diagnostics', () => {
       .toBe('WORKDIR_REQUIRED');
   });
 
-  it('classifies caught dispatch errors and restores the origin refusal', () => {
+  it('classifies caught dispatch errors', () => {
     expect(sharedFailureFromDispatchError('delivery_unknown').recovery).toBe('verify_delivery');
     expect(sharedFailureFromDispatchError('launch_origin_changed').recovery).toBe('new_batch');
     expect(sharedFailureFromDispatchError('target_not_found_in_chat').recovery).toBe('retry_same_turn');
     expect(sharedFailureFromDispatchError('x'.repeat(250)).reason).toHaveLength(200);
     expect(sharedFailureFromDispatchError('').reason).toBe('dispatch_failed');
-
-    const prior = { error: 'POLICY_DENIED', failure: { stage: 'prepare' as const, reason: 'denied', recovery: 'new_batch' as const } };
-    expect(restorePriorOriginFailure('launch_origin_changed', prior)).toEqual({ detail: 'POLICY_DENIED', failure: prior.failure });
-    // A stale same-turn retry is re-derived to new_batch for the later turn.
-    const retryPrior = { error: 'INTERNAL_ERROR', failure: { stage: 'start' as const, reason: 'INTERNAL_ERROR', recovery: 'retry_same_turn' as const } };
-    const restoredRetry = restorePriorOriginFailure('launch_origin_changed', retryPrior);
-    expect(restoredRetry.detail).toBe('INTERNAL_ERROR');
-    expect(restoredRetry.failure?.recovery).toBe('new_batch');
-    // Unknown delivery keeps requiring verification (never a blind new batch).
-    const unknownPrior = { error: 'DELIVERY_UNKNOWN', failure: { stage: 'start' as const, reason: 'DELIVERY_UNKNOWN', recovery: 'verify_delivery' as const } };
-    expect(restorePriorOriginFailure('launch_origin_changed', unknownPrior).failure?.recovery).toBe('verify_delivery');
-    expect(restorePriorOriginFailure('POLICY_DENIED', prior)).toEqual({ detail: 'POLICY_DENIED' });
-    expect(restorePriorOriginFailure('launch_origin_changed', undefined)).toEqual({ detail: 'launch_origin_changed' });
   });
 
-  it('re-derives cross-turn recovery in the server merge', () => {
-    const origin = sharedFailureFromDispatchError('launch_origin_changed');
-    const internal = { stage: 'start' as const, reason: 'INTERNAL_ERROR', recovery: 'retry_same_turn' as const };
-    const mergedInternal = mergeSharedErrorObservation({ error: 'INTERNAL_ERROR', failure: internal }, 'launch_origin_changed', origin);
-    expect(mergedInternal.error).toBe('INTERNAL_ERROR');
-    expect(mergedInternal.failure.recovery).toBe('new_batch');
-    const unknown = { stage: 'start' as const, reason: 'DELIVERY_UNKNOWN', recovery: 'verify_delivery' as const };
-    const mergedUnknown = mergeSharedErrorObservation({ error: 'DELIVERY_UNKNOWN', failure: unknown }, 'launch_origin_changed', origin);
-    expect(mergedUnknown.failure.recovery).toBe('verify_delivery');
+  it('normalizes empty observe errors to a failure code (never a clear)', () => {
+    expect(normalizeObservedError('')).toBe('dispatch_failed');
+    expect(normalizeObservedError('   ')).toBe('dispatch_failed');
+    expect(normalizeObservedError('POLICY_DENIED')).toBe('POLICY_DENIED');
+    expect(normalizeObservedError('x'.repeat(250))).toHaveLength(200);
+  });
+
+  it('snapshot origin guidance is display-only and does not substitute the persisted code', () => {
+    const retryPrior = { error: 'INTERNAL_ERROR', failure: { stage: 'start' as const, reason: 'INTERNAL_ERROR', recovery: 'retry_same_turn' as const } };
+    const snap = originSnapshotFailure(retryPrior);
+    expect(snap?.recovery).toBe('new_batch'); // later-turn display advice
+    expect(originSnapshotFailure({ error: 'POLICY_DENIED' })).toBeDefined();
+    expect(originSnapshotFailure(undefined)).toBeUndefined();
+    expect(originSnapshotFailure({ error: 'launch_origin_changed' })).toBeUndefined();
+  });
+
+  it('blocks a same-code code-only resume observation from downgrading a precise diagnosis', () => {
+    const precise = { stage: 'prepare' as const, reason: 'dispatchLaunchPolicy is disabled', recovery: 'new_batch' as const };
+    const genericResume = { stage: 'resume' as const, reason: 'POLICY_DENIED', recovery: 'new_batch' as const };
+    // precise -> generic (the overlapping B call): keep precise.
+    const downgraded = mergeSharedErrorObservation({ error: 'POLICY_DENIED', failure: precise }, 'POLICY_DENIED', genericResume);
+    expect(downgraded.failure).toBe(precise);
+    // generic -> precise (fresh descriptive prepare/start): upgrade allowed.
+    const upgraded = mergeSharedErrorObservation({ error: 'POLICY_DENIED', failure: genericResume }, 'POLICY_DENIED', precise);
+    expect(upgraded.failure).toBe(precise);
+    // Both code-only: last write wins, no special protection.
+    const otherGeneric = { stage: 'resume' as const, reason: 'POLICY_DENIED', recovery: 'retry_same_turn' as const };
+    expect(mergeSharedErrorObservation({ error: 'POLICY_DENIED', failure: genericResume }, 'POLICY_DENIED', otherGeneric).failure).toBe(otherGeneric);
+    expect(isSpecificFailureReason(precise, 'POLICY_DENIED')).toBe(true);
+    expect(isSpecificFailureReason(genericResume, 'POLICY_DENIED')).toBe(false);
+  });
+
+  it('keeps the owner recovery stored and derives caller-specific recovery in the view', () => {
+    const ownerFailure = { stage: 'start' as const, reason: 'INTERNAL_ERROR', recovery: 'retry_same_turn' as const };
+    // Server merge for a later origin observer must NOT rewrite the stored recovery.
+    const merged = mergeSharedErrorObservation({ error: 'INTERNAL_ERROR', failure: ownerFailure }, 'launch_origin_changed', sharedFailureFromDispatchError('launch_origin_changed'));
+    expect(merged.failure).toEqual(ownerFailure);
+    // Build a row owned by turn A.
+    const row = { target: 'cli_a', reports: [], launchTurn: 'turnA', error: 'INTERNAL_ERROR', failure: ownerFailure } as SharedRun['rows'][number];
+    expect(effectiveFailureForViewer(row, 'turnA')?.recovery).toBe('retry_same_turn');
+    expect(effectiveFailureForViewer(row, 'turnB')?.recovery).toBe('new_batch');
+    expect(effectiveFailureForViewer(row)).toBe(ownerFailure);
+    const unknownRow = { target: 'cli_a', reports: [], launchTurn: 'turnA', error: 'DELIVERY_UNKNOWN', failure: { stage: 'start' as const, reason: 'DELIVERY_UNKNOWN', recovery: 'verify_delivery' as const } } as SharedRun['rows'][number];
+    expect(effectiveFailureForViewer(unknownRow, 'turnB')?.recovery).toBe('verify_delivery');
     expect(crossTurnRecovery('WORKDIR_REQUIRED')).toBe('new_batch');
-    expect(crossTurnRecovery('delivery_unknown')).toBe('verify_delivery');
   });
 
   it('reconciles top-level failures with the authoritative server rows', () => {
@@ -325,6 +346,15 @@ describe('shared failure diagnostics', () => {
     expect(out).toHaveLength(1);
     expect(out[0]!.row).toBe('cli_old');
     expect(out[0]!.failure?.reason).toBe('dispatchLaunchPolicy is disabled');
+  });
+
+  it('includes an authoritative server error written by an overlapping call even with empty local failures', () => {
+    // P2-G: this invocation skipped the row (stale accepted snapshot); another
+    // call persisted accepted=true + POLICY_DENIED before the final show.
+    const rows = [{ target: 'cli_a', accepted: true, error: 'POLICY_DENIED', failure: { stage: 'prepare' as const, reason: 'dispatchLaunchPolicy is disabled', recovery: 'new_batch' as const } }];
+    const out = authoritativeSharedFailures([], rows);
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ row: 'cli_a', error: 'POLICY_DENIED' });
   });
 
   it('classifies fresh vs replayed start terminal outcomes', () => {

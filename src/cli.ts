@@ -201,7 +201,7 @@ import { scheduleTimeZone } from './utils/timezone.js';
 import { expandHomePath, invalidWorkingDirs } from './utils/working-dir.js';
 import { firstPositional, unknownFlags } from './cli/arg-utils.js';
 import { defaultStatFile, parseSendInvocation, validateClientSendInvocation, type ClientSendPlan } from './cli/send-invocation.js';
-import { SHARED_ROUTE, authoritativeSharedFailures, invalidSharedTreeQuery, restorePriorOriginFailure, sharedFailureFromDispatchError, sharedFailureFromLaunch, sharedLaunchStage, type SharedFailure, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
+import { SHARED_ROUTE, authoritativeSharedFailures, invalidSharedTreeQuery, originSnapshotFailure, sharedFailureFromDispatchError, sharedFailureFromLaunch, sharedLaunchStage, type SharedFailure, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
 import { computeInputHash } from './utils/canonical-input-hash.js';
 import { decodeDispatchBriefBase64, dispatchRelayTimeoutMs, parseDispatchArgs, topicDispatchDirectory, type DispatchArgs } from './cli/dispatch-args.js';
 import { renderDispatchTaskTreeText, safeRequirementUrl, type TaskTree } from './core/dispatch-task-tree.js';
@@ -19143,6 +19143,10 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
     return;
   }
   const wantsJson = dispatchTreeWantsJson(rest);
+  // Detect the shared query from raw argv before parsing so even parse-time
+  // errors (missing value / unknown option) honor its fixed-JSON contract.
+  const sharedQueryArg = rest.some(token => token === '--shared-run' || token.startsWith('--shared-run='));
+  const jsonErrors = wantsJson || sharedQueryArg;
   const flags = new Map<string, string>();
   const valueFlags = new Set(['--task-id', '--task-url', '--session-id', '--root', '--shared-run', '--row', '--report-id']);
   for (let i = 0; i < rest.length; i += 1) {
@@ -19150,28 +19154,25 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
     const eq = token.indexOf('=');
     const flag = eq >= 0 ? token.slice(0, eq) : token;
     if (flag === '--json') {
-      if (eq >= 0) dispatchTreeFail(wantsJson, 2, 'invalid_flag_value', '--json 不接受值。');
+      if (eq >= 0) dispatchTreeFail(jsonErrors, 2, 'invalid_flag_value', '--json 不接受值。');
       flags.set(flag, '');
       continue;
     }
     if (!valueFlags.has(flag)) {
-      dispatchTreeFail(wantsJson, 2, 'unknown_option', `未知参数: ${token}。用法见 botmux dispatch tree --help`);
+      dispatchTreeFail(jsonErrors, 2, 'unknown_option', `未知参数: ${token}。用法见 botmux dispatch tree --help`);
     }
     const inlineValue = eq >= 0;
     const value = inlineValue ? token.slice(eq + 1) : rest[++i];
     // Only the separated form can mistake the next flag for a value. An
     // inline `--task-id=--release-1` is unambiguous and must keep its value.
     if (value === undefined || value === '' || (!inlineValue && value.startsWith('--'))) {
-      dispatchTreeFail(wantsJson, 2, 'missing_value', `${flag} 需要一个值。`);
+      dispatchTreeFail(jsonErrors, 2, 'missing_value', `${flag} 需要一个值。`);
     }
     flags.set(flag, value);
   }
   const runId = flags.get('--shared-run');
   const row = flags.get('--row');
   const reportId = flags.get('--report-id');
-  // The shared query promises a fixed JSON contract even without --json (it is
-  // meant for scheduled agents); all its error branches must stay structured.
-  const jsonErrors = wantsJson || Boolean(runId);
   if (invalidSharedTreeQuery({ runId, row, reportId,
     conflictsWithTreeFlags: ['--root', '--task-id', '--task-url'].some(flag => flags.has(flag)) })) {
     dispatchTreeFail(jsonErrors, 2, 'invalid_shared_query', '用法见 botmux dispatch tree --help');
@@ -20116,11 +20117,13 @@ async function cmdDispatch(rest: string[]): Promise<void> {
         if (exact && turnId) await waitForExactDispatchAcceptance({ targetAppIds: [target.id], chatId: targetChatId, threadRootId: run.root, turnId, sentAtMs: 0 });
         await request(SHARED_ROUTE, { op: 'observe', runId: run.runId, row: target.id });
       } catch (error) {
-        let detail = error instanceof Error ? error.message : String(error);
+        // Always persist the real error code (e.g. launch_origin_changed); the
+        // server merges it against the live row. A stale snapshot may suggest a
+        // cross-turn display diagnosis, but must never replace the persisted code.
+        const detail = error instanceof Error ? error.message : String(error);
         const previous = run.rows.find(r => r.target === target.id);
-        const remapped = restorePriorOriginFailure(detail, previous);
-        detail = remapped.detail;
-        failure = remapped.failure ?? failure;
+        const snapshotFailure = detail === 'launch_origin_changed' ? originSnapshotFailure(previous) : undefined;
+        failure = snapshotFailure ?? failure;
         failure ??= sharedFailureFromDispatchError(detail);
         failures.push({ row: target.id, error: detail, failure });
         await request(SHARED_ROUTE, { op: 'observe', runId: run.runId, row: target.id, error: detail, failure }).catch(() => {});
