@@ -60,6 +60,37 @@ describe('turn progress for a native gateway', () => {
   });
 });
 
+describe('the running turn of an ownerless session (every native gateway session)', () => {
+  // A WeCom / DingTalk session has no Lark owner: its turns carry no trusted
+  // caller, so no interactive turn is recorded, and it has no principal lane.
+  const ownerless = (overrides: Record<string, unknown> = {}) => liveTurn({ activeInteractiveTurn: undefined, latestAsyncTriggerId: TURN, ...overrides });
+
+  // Mutation: dropping the latestAsyncTriggerId fallback in ownsPendingTurn turns this red.
+  it('is the last turn dispatched to it, while that turn is pending', () => {
+    expect(projectCoreOnlyProgress(ownerless(), TURN)).toMatchObject({ turnId: TURN, workerGeneration: GENERATION });
+  });
+
+  it('is not an earlier turn, nor a turn whose result is in', () => {
+    const later = ownerless({ latestAsyncTriggerId: 'later', asyncTriggerResults: new Map([[TURN, { status: 'pending' }], ['later', { status: 'pending' }]]) });
+    expect(projectCoreOnlyProgress(later, TURN)).toBeUndefined();
+    expect(projectCoreOnlyProgress(ownerless({ asyncTriggerResults: new Map([[TURN, { status: 'completed' }]]) }), TURN)).toBeUndefined();
+  });
+
+  it('lets a goal and a usage limit be remembered for it', () => {
+    expect(rememberCoreOnlyGoal(ownerless(), { goal, turnId: TURN }, GENERATION)).toBe(true);
+    const message = { structuredNativeGatewayLimit: true, usageLimit: limit, dispatchAttempt: undefined };
+    const session = ownerless({ usageLimit: limit });
+    expect(rememberCoreOnlyLimit(session, message, TURN, GENERATION)).toBe(true);
+    expect(projectCoreOnlyProgress(session, TURN)?.limit).toMatchObject({ kind: 'usage' });
+  });
+
+  // Mutation: consulting latestAsyncTriggerId before the recorded turns turns this red.
+  it('leaves a session that records its running turn to that record', () => {
+    expect(projectCoreOnlyProgress(liveTurn({ activeInteractiveTurn: { turnId: 'other' }, latestAsyncTriggerId: TURN }), TURN)).toBeUndefined();
+    expect(projectCoreOnlyProgress(liveTurn({ activeInteractiveTurn: undefined, principalLaneRunningTurn: { turnId: 'other', workerGeneration: GENERATION }, latestAsyncTriggerId: TURN }), TURN)).toBeUndefined();
+  });
+});
+
 describe('remembering a goal for a native gateway', () => {
   it('only happens for an API-only session', () => {
     const apiOnly = liveTurn();

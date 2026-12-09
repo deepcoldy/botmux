@@ -18,10 +18,12 @@
  */
 import { describe, it, expect } from 'vitest';
 import { execSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { probeTmuxFunctional, scrubTmuxServerGlobalEnv, tmuxEnv } from '../src/setup/ensure-tmux.js';
+import { installLoginShellPathShim } from '../src/core/cli-identity.js';
+import { isExecutable } from '../src/utils/executable.js';
 import {
   BOTMUX_INJECTED_ENV_KEYS,
   PROXY_ENV_KEYS,
@@ -134,6 +136,19 @@ describe('tmuxEnv()', () => {
     expect(stripped.LANG).toBe('en_US.UTF-8');
     expect(stripped.TERM).toBe('tmux-256color');
     expect(stripped.PATH?.split(':')[0]).toBe('/usr/bin');
+  });
+
+  it('restores only a managed identity SHELL for the client and drops it when no original is usable', () => {
+    const shim = '/tmp/data/cli-identity/one.bin/shell/bash';
+    expect(tmuxEnv({ PATH: '/usr/bin', SHELL: shim, BOTMUX_IDENTITY_ORIG_SHELL: '/bin/bash' }).SHELL)
+      .toBe('/bin/bash');
+    expect(tmuxEnv({ PATH: '/usr/bin', SHELL: shim }).SHELL).toBeUndefined();
+    expect(tmuxEnv({
+      PATH: '/usr/bin', SHELL: shim,
+      BOTMUX_IDENTITY_ORIG_SHELL: '/tmp/data/cli-identity/other.bin/shell/bash',
+    }).SHELL).toBeUndefined();
+    expect(tmuxEnv({ PATH: '/usr/bin', SHELL: '/bin/zsh', BOTMUX_IDENTITY_ORIG_SHELL: '/bin/bash' }).SHELL)
+      .toBe('/bin/zsh');
   });
 
   it('does not strip lookalike keys that merely contain "BOTMUX" mid-name', () => {
@@ -321,6 +336,149 @@ describe('tmux subcommand with stale $TMUX', () => {
         rmSync(probeTmpdir, { recursive: true, force: true });
       }
     },
+  );
+
+  it.skipIf(!tmuxAvailable)(
+    'identity Bash shim stays pane-local and the running-server scrub removes only managed SHELL values',
+    () => {
+      const sock = `bmx-identity-shell-${process.pid}-${Date.now()}`;
+      const dir = mkdtempSync(join(tmpdir(), 'botmux-tmux-identity-shell-'));
+      const shim = join(dir, 'cli-identity', 'first.bin', 'shell', 'bash');
+      const secondOut = join(dir, 'second.env');
+      try {
+        const boot = spawnSync('tmux', ['-L', sock, 'new-session', '-d', '-s', 'holder', '--', '/bin/sh', '-c', 'sleep 30'], {
+          env: tmuxEnv({ ...process.env, SHELL: shim, BOTMUX_IDENTITY_ORIG_SHELL: '/bin/bash' }),
+          encoding: 'utf-8', timeout: 10_000,
+        });
+        expect(boot.status, boot.stderr).toBe(0);
+        const globalShellAtBoot = spawnSync('tmux', ['-L', sock, 'show-environment', '-g', 'SHELL'], {
+          env: tmuxEnv(), encoding: 'utf-8', timeout: 5000,
+        });
+        expect(globalShellAtBoot.stdout.trim()).toBe('SHELL=/bin/bash');
+
+        const second = spawnSync('tmux', [
+          '-L', sock, 'new-session', '-d', '-s', 'second', '--', '/bin/sh', '-c',
+          '/usr/bin/env > "$1"; tmux -L "$2" wait-for -S bmx-second-done; sleep 30',
+          '_', secondOut, sock,
+        ], { env: tmuxEnv({ ...process.env, SHELL: '/bin/zsh' }), encoding: 'utf-8', timeout: 10_000 });
+        expect(second.status, second.stderr).toBe(0);
+        expect(spawnSync('tmux', ['-L', sock, 'wait-for', 'bmx-second-done'], {
+          env: tmuxEnv(), timeout: 5000,
+        }).status).toBe(0);
+        const secondShell = readFileSync(secondOut, 'utf-8').split('\n').find(line => line.startsWith('SHELL='));
+        expect(secondShell).toBe('SHELL=/bin/bash');
+
+        // Simulate a server polluted by the affected build. There is no trusted
+        // ORIG_SHELL in its shared table, so the managed value is removed.
+        expect(spawnSync('tmux', ['-L', sock, 'set-environment', '-g', 'SHELL', shim], {
+          env: tmuxEnv(), timeout: 5000,
+        }).status).toBe(0);
+        const scrub = scrubTmuxServerGlobalEnv(sock);
+        expect(scrub.failed).toEqual([]);
+        expect(scrub.removed).toContain('SHELL');
+        const globalShellAfterScrub = spawnSync('tmux', ['-L', sock, 'show-environment', '-g', 'SHELL'], {
+          env: tmuxEnv(), encoding: 'utf-8', timeout: 5000,
+        });
+        expect(globalShellAfterScrub.status).not.toBe(0);
+        expect(globalShellAfterScrub.stdout).toBe('');
+
+        // The value predicate must never delete an ordinary user shell.
+        expect(spawnSync('tmux', ['-L', sock, 'set-environment', '-g', 'SHELL', '/bin/zsh'], {
+          env: tmuxEnv(), timeout: 5000,
+        }).status).toBe(0);
+        const userScrub = scrubTmuxServerGlobalEnv(sock);
+        expect(userScrub.removed).not.toContain('SHELL');
+        expect(spawnSync('tmux', ['-L', sock, 'show-environment', '-g', 'SHELL'], {
+          env: tmuxEnv(), encoding: 'utf-8', timeout: 5000,
+        }).stdout.trim()).toBe('SHELL=/bin/zsh');
+      } finally {
+        spawnSync('tmux', ['-L', sock, 'kill-server'], { env: tmuxEnv(), timeout: 5000 });
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+
+  it.skipIf(!tmuxAvailable)(
+    'scrub repairs a default-shell captured from a polluted cold boot even after the global SHELL is gone',
+    () => {
+      const sock = `bmx-default-shell-${process.pid}-${Date.now()}`;
+      const dir = mkdtempSync(join(tmpdir(), 'botmux-tmux-default-shell-'));
+      const identityBin = join(dir, 'cli-identity', 'legacy.bin');
+      mkdirSync(identityBin, { recursive: true });
+      const { bashShim: shim, bashEnv } = installLoginShellPathShim(identityBin, { realBash: '/bin/bash' });
+      expect(shim).toBeTruthy();
+      const windowOut = join(dir, 'window.env');
+      const sessionOut = join(dir, 'session.env');
+      const rawPollutedEnv: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH,
+        HOME: dir,
+        TMUX_TMPDIR: process.env.TMUX_TMPDIR,
+        SHELL: shim,
+        BOTMUX_IDENTITY_BIN: identityBin,
+        BOTMUX_IDENTITY_ORIG_SHELL: '/bin/bash',
+        BASH_ENV: bashEnv,
+      };
+      const defaultShell = () => spawnSync('tmux', ['-L', sock, 'show-options', '-gv', 'default-shell'], {
+        env: tmuxEnv(), encoding: 'utf-8', timeout: 5000,
+      }).stdout.trim();
+      try {
+        const boot = spawnSync('tmux', ['-L', sock, 'new-session', '-d', '-s', 'holder', '--', '/bin/sh', '-c', 'sleep 30'], {
+          env: rawPollutedEnv, encoding: 'utf-8', timeout: 10_000,
+        });
+        expect(boot.status, boot.stderr).toBe(0);
+        expect(defaultShell()).toBe(shim);
+
+        const first = scrubTmuxServerGlobalEnv(sock);
+        expect(first.failed).toEqual([]);
+        expect(first.removed).toContain('SHELL');
+        expect(first.updated).toContain('default-shell');
+        const repaired = defaultShell();
+        expect(repaired).not.toBe(shim);
+        expect(isExecutable(repaired)).toBe(true);
+
+        // The option must be checked independently of the environment table:
+        // after the first scrub there is no global SHELL left to guide a second.
+        expect(spawnSync('tmux', ['-L', sock, 'set-option', '-g', 'default-shell', shim], {
+          env: tmuxEnv(), timeout: 5000,
+        }).status).toBe(0);
+        const second = scrubTmuxServerGlobalEnv(sock);
+        expect(second.failed).toEqual([]);
+        expect(second.updated).toContain('default-shell');
+        expect(defaultShell()).toBe(repaired);
+
+        const newWindow = spawnSync('tmux', [
+          '-L', sock, 'new-window', '-t', 'holder', '-n', 'repaired', '--', '/bin/sh', '-c',
+          '/usr/bin/env > "$1"; tmux -L "$2" wait-for -S bmx-window-done; sleep 30',
+          '_', windowOut, sock,
+        ], { env: tmuxEnv(), encoding: 'utf-8', timeout: 10_000 });
+        expect(newWindow.status, newWindow.stderr).toBe(0);
+        const newSession = spawnSync('tmux', [
+          '-L', sock, 'new-session', '-d', '-s', 'ordinary', '--', '/bin/sh', '-c',
+          '/usr/bin/env > "$1"; tmux -L "$2" wait-for -S bmx-session-done; sleep 30',
+          '_', sessionOut, sock,
+        ], { env: tmuxEnv(), encoding: 'utf-8', timeout: 10_000 });
+        expect(newSession.status, newSession.stderr).toBe(0);
+        for (const channel of ['bmx-window-done', 'bmx-session-done']) {
+          expect(spawnSync('tmux', ['-L', sock, 'wait-for', channel], { env: tmuxEnv(), timeout: 5000 }).status).toBe(0);
+        }
+        for (const out of [windowOut, sessionOut]) {
+          const shell = readFileSync(out, 'utf-8').split('\n').find(line => line.startsWith('SHELL='));
+          expect(shell).toBe(`SHELL=${repaired}`);
+        }
+
+        const ordinary = repaired === '/bin/bash' ? '/bin/sh' : '/bin/bash';
+        expect(spawnSync('tmux', ['-L', sock, 'set-option', '-g', 'default-shell', ordinary], {
+          env: tmuxEnv(), timeout: 5000,
+        }).status).toBe(0);
+        scrubTmuxServerGlobalEnv(sock);
+        expect(defaultShell()).toBe(ordinary);
+      } finally {
+        spawnSync('tmux', ['-L', sock, 'kill-server'], { env: tmuxEnv(), timeout: 5000 });
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    30_000,
   );
 
   it.skipIf(!tmuxAvailable)(

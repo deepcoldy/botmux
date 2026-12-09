@@ -28,17 +28,19 @@ function fixture(coreOnly = false) {
   tool(botmuxBin, 'botmux', 'owning-botmux');
   tool(machineBin, 'botmux', 'wrong-machine-botmux');
   const launchEnv = { HOME: home, ...(coreOnly ? { BOTMUX_CORE_ONLY: '1', SESSION_DATA_DIR: dataDir } : {}) };
-  const { zdotdir, bashEnv } = installLoginShellPathShim(identityBin);
+  const { zdotdir, bashEnv, bashShim } = installLoginShellPathShim(identityBin);
   // Login startup may discard the inherited PATH altogether. Keep BASH_ENV,
   // as required for bash to execute the session's generated startup file.
   const resetPath = `export PATH='${machineBin}:/usr/bin:/bin'\n`;
   writeFileSync(join(home, '.bash_profile'), resetPath);
+  writeFileSync(join(home, '.bashrc'), resetPath);
   writeFileSync(join(home, '.zprofile'), resetPath);
   const env = {
     ...launchEnv, BOTMUX_WRAPPER_BIN: botmuxBin, PATH: `${identityBin}:${botmuxBin}:/usr/bin:/bin`,
     BOTMUX_IDENTITY_BIN: identityBin, ZDOTDIR: zdotdir, BASH_ENV: bashEnv,
+    ...(bashShim ? { SHELL: bashShim } : {}),
   };
-  return { home, identityBin, dataDir, botmuxBin, bashEnv, env, tool };
+  return { home, identityBin, dataDir, botmuxBin, bashEnv, bashShim, env, tool };
 }
 
 const shells = ['bash', 'zsh'].filter(shell => spawnSync(shell, ['--version']).status === 0);
@@ -81,6 +83,115 @@ describe('login shell command paths', () => {
     const result = spawnSync('bash', ['-lc', 'botmux'], { env, encoding: 'utf8' });
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout.trim()).toBe('wrong-machine-botmux');
+  });
+
+  const bashAvailable = shells.includes('bash');
+
+  it.skipIf(!bashAvailable)('without the bash shim, interactive login bash (-ilc) drops session identity because bash ignores BASH_ENV', () => {
+    const f = fixture();
+    f.tool(f.home, 'sentinel', 'unused');
+    const machineBin = join(f.home, 'machine');
+    f.tool(machineBin, 'lark-cli', 'wrong-machine-identity');
+    const result = spawnSync('bash', ['-O', 'extglob', '-ilc', 'botmux; lark-cli'], { env: f.env, encoding: 'utf8' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim().split('\n')).toEqual(['wrong-machine-botmux', 'wrong-machine-identity']);
+  });
+
+  it.skipIf(!bashAvailable)('bash shim preserves user startup and restores session identity for Cursor-style -O extglob -ilc snapshots', () => {
+    const f = fixture();
+    const machineBin = join(f.home, 'machine');
+    f.tool(machineBin, 'lark-cli', 'wrong-machine-identity');
+    writeFileSync(join(f.home, '.bash_profile'), [
+      'export USER_PROFILE_RAN=yes',
+      'unset BASH_ENV',
+      'set -u',
+      `export PATH='${machineBin}:/usr/bin:/bin'`,
+      '',
+    ].join('\n'));
+    expect(f.bashShim).toBeTruthy();
+
+    // Step 1: capture a Cursor-style persistent shell snapshot via interactive login bash.
+    const snapResult = spawnSync(
+      f.bashShim!,
+      ['-O', 'extglob', '-ilc', '#!/usr/bin/env bash\nprintf "export PATH=%q\\nexport USER_PROFILE_RAN=%q\\n" "$PATH" "$USER_PROFILE_RAN"'],
+      { env: f.env, encoding: 'utf8' },
+    );
+    expect(snapResult.status, snapResult.stderr).toBe(0);
+    const snapshot = snapResult.stdout;
+
+    // Step 2: replay the captured snapshot in a subsequent non-interactive `-O extglob -c` tool call
+    // (exactly how Cursor's BashState.execute runs every command after initialization).
+    const execResult = spawnSync(
+      f.bashShim!,
+      ['-O', 'extglob', '-c', `${snapshot}printf '%s\\n' "$USER_PROFILE_RAN"; botmux; lark-cli`],
+      { env: f.env, encoding: 'utf8' },
+    );
+    expect(execResult.status, execResult.stderr).toBe(0);
+    expect(execResult.stdout.trim().split('\n')).toEqual(['yes', 'owning-botmux', 'session-identity']);
+  });
+
+  it.skipIf(!bashAvailable)('bash shim restores session identity for interactive non-login bash (-ic) and preserves positional args verbatim', () => {
+    const f = fixture();
+    const machineBin = join(f.home, 'machine');
+    f.tool(machineBin, 'lark-cli', 'wrong-machine-identity');
+    writeFileSync(join(f.home, '.bashrc'), `export USER_BASHRC_RAN=1\nexport PATH='${machineBin}:/usr/bin:/bin'\n`);
+    expect(f.bashShim).toBeTruthy();
+
+    const result = spawnSync(
+      f.bashShim!,
+      ['-ic', 'printf "%s|%s|%s|%s|%s\\n" "$USER_BASHRC_RAN" "$0" "$1" "$2" "$(lark-cli)"', 'arg0-name', 'hello world', "quote's & $var"],
+      { env: f.env, encoding: 'utf8' },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe("1|arg0-name|hello world|quote's & $var|session-identity");
+  });
+
+  it.skipIf(!bashAvailable).each(['+', '-', '--'])('bash shim treats bare %s as an option terminator without moving the command', marker => {
+    const f = fixture();
+    const machineBin = join(f.home, 'machine');
+    f.tool(machineBin, 'lark-cli', 'wrong-machine-identity');
+    expect(f.bashShim).toBeTruthy();
+
+    const args = [
+      '-ic', marker,
+      'printf "%s|%s|%s|%s\\n" "$0" "$1" "$2" "$(lark-cli)"',
+      'arg0-name', 'hello world', "quote's & $var",
+    ];
+    const control = spawnSync('bash', args, { env: f.env, encoding: 'utf8' });
+    expect(control.status, control.stderr).toBe(0);
+    expect(control.stdout.trim()).toBe("arg0-name|hello world|quote's & $var|wrong-machine-identity");
+
+    const result = spawnSync(f.bashShim!, args, { env: f.env, encoding: 'utf8' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe("arg0-name|hello world|quote's & $var|session-identity");
+  });
+
+  it.skipIf(!bashAvailable)('bash shim restores session identity for interactive stdin bash (-i) via --rcfile', () => {
+    const f = fixture();
+    const machineBin = join(f.home, 'machine');
+    f.tool(machineBin, 'lark-cli', 'wrong-machine-identity');
+    writeFileSync(join(f.home, '.bashrc'), `export USER_BASHRC_RAN=1\nexport PATH='${machineBin}:/usr/bin:/bin'\n`);
+    expect(f.bashShim).toBeTruthy();
+
+    const result = spawnSync(f.bashShim!, ['-i'], {
+      env: f.env,
+      input: 'printf "%s|%s|%s\\n" "$USER_BASHRC_RAN" "$(botmux)" "$(lark-cli)"\nexit\n',
+      encoding: 'utf8',
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain('1|owning-botmux|session-identity');
+  });
+
+  it.skipIf(!bashAvailable)('bash shim is inert when BOTMUX_IDENTITY_BIN is absent', () => {
+    const f = fixture();
+    const machineBin = join(f.home, 'machine');
+    f.tool(machineBin, 'lark-cli', 'wrong-machine-identity');
+    const env: NodeJS.ProcessEnv = { ...f.env };
+    delete env.BOTMUX_IDENTITY_BIN;
+    delete env.BOTMUX_WRAPPER_BIN;
+    const result = spawnSync(f.bashShim!, ['-ilc', 'botmux; lark-cli'], { env, encoding: 'utf8' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim().split('\n')).toEqual(['wrong-machine-botmux', 'wrong-machine-identity']);
   });
 
   const bwrapBin = (process.env.PATH ?? '').split(':').map(dir => join(dir, 'bwrap')).find(existsSync);

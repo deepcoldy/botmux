@@ -291,6 +291,8 @@ export interface FsPolicyContext {
   /** Worker-resolved existing native paths whose realpath stays on an approved
    *  data-root alias. Pure policy tests may omit this to use lexical candidates. */
   hostBytedcliNativeReadOnlyPaths?: readonly string[];
+  /** Optional pure realpath resolver for canonicalizing userPaths grants in the policy layer. */
+  resolveRealPath?: (path: string) => string | undefined;
 }
 
 /** Normalize: require absolute, collapse `//` and `/./`, strip trailing slashes,
@@ -580,7 +582,8 @@ export class FsPolicyConfigError extends Error {
     | 'working-dir-is-authority'
     | 'working-dir-in-botmux-home'
     | 'working-dir-is-host-only'
-    | 'bots-config-in-carveout';
+    | 'bots-config-in-carveout'
+    | 'invalid-sandbox-home';
   constructor(kind: FsPolicyConfigError['kind'], message: string) {
     super(message);
     this.name = 'FsPolicyConfigError';
@@ -647,11 +650,22 @@ export function resolveSandboxLarkCliDataDirPin({
   sandboxHome: string;
   allowDefaultUnset: boolean;
 }): { mode: 'set'; path: string } | { mode: 'unset'; reason: 'default-unset' | 'non-lark-cli-leaf' } {
-  const root = larkCliChildDataRoot(canonicalStore);
-  if (root === null) return { mode: 'unset', reason: 'non-lark-cli-leaf' };
-  const rawUnset = rawEnvDataDir === undefined || rawEnvDataDir === '';
   const normalizedHome = normalizeFsPath(sandboxHome);
   const defaultDataRoot = normalizedHome ? `${normalizedHome === '/' ? '' : normalizedHome}/.local/share` : null;
+  const root = larkCliChildDataRoot(canonicalStore);
+  if (root === null) {
+    if (!allowDefaultUnset) {
+      if (defaultDataRoot === null) {
+        throw new FsPolicyConfigError(
+          'invalid-sandbox-home',
+          `restricted session cannot pin lark-cli data dir: invalid sandboxHome ${JSON.stringify(sandboxHome)}`,
+        );
+      }
+      return { mode: 'set', path: defaultDataRoot };
+    }
+    return { mode: 'unset', reason: 'non-lark-cli-leaf' };
+  }
+  const rawUnset = rawEnvDataDir === undefined || rawEnvDataDir === '';
   if (allowDefaultUnset && rawUnset && defaultDataRoot !== null && root === defaultDataRoot) {
     return { mode: 'unset', reason: 'default-unset' };
   }
@@ -945,6 +959,26 @@ export function computeNoTransportAuthorityRoots(input: {
  * Pure — the worker canonicalizes and existence-filters all ctx paths first.
  */
 export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
+  const canonicalizeUserPaths = (paths: readonly string[] | undefined, keepOriginal = false): string[] | undefined => {
+    if (!paths) return undefined;
+    if (!ctx.resolveRealPath) return [...paths];
+    const out: string[] = [];
+    for (const p of paths) {
+      const normalized = normalizeFsPath(p);
+      if (!normalized) { out.push(p); continue; }
+      const resolved = ctx.resolveRealPath(normalized);
+      const canonical = resolved ? normalizeFsPath(resolved) : null;
+      if (keepOriginal) out.push(p);
+      if (canonical && (!keepOriginal || canonical !== normalized)) out.push(canonical);
+      else if (!keepOriginal) out.push(p);
+    }
+    return out;
+  };
+  const resolvedUserPaths = ctx.userPaths ? {
+    readWrite: canonicalizeUserPaths(ctx.userPaths.readWrite),
+    readOnly: canonicalizeUserPaths(ctx.userPaths.readOnly),
+    deny: canonicalizeUserPaths(ctx.userPaths.deny, true),
+  } : undefined;
   const candidates: FsRule[] = [];
   // A strict trusted installation cannot be developed in-place. Its non-code
   // secrets stay host-only even when cwd lies inside it; deeper grants cannot
@@ -1178,7 +1212,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
       (paths ?? []).map(normalizeFsPath).some((d) => !!d && coversPath(d, p));
     if (covered([
       ...baseline.filter(r => r.access === 'deny').map(r => r.path),
-      ...(ctx.userPaths?.deny ?? []),
+      ...(resolvedUserPaths?.deny ?? []),
       ...(ctx.mandatoryDenyPaths ?? []),
     ])) return null;
     // Regex denies: Seatbelt emits them after every path allow (deny wins there),
@@ -1196,7 +1230,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     for (const rx of ctx.mandatoryDenyRegexes ?? []) {
       try { if (new RegExp(rx).test(p)) return null; } catch { /* unusable regex: not a grant decision */ }
     }
-    if (covered([...(ctx.userPaths?.readOnly ?? []), ...(ctx.mandatoryReadOnlyPaths ?? [])])) return 'readOnly';
+    if (covered([...(resolvedUserPaths?.readOnly ?? []), ...(ctx.mandatoryReadOnlyPaths ?? [])])) return 'readOnly';
     return 'readWrite';
   };
   const roleLibGrant = larkTransport && ctx.roleLibrarySubtree ? roleLibAccess(ctx.roleLibrarySubtree) : null;
@@ -1471,9 +1505,9 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   // FAIL-CLOSED against the authority roots for a no-transport turn (a hostile
   // `sandboxPaths.readWrite ~/.lark-cli-bots/<self>` must not re-open the deny).
   // User DENY entries are always kept (they only tighten).
-  push(dropAuthority(ctx.userPaths?.readWrite), 'readWrite', 'user');
-  push(dropAuthority(ctx.userPaths?.readOnly), 'readOnly', 'user');
-  push(ctx.userPaths?.deny, 'deny', 'user');
+  push(dropAuthority(resolvedUserPaths?.readWrite), 'readWrite', 'user');
+  push(dropAuthority(resolvedUserPaths?.readOnly), 'readOnly', 'user');
+  push(resolvedUserPaths?.deny, 'deny', 'user');
   push(ctx.mandatoryDenyPaths, 'deny', 'mandatory');
   // Botmux-root ceiling for transport sessions (see botmuxRoots above). The
   // loaded bots config is denied by exact path too: BOTS_CONFIG may point
@@ -1612,7 +1646,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     ...authorityRoots,
     ...narrowedBotmuxDenies,
     ...(ctx.mandatoryDenyPaths ?? []),
-    ...(ctx.userPaths?.deny ?? []),
+    ...(resolvedUserPaths?.deny ?? []),
     ...(ctx.protectedDenyPaths ?? []),
     ...(ctx.botmuxInstallRootMaskPaths ?? []),
   ].map(normalizeFsPath).filter((p): p is string => !!p);
@@ -1917,6 +1951,31 @@ export function relocateSymlinkedBaselineRules(
   const out = [...byPath.values()].sort((a, b) =>
     pathDepth(a.path) - pathDepth(b.path) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   return { rules: out, symlinks, ...(withheld.length ? { withheld } : {}) };
+}
+
+export function canonicalizeUserAllowRules(
+  rules: readonly FsRule[],
+  realpath: (path: string) => string | undefined,
+): FsRule[] {
+  let changed = false;
+  const out: FsRule[] = [];
+  for (const rule of rules) {
+    if (rule.source !== 'user' || rule.access === 'deny') {
+      out.push(rule);
+      continue;
+    }
+    const target = realpath(rule.path);
+    const canonical = target ? normalizeFsPath(target) : null;
+    if (!canonical || canonical === rule.path) {
+      out.push(rule);
+      continue;
+    }
+    changed = true;
+    const eff = accessForPath(rules, canonical);
+    if (eff.access === 'deny' && eff.rule?.source === 'mandatory') continue;
+    out.push({ ...rule, path: canonical });
+  }
+  return changed ? mergeFsRules(out) : [...rules];
 }
 
 export interface CompileBwrapOpts {

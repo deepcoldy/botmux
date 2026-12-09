@@ -17,8 +17,8 @@ export async function sendCard(this: WecomBridge, recipient: string, card: Wecom
   await this.options.transport.sendCard?.(recipient, this.sanitizeCard(card));
 }
 
-export async function updateCard(this: WecomBridge, event: WecomCardEvent, card: WecomTemplateCard): Promise<void> {
-  await this.options.transport.updateCard?.(event, this.sanitizeCard(card));
+export async function updateCard(this: WecomBridge, event: WecomCardEvent, card: WecomTemplateCard, options?: { everyone?: boolean }): Promise<void> {
+  await this.options.transport.updateCard?.(event, this.sanitizeCard(card), options);
 }
 
 export function sanitize(this: WecomBridge, text: string, policy = this.policy()): string {

@@ -79,6 +79,22 @@ export function renderWecomFinal(content: string, policy: WecomMessageConfig, fa
   return metadata.length ? `${content}\n\n---\n${metadata.join(' · ')}` : content;
 }
 
+/**
+ * A card that only tells something: a title, an optional text, and one button
+ * that does nothing (its key matches no handler). A `text_notice` card would
+ * need a link (`card_action` type 1 or 2 is required on it), so a click's
+ * outcome is shown this way instead.
+ */
+export function wecomNoticeCard(taskId: string, title: string, detail?: string, button = '知道了'): WecomTemplateCard {
+  return {
+    card_type: 'button_interaction',
+    task_id: taskId,
+    main_title: { title },
+    ...(detail ? { sub_title_text: detail } : {}),
+    button_list: [{ text: button, key: 'notice:ok' }],
+  };
+}
+
 export function buildWecomTaskCard(input: {
   taskId: string;
   running: boolean;

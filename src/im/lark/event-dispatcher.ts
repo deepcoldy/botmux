@@ -12,6 +12,12 @@ import { normalizeCardActionData } from './card-action-data.js';
 import { logCardActionDiagnostics } from './card-action-diagnostics.js';
 import { createHash } from 'node:crypto';
 import { startLarkConnection, type LarkConnection } from './transport/connection.js';
+import {
+  hostedIngressCardAckBudgetMs,
+  markHostedIngressDuplicate,
+  startHostedLarkConnection,
+} from './transport/hosted-connection.js';
+import { createHostedFileCredentialProvider } from './hosted/hosted-credential.js';
 import type { LarkClientAssertionConfig } from './client-assertion.js';
 import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, getBotClient, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
@@ -1699,6 +1705,7 @@ function claimEventOnce(key: string): boolean {
 // synchronous (see INVARIANT below) — both claimEventOnce and claimMessageOnce are.
 function scheduleAckSafeEvent(key: string, work: () => Promise<void>, label: string, claim: () => boolean = () => claimEventOnce(key)): boolean {
   if (!claim()) {
+    markHostedIngressDuplicate();
     logger.info(`[event-dedupe] duplicate ${label} ignored: ${key}`);
     return false;
   }
@@ -1963,16 +1970,22 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
   // fallback key: distinct clicks of the same button (e.g. toggling stream
   // on/off) legitimately repeat and must not be pinned for the whole TTL.
   if (eventId && !claimEventOnce(key)) {
+    markHostedIngressDuplicate();
     logger.info(`[event-dedupe] duplicate card action ignored (claimed): app=${larkAppId}`);
     return { toast: { type: 'info', content: t('toast.action_received_no_repeat', undefined, localeForBot(larkAppId)) } };
   }
 
   if (cardActionInFlight.has(key)) {
+    markHostedIngressDuplicate();
     logger.info(`[event-dedupe] duplicate card action ignored while in-flight: app=${larkAppId}`);
     return { toast: { type: 'info', content: t('toast.action_in_progress', undefined, localeForBot(larkAppId)) } };
   }
 
-  const ackTimeoutMs = resolveCardActionAckTimeoutMs(getBot(larkAppId).config.cardActionAckTimeoutMs);
+  const configuredAckTimeoutMs = resolveCardActionAckTimeoutMs(getBot(larkAppId).config.cardActionAckTimeoutMs);
+  const hostedAckBudgetMs = hostedIngressCardAckBudgetMs();
+  const ackTimeoutMs = hostedAckBudgetMs === undefined
+    ? configuredAckTimeoutMs
+    : Math.min(configuredAckTimeoutMs, hostedAckBudgetMs);
   cardActionInFlight.add(key);
   let timedOut = false;
   let deferredCardUpdateScheduled = false;
@@ -10275,7 +10288,9 @@ export function createLarkEventDispatcherRuntime(
             partitionKey: ingressAnchor,
             data,
           };
-        }).then(() => undefined);
+        }).then(result => {
+          if ((result as { kind?: unknown } | undefined)?.kind === 'duplicate') markHostedIngressDuplicate();
+        });
       }
       let seedRoutingGate: { ready: Promise<void>; complete: () => void } | undefined;
       // Reserve the app/chat ingress lane before any routing await. Canonical
@@ -10422,7 +10437,8 @@ export function createLarkEventDispatcherRuntime(
     ? (eventDispatcher as any).invoke.bind(eventDispatcher)
     : undefined;
   if (__origInvoke) {
-    (eventDispatcher as any).invoke = (data: any) => {
+    (eventDispatcher as any).invoke = (...args: any[]) => {
+      const data = args[0];
       try {
         const et: string = data?.header?.event_type ?? data?.event_type ?? data?.type ?? 'unknown';
         const isCommentish = typeof et === 'string' && et.includes('comment');
@@ -10448,7 +10464,7 @@ export function createLarkEventDispatcherRuntime(
           logger.info(`[ws-event] ${larkAppId} event_type=${et}`);
         }
       } catch { /* 诊断不阻断分发 */ }
-      return __origInvoke(data);
+      return __origInvoke(...args);
     };
   }
 
@@ -10665,13 +10681,35 @@ export function createLarkEventDispatcherRuntime(
   const connect = (): LarkConnection => {
     if (wsClient) return wsClient;
     const connectionBot = getBot(larkAppId) as BotState | undefined;
-    wsClient = startLarkConnection(larkAppId, larkAppSecret, eventDispatcher, brand, {
-      clientAssertion: runtimeOptions.clientAssertion ?? connectionBot?.config.clientAssertion,
-      onReady: settlePrimaryTransportReady,
-      onReconnecting: restartPrimaryTransportRecovery,
-      onReconnected: settlePrimaryTransportReady,
-      onRestarting: restartPrimaryTransportRecovery,
-    }, getBot(larkAppId).config.openApiBaseUrl);
+    const hostedTransport = connectionBot?.config.larkTransport?.mode === 'hosted'
+      ? connectionBot.config.larkTransport
+      : undefined;
+    if (hostedTransport) {
+      wsClient = startHostedLarkConnection({
+        appId: larkAppId,
+        eventDispatcher,
+        credentialProvider: hostedTransport.credentialRef
+          ? createHostedFileCredentialProvider(hostedTransport.credentialRef)
+          : undefined,
+        hostedBotId: hostedTransport.hostedBotId,
+        brand,
+        openApiBaseUrl: getBot(larkAppId).config.openApiBaseUrl,
+        lifecycle: {
+          onReady: settlePrimaryTransportReady,
+          onReconnecting: restartPrimaryTransportRecovery,
+          onReconnected: settlePrimaryTransportReady,
+          onRestarting: restartPrimaryTransportRecovery,
+        },
+      });
+    } else {
+      wsClient = startLarkConnection(larkAppId, larkAppSecret, eventDispatcher, brand, {
+        clientAssertion: runtimeOptions.clientAssertion ?? connectionBot?.config.clientAssertion,
+        onReady: settlePrimaryTransportReady,
+        onReconnecting: restartPrimaryTransportRecovery,
+        onReconnected: settlePrimaryTransportReady,
+        onRestarting: restartPrimaryTransportRecovery,
+      }, getBot(larkAppId).config.openApiBaseUrl);
+    }
     unregisterLarkDomainConnection = registerLarkDomainConnection(larkAppId, wsClient);
     if (runtimeOptions.enqueuePrimary) return wsClient;
     listenerPollTimer = setInterval(() => {

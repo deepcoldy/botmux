@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type WebSocket from 'ws';
-import { WecomTransport } from '../src/im/wecom/protocol/transport.js';
+import { WecomTransport, wecomRequestRefusal } from '../src/im/wecom/protocol/transport.js';
 import { normalizeWecomCardEvent } from '../src/im/wecom/protocol/messages.js';
 import { validateWecomMessageConfig } from '../src/im/wecom/config/message-config.js';
 import { parseWecomConfig } from '../src/im/wecom/config/config.js';
@@ -33,6 +33,43 @@ describe('WeCom message protocol follows the official SDK wire format', () => {
     expect(normalizeWecomCardEvent({ ...nativeEvent, from: {} }, 'req', 'bot')).toBeUndefined();
     expect(normalizeWecomCardEvent({ ...nativeEvent, event: { eventtype: 'feedback_event' } }, 'req', 'bot')).toBeUndefined();
   });
+  // Mutation: reading task_id / event_key only from `event` (not `event.template_card_event`) turns this red.
+  it('reads a click in the shape of the platform callback documentation: nested, with the selection of a vote card', () => {
+    const documented = { ...nativeEvent, event: { eventtype: 'template_card_event', template_card_event: {
+      card_type: 'vote_interaction', event_key: 'ask:vote', task_id: 'ask_task',
+      selected_items: { selected_item: [{ question_key: 'q0', option_ids: { option_id: ['o1', 'o2'] } }] },
+    } } };
+    expect(normalizeWecomCardEvent(documented, 'req', 'bot')).toMatchObject({
+      taskId: 'ask_task', eventKey: 'ask:vote', selectedItems: [{ questionKey: 'q0', optionIds: ['o1', 'o2'] }],
+    });
+    // The field tables of the same page spell the option ids `optionids.optionid`.
+    const tableSpelling = { ...documented, event: { ...documented.event, template_card_event: {
+      ...documented.event.template_card_event, selected_items: { selected_item: [{ question_key: 'q0', optionids: { optionid: ['o0'] } }] },
+    } } };
+    expect(normalizeWecomCardEvent(tableSpelling, 'req', 'bot')?.selectedItems).toEqual([{ questionKey: 'q0', optionIds: ['o0'] }]);
+    // A button click carries no selection.
+    expect(normalizeWecomCardEvent(nativeEvent, 'req', 'bot')?.selectedItems).toBeUndefined();
+  });
+  // Mutation: reading only lists, or the selection only next to the nested task id, turns this red.
+  it('reads a selection of one item or one option given as a single value, wherever the click carries it', () => {
+    const click = (selection: unknown, flat = false) => ({ ...nativeEvent, event: flat
+      ? { eventtype: 'template_card_event', task_id: 'ask_task', event_key: 'ask:vote', template_card_event: { selected_items: selection } }
+      : { eventtype: 'template_card_event', template_card_event: { task_id: 'ask_task', event_key: 'ask:vote', selected_items: selection } } });
+    const one = { question_key: 'q0', option_ids: { option_id: 'o2' } };
+    for (const [selection, flat] of [[{ selected_item: one }, false], [{ selected_item: [one] }, false], [{ selected_item: one }, true]] as const) {
+      expect(normalizeWecomCardEvent(click(selection, flat), 'req', 'bot')?.selectedItems, JSON.stringify({ selection, flat }))
+        .toEqual([{ questionKey: 'q0', optionIds: ['o2'] }]);
+    }
+  });
+  // Mutation: logging any error's message, or none, turns this red.
+  it('names a request the platform refused, and nothing of any other error', async () => {
+    const { transport, socket } = await setup();
+    const refused = transport.sendCard('g', card).catch((error: unknown) => error);
+    socket.receive({ headers: socket.sent.at(-1).headers, errcode: 40008, errmsg: 'invalid message type' });
+    expect(wecomRequestRefusal(await refused)).toBe('WeCom request rejected (40008): invalid message type');
+    expect(wecomRequestRefusal(new Error('connect ECONNREFUSED 10.0.0.7:443 secret=abc'))).toBeUndefined();
+    expect(wecomRequestRefusal('WeCom request rejected (1): not an error')).toBeUndefined();
+  });
   it('sends stream plus template, proactive template and user-scoped callback update with ACK sequencing', async () => {
     const { transport, socket } = await setup();
     const pending = transport.replyWithCard({ messageId: 'm', userId: 'alice', conversationId: 'g', chatType: 'group', text: 'hi', attachments: [], replyContext: { requestId: 'req' } }, 'answer', { streamId: 's', finish: true, card });
@@ -40,6 +77,8 @@ describe('WeCom message protocol follows the official SDK wire format', () => {
     const pushed = transport.sendCard('g', card); expect(socket.sent.at(-1)).toMatchObject({ cmd: 'aibot_send_msg', body: { chatid: 'g', msgtype: 'template_card', template_card: card } }); socket.ack(); await pushed;
     const event = normalizeWecomCardEvent(nativeEvent, 'card-callback', 'bot')!;
     const updated = transport.updateCard(event, card); expect(socket.sent.at(-1)).toMatchObject({ cmd: 'aibot_respond_update_msg', headers: { req_id: 'card-callback' }, body: { response_type: 'update_template_card', userids: ['alice'], template_card: card } }); socket.ack(); await updated;
+    // For every member of the chat: the platform replaces the card for all users when `userids` is left out.
+    const forAll = transport.updateCard(event, card, { everyone: true }); expect(socket.sent.at(-1).body).toEqual({ response_type: 'update_template_card', template_card: card }); socket.ack(); await forAll;
     await expect(transport.updateCard({ ...event, receivedAt: Date.now() - 5000 }, card)).rejects.toThrow(/expired or mismatched/);
     await expect(transport.updateCard(event, { ...card, task_id: 'foreign-task' })).rejects.toThrow(/expired or mismatched/);
   });

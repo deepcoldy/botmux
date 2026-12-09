@@ -42,6 +42,7 @@ function fixture(makeAnalyzer?: typeof analyzerFor) {
   let currentOwner = owner;
   let ready = true;
   let deferredAnalysis: ReturnType<typeof heldOperation> | undefined;
+  let deferredCollection: ReturnType<typeof heldOperation> | undefined;
   let deferredNotification: ReturnType<typeof heldOperation> | undefined;
   let deferredFailureNotice: ReturnType<typeof heldOperation> | undefined;
   let deferredStartReceipt: ReturnType<typeof heldOperation> | undefined;
@@ -79,6 +80,7 @@ function fixture(makeAnalyzer?: typeof analyzerFor) {
       : { readiness: { state: 'user_authorization_required', source: 'local', checkedAt: now, missingScopes: ['im:message:readonly'] } },
     collect: async ({ from, to }) => {
       collectionWindows.push({ from, to });
+      await deferredCollection?.wait();
       return { coverage: { chatsRead: 1, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false },
         evidence: [{ id: 'observed', source: 'oncall', text: 'Please repeat the reproduction step.', at: to }] };
     },
@@ -153,10 +155,12 @@ function fixture(makeAnalyzer?: typeof analyzerFor) {
     lastInstructions: () => lastInstructions,
     setTime: (value: number) => { now = value; }, setOwner: (value: string) => { currentOwner = value; },
     pairingNonce: () => pairingNonce, setReady: (value: boolean) => { ready = value; }, blockAnalyzer: () => deferredAnalysis = heldOperation(),
+    blockCollection: () => deferredCollection = heldOperation(),
     blockNotification: () => deferredNotification = heldOperation(), blockPair: () => deferredPair = heldOperation(),
     dispose() {
       runtime.stop();
       deferredAnalysis?.complete();
+      deferredCollection?.complete();
       deferredNotification?.complete();
       deferredFailureNotice?.complete();
       deferredStartReceipt?.complete();
@@ -751,6 +755,46 @@ it('loads a legacy analyzer from bots.json and records its run as unsupported wi
     });
     expect(f.collectionWindows).toEqual([]);
   } finally { f.dispose(); }
+});
+
+it.skipIf(process.platform !== 'linux')('rechecks the running Bot CLI before handing collected evidence to it', async () => {
+  vi.stubEnv('BOTMUX_SANDBOX', undefined);
+  const analyze = vi.fn(async () => '{"edits":[]}');
+  const f = fixture((config, bot, dataDir) => {
+    analyzerFor(config, bot, dataDir);
+    return { analyze };
+  });
+  try {
+    f.bot.cliId = 'codex';
+    f.bot.envPolicy = { mode: 'strict' };
+    f.bot.oncallSelfImprovement = { ...f.config, analyzer: { kind: 'bot-cli', scope: 'current-bot' } };
+    const collection = f.blockCollection();
+    await claimRun(f.runtime, 'cli-changed-during-collection');
+    await vi.waitFor(() => expect(f.collectionWindows).toHaveLength(1));
+    f.bot.wrapperCli = '/fixture/wrapper';
+    collection.complete();
+    await waitForRunToSettle(f.runtime);
+    expect(f.runtime.status(owner).run).toMatchObject({ state: 'failed', error: 'isolated_cli_unsupported' });
+    expect(analyze).not.toHaveBeenCalled();
+  } finally {
+    f.dispose();
+    vi.unstubAllEnvs();
+  }
+});
+
+it('notifies the owner for a scheduled current-Bot CLI failure with an isolated recovery cause', async () => {
+  const f = fixture();
+  try {
+    f.bot.oncallSelfImprovement = { ...f.config, analyzer: { kind: 'bot-cli', scope: 'current-bot' } };
+    await f.runtime.check();
+    f.failAnalysis(new Error('isolated_cli_login_required'));
+    await scheduledRun(f, 0);
+    expect(f.store.read().run).toMatchObject({ state: 'failed', error: 'isolated_cli_login_required' });
+    await vi.waitFor(() => expect(f.failureNotices).toEqual([`${owner}:isolated_cli_login_required`]));
+    expect(f.manualFailureNotices).toEqual([]);
+  } finally {
+    f.dispose();
+  }
 });
 
 it('uses consecutive scheduled cutoffs even when a weekly run starts late', async () => {

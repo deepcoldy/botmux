@@ -34,10 +34,13 @@ function fakeSession(workerSend: ReturnType<typeof vi.fn>, killed = false, lastS
   };
 }
 
-function voiceAction(openMsgId?: string): any {
+/** `sourceTurnId` is the session's summary source `botmux send` stamped on
+ *  the card; cards sent before the button carried it have none. */
+function voiceAction(openMsgId?: string, sourceTurnId?: string): any {
   const data: any = {
     operator: { open_id: 'ou_clicker' },
-    action: { value: { action: 'voice_summary', root_id: 'om_root', session_id: 'sess1', lark_app_id: 'h1', chat_id: 'oc_1' } },
+    action: { value: { action: 'voice_summary', root_id: 'om_root', session_id: 'sess1', lark_app_id: 'h1', chat_id: 'oc_1',
+      ...(sourceTurnId ? { source_turn_id: sourceTurnId } : {}) } },
   };
   if (openMsgId) data.context = { open_message_id: openMsgId };
   return data;
@@ -276,6 +279,66 @@ describe('card-handler voice_summary', () => {
     expect(ds.session.turnReplyContexts[turnId]?.target).toEqual({ mode: 'thread', rootMessageId: 'om_A' });
     const ledger = ds.session.codexAppDispatchLedger ?? [];
     expect(ledger.at(-1)?.replyTarget).toEqual({ mode: 'thread', rootMessageId: 'om_A' });
+  });
+
+  it('refuses a card sent before a newer input: answered in thread A, then thread B, a click on A\'s card', async () => {
+    const { types, handler } = await fresh();
+    const send = vi.fn();
+    const ds = fakeSession(send);
+    ds.scope = 'chat';
+    deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+    for (const turn of ['om_A', 'om_B']) {
+      beginReplyTargetTurn(ds, turn, turn, new Date().toISOString(),
+        { senderOpenId: 'ou_user', inThread: true, sourceMessageId: turn });
+      rememberLastCliInput(ds, `在话题 ${turn} 里问的问题`, `在话题 ${turn} 里问的问题`, turn);
+    }
+
+    const older = await handler.handleCardAction(voiceAction('om_card_A', 'om_A'), deps, 'h1');
+
+    // The summary would cover B's reply and land in B's thread: say so instead.
+    expect(older?.toast?.type).toBe('warning');
+    expect(send).not.toHaveBeenCalled();
+    expect(Object.keys(ds.session.turnReplyContexts).sort()).toEqual(['om_A', 'om_B']);
+
+    const latest = await handler.handleCardAction(voiceAction('om_card_B', 'om_B'), deps, 'h1');
+
+    expect(latest?.toast?.type).toBe('success');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(ds.session.turnReplyContexts[send.mock.calls[0][0].turnId]?.target).toEqual({ mode: 'thread', rootMessageId: 'om_B' });
+  });
+
+  it('in a restored session without lastCliInputTurnId, judges a card against the current reply turn', async () => {
+    const { types, handler } = await fresh();
+    const send = vi.fn();
+    const ds = fakeSession(send);
+    ds.scope = 'chat';
+    ds.lastCliInputTurnId = undefined;
+    ds.currentReplyTarget = { mode: 'thread', rootMessageId: 'om_B', turnId: 'om_B' };
+    deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+
+    const older = await handler.handleCardAction(voiceAction('om_card_restored_A', 'om_A'), deps, 'h1');
+
+    expect(older?.toast?.type).toBe('warning');
+    expect(send).not.toHaveBeenCalled();
+    const latest = await handler.handleCardAction(voiceAction('om_card_restored_B', 'om_B'), deps, 'h1');
+    expect(latest?.toast?.type).toBe('success');
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('tells a card voiced before a newer input that it is out of date, not that its voice is on the way', async () => {
+    const { types, handler } = await fresh();
+    const send = vi.fn();
+    const ds = fakeSession(send);
+    deps.activeSessions.set(types.sessionKey('om_root', 'h1'), ds);
+    rememberLastCliInput(ds, '第一个问题', '第一个问题', 'om_first');
+    const first = await handler.handleCardAction(voiceAction('om_card_first', 'om_first'), deps, 'h1');
+    expect(first?.toast?.type).toBe('success');
+
+    rememberLastCliInput(ds, '第二个问题', '第二个问题', 'om_second');
+    const again = await handler.handleCardAction(voiceAction('om_card_first', 'om_first'), deps, 'h1');
+
+    expect(again?.toast?.type).toBe('warning');
+    expect(send).toHaveBeenCalledTimes(1);
   });
 
   it('removes the voice turn\'s routing again when the worker refuses it', async () => {

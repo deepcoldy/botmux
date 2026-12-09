@@ -454,6 +454,54 @@ describe('native gateway & WeCom core IPC routes', () => {
     expect(await result).toMatchObject({ kind: 'answered', by: 'alice', answers: [['yes']] });
   });
 
+  // Mutation: dropping the latestAsyncTriggerId fallback in ownsPendingTurn turns this red.
+  it('an ownerless gateway session (no interactive turn recorded) gets its turn\'s progress and its asks through the real routes', async () => {
+    vi.stubEnv('BOTMUX_CORE_ONLY', '1');
+    registry.__testOnly_resetBotRegistry();
+    registry.registerBot(registry.parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'local_ownerless', apiOnly: true, cliId: 'codex' }]))[0]!);
+    setLarkAppId('local_ownerless');
+    setIpcAuthSecret(secret);
+    _resetForTest();
+    setCardDispatcher(createNativeGatewayAskDispatcher());
+    // As a WeCom session runs: no Lark owner → no trusted caller → no active
+    // interactive turn and no principal lane; only the dispatched HTTP turn.
+    const ds: any = {
+      larkAppId: 'local_ownerless', chatId: 'http_async_fixture', workerGeneration: 2,
+      session: { sessionId: 'session', larkAppId: 'local_ownerless', chatId: 'http_async_fixture', status: 'active' },
+      asyncTriggerResults: new Map([['turn', { status: 'pending' }]]),
+      latestAsyncTriggerId: 'turn',
+      managedTurnOrigin: { capability: 'cap', turnId: 'turn', dispatchAttempt: 1 },
+      lastThinkingUpdate: { workerGeneration: 2, turnId: 'turn', entries: [{ type: 'thinking', text: 'ownerless reasoning' }] },
+    };
+    vi.spyOn(pool, 'findActiveBySessionId').mockImplementation(id => id === 'session' ? ds : undefined);
+    server = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true, coreOnlyPublicRoutes: true });
+    const core = new WecomHttpCore(`http://127.0.0.1:${server.port}`, signedFetch(server.port));
+
+    expect(await core.progress!('session', 'turn')).toMatchObject({ turnId: 'turn', entries: [{ text: 'ownerless reasoning' }] });
+
+    const result = registerAsk({
+      larkAppId: 'local_ownerless', chatId: ds.chatId, sessionId: 'session', rootMessageId: null,
+      nativeGatewayOrigin: { turnId: 'turn', workerGeneration: 2, dispatchAttempt: 1 },
+      questions: [{ prompt: 'Proceed?', options: [{ key: 'yes', label: 'Yes' }, { key: 'no', label: 'No' }], multiSelect: false }],
+      timeoutMs: 10_000,
+    });
+    const asks = await core.asks!('session', 'turn');
+    expect(asks).toHaveLength(1);
+    const toggled = await core.answerAsk!('session', { action: 'toggle', askId: asks[0].ask.askId, nonce: asks[0].ask.nonce, by: 'alice', questionIndex: 0, key: 'yes', origin: asks[0].origin });
+    expect(toggled).toMatchObject({ ok: true, outcome: 'toggled' });
+    expect(toggled.answers).toBeUndefined();
+    // Mutation: leaving the settled answer out of the accepted response turns this red.
+    // A submit takes the shared draft: the response says which answer it settled.
+    expect(await core.answerAsk!('session', { action: 'submit', askId: asks[0].ask.askId, nonce: asks[0].ask.nonce, by: 'alice', origin: asks[0].origin }))
+      .toMatchObject({ ok: true, outcome: 'accepted', answers: [['yes']] });
+    expect(await result).toMatchObject({ kind: 'answered', by: 'alice', answers: [['yes']] });
+
+    // Once its result is in, the turn is no longer running: no progress, no asks.
+    ds.asyncTriggerResults.set('turn', { status: 'completed' });
+    expect(await core.progress!('session', 'turn')).toBeFalsy();
+    expect(await core.asks!('session', 'turn')).toEqual([]);
+  });
+
   it('dedicated core progress & reminder-state routes enforce HMAC, bot/session boundaries, and selector validation', async () => {
     registry.__testOnly_resetBotRegistry();
     const bot = registry.registerBot(registry.parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'local_progress', apiOnly: true, cliId: 'codex' }]))[0]!);

@@ -275,8 +275,8 @@ export class WecomBridge {
     return outbound.sendCard.call(this, recipient, card);
   }
 
-  updateCard(event: WecomCardEvent, card: WecomTemplateCard): Promise<void> {
-    return outbound.updateCard.call(this, event, card);
+  updateCard(event: WecomCardEvent, card: WecomTemplateCard, options?: { everyone?: boolean }): Promise<void> {
+    return outbound.updateCard.call(this, event, card, options);
   }
 
   peerAccepted(peerId: string, operation: WecomPeerOperation): boolean {

@@ -1,0 +1,105 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('ws', () => {
+  class FakeWebSocket {
+    static OPEN = 1;
+    static instances: FakeWebSocket[] = [];
+    readyState = 0;
+    send = vi.fn();
+    close = vi.fn();
+    terminate = vi.fn();
+    ping = vi.fn();
+    private listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+
+    constructor(readonly url: string) {
+      FakeWebSocket.instances.push(this);
+    }
+
+    on(event: string, listener: (...args: unknown[]) => void): this {
+      const listeners = this.listeners.get(event) ?? [];
+      listeners.push(listener);
+      this.listeners.set(event, listeners);
+      return this;
+    }
+
+    emit(event: string, ...args: unknown[]): void {
+      for (const listener of [...(this.listeners.get(event) ?? [])]) listener(...args);
+    }
+  }
+  return { WebSocket: FakeWebSocket };
+});
+
+vi.mock('node:net', () => ({ default: { connect: vi.fn() } }));
+vi.mock('../src/platform/binding.js', () => ({
+  setPlatformTeams: vi.fn(),
+  removePlatformBinding: vi.fn(),
+}));
+vi.mock('../src/platform/client-defaults.js', () => ({ applyPlatformClientDefaults: vi.fn() }));
+
+import { WebSocket } from 'ws';
+import { startPlatformTunnelClient } from '../src/platform/tunnel-client.js';
+import { hostedLarkIdentityKeysFor } from '../src/platform/hosted-lark-identity.js';
+import { hostedTestIdentity } from './helpers/hosted-lark-delivery.js';
+
+type FakeSocket = {
+  readyState: number;
+  send: ReturnType<typeof vi.fn>;
+  emit(event: string, ...args: unknown[]): void;
+};
+
+function socketAt(index: number): FakeSocket {
+  return (WebSocket as unknown as { instances: FakeSocket[] }).instances[index]!;
+}
+
+describe('hosted Lark tunnel capability and key lifecycle', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    (WebSocket as unknown as { instances: FakeSocket[] }).instances.length = 0;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('advertises hostedLarkV1, retains webhook fields, and clears hosted keys on replacement and stop', () => {
+    const handle = startPlatformTunnelClient({
+      binding: { platformUrl: 'https://platform.example.com', machineId: 'machine_hosted_test', machineToken: 'token' },
+      getDashboardPort: () => 7891,
+      getDashboardToken: () => 'dashboard-token',
+      getVersion: () => 'test-version',
+      log: vi.fn(),
+    });
+    const socket = socketAt(0);
+    socket.readyState = WebSocket.OPEN;
+    socket.emit('open');
+    const register = JSON.parse(socket.send.mock.calls[0]![0] as string);
+    expect(register).toMatchObject({
+      type: 'register',
+      hostedLarkV1: true,
+      webhookIdentityV1: true,
+      webhookToolCredentialV1: true,
+    });
+
+    const identity = hostedTestIdentity();
+    const binding = { machineId: 'machine_hosted_test', platformUrl: 'https://platform.example.com' };
+    socket.emit('message', JSON.stringify({
+      type: 'registered', machineId: binding.machineId, hostedLarkIdentityKey: identity.publicKey,
+    }));
+    expect(hostedLarkIdentityKeysFor(binding)).toEqual([identity.publicKey]);
+
+    // A newer ACK without the optional key is an explicit untrusted state, not a stale-key reuse.
+    socket.emit('message', JSON.stringify({ type: 'registered', machineId: binding.machineId }));
+    expect(hostedLarkIdentityKeysFor(binding)).toEqual([]);
+    socket.emit('message', JSON.stringify({
+      type: 'registered', machineId: binding.machineId, hostedLarkIdentityKey: identity.publicKey,
+    }));
+    expect(hostedLarkIdentityKeysFor(binding)).toEqual([identity.publicKey]);
+    handle.stop();
+    expect(hostedLarkIdentityKeysFor(binding)).toEqual([]);
+
+    socket.emit('message', JSON.stringify({
+      type: 'registered', machineId: binding.machineId, hostedLarkIdentityKey: identity.publicKey,
+    }));
+    expect(hostedLarkIdentityKeysFor(binding)).toEqual([]);
+  });
+});
