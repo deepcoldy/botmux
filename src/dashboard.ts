@@ -5298,10 +5298,13 @@ const server = createServer(async (req, res) => {
         h5: dashboardH5AuthConfig,
       })
       : null;
-    const historyEntry = req.method === 'GET' || req.method === 'HEAD'
+    const historyEntry = (req.method === 'GET' || req.method === 'HEAD') && decision.kind !== 'allow+set-cookie'
       ? sessionHistoryRedirect(url.pathname)
       : undefined;
-    const dashboardEntry = boardEntry ?? historyEntry;
+    const historyLogin = historyEntry && (!requestIdentity || requestIdentity.anonymous)
+      ? buildPlatformDashboardLoginUrl(url.pathname)
+      : undefined;
+    const dashboardEntry = boardEntry ?? historyLogin ?? historyEntry;
     if (dashboardEntry) {
       res.writeHead(302, { location: dashboardEntry, 'cache-control': 'no-store' });
       res.end();
