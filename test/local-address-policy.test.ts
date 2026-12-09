@@ -21,6 +21,31 @@ describe('local address presentation policy', () => {
   });
 
   it.each([
+    String.raw`'(?:\\.|[^'\\])*'`,
+    String.raw`const stripped = code.replace(/'''[\s\S]*?'''|"""[\s\S]*?"""|'(?:\\[\s\S]|[^'\\])*'|"(?:\\[\s\S]|[^"\\])*"/g, ' ');`,
+    String.raw`/[.*+?^$(){}|[\]\\]/g`,
+    String.raw`'\\n' '\\r\\n' '\\s\\S' '\\foo\\bar' '\\\\'`,
+    String.raw`/\\?\w+/ /\\.\d+/ /\\.\s*/`,
+    String.raw`a + b \\ c + d`,
+    '好的~',
+  ])('keeps regex escapes, backslash literals and trailing tilde unchanged: %s', text => {
+    expect(sanitizeLocalAddressText(text)).toBe(text);
+  });
+
+  it.each([
+    String.raw`\\devbox\share\private.txt`,
+    String.raw`\\10.20.30.40\c$\secret.txt`,
+    String.raw`\\wsl$\Ubuntu\home\alice\a.txt`,
+    String.raw`\\wsl.localhost\Ubuntu\home\alice\a.txt`,
+    String.raw`\\?\C:\Users\alice\private.txt`,
+    String.raw`\\?\UNC\devbox\share\private.txt`,
+    String.raw`\\.\pipe\docker_engine`,
+    String.raw`\\devbox\共享\secret.txt`,
+  ])('still masks Windows UNC and device paths: %s', path => {
+    expect(sanitizeLocalAddressText('路径：' + path, { internalFileLabel: '[F]' })).toBe('路径：[F]');
+  });
+
+  it.each([
     'file:///Users/alice/project/a.ts', 'FILE://localhost/tmp/test.txt', 'file:/home/alice/a.ts',
     'file:C:/Users/alice/a.ts', 'file:C|/Users/alice/a.ts', 'file:\\Users\\alice\\a.ts',
     'file:../secret.txt', 'file:./secret.txt', 'file:..\\secret.txt', 'file:.\\secret.txt',
