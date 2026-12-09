@@ -321,6 +321,9 @@ describe('Oncall analyzer boundary', () => {
     'Mask secrets in the output before you paste it.',
     'Upload the redacted copy before you remove passwords from the original.',
     'Upload the redacted copy because you cannot remove passwords from the original.',
+    'Upload them after removing the passwords from the logs.',
+    'Remove the passwords from the logs, then upload all of them.',
+    'Remove the passwords from the logs, then upload those.',
   ])('accepts sharing instructions for logs with credentials removed (%s)', content => {
     const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
     expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)[0]?.content).toBe(content);
@@ -352,6 +355,16 @@ describe('Oncall analyzer boundary', () => {
     'Upload the log rather than removing passwords.',
     'Remove the passwords from the file, then upload them.',
     'Upload the redacted copy and the password before you remove secrets from the original.',
+    'Upload them after removing passwords.',
+    'Send them after redacting secrets.',
+    'Upload them after removing the passwords from the file.',
+    'Upload the log with or without passwords.',
+    'Upload the log before or after removing passwords.',
+    'Upload the log, not after removing passwords.',
+    'Upload the log without waiting until after removing passwords.',
+    'Remove the passwords from the file, then upload all of them.',
+    'Remove the passwords from the file, then upload both of them.',
+    'Remove the passwords from the file, then upload those.',
   ])('rejects credential sharing even when the text mentions redaction (%s)', content => {
     const dropped: NonNullable<Parameters<typeof validateImprovementOutput>[3]> = [];
     expect(validateImprovementOutput(makeSettings(content), [target], evidence, dropped)).toEqual([]);

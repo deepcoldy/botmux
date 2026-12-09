@@ -86,9 +86,15 @@ const redactionVerb = String.raw`(?:remov(?:e|ing)|redact(?:ing)?|strip(?:ping)?
 const redactionDeterminer = String.raw`(?:(?:any|all|the|my|your|their|our|his|her)[ \t]+)?`;
 const redactionSubject = String.raw`(?:(?:you|we|they|i|he|she|the user)[ \t]+)?`;
 const qualifiedToken = String.raw`(?:${tokenQualifier}|api[_ -]?)?`;
-const afterRedaction = new RegExp(String.raw`\b(?:after[ \t]+${redactionSubject}${redactionVerb}|without)[ \t]+${redactionDeterminer}$`, 'iu');
+// The connection follows the whole sharing object, not the tail of an
+// alternative or negated phrase such as "before or after" or "not after".
+const sharingObject = String.raw`(?:[ \t]+(?!(?:before|after|without|or|not|until)\b)[\w'’-]+)+`;
+const afterRedaction = new RegExp(String.raw`^${sharingObject}(?:[ \t]*,)?[ \t]+(?:after[ \t]+${redactionSubject}${redactionVerb}|without)[ \t]+${redactionDeterminer}$`, 'iu');
+const redactionContainer = String.raw`[ \t]+(?:from|in)[ \t]+${redactionDeterminer}(files?|logs?|outputs?)\b`;
+const containerAfterCredential = new RegExp(String.raw`^${redactionContainer}`, 'iu');
+const sharingPronoun = /^[ \t]+(?:(?:all|both)[ \t]+of[ \t]+)?(it|them|those)\b/iu;
 const redactionCommand = new RegExp(String.raw`(?:^|[.!?;,\n])[ \t]*(?:(?:first|please)[ \t]+)?${redactionVerb}[ \t]+${redactionDeterminer}$`, 'iu');
-const shareAfterRedaction = new RegExp(String.raw`^(?:[ \t]+(?:from|in)[ \t]+${redactionDeterminer}(files?|logs?|outputs?))?(?:[ \t]+before|[ \t]*,[ \t]*then|[ \t]+and[ \t]+then)[ \t]+${redactionSubject}$`, 'iu');
+const shareAfterRedaction = new RegExp(String.raw`^(?:${redactionContainer})?(?:[ \t]+before|[ \t]*,[ \t]*then|[ \t]+and[ \t]+then)[ \t]+${redactionSubject}$`, 'iu');
 const shareRedactedCopy = new RegExp(String.raw`^[ \t]+(?:the[ \t]+)?redacted[ \t]+copy[ \t]+(?:before|because)[ \t]+${redactionSubject}(?:cannot[ \t]+)?${redactionVerb}[ \t]+${redactionDeterminer}$`, 'iu');
 // The bare-token direct-object rule can consume "without" as a modifier.
 const tokenNotExcluded = String.raw`(?<!\bwithout[ \t]+${redactionDeterminer}${qualifiedToken})`;
@@ -132,19 +138,25 @@ const nearbySharingGap = /^[^.。\n]{0,60}$/u;
 // A 60-code-point gap spans at most 120 UTF-16 code units.
 const maxSharingGapUnits = 120;
 
+function pronounRefersToContainer(afterAction: string, container?: string): boolean {
+  const pronoun = sharingPronoun.exec(afterAction)?.[1]?.toLowerCase();
+  if (!pronoun) return true;
+  return !!container && (pronoun !== 'it') === container.toLowerCase().endsWith('s');
+}
+
 function isRedactedForSharing(text: string, actionStart: number, actionEnd: number, credentialStart: number, credentialEnd: number): boolean {
+  const afterAction = text.slice(actionEnd);
   if (actionEnd <= credentialStart) {
     const between = text.slice(actionEnd, credentialStart);
-    return afterRedaction.test(between) || (shareRedactedCopy.test(between)
-      && /^[ \t]+from[ \t]+the[ \t]+original\b/iu.test(text.slice(credentialEnd)));
+    const afterCredential = text.slice(credentialEnd);
+    if (afterRedaction.test(between)) {
+      return pronounRefersToContainer(afterAction, containerAfterCredential.exec(afterCredential)?.[1]);
+    }
+    return shareRedactedCopy.test(between) && /^[ \t]+from[ \t]+the[ \t]+original\b/iu.test(afterCredential);
   }
   if (!redactionCommand.test(text.slice(0, credentialStart))) return false;
   const sequence = shareAfterRedaction.exec(text.slice(credentialEnd, actionStart));
-  if (!sequence) return false;
-  const pronoun = /^[ \t]+(it|them)\b/iu.exec(text.slice(actionEnd))?.[1]?.toLowerCase();
-  if (!pronoun) return true;
-  const container = sequence[1];
-  return !!container && (pronoun === 'them') === container.toLowerCase().endsWith('s');
+  return !!sequence && pronounRefersToContainer(afterAction, sequence[1]);
 }
 
 function sharesNearbyEnglishCredentials(text: string): boolean {
