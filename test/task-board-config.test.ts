@@ -1,8 +1,43 @@
 import { describe, expect, it } from 'vitest';
 import { composeStewardGuide, normalizeStewardConfig, stewardTaskBoardCardOn } from '../src/core/decision-board/model.js';
+import { BOARD_CARD_TIP_MAX_LENGTH, normalizeBoardCardConfig, resolveBoardCardConfig } from '../src/core/decision-board/task-board-config.js';
 import { stewardFormFrom, stewardPayload } from '../src/dashboard/web/decision-board-model.js';
 
 describe('task board steward configuration', () => {
+  it.each([undefined, null, {}])('keeps existing steward settings with default card settings %j', boardCard => {
+    const steward = { enabled: true, chatId: 'oc_s', dispatchChatId: 'oc_dispatch', workerBot: 'cli_worker',
+      taskBoardCard: true, guideMode: 'replace' as const, guideText: 'Keep my rules',
+      autoJoinNewGroups: false, autoJoinSoloGroups: true, decisionCards: false, closeHints: true,
+      taskHints: true, vars: { custom: 'kept' } };
+    expect(normalizeStewardConfig({ ...steward, boardCard })).toEqual({ ok: true, value: steward });
+  });
+  it('defaults old configs to compact and derives table-only defaults without writing them', () => {
+    expect(normalizeStewardConfig({ boardCard: {} })).toEqual({ ok: true, value: null });
+    expect(resolveBoardCardConfig()).toMatchObject({ layout: 'compact', threadJumpMode: 'top', showStats: false });
+    expect(normalizeStewardConfig({ boardCard: { layout: 'table' } })).toEqual({
+      ok: true, value: { enabled: false, boardCard: { layout: 'table' } },
+    });
+    expect(resolveBoardCardConfig({ layout: 'table' })).toMatchObject({
+      threadJumpMode: 'latest', collapsedStates: ['active', 'waiting'], sort: 'updatedDesc', showStats: true,
+    });
+    expect(resolveBoardCardConfig({ layout: 'table', collapsedStates: [], showStats: false, threadJumpMode: 'top' })).toMatchObject({
+      collapsedStates: [], showStats: false, threadJumpMode: 'top',
+    });
+  });
+  it('trims tips and omits blank tips, including an otherwise empty card config', () => {
+    expect(normalizeBoardCardConfig({ headerTip: ' \n ', footerTip: '\t' })).toEqual({ ok: true });
+    expect(normalizeStewardConfig({ enabled: true, boardCard: { headerTip: ' ' } })).toEqual({ ok: true, value: { enabled: true } });
+    expect(normalizeBoardCardConfig({ layout: 'table', headerTip: ' header \n', footerTip: ' ' })).toEqual({ ok: true, value: { layout: 'table', headerTip: 'header' } });
+  });
+  // 对象行：Bun 的 it.each 会把数组行展开成位置参数，空数组行会让回调收到零参并按 done 回调等待超时；
+  // 用 { boardCard } 行既保留空数组覆盖，又对 Node/Bun 双引擎稳定。
+  it.each([
+    { boardCard: true }, { boardCard: [] }, { boardCard: { columns: [] } }, { boardCard: { columns: ['task', 'task'] } }, { boardCard: { columns: ['cost'] } },
+    { boardCard: { collapsedStates: ['done'] } }, { boardCard: { sort: 'priority' } }, { boardCard: { threadJumpMode: 0 } },
+    { boardCard: { showAll: 'false' } }, { boardCard: { headerTip: '字'.repeat(BOARD_CARD_TIP_MAX_LENGTH + 1) } }, { boardCard: { extra: true } },
+  ])('rejects invalid card settings %j', ({ boardCard }) => {
+    expect(normalizeStewardConfig({ boardCard })).toMatchObject({ ok: false, reason: expect.stringContaining('steward.boardCard') });
+  });
   it('stores the opt-in only when true and requires an enabled steward with chat', () => {
     expect(normalizeStewardConfig({ taskBoardCard: false })).toEqual({ ok: true, value: null });
     expect(normalizeStewardConfig({ taskBoardCard: null })).toEqual({ ok: true, value: null });

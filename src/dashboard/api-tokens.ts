@@ -33,8 +33,10 @@ export const API_TOKEN_MAX_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 
 const STORE_VERSION = 1;
 const MAX_STORE_BYTES = 512 * 1024;
-const MAX_ACTIVE_RECORDS = 200;
-const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+export const API_TOKEN_MAX_ACTIVE_RECORDS = 200;
+const MAX_ACTIVE_RECORDS = API_TOKEN_MAX_ACTIVE_RECORDS;
+export const API_TOKEN_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const RETENTION_MS = API_TOKEN_RETENTION_MS;
 const MAX_BEARER_LEN = 512;
 const MAX_BODY_BYTES = 16 * 1024;
 const AUTH_SESSION_PREFIX = 'api-token:';
@@ -52,7 +54,7 @@ const SCOPE_SET: ReadonlySet<string> = new Set(API_TOKEN_SCOPES);
 
 export const DEFAULT_API_TOKEN_SCOPES: readonly ApiTokenScope[] = ['status:read', 'trigger'];
 
-interface StoredApiTokenRecord {
+export interface StoredApiTokenRecord {
   id: string;
   name: string;
   tokenHash: string;
@@ -101,7 +103,16 @@ export type ApiTokenRequestGateResult =
   | { kind: 'none' }
   | { kind: 'deny401'; error: 'api_token_invalid' | 'api_token_revoked' | 'api_token_expired' }
   | { kind: 'deny403'; error: 'api_token_scope_forbidden'; requiredScopes: readonly ApiTokenScope[] | null }
+  | { kind: 'deny503'; error: 'api_token_store_unavailable' }
   | { kind: 'allow'; token: VerifiedApiToken; authSessionId: string; allowOwnerActor: boolean };
+
+export interface ApiTokenBackend {
+  create(opts: { name: string; scopes?: unknown; ttl?: unknown }): Promise<{ token: string; record: ApiTokenPublicRecord }>;
+  list(): Promise<ApiTokenPublicRecord[]>;
+  revoke(id: string): Promise<{ found: boolean; revoked: boolean; alreadyRevoked: boolean; id: string }>;
+  verify(bearerToken: string): Promise<VerifyApiTokenResult>;
+  isLive(tokenId: string): Promise<boolean>;
+}
 
 export function resolveApiTokensPath(botmuxDir?: string): string {
   return join(botmuxDir ?? join(homedir(), '.botmux'), API_TOKEN_FILENAME);
@@ -117,11 +128,13 @@ export function parseApiTokenAuthSessionId(authSessionId: string): string | null
   return API_TOKEN_ID_PATTERN.test(id) ? id : null;
 }
 
-function sha256Hex(value: string): string {
+export function hashApiTokenSecret(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
-function sanitizeTokenName(raw: unknown): string {
+const sha256Hex = hashApiTokenSecret;
+
+export function sanitizeApiTokenName(raw: unknown): string {
   const cleaned = String(raw ?? '')
     .replace(/[\x00-\x1f\x7f]+/g, ' ')
     .trim()
@@ -131,6 +144,8 @@ function sanitizeTokenName(raw: unknown): string {
   }
   return cleaned;
 }
+
+const sanitizeTokenName = sanitizeApiTokenName;
 
 export function parseApiTokenScopes(input: unknown): ApiTokenScope[] {
   let rawItems: string[];
@@ -213,12 +228,25 @@ function parseStoreContent(raw: string | null): StoredApiTokenRecord[] {
   return parsed.tokens.filter(isValidStoredRecord);
 }
 
+/**
+ * Read the raw local token records (including SHA-256 hashes) for the one-time
+ * primary-mode migration into the durable namespace. A missing file yields [];
+ * a corrupt envelope throws so the migration caller can log and continue.
+ */
+export function readLocalApiTokenRecords(tokensPath?: string): StoredApiTokenRecord[] {
+  const path = tokensPath ?? resolveApiTokensPath();
+  return parseStoreContent(readSecureHostFileSync(path, MAX_STORE_BYTES));
+}
+
 function serializeStore(tokens: StoredApiTokenRecord[]): string {
   const payload: StoredApiTokenFile = { version: STORE_VERSION, tokens };
   return `${JSON.stringify(payload, null, 2)}\n`;
 }
 
-function toPublicRecord(rec: StoredApiTokenRecord, now: number): ApiTokenPublicRecord {
+export function toApiTokenPublicRecord(
+  rec: Pick<StoredApiTokenRecord, 'id' | 'name' | 'tokenHint' | 'scopes' | 'createdAt' | 'expiresAt' | 'revokedAt'>,
+  now: number,
+): ApiTokenPublicRecord {
   let status: ApiTokenStatus = 'active';
   if (rec.revokedAt !== null) status = 'revoked';
   else if (rec.expiresAt !== null && rec.expiresAt <= now) status = 'expired';
@@ -233,6 +261,8 @@ function toPublicRecord(rec: StoredApiTokenRecord, now: number): ApiTokenPublicR
     status,
   };
 }
+
+const toPublicRecord = toApiTokenPublicRecord;
 
 function isInactiveRecord(rec: StoredApiTokenRecord, now: number): boolean {
   return rec.revokedAt !== null || (rec.expiresAt !== null && rec.expiresAt <= now);
@@ -373,7 +403,7 @@ export function extractBearerToken(header: string | string[] | undefined): strin
   return trimmed.replace(/^bearer(?:\s+|$)/i, '').trim();
 }
 
-function parseTokenIdFromBearer(token: string): string | null {
+export function parseTokenIdFromBearer(token: string): string | null {
   if (!token.startsWith(API_TOKEN_PREFIX) || token.length > MAX_BEARER_LEN) return null;
   const rest = token.slice(API_TOKEN_PREFIX.length);
   const sep = rest.indexOf('_', 4); // skip `tok_`
@@ -502,17 +532,14 @@ export function decideApiTokenAuth(opts: {
  * - Valid Bearer hitting an out-of-scope or forbidden route → `{ kind: 'deny403', error }`.
  * - Valid Bearer on an allowed route → `{ kind: 'allow', token, authSessionId, allowOwnerActor }`.
  */
-export function resolveApiTokenRequestGate(opts: {
-  method: string;
-  pathname: string;
-  authorizationHeader: string | string[] | undefined;
-  tokensPath?: string;
-  now?: () => number;
-}): ApiTokenRequestGateResult {
-  const bearer = extractBearerToken(opts.authorizationHeader);
-  if (bearer === undefined) return { kind: 'none' };
-  const verified = verifyApiToken(bearer, { tokensPath: opts.tokensPath, now: opts.now });
+function gateFromVerifiedResult(
+  verified: VerifyApiTokenResult,
+  opts: { method: string; pathname: string; treatStoreErrorAs503: boolean },
+): ApiTokenRequestGateResult {
   if (!verified.ok) {
+    if (verified.reason === 'store_error' && opts.treatStoreErrorAs503) {
+      return { kind: 'deny503', error: 'api_token_store_unavailable' };
+    }
     const error = verified.reason === 'revoked'
       ? 'api_token_revoked'
       : verified.reason === 'expired'
@@ -540,6 +567,54 @@ export function resolveApiTokenRequestGate(opts: {
   };
 }
 
+export function resolveApiTokenRequestGate(opts: {
+  method: string;
+  pathname: string;
+  authorizationHeader: string | string[] | undefined;
+  tokensPath?: string;
+  now?: () => number;
+}): ApiTokenRequestGateResult {
+  const bearer = extractBearerToken(opts.authorizationHeader);
+  if (bearer === undefined) return { kind: 'none' };
+  const verified = verifyApiToken(bearer, { tokensPath: opts.tokensPath, now: opts.now });
+  return gateFromVerifiedResult(verified, {
+    method: opts.method,
+    pathname: opts.pathname,
+    treatStoreErrorAs503: false,
+  });
+}
+
+/**
+ * Async variant used in multi-replica (`primary`) mode when scoped API tokens
+ * are backed by a durable cluster store. Preserves identical fail-closed auth
+ * decisions while surfacing durable storage outages as 503 so clients can retry.
+ */
+export async function resolveApiTokenRequestGateAsync(opts: {
+  method: string;
+  pathname: string;
+  authorizationHeader: string | string[] | undefined;
+  backend?: ApiTokenBackend;
+  tokensPath?: string;
+  now?: () => number;
+}): Promise<ApiTokenRequestGateResult> {
+  if (!opts.backend) {
+    return resolveApiTokenRequestGate(opts);
+  }
+  const bearer = extractBearerToken(opts.authorizationHeader);
+  if (bearer === undefined) return { kind: 'none' };
+  let verified: VerifyApiTokenResult;
+  try {
+    verified = await opts.backend.verify(bearer);
+  } catch {
+    verified = { ok: false, reason: 'store_error' };
+  }
+  return gateFromVerifiedResult(verified, {
+    method: opts.method,
+    pathname: opts.pathname,
+    treatStoreErrorAs503: true,
+  });
+}
+
 async function readSmallJsonObject(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let total = 0;
@@ -555,6 +630,14 @@ async function readSmallJsonObject(req: IncomingMessage): Promise<Record<string,
     throw new Error('json_object_required');
   }
   return parsed as Record<string, unknown>;
+}
+
+function isStoreUnavailableError(err: unknown): boolean {
+  return Boolean(
+    err
+    && typeof err === 'object'
+    && (err as { code?: unknown }).code === 'store_unavailable',
+  );
 }
 
 /**
@@ -573,6 +656,7 @@ export async function handleDashboardApiTokensRoute(
   deps: {
     legacyOwner: boolean;
     csrfValid: () => boolean;
+    backend?: ApiTokenBackend;
     tokensPath?: string;
     onRevoked?: (tokenId: string) => void | Promise<void>;
     now?: () => number;
@@ -591,10 +675,13 @@ export async function handleDashboardApiTokensRoute(
   const method = (req.method ?? 'GET').toUpperCase();
   if (isCollection && method === 'GET') {
     try {
-      const tokens = listApiTokens({ tokensPath: deps.tokensPath, now: deps.now });
+      const tokens = deps.backend
+        ? await deps.backend.list()
+        : listApiTokens({ tokensPath: deps.tokensPath, now: deps.now });
       jsonRes(res, 200, { ok: true, tokens, supportedScopes: [...API_TOKEN_SCOPES] });
     } catch (err: any) {
-      jsonRes(res, 500, { ok: false, error: 'token_store_unavailable', message: err?.message ?? 'failed to load tokens' });
+      const status = deps.backend && isStoreUnavailableError(err) ? 503 : 500;
+      jsonRes(res, status, { ok: false, error: 'token_store_unavailable', message: err?.message ?? 'failed to load tokens' });
     }
     return true;
   }
@@ -610,31 +697,50 @@ export async function handleDashboardApiTokensRoute(
       return true;
     }
     try {
-      const created = createApiToken({
-        name: String(body.name ?? ''),
-        scopes: body.scopes,
-        ttl: Object.hasOwn(body, 'ttl') ? body.ttl : body.ttlMs,
-        tokensPath: deps.tokensPath,
-        now: deps.now,
-      });
+      const ttlInput = Object.hasOwn(body, 'ttl') ? body.ttl : body.ttlMs;
+      const created = deps.backend
+        ? await deps.backend.create({
+            name: String(body.name ?? ''),
+            scopes: body.scopes,
+            ttl: ttlInput,
+          })
+        : createApiToken({
+            name: String(body.name ?? ''),
+            scopes: body.scopes,
+            ttl: ttlInput,
+            tokensPath: deps.tokensPath,
+            now: deps.now,
+          });
       jsonRes(res, 201, { ok: true, token: created.token, record: created.record });
     } catch (err: any) {
-      jsonRes(res, 400, { ok: false, error: 'invalid_token_request', message: err?.message ?? 'invalid token request' });
+      if (isStoreUnavailableError(err)) {
+        jsonRes(res, 503, { ok: false, error: 'token_store_unavailable', message: err?.message ?? 'token store unavailable' });
+      } else {
+        jsonRes(res, 400, { ok: false, error: 'invalid_token_request', message: err?.message ?? 'invalid token request' });
+      }
     }
     return true;
   }
 
   if (itemMatch && method === 'DELETE') {
     if (!deps.csrfValid()) return true;
-    const tokenId = decodeURIComponent(itemMatch[1]);
+    let tokenId: string;
     try {
-      const result = revokeApiToken({ id: tokenId, tokensPath: deps.tokensPath, now: deps.now });
+      tokenId = decodeURIComponent(itemMatch[1]);
+    } catch {
+      jsonRes(res, 400, { ok: false, error: 'invalid_token_id', message: 'invalid token id' });
+      return true;
+    }
+    try {
+      const result = deps.backend
+        ? await deps.backend.revoke(tokenId)
+        : revokeApiToken({ id: tokenId, tokensPath: deps.tokensPath, now: deps.now });
       if (!result.found) {
         jsonRes(res, 404, { ok: false, error: 'token_not_found', id: tokenId });
         return true;
       }
       // alreadyRevoked must publish too: an earlier attempt may have changed the
-      // token file but failed before its durable cluster-revocation intent.
+      // token record but failed before its durable cluster-revocation intent.
       try {
         await deps.onRevoked?.(tokenId);
       } catch {
@@ -643,7 +749,11 @@ export async function handleDashboardApiTokensRoute(
       }
       jsonRes(res, 200, { ok: true, ...result });
     } catch (err: any) {
-      jsonRes(res, 400, { ok: false, error: 'invalid_token_id', message: err?.message ?? 'invalid token id' });
+      if (isStoreUnavailableError(err)) {
+        jsonRes(res, 503, { ok: false, error: 'token_store_unavailable', id: tokenId, message: err?.message ?? 'token store unavailable' });
+      } else {
+        jsonRes(res, 400, { ok: false, error: 'invalid_token_id', message: err?.message ?? 'invalid token id' });
+      }
     }
     return true;
   }

@@ -980,6 +980,11 @@ describe('POST /api/current-execution', () => {
             expect(result).toMatchObject({ status: 403, body: {
               reason: scenario === 'worker replaced' ? 'lineage_unproven' : 'bytecloud_region_authorization_required',
             } });
+            // The re-authorization refusal carries the generic credentials
+            // page; the lineage refusal must not invent one.
+            expect(result.body.authorizeUrl).toBe(
+              scenario === 'reauth required' ? 'https://platform.example.test/credentials' : undefined,
+            );
             expect(result.body.env).toBeUndefined();
             expect(published()).toBe(initial);
             return;
@@ -1096,6 +1101,7 @@ describe('POST /api/current-execution', () => {
       const response = await fetchIdentity();
       if (requiresAuthorization) {
         expect(response).toMatchObject({ status: 403, body: { reason: 'codebase_grant_authorization_required' } });
+        expect(response.body.authorizeUrl).toBe('https://platform.example.test/credentials');
         expect(response.body.env).toBeUndefined();
         expect(envFor('codebase')).toContain(`CODEBASE_CLI_USER_JWT='${originalCode}'`);
         expect(await fetchIdentity()).toEqual(response);

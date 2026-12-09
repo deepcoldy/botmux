@@ -293,6 +293,22 @@ async function fixture(reply: (...args: any[]) => Promise<string>, journaled = f
   return { ds, controller, ref, current, old, execution, middle, worker, msg, sessionReply, sent, run };
 }
 describe('contentful historical Codex App settlement delivery', () => {
+  it('renders and acknowledges one native rate-limit notice across a signed final replay', async () => {
+    const h = await fixture(async () => 'om_rate_notice', true);
+    const msg = { ...h.msg, content: 'provider diagnostic', turnFailed: true,
+      turnFailureCode: 'codex_app_turn_failed', codexAppRateLimitRetryLabel: '5-10 min' };
+    const pending = h.run(msg);
+    await vi.waitFor(() => expect(h.sessionReply).toHaveBeenCalledOnce());
+    await pending;
+    expect(h.sent).toHaveBeenCalledWith(expect.objectContaining({ requestId: 'persist-old', ok: true }));
+    const origin = { ...msg.sessionContract, sequence: 2, eventId: `${msg.sessionContract.producer.workerId}:2` };
+    await h.run({ ...msg, sessionContract: origin, sessionOutputOrigin: origin,
+      codexAppSettlement: { ...msg.codexAppSettlement, requestId: 'replay-rate' } });
+    expect(h.sessionReply).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(h.sessionReply.mock.calls[0]?.[1])).toContain('5-10 min');
+    expect(h.sent).toHaveBeenCalledWith(expect.objectContaining({ requestId: 'replay-rate', ok: true }));
+  });
+
   it.each([false, true])('settles a withdrawn reply once and delivers the next answer (journaled=%s)', async journaled => {
     const h = await fixture(async () => 'om_next_answer', journaled);
     h.sessionReply.mockRejectedValueOnce(new MessageWithdrawnError('om_root'));

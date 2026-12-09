@@ -37,6 +37,7 @@ import {
   resetTerminalProxy,
 } from '../src/core/terminal-url.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { recordWorkerCliInputBacklog } from '../src/core/cli-input-backlog.js';
 
 function makeDs(overrides: Partial<DaemonSession> = {}): DaemonSession {
   return {
@@ -99,6 +100,24 @@ describe('attention signals', () => {
     expect(deriveSessionTaskStatus(row, 1200)).toEqual({
       kind: 'needs_you', reason: 'attention', detail: '缺生产库权限', at: 1100,
     });
+  });
+
+  it('exposes live queued input separately from parked-session queued state', () => {
+    const worker = {} as any;
+    const ds = makeDs({ worker, workerReady: true, cliReady: true, lastScreenStatus: 'idle' });
+    recordWorkerCliInputBacklog(worker, { pending: true });
+    try {
+      const row = composeRowFromActive(ds, { includeTokenUsage: false });
+      expect(row).toMatchObject({ status: 'idle', queued: false, inputPending: true });
+      expect(row.waiting).toMatchObject({ reason: 'cli_input' });
+
+      recordWorkerCliInputBacklog(worker, { pending: false });
+      const drained = composeRowFromActive(ds, { includeTokenUsage: false });
+      expect(drained.inputPending).toBeUndefined();
+      expect(drained.waiting).toBeNull();
+    } finally {
+      recordWorkerCliInputBacklog(worker, { pending: false });
+    }
   });
 
   it('composeRowFromActive exposes live background work for the kanban keep-on-board rule', () => {

@@ -94,11 +94,24 @@ const GUIDANCE: Record<IdentityRefusalReason, { cause: string; next: string }> =
   },
 };
 
-export function identityRefusalLines(tool: string, code: string, reason: IdentityRefusalReason): string[] {
+export function identityRefusalLines(
+  tool: string,
+  code: string,
+  reason: IdentityRefusalReason,
+  options?: { authorizeUrl?: string },
+): string[] {
   const guidance = GUIDANCE[reason] ?? GUIDANCE.unspecified;
+  const authorizeUrl = (reason === 'bytecloud_region_authorization_required'
+    || reason === 'codebase_grant_authorization_required')
+    ? options?.authorizeUrl : undefined;
+  const next = authorizeUrl
+    // Function replacer: a URL path may contain `$&`/`$'` etc., which a string
+    // replacement would interpret as substitution patterns.
+    ? guidance.next.replace('平台凭据页', () => `平台凭据页（${authorizeUrl}）`)
+    : guidance.next;
   return [
     `botmux: ${code} [reason=${reason}]`,
     `botmux: ${tool} 未执行：${guidance.cause}`,
-    `botmux: 下一步：${guidance.next}`,
+    `botmux: 下一步：${next}`,
   ];
 }

@@ -1,13 +1,22 @@
-import { homedir } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { join } from 'node:path';
 import {
   API_TOKEN_SCOPES,
   DEFAULT_API_TOKEN_SCOPES,
+  apiTokenAuthSessionId,
   createApiToken,
   listApiTokens,
   resolveApiTokensPath,
   revokeApiToken,
+  type ApiTokenBackend,
 } from '../dashboard/api-tokens.js';
+import {
+  coordinationModeIsPrimary,
+  initializeDurableCoordinationRuntime,
+  type DurableCoordinationRuntime,
+} from '../services/durable-coordination-runtime.js';
+import { createDurableApiTokenStore, migrateLocalApiTokensIntoDurable } from '../services/durable-api-token-store.js';
+import { createDurableDashboardSessionStore } from '../services/durable-dashboard-session.js';
 import { callDashboard } from './dashboard-endpoint.js';
 import { config } from '../config.js';
 
@@ -30,6 +39,9 @@ const USAGE = `用法：
 export interface ApiTokenCommandDeps {
   tokensPath?: string;
   botmuxDir?: string;
+  env?: NodeJS.ProcessEnv;
+  backend?: ApiTokenBackend;
+  publishRevocationIntent?: (tokenId: string) => Promise<void>;
   now?: () => number;
   stdout?: (line: string) => void;
   stderr?: (line: string) => void;
@@ -85,6 +97,65 @@ export async function runApiTokenCommand(
     return code;
   };
 
+  let runtime: DurableCoordinationRuntime | undefined;
+  let backend: ApiTokenBackend | undefined = deps.backend;
+  let publishRevocationIntent = deps.publishRevocationIntent;
+
+  const usePrimaryStore = !backend
+    && (deps.env !== undefined || deps.tokensPath === undefined)
+    && coordinationModeIsPrimary(deps.env ?? process.env);
+
+  async function ensurePrimaryBackend(): Promise<boolean> {
+    if (!usePrimaryStore || backend) return true;
+    const initialized = await initializeDurableCoordinationRuntime(deps.env ?? process.env, {
+      allowPrimary: true,
+    });
+    if (!initialized || initialized.mode !== 'primary') {
+      await initialized?.close().catch(() => initialized.terminate());
+      return false;
+    }
+    runtime = initialized;
+    const cliOwnerId = `api-token-cli:${hostname()}:${process.pid}`;
+    backend = createDurableApiTokenStore({
+      store: runtime.store,
+      ownerId: cliOwnerId,
+      now: deps.now,
+    });
+    // Same idempotent local->durable import as the Dashboard startup path, so an
+    // operator running the CLI on a host that still has the legacy local file
+    // upgrades its tokens even before that replica's Dashboard restarts.
+    try {
+      const migration = await migrateLocalApiTokensIntoDurable({
+        store: runtime.store,
+        ownerId: `${cliOwnerId}:migration`,
+        tokensPath,
+        onWarn: message => err(`[token-migration] ${message}`),
+      });
+      if (migration.imported > 0) {
+        err(`已将本机 .api-tokens.json 的 ${migration.imported} 个 token 迁移到集群存储（已存在 ${migration.existing}，失败 ${migration.failed}）`);
+      }
+    } catch (migrationError) {
+      err(`本地 token 迁移未完成（不影响本次命令，可重试）：${migrationError instanceof Error ? migrationError.message : String(migrationError)}`);
+    }
+    if (!publishRevocationIntent) {
+      const sessionStore = createDurableDashboardSessionStore({
+        store: runtime.store,
+        ownerId: cliOwnerId,
+        now: deps.now,
+      });
+      publishRevocationIntent = async (tokenId: string) => {
+        const outcome = await sessionStore.writeRevocation({
+          authSessionId: apiTokenAuthSessionId(tokenId),
+          reason: 'logout',
+        });
+        if (outcome.kind !== 'written') {
+          throw new Error(`durable revocation intent write rejected (${outcome.kind})`);
+        }
+      };
+    }
+    return true;
+  }
+
   try {
     if (sub === 'create') {
       let name = '';
@@ -108,13 +179,18 @@ export async function runApiTokenCommand(
       if (!name.trim()) {
         return emitError('必须通过 --name <名称> 指定 token 名称', 2);
       }
-      const created = createApiToken({
-        name,
-        scopes,
-        ttl,
-        tokensPath,
-        now: deps.now,
-      });
+      if (!(await ensurePrimaryBackend())) {
+        return emitError('BOTMUX_COORDINATION_MODE=primary 协调存储不可用', 1);
+      }
+      const created = backend
+        ? await backend.create({ name, scopes, ttl })
+        : createApiToken({
+            name,
+            scopes,
+            ttl,
+            tokensPath,
+            now: deps.now,
+          });
       if (jsonOutput) {
         out(JSON.stringify({ ok: true, token: created.token, record: created.record }, null, 2));
       } else {
@@ -137,7 +213,12 @@ export async function runApiTokenCommand(
       if (filtered.length > 0) {
         return emitError(`未知参数：${filtered[0]}`, 2);
       }
-      const tokens = listApiTokens({ tokensPath, now: deps.now });
+      if (!(await ensurePrimaryBackend())) {
+        return emitError('BOTMUX_COORDINATION_MODE=primary 协调存储不可用', 1);
+      }
+      const tokens = backend
+        ? await backend.list()
+        : listApiTokens({ tokensPath, now: deps.now });
       if (jsonOutput) {
         out(JSON.stringify({ ok: true, tokens, supportedScopes: [...API_TOKEN_SCOPES] }, null, 2));
         return 0;
@@ -163,9 +244,24 @@ export async function runApiTokenCommand(
       if (!id || filtered.length !== 1) {
         return emitError('用法：botmux token revoke <token-id> [--json]', 2);
       }
-      const result = revokeApiToken({ id, tokensPath, now: deps.now });
+      if (!(await ensurePrimaryBackend())) {
+        return emitError('BOTMUX_COORDINATION_MODE=primary 协调存储不可用', 1);
+      }
+      const result = backend
+        ? await backend.revoke(id)
+        : revokeApiToken({ id, tokensPath, now: deps.now });
       if (!result.found) {
         return emitError(`未找到 API Token：${id}`, 1);
+      }
+      if (publishRevocationIntent) {
+        try {
+          await publishRevocationIntent(result.id);
+        } catch (syncError: any) {
+          return emitError(
+            `API Token ${result.id} 已吊销，但跨副本撤销广播失败（可重试 revoke）：${syncError?.message ?? String(syncError)}`,
+            1,
+          );
+        }
       }
       await (deps.notifyRevoked ? deps.notifyRevoked() : defaultNotifyRevoked(botmuxDir));
       if (jsonOutput) {
@@ -181,5 +277,9 @@ export async function runApiTokenCommand(
     return emitError(`未知子命令：${sub}（可用：create | list | revoke）`, 2);
   } catch (e: any) {
     return emitError(e?.message ?? String(e), 1);
+  } finally {
+    if (runtime) {
+      await runtime.close().catch(() => runtime?.terminate());
+    }
   }
 }

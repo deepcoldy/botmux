@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
@@ -7,6 +7,7 @@ import {
   MemoryProviderUuidRegistry,
   PROVIDER_UUID_REGISTRY_TTL_MS,
   SqliteProviderUuidRegistry,
+  __testOnly_setProviderUuidRegistryHooks,
   buildProviderLineageKey,
   isCorruptSqliteOpenError,
   lineageKeyForRenderedContent,
@@ -186,6 +187,147 @@ describe('SqliteProviderUuidRegistry', () => {
     expect(existsSync(dirPath)).toBe(true);
     expect(readdirSync(dir).some(name => name.includes('.corrupt-'))).toBe(false);
   });
+
+  it('survives the peer-rename ENOENT window between failed open and the file-kind gate', () => {
+    // Deterministic replica of the race that killed one child in the 6-process
+    // storm on a loaded self-hosted runner (CI run 48294813953, bun shard
+    // 1/3: child exited 1 with "file is not a database" rethrown). The elected
+    // recovery peer has renamed the corrupt main file away but not yet
+    // recreated it. A pre-lock stat saw ENOENT and rethrew; the recovery must
+    // instead take the lock and recreate a healthy registry.
+    const dbPath = join(dir, 'catch-window.sqlite');
+    writeFileSync(dbPath, 'not a sqlite database '.repeat(64));
+    let hookCalls = 0;
+    __testOnly_setProviderUuidRegistryHooks({
+      afterCorruptOpenCatch: p => {
+        hookCalls += 1;
+        renameSync(p, `${p}.corrupt-peer`);
+      },
+    });
+    let store: SqliteProviderUuidRegistry | undefined;
+    try {
+      store = SqliteProviderUuidRegistry.open(dbPath);
+      store.bindOrGet({ lineageKey: 'window-lineage', providerUuid: 'bts_window_seed', ledgerId: 'L' });
+    } finally {
+      __testOnly_setProviderUuidRegistryHooks(undefined);
+      store?.close();
+    }
+    expect(hookCalls).toBe(1);
+    expect(existsSync(dbPath)).toBe(true);
+    expect(existsSync(`${dbPath}.corrupt-peer`)).toBe(true);
+
+    const reopened = SqliteProviderUuidRegistry.open(dbPath);
+    stores.push(reopened);
+    try {
+      expect(reopened.get('window-lineage')?.providerUuid).toBe('bts_window_seed');
+    } finally {
+      reopened.close();
+      stores.pop();
+    }
+  });
+
+  it('converges distinct candidates when a recovery renames main while another process creates (two-process split)', async () => {
+    // Deterministic replica of a deeper recovery interleaving found by an
+    // independent two-process probe: the recoverer renames the corrupt main DB and
+    // pauses BEFORE moving -wal/-shm; a lock-free opener materializes a fresh
+    // DB and binds a different candidate; the recoverer then renames the
+    // opener's live WAL/SHM, so the two senders mint different UUIDs for one
+    // lineage. With every open serialized by the quarantine mutex the opener
+    // cannot create during the pause, so both candidates converge.
+    const dbPath = join(dir, 'split.sqlite');
+    writeFileSync(dbPath, 'not a sqlite database '.repeat(64));
+    const f = (name: string) => join(dir, name);
+    const waitForFile = async (name: string, timeoutMs: number): Promise<boolean> => {
+      const deadline = Date.now() + timeoutMs;
+      while (!existsSync(f(name))) {
+        if (Date.now() > deadline) return false;
+        await new Promise(resolve => setTimeout(resolve, 40));
+      }
+      return true;
+    };
+    const outcomeOf = (ch: ReturnType<typeof spawnTsEvalWithRepoImports>) => new Promise<{ code: number | null; err: string }>(resolve => {
+      let err = '';
+      ch.stderr?.on('data', d => { err += String(d); });
+      ch.on('close', code => resolve({ code, err }));
+      ch.on('error', e => resolve({ code: -1, err: String(e) }));
+    });
+
+    const holderSource = `
+      import { writeFileSync, existsSync } from 'node:fs';
+      import { join } from 'node:path';
+      import { SqliteProviderUuidRegistry, __testOnly_setProviderUuidRegistryHooks } from './src/services/provider-uuid-registry.js';
+      const dir = process.env.PROBE_DIR;
+      const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+      __testOnly_setProviderUuidRegistryHooks({
+        afterMainRename: () => {
+          writeFileSync(join(dir, 'holder-window'), '1');
+          const deadline = Date.now() + 20000;
+          while (Date.now() < deadline && !existsSync(join(dir, 'release-holder'))) sleep(50);
+        },
+      });
+      const store = SqliteProviderUuidRegistry.open(join(dir, 'split.sqlite'));
+      const binding = store.bindOrGet({ lineageKey: 'split-lineage', providerUuid: 'bts_holder', ledgerId: 'L' });
+      writeFileSync(join(dir, 'holder-result'), binding.providerUuid);
+      const exitDeadline = Date.now() + 20000;
+      while (Date.now() < exitDeadline && !existsSync(join(dir, 'holder-exit'))) sleep(50);
+      store.close();
+    `;
+    const openerSource = `
+      import { writeFileSync, existsSync } from 'node:fs';
+      import { join } from 'node:path';
+      import { SqliteProviderUuidRegistry } from './src/services/provider-uuid-registry.js';
+      const dir = process.env.PROBE_DIR;
+      const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+      writeFileSync(join(dir, 'opener-start'), '1');
+      const store = SqliteProviderUuidRegistry.open(join(dir, 'split.sqlite'));
+      const binding = store.bindOrGet({ lineageKey: 'split-lineage', providerUuid: 'bts_opener', ledgerId: 'L' });
+      writeFileSync(join(dir, 'opener-result'), binding.providerUuid);
+      const exitDeadline = Date.now() + 20000;
+      while (Date.now() < exitDeadline && !existsSync(join(dir, 'opener-exit'))) sleep(50);
+      store.close();
+    `;
+
+    const env = { ...process.env, PROBE_DIR: dir };
+    const holder = spawnTsEvalWithRepoImports(holderSource, { env, stdio: ['ignore', 'ignore', 'pipe'] });
+    const holderDone = outcomeOf(holder);
+    expect(await waitForFile('holder-window', 20_000)).toBe(true);
+
+    const opener = spawnTsEvalWithRepoImports(openerSource, { env, stdio: ['ignore', 'ignore', 'pipe'] });
+    const openerDone = outcomeOf(opener);
+    expect(await waitForFile('opener-start', 20_000)).toBe(true);
+
+    // On a lock-free fast path the already-booted opener creates and binds
+    // within milliseconds while the holder is paused. On the fixed code the
+    // opener blocks on the mutex and produces no result yet; either way we
+    // release the holder after this short bounded window.
+    await waitForFile('opener-result', 1_500);
+    writeFileSync(f('release-holder'), '1');
+
+    expect(await waitForFile('opener-result', 20_000)).toBe(true);
+    expect(await waitForFile('holder-result', 20_000)).toBe(true);
+    const holderUuid = readFileSync(f('holder-result'), 'utf8').trim();
+    const openerUuid = readFileSync(f('opener-result'), 'utf8').trim();
+
+    // Release the live connections so both children exit cleanly.
+    writeFileSync(f('opener-exit'), '1');
+    writeFileSync(f('holder-exit'), '1');
+    const [holderOut, openerOut] = await Promise.all([holderDone, openerDone]);
+    expect(holderOut.code, holderOut.err.slice(-800)).toBe(0);
+    expect(openerOut.code, openerOut.err.slice(-800)).toBe(0);
+
+    expect(['bts_holder', 'bts_opener']).toContain(holderUuid);
+    // The split bug returned two different UUIDs; the mutex fix must converge.
+    expect(openerUuid).toBe(holderUuid);
+
+    const reopened = SqliteProviderUuidRegistry.open(dbPath);
+    stores.push(reopened);
+    try {
+      expect(reopened.get('split-lineage')?.providerUuid).toBe(holderUuid);
+    } finally {
+      reopened.close();
+      stores.pop();
+    }
+  }, 60_000);
 
   it('serializes concurrent corrupt-DB recovery across processes (P3 lock regression)', async () => {
     // Kimi P3 (review 6253286726): without the cross-process quarantine lock

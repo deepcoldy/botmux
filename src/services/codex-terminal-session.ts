@@ -2,7 +2,7 @@ import type { PtyHandle, SessionRenameSurface } from '../adapters/cli/types.js';
 import { findCodexRolloutSetByPid } from './codex-transcript.js';
 import { stripAnsiScreenText } from '../utils/idle-detector.js';
 import { detectCodexComposerState } from './codex-composer-state.js';
-import { composerTextKey } from '../utils/composer-text-key.js';
+import { nativeSessionRenameCommandMatches } from '../utils/session-rename-text.js';
 import { detectCodexChoiceModal } from '../utils/codex-choice-modal.js';
 import { hasCodexComposerBorders } from '../utils/codex-composer-border.js';
 
@@ -197,7 +197,6 @@ export function codexSessionRenameSurface(
   if (nativeState === 'empty') {
     return CODEX_ACTIVE_BUSY_PATTERN.test(neighborhood) ? 'occupied' : 'settled';
   }
-  const wanted = composerTextKey(command);
   for (let end = composer + 1; end < rows.length; end++) {
     if (codexNativeFooterRows(codexComposerFooterRows(rows.slice(end))) === undefined) continue;
     const composerText = rows[composer]!.replace(/^\s*[›»]/, '').trim();
@@ -216,7 +215,7 @@ export function codexSessionRenameSurface(
       // turn is occupied; unfamiliar chrome stays unknown, never hard-blocked.
       return CODEX_ACTIVE_BUSY_PATTERN.test(neighborhood) ? 'occupied' : 'unknown';
     }
-    return composerTextKey(body) === wanted ? 'unsubmitted' : 'blocked';
+    return nativeSessionRenameCommandMatches(body, command) ? 'unsubmitted' : 'blocked';
   }
   if (nativeState === 'draft') return 'blocked';
   return CODEX_ACTIVE_BUSY_PATTERN.test(neighborhood) ? 'occupied' : 'unknown';

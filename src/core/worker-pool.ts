@@ -107,6 +107,8 @@ import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-prog
 import { sessionExecutionActivity } from './session-execution-activity.js';
 import { streamCardExecutionLabel } from './stream-card-activity.js';
 import { sessionWaiting, recordMemoryWaiting, clearMemoryWaiting } from './session-waiting.js';
+import { clearWorkerCliInputBacklog, hasReportedCliInputBacklog, recordWorkerCliInputBacklog } from './cli-input-backlog.js';
+export { recordWorkerCliInputBacklog } from './cli-input-backlog.js';
 import { sessionWaitingMatchesCardStatus } from './session-wait-state.js';
 import { listPendingAsks } from './ask-broker.js';
 import { isHookPermissionAsk } from './ask-hook/types.js';
@@ -3585,7 +3587,7 @@ function publishExecutionActivityPatch(ds: DaemonSession): void {
 
 function publishWaitingPatch(ds: DaemonSession): void {
   dashboardEventBus.publish({ type: 'session.update', body: { sessionId: ds.session.sessionId,
-    patch: { waiting: sessionWaiting(ds) ?? null } } });
+    patch: { waiting: sessionWaiting(ds) ?? null, inputPending: hasReportedCliInputBacklog(ds) } } });
 }
 
 function backgroundOnlyPatch(ds: DaemonSession): { backgroundOnly: true | null } {
@@ -19253,13 +19255,9 @@ export function protectedMcpCallHoldUntil(ds: DaemonSession, now: number): numbe
   return deadline !== undefined && deadline > now ? deadline : undefined;
 }
 
-type WorkerCliInputBacklog = Omit<Extract<WorkerToDaemon, { type: 'cli_input_backlog' }>, 'type'>;
-
-/** Latest `cli_input_backlog` each worker reported while it was the live
- * generation. Keyed by the process, so a replacement never inherits it. Reports
- * after retirement are ignored: tearing down the CLI fails the write in flight,
- * which must not erase the turn that write was carrying. */
-const workerCliInputBacklogs = new WeakMap<ChildProcess, WorkerCliInputBacklog>();
+/** Latest `cli_input_backlog` is stored by worker process in
+ * cli-input-backlog.ts so both lifecycle guards and display projections read
+ * the same generation-local fact. */
 
 /** TurnIds whose `turn_input_committed` ACK the daemon observed from this exact
  *  worker, including ACKs that drained after it retired (the stale-message
@@ -19492,24 +19490,13 @@ function recordWorkerCommittedTurn(worker: ChildProcess, turnId: string): void {
   committed.add(turnId);
 }
 
-export function recordWorkerCliInputBacklog(worker: ChildProcess, backlog: WorkerCliInputBacklog): void {
-  if (!backlog.pending && !backlog.writingTurnId) {
-    workerCliInputBacklogs.delete(worker);
-    return;
-  }
-  workerCliInputBacklogs.set(worker, {
-    pending: backlog.pending,
-    ...(backlog.writingTurnId ? { writingTurnId: backlog.writingTurnId } : {}),
-  });
-}
-
 /** Input delivered to this session that its CLI has not taken yet: an ordinary
  * IM turn the worker has not committed, or the live worker's own report.
  * Reclaiming the worker now would destroy that input together with the CLI.
  * Both signals are exact receipts; neither is a recency guess. */
 export function hasUnacceptedCliInput(ds: DaemonSession): boolean {
   if (hasPendingOrdinaryImDelivery(ds)) return true;
-  return !!ds.worker && workerCliInputBacklogs.get(ds.worker)?.pending === true;
+  return hasReportedCliInputBacklog(ds);
 }
 
 function ordinaryImDeliveryKey(ds: DaemonSession, turnId: string, workerGeneration: number): string {
@@ -20009,8 +19996,7 @@ function settleWorkerCliInputBacklog(
   worker: ChildProcess,
   options: { notify: boolean; ownedByDeliveryTracker: ReadonlySet<string> },
 ): void {
-  const turnId = workerCliInputBacklogs.get(worker)?.writingTurnId;
-  workerCliInputBacklogs.delete(worker);
+  const turnId = clearWorkerCliInputBacklog(worker)?.writingTurnId;
   const committedTurns = workerCommittedTurnIds.get(worker);
   workerCommittedTurnIds.delete(worker);
   if (!turnId || !options.notify || options.ownedByDeliveryTracker.has(turnId)) return;
@@ -29355,6 +29341,27 @@ function setupWorkerHandlers(
       && sessionController.store.execution(sessionController.ref, openingExecution.executionId)?.phase === 'queued') return turnId;
     return undefined;
   };
+  const provenCodexAppRateLimitTurn = (
+    frame: Extract<WorkerToDaemon, { type: 'screen_update' }>,
+  ): string | undefined => {
+    const { turnId, dispatchAttempt, codexAppSteerDispatchId } = frame;
+    if (!turnId) return undefined;
+    const highWater = ds.turnDispatchAttemptHighWater;
+    if (highWater?.turnId === turnId && highWater.dispatchAttempt !== dispatchAttempt) return undefined;
+    const admitted = sessionController?.admittedExecution();
+    if (admitted?.turnId === turnId) return admitted.dispatchAttempt === dispatchAttempt ? turnId : undefined;
+    const opening = ds.initConfig?.sessionCommand?.execution;
+    if (sessionController && opening?.turnId === turnId && opening.dispatchAttempt === dispatchAttempt
+        && provenScreenTurnId(turnId, dispatchAttempt)) return turnId;
+    if (!sessionController && ds.currentTurnId === turnId) return turnId;
+    // The ordered steer group can still be displaying the root's capture.
+    // Its real final must match the daemon's prepared FIFO head exactly.
+    const head = ds.session.codexAppDispatchLedger?.[0];
+    if (codexAppSteerDispatchId && head?.state === 'prepared'
+        && head.dispatchId === codexAppSteerDispatchId && head.turnId === turnId
+        && head.dispatchAttempt === dispatchAttempt) return turnId;
+    return undefined;
+  };
   /** Whether a `screen_update` frame's `turnId` may update starting-card health.
    *  Unlike `provenScreenTurnId` (which restricts topic routing to bound/admitted
    *  executions), starting-card health must also observe queued/current/pending
@@ -29428,7 +29435,8 @@ function setupWorkerHandlers(
       ds.lastScreenStatus === 'limited'
       && !!ds.usageLimit
       && usageLimitStateKey(ds.usageLimit) === limitKey);
-    if (ds.rateLimitNotifiedKey !== notifyKey) {
+    // The signed Codex App final already owns the user-facing notice and its delivery receipt.
+    if (limit.source !== 'codex-app-terminal' && ds.rateLimitNotifiedKey !== notifyKey) {
       ds.rateLimitNotifiedKey = notifyKey;
       const notifyBody = tr(
         limit.kind === 'usage' ? 'worker.rate_limit_notify.usage' : 'worker.rate_limit_notify.rate',
@@ -29904,6 +29912,7 @@ function setupWorkerHandlers(
     triggerEdge: UsageLimitTriggerEdge | undefined,
     frameTurnId?: string,
     dispatchAttempt?: number,
+    codexAppTerminalTurn?: string,
   ): void => {
     const limit = ds.usageLimit;
     if (!triggerEdge || ds.lastScreenStatus !== 'limited' || !limit || ds.suppressRecoveryCard) return;
@@ -29912,7 +29921,16 @@ function setupWorkerHandlers(
     const provenTurn = provenScreenTurnId(frameTurnId, dispatchAttempt);
     const admittedExecution = sessionController?.admittedExecution();
     const currentTurn = admittedExecution?.turnId ?? ds.currentTurnId ?? fallbackTurnId(ds, undefined);
-    const turnId = sessionController ? provenTurn ?? currentTurn : currentTurn ?? provenTurn;
+    const turnId = codexAppTerminalTurn ?? (sessionController ? provenTurn ?? currentTurn : currentTurn ?? provenTurn);
+    if (limit.source === 'codex-app-terminal') {
+      // Keep the cooldown visible, but never hand private/older work to a bot in this chat.
+      if (!codexAppTerminalTurn || ds.session.vcMeetingReceiver) return;
+      const entry = ds.session.codexAppDispatchLedger?.find(item =>
+        item.turnId === codexAppTerminalTurn && item.dispatchAttempt === dispatchAttempt);
+      const sink = entry?.deliverySink ?? virtualDeliverySinkForChatId(ds.chatId)
+        ?? codexAppDeliverySinkForTurn(ds, codexAppTerminalTurn, dispatchAttempt);
+      if (sink !== 'lark') return;
+    }
     if (turnId && turnId !== frameTurnId) {
       const latestAttempt = ds.turnDispatchAttemptHighWater;
       const attempt = admittedExecution?.turnId === turnId ? admittedExecution.dispatchAttempt
@@ -31548,6 +31566,10 @@ function setupWorkerHandlers(
       }
       case 'cli_input_backlog': {
         recordWorkerCliInputBacklog(worker, msg);
+        // Queue arrival/drain can change while the CLI remains visibly idle
+        // (for example behind native /rename). Publish the same fact to
+        // Dashboard, observe rows and the waiting card without changing status.
+        publishWaitingStateChange(ds);
         if (!msg.pending) queueMicrotask(() => runPendingSuspendIfSettled(ds, ownsWorkerSession));
         break;
       }
@@ -34206,11 +34228,14 @@ function setupWorkerHandlers(
         // Any real screen frame supersedes the post-terminal fallback: the card
         // is once again driven by live worker evidence.
         if (!ownsLifecycleMutation()) break;
+        const codexAppTerminalTurn = msg.usageLimit?.source === 'codex-app-terminal'
+          ? provenCodexAppRateLimitTurn(msg) : undefined;
+        if (msg.usageLimit?.source === 'codex-app-terminal' && !codexAppTerminalTurn) break;
         // Explicit human work outranks warm-reattach inference. Reset even if an
         // earlier frame already rebound the old marker to this worker generation.
         if (msg.directSubmit === true) resetPromptCacheKeepalive(ds);
         else notePromptCacheKeepalivePersistentReattach(ds, msg.persistentReattach);
-        let screenTurnId = provenScreenTurnId(msg.turnId, msg.dispatchAttempt);
+        let screenTurnId = codexAppTerminalTurn ?? provenScreenTurnId(msg.turnId, msg.dispatchAttempt);
         // Wait for worker init, independently of Web Terminal availability.
         // ZMX intentionally reports ready with port=0, but its plain-history
         // screenshots and idle/status transitions must keep flowing.
@@ -34705,7 +34730,8 @@ function setupWorkerHandlers(
             { owns: ownsLifecycleMutation }).catch(error => logger.warn(`[${t}] reply-card status: ${error.message}`));
         }
 
-        notifyUsageLimitEdge(ul.triggerEdge, msg.turnId, msg.dispatchAttempt);
+        notifyUsageLimitEdge(ul.triggerEdge, msg.turnId, msg.dispatchAttempt,
+          msg.structuredNativeGatewayLimit ? codexAppTerminalTurn : undefined);
 
         // Bot opted out of the streaming card — dashboard SSE above already got
         // the status patch; just don't touch any Lark card. Turn-exact: a
@@ -42393,7 +42419,11 @@ function deliverFinalOutput(
             targetChatId: ds.chatId,
           }
         : undefined;
-      let visibleAssistantText = msg.content;
+      let visibleAssistantText = msg.turnFailed && msg.codexAppRateLimitRetryLabel && !managedReceiver
+        ? tr('worker.rate_limit_notify.rate', {
+            cliName: storedSessionCliDisplayName(ds), retryLabel: msg.codexAppRateLimitRetryLabel,
+          }, localeForBot(ds.larkAppId))
+        : msg.content;
       // A listener-chat @mention is a direct human IM turn. Its normal sink is
       // already plain text, but an existing receiver context may have taught
       // the model the automatic delivery's decision envelope. Do not expose

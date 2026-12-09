@@ -1,5 +1,6 @@
 import { stripAnsiScreenText } from '../../utils/idle-detector.js';
 import { composerTextKey } from '../../utils/composer-text-key.js';
+import { nativeSessionRenameCommandMatches } from '../../utils/session-rename-text.js';
 import { traexQuestionFlowVisible } from '../../utils/traex-question-page.js';
 import { detectCodexChoiceModal } from '../../utils/codex-choice-modal.js';
 import type { ScreenRow } from '../../utils/terminal-cells.js';
@@ -258,7 +259,7 @@ export function traexSessionRenameSurface(screen: string, command: string): Sess
   const draft = traexComposerDraft(screen, { allowBusy: true, requireThreadReady: false });
   if (draft && !TRAEX_EMPTY_COMPOSER_HINTS.has(draft.body)) {
     if (draft.collapsedChars !== undefined) return 'blocked';
-    return composerTextKey(draft.body) === composerTextKey(command) ? 'unsubmitted' : 'blocked';
+    return nativeSessionRenameCommandMatches(draft.body, command) ? 'unsubmitted' : 'blocked';
   }
   if (traexViewportFooterBusy(screen)) return 'occupied';
   return 'unknown';
