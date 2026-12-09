@@ -110,34 +110,42 @@ const isolatedFailureReasons: Record<string, [zh: string, en: string]> = {
   isolated_cli_file_unsupported: ['CLI 凭据文件格式不受支持或超出大小限制。', 'The CLI credential file is unsupported or too large.'],
 };
 
-/** Explain the isolated analyzer failure and direct the owner to its settings. */
-export function buildOncallImprovementFailureCard(error: string, english: boolean, dashboardUrl?: string): string {
-  const reason = isolatedFailureReasons[error]?.[english ? 1 : 0] ?? (english ? `Error: ${error}` : `错误：${error}`);
-  const body = english
-    ? `${reason}\n\nOpen Advanced settings in the Dashboard to check the isolated analyzer or choose OpenAI-compatible HTTP.`
-    : `${reason}\n\n可在 Dashboard 的高级设置中检查隔离分析器，或选择 OpenAI-compatible HTTP。`;
+/** Explain a manual run's outcome or help recover a scheduled isolated failure. */
+export function buildOncallImprovementFailureCard(
+  error: string, english: boolean, dashboardUrl?: string, mode: 'scheduled' | 'manual' = 'scheduled',
+): string {
+  const reason = isolatedFailureReasons[error]?.[english ? 1 : 0];
+  const manual = mode === 'manual';
+  const body = manual
+    ? reason ?? (english ? `The review could not finish (error code: ${error}).` : `本次复盘未能完成（错误码：${error}）。`)
+    : english
+      ? `${reason ?? `Error: ${error}`}\n\nOpen Advanced settings in the Dashboard to check the isolated analyzer or choose OpenAI-compatible HTTP.`
+      : `${reason ?? `错误：${error}`}\n\n可在 Dashboard 的高级设置中检查隔离分析器，或选择 OpenAI-compatible HTTP。`;
+  const title = manual ? (english ? 'Oncall review failed' : 'Oncall 复盘失败')
+    : (english ? 'Oncall self-improvement did not run' : 'Oncall 自我改进没跑成');
+  const linkText = manual ? (english ? 'View progress' : '看进展') : (english ? 'Open settings' : '去设置');
   return JSON.stringify({
     config: { wide_screen_mode: true },
-    header: { template: 'orange', title: { tag: 'plain_text', content: english ? 'Oncall self-improvement did not run' : 'Oncall 自我改进没跑成' } },
+    header: { template: 'orange', title: { tag: 'plain_text', content: title } },
     elements: [
       { tag: 'markdown', content: body },
       ...(dashboardUrl ? [{ tag: 'action', actions: [{
         tag: 'button', type: 'primary', url: dashboardUrl,
-        text: { tag: 'plain_text', content: english ? 'Open settings' : '去设置' },
+        text: { tag: 'plain_text', content: linkText },
       }] }] : []),
     ],
   });
 }
 
-/** Sent once when a manual run starts. Proposals use a separate approval card. */
+/** Sent once when a manual run starts. */
 export function buildOncallImprovementStartedCard(english: boolean, dashboardUrl?: string): string {
   return JSON.stringify({
     config: { wide_screen_mode: true },
     header: { template: 'blue', title: { tag: 'plain_text', content: english ? 'Oncall review started' : 'Oncall 复盘开始了' } },
     elements: [
       { tag: 'markdown', content: english
-        ? 'It usually takes a few minutes. Check the Dashboard for the result. If the review proposes changes, an approval card will arrive here.'
-        : '一般要几分钟，可在 Dashboard 查看结果。有建议时，审批卡会发到这里。' },
+        ? 'It usually takes a few minutes. You’ll get an approval card here if the review proposes changes, or a failure card if the review fails. The Dashboard shows the result.'
+        : '一般要几分钟。有建议时会在这里发审批卡，失败时会告知原因。可在 Dashboard 查看结果。' },
       ...(dashboardUrl ? [{ tag: 'action', actions: [{ tag: 'button', type: 'default', url: dashboardUrl,
         text: { tag: 'plain_text', content: english ? 'View progress' : '看进展' } }] }] : []),
     ],

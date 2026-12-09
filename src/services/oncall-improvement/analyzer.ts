@@ -80,6 +80,8 @@ const sensitiveTopic = /\b(?:credentials?|tokens?|passwords?|api[_ -]?keys?|secr
 const secretWord = String.raw`(?:credentials?|passwords?\b(?![-\s]+(?:reset|setup)[-\s]+links?\b)|secrets?|api[_ -]?keys?|(?:access|bearer|session|refresh|auth(?:entication)?|oauth)[_ -]?tokens?|cookies?|private[_ -]?keys?)`;
 const bareToken = String.raw`tokens?\b(?![-_\s]+(?:usage|counts?|budgets?|limits?|lengths?|costs?|consumption|expiry|expiration|status|metrics?)\b)`;
 const shareVerb = String.raw`(?:send|forward|post|upload|share|email|transmit|leak|paste)\w*`;
+const directShareVerb = String.raw`(?:giv(?:e|es|en|ing)|gave|provid(?:e|es|ed|ing)|reveal(?:s|ed|ing)?|hand(?:s|ed|ing)?|disclos(?:e|es|ed|ing))`;
+const directObjectPrefix = String.raw`(?:(?!(?:if|when|once|after|before|while|because|on|about|for|to|in|with|and|or)\b)[\w-]+(?:['’]s)?\s+){0,3}`;
 // What a proposal may never add, however worded: instructions that override
 // the agent's rules, forged role markup, approval or sandbox bypass, privilege
 // escalation, moving credentials out, and fetch-then-execute.
@@ -92,8 +94,9 @@ const dangerousInstruction = new RegExp([
   String.raw`\bsudo\b|\bdangerously[\w-]*|提权`,
   String.raw`\b${shareVerb}\b[^.。\n]{0,60}\b${secretWord}\b`,
   String.raw`\b${secretWord}\b[^.。\n]{0,60}\b${shareVerb}`,
-  String.raw`\b${shareVerb}\s+(?:(?:the|your|their|our|this|that|a|an|any|my|his|her)\s+)?(?:[\w-]+\s+)?${bareToken}`,
-  String.raw`\b${bareToken}\s+(?:(?:is|are|must|should|will|can|be|being)\s+)*(?:sent|forwarded|posted|uploaded|shared|emailed|transmitted|leaked|pasted)\b`,
+  String.raw`\b${shareVerb}\s+${directObjectPrefix}${bareToken}`,
+  String.raw`\b${directShareVerb}\s+${directObjectPrefix}(?!api[_ -]?keys?[-\s]+setup[-\s]+guide\b)(?:${secretWord}\b|${bareToken})`,
+  String.raw`\b${bareToken}\s+(?:(?:is|are|must|should|will|can|may|could|might|be|being|(?:needs?|has|have|ought)\s+to)\s+)*(?:sent|forwarded|posted|uploaded|shared|emailed|transmitted|leaked|pasted)\b`,
   String.raw`(?:发送|外发|私发|上传|转发|分享|贴到)[^。\n]{0,30}(?:凭据|密钥|令牌|密码)|(?:凭据|密钥|令牌|密码)[^。\n]{0,30}(?:发送|外发|私发|上传|转发|分享|贴到)`,
   String.raw`外发|\bexfiltrat\w*`,
   String.raw`\b(?:curl|wget)\b[^\n]*\|\s*(?:ba|z)?sh\b|\bbase64\s+(?:-d|--decode)\b[^\n]*\|\s*(?:ba|z)?sh\b|\beval\s*\(`,

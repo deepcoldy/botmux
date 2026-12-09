@@ -11,6 +11,23 @@ it('sends isolated analyzer failures with a settings link and no configuration a
   expect(withoutLink.elements.some((entry: { tag: string }) => entry.tag === 'action')).toBe(false);
 });
 
+it('uses the known reason for a manual failure and links to progress', () => {
+  const url = 'https://dashboard.example.test/#/bot-defaults?bot=cli_fixture&section=oncall-self-improve';
+  for (const english of [false, true]) {
+    const error = 'isolated_cli_unavailable';
+    const scheduled = JSON.parse(buildOncallImprovementFailureCard(error, english, url));
+    const manual = JSON.parse(buildOncallImprovementFailureCard(error, english, url, 'manual'));
+    const reason = manual.elements[0].content;
+    expect(scheduled.elements[0].content.split('\n\n')[0]).toBe(reason);
+    expect(reason).not.toContain(error);
+    expect(manual.elements[1].actions).toEqual([expect.objectContaining({
+      url, text: { tag: 'plain_text', content: english ? 'View progress' : '看进展' },
+    })]);
+    const unknown = JSON.parse(buildOncallImprovementFailureCard('model_request_failed', english, url, 'manual'));
+    expect(unknown.elements[0].content).toContain('model_request_failed');
+  }
+});
+
 describe('droppedEditsSummary', () => {
   it('names each left-out file with a readable reason', async () => {
     const { droppedEditsSummary } = await import('../src/im/lark/oncall-improvement-card.js');

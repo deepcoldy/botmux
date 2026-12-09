@@ -73,6 +73,8 @@ export interface ImprovementRun {
   startedAt: number;
   coverage?: ImprovementCoverage;
   error?: string;
+  startedNoticeSent?: true;
+  manualFailureNotice?: { attemptedAt: number; sent?: true };
   /** Where a running run is: reading chats, or files analyzed so far. */
   progress?: { stage: 'reading' | 'analyzing'; done?: number; total?: number };
 }

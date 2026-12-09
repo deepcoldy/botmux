@@ -142,13 +142,17 @@ type RuntimeDeps = {
   notify: (proposal: ImprovementProposal, current: () => boolean) => Promise<string>;
   /** Tell the owner why the isolated analyzer cannot run and direct them to settings. */
   notifyFailure?: (owner: string, error: string, runId: string, current: () => boolean) => Promise<unknown>;
-  notifyStarted?: (owner: string, runId: string, current: () => boolean) => Promise<unknown>;
+  notifyManualFailure?: (owner: string, error: string, runId: string, current: () => boolean) => Promise<unknown>;
+  notifyStarted?: (owner: string, runId: string, current: () => boolean, signal: AbortSignal) => Promise<unknown>;
 };
 
 function stableFailure(error: unknown): string {
   const message = error instanceof Error ? error.message : '';
   return /^[a-z][a-z0-9_]{0,64}$/.test(message) ? message : 'run_failed';
 }
+
+// Feishu deduplicates message UUIDs for one hour. Replay only within that window.
+const noticeUuidWindowMs = 60 * 60_000;
 
 function recoverInterrupted(options: Parameters<typeof recoverImprovement>[0]): boolean {
   const active = options.store.read().proposals.filter(p => p.state === 'applying' || p.state === 'rolling_back');
@@ -167,6 +171,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
   let closed = false;
   let controller: AbortController | undefined;
   let notifying = false;
+  const manualFailuresInFlight = new Set<string>();
   let pairing: { browser: string; owner: string; nonce: string; code: string; until: number; messageId?: string } | undefined;
   let paired: { browser: string; owner: string; until: number } | undefined;
 
@@ -197,6 +202,48 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     return !closed && ctx.available && ctx.config?.enabled === true && ctx.owner === owner
       && ctx.fingerprint === state.authority && epoch === state.configEpoch;
   };
+  const currentRun = (id: string, epoch: number, owner: string, expected: ImprovementRun['state']) => {
+    if (!valid(epoch, owner)) return undefined;
+    const run = store.read().run;
+    return run?.id === id && run.epoch === epoch && run.state === expected ? run : undefined;
+  };
+  async function deliverManualFailure(id: string, epoch: number, owner: string) {
+    if (!deps.notifyManualFailure || manualFailuresInFlight.has(id)) return;
+    const pending = () => {
+      const run = currentRun(id, epoch, owner, 'failed');
+      const receipt = run?.manualFailureNotice;
+      return run?.startedNoticeSent && (!receipt || !receipt.sent && deps.now() - receipt.attemptedAt < noticeUuidWindowMs)
+        ? run : undefined;
+    };
+    const run = pending();
+    if (!run) return;
+    manualFailuresInFlight.add(id);
+    try {
+      await deps.notifyManualFailure(owner, run.error ?? 'run_failed', id, () => {
+        if (!pending()) return false;
+        return store.transaction(state => {
+          const run = state.run;
+          if (run?.id !== id || run.state !== 'failed' || state.configEpoch !== epoch) {
+            return { value: false, changed: false };
+          }
+          if (run.manualFailureNotice) {
+            return { value: !run.manualFailureNotice.sent
+              && deps.now() - run.manualFailureNotice.attemptedAt < noticeUuidWindowMs, changed: false };
+          }
+          run.manualFailureNotice = { attemptedAt: deps.now() };
+          return { value: true };
+        });
+      });
+      store.transaction(state => {
+        const receipt = state.run?.manualFailureNotice;
+        if (state.run?.id !== id || state.run.state !== 'failed' || !receipt || receipt.sent) {
+          return { value: undefined, changed: false };
+        }
+        receipt.sent = true;
+        return { value: undefined };
+      });
+    } finally { manualFailuresInFlight.delete(id); }
+  }
   const draftAuthority = () => {
     const current = scope(), bot = current.bot;
     // 草稿诊断 / 补权 / 授权是在未落盘配置上跑的长链路异步操作。首次配置时没有已保存的
@@ -350,6 +397,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
             if (state.run?.id === oldRun.id && state.run?.state === 'running') state.run.state = 'failed';
             return { value: undefined };
           });
+          void deliverManualFailure(oldRun.id, oldRun.epoch, initial.owner).catch(() => {});
         }
         if (!key && !resume && (dueAt === undefined || dueAt > deps.now()
           || dueAt <= (initial.state.scheduleSince ?? 0) || initial.state.daily[window.date] !== undefined)) {
@@ -371,11 +419,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
         respond(key && currentResume ? { status: 'busy', id: claimed.id } : claimed);
         if (claimed.status !== 'claimed' || !claimed.id) return;
         const runId = claimed.id;
-        const isCurrentRun = (expected: ImprovementRun['state']) => {
-          if (!valid(epoch, owner)) return false;
-          const latest = store.read().run;
-          return latest?.id === runId && latest.state === expected;
-        };
+        const manual = currentResume ? initial.state.daily[oldRun.date] !== oldRun.id : key !== undefined;
         const progress = (next: NonNullable<ImprovementRun['progress']>) => {
           try {
             store.transaction(state => {
@@ -385,14 +429,31 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
             });
           } catch { /* Progress is display only; never fail the run over it. */ }
         };
-        // Tell the owner right away that a manual run began: it takes minutes.
-        if (key !== undefined && !currentResume) void deps.notifyStarted?.(owner, runId, () => isCurrentRun('running'))?.catch(() => {});
+        let startWriteAttempted = false;
+        let startDelivery: Promise<unknown> | undefined;
+        // An interrupted start can reuse the same UUID while the run is still active.
+        if (manual && (!currentResume || !oldRun.startedNoticeSent && deps.now() - oldRun.startedAt < noticeUuidWindowMs)) {
+          startDelivery = deps.notifyStarted?.(owner, runId, () => {
+            const run = currentRun(runId, epoch, owner, 'running');
+            const allowed = !!run && !run.startedNoticeSent && (!currentResume || deps.now() - run.startedAt < noticeUuidWindowMs);
+            if (allowed) startWriteAttempted = true;
+            return allowed;
+          }, signal).then(() => {
+            store.transaction(state => {
+              if (state.run?.id !== runId || state.configEpoch !== epoch
+                || state.run.state !== 'running') {
+                return { value: undefined, changed: false };
+              }
+              state.run.startedNoticeSent = true;
+              return { value: undefined };
+            });
+          }).catch(() => {});
+        }
         progress({ stage: 'reading' });
         try {
           const analyzer = deps.analyzer(settings.analyzer, current.bot, dataDir);
           const targets = readImprovementTargets(appId, dataDir, settings.teamRole, settings.skillPaths.filter(path => applyOptions.allowedSkills().has(path)));
           if (targets.length !== settings.skillPaths.length + Number(settings.teamRole)) throw new Error('skill_not_allowed');
-          const manual = currentResume ? initial.state.daily[oldRun.date] !== oldRun.id : key !== undefined;
           // The next automatic window owns the scheduled boundary itself.
           const end = !manual && dueAt !== undefined ? dueAt - 1 : deps.now();
           const { evidence, coverage } = await deps.collect({ appId, owner, from: window.startAt,
@@ -426,6 +487,9 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
           });
           void deliver().catch(() => {});
         } catch (error) {
+          // If the start card already reached the send path, settle its receipt
+          // first. A restart during that send can then still resume the run.
+          if (startWriteAttempted) await startDelivery;
           const failure = stableFailure(error);
           const output = (error as { analyzerOutput?: unknown } | undefined)?.analyzerOutput;
           if (typeof output === 'string') {
@@ -438,7 +502,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
             if (closed || state.run?.id !== runId || state.run.state !== 'running') return { value: undefined, changed: false };
             state.run.state = valid(epoch, owner) ? 'failed' : 'superseded';
             state.run.error = failure;
-            if (state.run.state !== 'failed') return { value: undefined };
+            if (state.run.state !== 'failed' || manual) return { value: undefined };
             if (settings.analyzer.kind !== 'isolated-cli' || !failure.startsWith('isolated_cli_')) {
               delete state.failureNotice;
               return { value: undefined };
@@ -448,9 +512,10 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
             }
             return { value: state.failureNotice.sent ? undefined : state.failureNotice.runId };
           });
+          if (manual) void deliverManualFailure(runId, epoch, owner).catch(() => {});
           // Reuse the delivery ID on retry. A failed send must not silence later runs.
           if (noticeId) {
-            void deps.notifyFailure?.(owner, failure, noticeId, () => isCurrentRun('failed')).then(() => {
+            void deps.notifyFailure?.(owner, failure, noticeId, () => !!currentRun(runId, epoch, owner, 'failed')).then(() => {
               store.transaction(state => {
                 const notice = state.failureNotice;
                 if (notice?.runId !== noticeId || notice.sent) return { value: undefined, changed: false };
@@ -673,6 +738,9 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       }
       void deliver().catch(() => {});
       if (ctx.available && ctx.owner && ctx.config?.enabled) {
+        if (ctx.state.run?.state === 'failed') {
+          void deliverManualFailure(ctx.state.run.id, ctx.state.run.epoch, ctx.owner).catch(() => {});
+        }
         const due = improvementWindow(ctx.config, deps.now());
         const canRun = ctx.state.run?.state === 'running' || (due.dueAt !== undefined && due.dueAt <= deps.now()
           && due.dueAt > (ctx.state.scheduleSince ?? 0) && ctx.state.daily[due.date] === undefined);
@@ -732,14 +800,17 @@ export function startOncallImprovement(appId: string, dataDir: string) {
     notify: (proposal, current) => sendUserMessage(appId, proposal.owner,
       card(proposal), 'interactive',
       proposal.id, undefined, { beforeWrite: () => { if (!current()) throw new Error('stale_proposal'); } }),
-    notifyStarted: (owner, runId, current) => sendUserMessage(appId, owner,
+    notifyStarted: (owner, runId, current, signal) => sendUserMessage(appId, owner,
       buildOncallImprovementStartedCard(localeForBot(appId) === 'en', improvementDashboardUrl(appId)),
-      'interactive', `started-${runId}`, undefined, { beforeWrite: () => { if (!current()) throw new Error('owner_changed'); } }),
+      'interactive', `started-${runId}`, { signal }, { beforeWrite: () => { if (!current()) throw new Error('owner_changed'); } }),
     notifyFailure: (owner, error, runId, current) => {
       return sendUserMessage(appId, owner,
         buildOncallImprovementFailureCard(error, localeForBot(appId) === 'en', improvementDashboardUrl(appId)),
         'interactive', `failure-${runId}`, undefined, { beforeWrite: () => { if (!current()) throw new Error('owner_changed'); } });
     },
+    notifyManualFailure: (owner, error, runId, current) => sendUserMessage(appId, owner,
+      buildOncallImprovementFailureCard(error, localeForBot(appId) === 'en', improvementDashboardUrl(appId), 'manual'),
+      'interactive', `failed-${runId}`, undefined, { beforeWrite: () => { if (!current()) throw new Error('owner_changed'); } }),
   });
   runtimes.set(appId, runtime);
   const tick = () => { void runtime.tick().catch(() => logger.warn('[oncall-improvement] background operation unavailable')); };
