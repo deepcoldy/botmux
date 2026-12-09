@@ -21449,9 +21449,11 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     // bookkeeping so a long-lived worker doesn't accumulate turnId keys (the
     // abstain map also retains candidate path arrays). The fingerprint-keyed
     // scan-time map is intentionally left: identical-text pending turns share
-    // that cadence and it is reaped on expiry/drop.
-    bridgeFingerprintLastFullScanMs.delete(turn.turnId);
-    bridgeFingerprintLastAbstain.delete(turn.turnId);
+    // that cadence and it is reaped on expiry/drop. Optional chaining keeps the
+    // worker-function harness (which resolves module consts from the injected
+    // scope) working for emitReadyTurns tests that don't seed these maps.
+    bridgeFingerprintLastFullScanMs?.delete(turn.turnId);
+    bridgeFingerprintLastAbstain?.delete(turn.turnId);
     if (!universalOutputHandoff && !turn.isLocal && !handoffTurnIds.has(turn.turnId)) journalBridgeTurnClear(turn.turnId, turn.dispatchAttempt);
   }
   const adoptMode = lastInitConfig?.adoptMode === true;
