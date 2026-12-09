@@ -58,6 +58,7 @@ vi.mock('../src/im/lark/event-dispatcher.js', () => ({
 
 import {
   GROUP_CREATE_DIR_ACTION,
+  GROUP_CREATE_MODE_ACTION,
   GROUP_CREATE_SUBMIT_ACTION,
   buildGroupCreateCard,
   buildGroupCreatedCard,
@@ -213,7 +214,10 @@ describe('group-create-card form lifecycle & rendering', () => {
     const dropdown = card.elements[1].actions[0];
     expect(dropdown.tag).toBe('select_static');
     expect(dropdown.initial_option).toBe('/work/a');
-    const formEl = card.elements[2];
+    const mode = card.elements[2].actions[0];
+    expect(mode.initial_option).toBe('group');
+    expect(mode.options.map((option: { value: string }) => option.value)).toEqual(['group', 'topic']);
+    const formEl = card.elements[3];
     expect(formEl.tag).toBe('form');
     expect(formEl.elements[0].default_value).toBe('发布群');
     expect(formEl.elements[1].default_value).toBeUndefined(); // matched dropdown option
@@ -270,6 +274,13 @@ describe('card-handler group_create callbacks', () => {
     }, deps, 'app-1');
     expect(picked.toast.type).toBe('success');
 
+    const pickedMode = await handleCardAction({
+      operator: { open_id: 'ou_owner' },
+      action: { value: { action: GROUP_CREATE_MODE_ACTION, form: form.id }, option: 'topic' },
+      context: { open_message_id: 'om_form_card' },
+    }, deps, 'app-1');
+    expect(pickedMode.toast.type).toBe('success');
+
     // Owner submits with blank name (auto-title allowed) and branch.
     mockedCreateSlashGroup.mockResolvedValueOnce({
       ok: true,
@@ -297,6 +308,7 @@ describe('card-handler group_create callbacks', () => {
       creatorAppId: 'app-1',
       senderOpenId: 'ou_owner',
       larkAppIdsForGroup: ['app-1', 'app-2'],
+      chatMode: 'topic',
       groupArgs: expect.objectContaining({ name: '', workingDir: repoDir, branch: 'feat/card', avatar: 'name' }),
     }));
     expect(deps.sessionReply).toHaveBeenCalledWith('om_root', expect.stringContaining('https://feishu.cn/oc_created'), 'interactive', 'app-1');

@@ -2733,6 +2733,7 @@ export async function createSlashGroup(opts: {
   creatorAppId: string;
   senderOpenId: string;
   groupArgs: GroupCreationArgs;
+  chatMode?: import('../services/groups-store.js').ChatMode;
   larkAppIdsForGroup: string[];
   appIdToName: ReadonlyMap<string, string>;
   loc?: Locale;
@@ -2783,6 +2784,7 @@ export async function createSlashGroup(opts: {
       transferOwnerTo: senderOpenId,
       notifyOwnerOpenId: senderOpenId,
       roleProfileId,
+      chatMode: opts.chatMode,
       ...((groupArgs.tag || decorations.avatar) ? {
         customization: { tag: groupArgs.tag, avatar: decorations.avatar, userOpenId: senderOpenId },
       } : {}),

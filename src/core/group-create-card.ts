@@ -18,6 +18,7 @@ import { existsSync, statSync } from 'node:fs';
 import { t, type Locale } from '../i18n/index.js';
 import { repoPickerScanOptions } from '../global-config.js';
 import { cardHeaderTemplateFirst, larkMdDiv, urlButton, wideCard } from '../im/lark/card-primitives.js';
+import type { ChatMode } from '../services/groups-store.js';
 import type { GroupCreationArgs } from '../services/group-creation-options.js';
 import { scanMultipleProjects } from '../services/project-scanner.js';
 import { getProjectScanDirsForBot } from './session-manager.js';
@@ -25,6 +26,7 @@ import { effectiveDefaultWorkingDir, getBot } from '../bot-registry.js';
 import { expandHome } from './working-dir.js';
 
 export const GROUP_CREATE_DIR_ACTION = 'group_create_dir';
+export const GROUP_CREATE_MODE_ACTION = 'group_create_mode';
 export const GROUP_CREATE_SUBMIT_ACTION = 'group_create_submit';
 
 const FORM_TTL_MS = 30 * 60_000;
@@ -50,6 +52,7 @@ export interface GroupCreateForm {
    */
   sourceCommand: string;
   selectedDir?: string;
+  chatMode?: ChatMode;
   expiresAt: number;
 }
 
@@ -97,6 +100,10 @@ export function getGroupCreateForm(
 
 export function selectGroupCreateDir(form: GroupCreateForm, dir: string): void {
   forms.set(form.id, { ...form, selectedDir: dir });
+}
+
+export function selectGroupCreateMode(form: GroupCreateForm, chatMode: ChatMode): void {
+  forms.set(form.id, { ...form, chatMode });
 }
 
 /**
@@ -200,6 +207,20 @@ export function buildGroupCreateCard(
   }
   const prefilledName = form.groupArgs.name.trim();
   const prefilledBranch = form.groupArgs.branch?.trim();
+  const chatModes = ['group', 'topic'] as const;
+  elements.push({
+    tag: 'action',
+    actions: [{
+      tag: 'select_static',
+      placeholder: { tag: 'plain_text', content: t('card.group_create.mode_select', undefined, locale) },
+      initial_option: form.chatMode ?? 'group',
+      options: chatModes.map(mode => ({
+        text: { tag: 'plain_text', content: t(`card.group_create.mode_${mode}`, undefined, locale) },
+        value: mode,
+      })),
+      value: { action: GROUP_CREATE_MODE_ACTION, form: form.id },
+    }],
+  });
   elements.push({
     tag: 'form',
     name: 'group_create_form',
