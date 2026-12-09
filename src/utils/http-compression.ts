@@ -442,6 +442,9 @@ export function installBufferedCompression(req: IncomingMessage, res: ServerResp
   let pendingHead: PendingHead | null = null;
   let headFlushed = false;
   let streamingStarted = false;
+  // 显式 flushHeaders 已把原始头提交给运行时：此后无法再改写 Content-Encoding/
+  // Content-Length，end 只能按 identity 发原 body（否则会出现头是 identity、体是压缩字节）。
+  let headersCommitted = false;
 
   /** 把延迟的 writeHead 真正发出；extra 以小写键合并并覆盖同名头。 */
   const flushHead = (extra?: Record<string, string>): void => {
@@ -484,7 +487,10 @@ export function installBufferedCompression(req: IncomingMessage, res: ServerResp
 
   if (originalFlushHeaders) {
     res.flushHeaders = (() => {
-      if (!compressionHandledResponses.has(res)) flushHead();
+      if (!compressionHandledResponses.has(res)) {
+        headersCommitted = true;
+        flushHead();
+      }
       return originalFlushHeaders();
     }) as typeof res.flushHeaders;
   }
@@ -504,7 +510,7 @@ export function installBufferedCompression(req: IncomingMessage, res: ServerResp
       return (originalEnd as (...a: unknown[]) => unknown)(chunk, encodingOrCallback, maybeCallback);
     }
     try {
-      const evaluation = evaluateEndChunk(req, res, chunk, streamingStarted, pendingHead);
+      const evaluation = evaluateEndChunk(req, res, chunk, streamingStarted || headersCommitted, pendingHead);
       if (evaluation?.compressed) {
         const { compressed, vary } = evaluation;
         flushHead({
@@ -541,7 +547,8 @@ function evaluateEndChunk(
   streamingStarted: boolean,
   pendingHead: PendingHead | null,
 ): EndEvaluation | null {
-  if (streamingStarted) return null;
+  // 已开始写体或显式 flushHeaders：头已提交，不能再改编码/长度，只能 identity。
+  if (streamingStarted || res.headersSent) return null;
   if (req.method === 'HEAD') return null;
   const statusCode = pendingHead?.statusCode ?? res.statusCode;
   if (statusCode < 200 || statusCode >= 300) return null;

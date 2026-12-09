@@ -300,6 +300,16 @@ describe('压缩 HTTP 行为（真实 node:http 服务器）', () => {
         });
         return res.end(gzipSync(Buffer.from(bigJsonText)));
       }
+      if (pathname === '/flush-early') {
+        // 显式 flushHeaders 已提交原始头（含原始 Content-Length、无 CE），
+        // 之后的 buffered end 绝不能再压缩，否则头是 identity、体是压缩字节。
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(bigJsonText),
+        });
+        res.flushHeaders?.();
+        return res.end(bigJsonText);
+      }
       res.writeHead(404);
       res.end();
     });
@@ -473,5 +483,13 @@ describe('压缩 HTTP 行为（真实 node:http 服务器）', () => {
     const r = await rawRequest(origin, '/preencoded', { headers: { 'Accept-Encoding': 'br, gzip' } });
     expect(r.headers['content-encoding']).toBe('gzip');
     expect(gunzipSync(r.body).toString('utf8')).toBe(bigJsonText);
+  });
+
+  it('flushHeaders 已提交头后再 buffered end：保持 identity 且 Content-Length 与原文一致', async () => {
+    const r = await rawRequest(origin, '/flush-early', { headers: { 'Accept-Encoding': 'br, gzip' } });
+    expect(r.status).toBe(200);
+    expect(r.headers['content-encoding']).toBeUndefined();
+    expect(r.body.equals(Buffer.from(bigJsonText, 'utf8'))).toBe(true);
+    expect(Number(r.headers['content-length'])).toBe(Buffer.byteLength(bigJsonText, 'utf8'));
   });
 });
