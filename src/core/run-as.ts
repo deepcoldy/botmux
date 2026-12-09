@@ -26,12 +26,23 @@ const liveDeps: RunAsDeps = {
 export async function resolveRunAs(
   larkAppId: string, chatId: string, runAs: unknown, deps: RunAsDeps = liveDeps,
 ): Promise<RunAsResolution> {
+  const person = await resolveWebhookUserIdentity(larkAppId, runAs, deps);
+  if (!person.ok) return person;
+  const { openId, unionId } = person;
+  if (!deps.canOperate(larkAppId, chatId, openId, unionId)) return { ok: false, reason: 'not_allowed' };
+  return { ok: true, openId, unionId };
+}
+
+/** Resolve an already authenticated webhook caller without granting Bot operate rights.
+ * The connector authorizes dispatch; this mapping only anchors their per-turn identity. */
+export async function resolveWebhookUserIdentity(
+  larkAppId: string, runAs: unknown, deps: RunAsDeps = liveDeps,
+): Promise<RunAsResolution> {
   if (typeof runAs !== 'string' || !RUN_AS_PATTERN.test(runAs)) return { ok: false, reason: 'invalid' };
   const openId = runAs.startsWith('ou_')
     ? runAs
     : (await deps.resolveAllowedUsersWithMap(larkAppId, [runAs])).map.get(runAs);
   const unionId = openId ? await deps.resolveUnionIdFromOpenId(larkAppId, openId) : null;
   if (!openId || !unionId) return { ok: false, reason: 'unresolved' };
-  if (!deps.canOperate(larkAppId, chatId, openId, unionId)) return { ok: false, reason: 'not_allowed' };
   return { ok: true, openId, unionId };
 }
