@@ -3073,6 +3073,8 @@ export interface WorkerFinalOutput {
   turnFailureNotice?: string;
   /** A signed Codex App final whose native terminal was interrupted. */
   codexAppCancelled?: true;
+  /** Confirmed by the signed native final; only the IM renderer uses the retry hint. */
+  codexAppRateLimitRetryLabel?: string;
   /** True when `content` is the worker's "completed but no final text matched"
    *  diagnostic, not a model answer: it must not count as the turn's delivered
    *  final reply. Presentation is unchanged. */
@@ -3525,6 +3527,8 @@ export type WorkerToDaemonBase =
    *  person's turn from a local command's own repaint. */
   | { type: 'terminal_input'; submitted: true; at: number; directSubmitId?: string }
   | { type: 'screen_update'; content: string; status: ScreenStatus; usageLimit?: CliUsageLimitState; structuredNativeGatewayLimit?: true; expiredAntigravityQuota?: CliUsageLimitState; antigravityQuotaCursor?: import('./services/antigravity-quota-state.js').AntigravityQuotaRecoveryCursor; turnId?: string; dispatchAttempt?: number; failureAfterFinalDelivered?: true;
+      /** Prepared dispatch for a signed limit owned by a different member of the captured steer group. */
+      codexAppSteerDispatchId?: string;
       /** Authoritative Claude viewport observation, never inferred from cropped card text. */
       claudeBillingPromptActive?: boolean;
       /** Worker 已从完整权威视口确认正常输入框，不能由裁剪后的卡片文本推断。 */

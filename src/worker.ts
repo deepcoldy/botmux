@@ -575,7 +575,7 @@ import {
   setCodexAppThreadName,
 } from './services/codex-app-threads.js';
 import { buildBotmuxLarkNativeSessionTitle } from './core/session-title.js';
-import { CODEX_CAPACITY_ERROR_CODE, CODEX_AUTH_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, drainCodexRollout, findCodexRolloutBySessionId, findCodexRolloutByPid, findCodexRolloutSetByPid, readCodexLiveSessionId, codexHistorySidIsOwned, splitCodexEventsByCutoff, extractLastCodexTurn, codexGenerationSessionIdFromRolloutPath, isCodexRateLimitEvent, codexSessionsRootFromRolloutPath, scanCodexThreadSettings, readLatestCodexRuntime, codexRolloutHasAsyncQuestionReply, findPendingCodexAsyncQuestion, selectNewCodexAsyncQuestions, type CodexAsyncQuestionRecord, type CodexBridgeEvent, type CodexDrainResult } from './services/codex-transcript.js';
+import { CODEX_RATE_LIMIT_ERROR_CODE, CODEX_CAPACITY_ERROR_CODE, CODEX_AUTH_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, drainCodexRollout, findCodexRolloutBySessionId, findCodexRolloutByPid, findCodexRolloutSetByPid, readCodexLiveSessionId, codexHistorySidIsOwned, splitCodexEventsByCutoff, extractLastCodexTurn, codexGenerationSessionIdFromRolloutPath, isCodexRateLimitEvent, codexSessionsRootFromRolloutPath, scanCodexThreadSettings, readLatestCodexRuntime, codexRolloutHasAsyncQuestionReply, findPendingCodexAsyncQuestion, selectNewCodexAsyncQuestions, type CodexAsyncQuestionRecord, type CodexBridgeEvent, type CodexDrainResult } from './services/codex-transcript.js';
 import { parseCodexAsyncQuestions } from './services/codex-async-user-input.js';
 import { codexConsumedRolloutEvents, codexEventsWithStableIds } from './services/codex-rollout-replay.js';
 import { PI_CREDENTIAL_ERROR_CODE, adoptPiTranscriptIntoBotmuxDir, piAnswerCanPublishWhileBusy, piPersistentTranscriptDir, piPreviousTranscriptDir, piProfileTranscriptDir, piSessionUsesBotmuxDir } from './services/pi-transcript.js';
@@ -731,6 +731,8 @@ import {
   MIN_RENDER_COLS,
   MIN_RENDER_ROWS,
   clamp,
+  isValidTerminalGrid,
+  resolveInheritedSpawnGrid,
   resolveRenderDimensions,
 } from './utils/render-dimensions.js';
 import { bridgeSpecFor, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveEffectiveCliId } from './adapters/cli/registry.js';
@@ -850,6 +852,7 @@ import { zellijEnv } from './setup/ensure-zellij.js';
 import { locateExecutable } from './utils/executable.js';
 import {
   AmbiguousSubmissionBlockedError,
+  headlessRendererFollowsWebResize,
   isObserveBackend,
   type AmbiguousSubmissionRecoveryFailure,
   type ObserveBackend,
@@ -12954,6 +12957,7 @@ const codexAppPendingDaemonAcks = new Map<string, {
   timer: NodeJS.Timeout;
 }>();
 let codexAppCompletionAwaitingFinal = false;
+let codexAppSteeredRateLimitCapture: { nativeTurnId: string; turnId: string; dispatchAttempt?: number } | undefined;
 let codexAppControlBootstrapPathForSpawn: string | undefined;
 let codexAppControlStateValue: CodexAppControlState | undefined;
 let codexAppControlProven = false;
@@ -13012,6 +13016,7 @@ async function waitForCodexAppEngineRoot(
 /** Authentication proves identity, not app-server readiness. These become true
  * only after the active generation publishes a valid signed state marker. */
 let codexAppSignedStateObserved = false;
+let codexAppRunnerEmitsTerminalRateLimit = false;
 let codexAppInputReady = false;
 let codexAppControlFatal = false;
 let codexAppControlPersistentGeneration = false;
@@ -14151,36 +14156,13 @@ function codexAppLivenessStatus(base: RuntimeScreenStatus, nowMs = Date.now()): 
   return liveness.active && base === 'idle' ? 'working' : base;
 }
 
-/**
- * True when this CLI has an authoritative STRUCTURED rate-limit signal that is
- * actually PUBLISHED as a `limited` screen_update. Two families qualify: the
- * Claude family, whose `bridgeIngest → maybeEmitStructuredRateLimit()` reads the
- * transcript's `error:"rate_limit"` record; and codex, whose
- * `maybeEmitCodexStructuredRateLimit()` reads the rollout's `codex_rate_limited`
- * terminal (`isCodexRateLimitEvent`). For those CLIs the screen-text `rate`
- * heuristic is not just redundant but harmful: the model's own output or a dev
- * editing rate-limit code/tests puts phrases like "429 Too Many Requests" /
- * "exceeded retry limit" on screen, which the scraper cannot distinguish from a
- * real limit. So we suppress the screen-scan `rate` verdict and let the
- * structured path be the sole authority. `usage` (quota "hit your limit …") is
- * never suppressed on screen; for codex it is ALSO structured (a
- * `usage_limit_exceeded` terminal, including a collaboration sub-agent's),
- * because the screen scan is muted while the CLI is still working.
- *
- * Gate on the two capability fields (`claudeDataDir` for the Claude family;
- * `emitsStructuredRateLimit` for codex), NOT on `reliableTurnTerminal`. The
- * structured rate-limit EMIT only exists where those fields are set: codex's
- * emit runs under the `structuredBridgeIs('codex')` gate, so among the
- * codexBridgeQueue CLIs only codex carries the flag. The rest (grok / traex /
- * pi / hermes / mtr / cursor) map an `error` terminal to a failed/ambiguous
- * receipt but publish NO `limited` state — suppressing their screen `rate`
- * verdict would silently drop the Dashboard「需要你」signal + backoff on a real
- * 429. Most set `reliableTurnTerminal`, so gating on that flag would wrongly
- * suppress them; gating on the explicit capability fields keeps the split
- * exact. (A future structured rate-limit emit for another CLI just sets its
- * `emitsStructuredRateLimit`.)
- */
+/** Screen rate heuristics are only for adapters without a structured signal.
+ * Account quota banners remain eligible for every adapter. */
 function structuredRateLimitAuthoritative(): boolean {
+  // A surviving runner keeps its original protocol after the worker upgrades.
+  if (isCodexAppCliId(lastInitConfig?.cliId) && codexAppSignedStateObserved) {
+    return codexAppRunnerEmitsTerminalRateLimit;
+  }
   return isStructuredRateLimitAuthoritative(cliAdapter);
 }
 
@@ -27379,19 +27361,26 @@ function applyHerdrWebBindingResult(
   }
 }
 
-/** Keep already-connected read-only viewers aligned with an owned tmux/hc grid.
+/** Keep already-connected read-only viewers aligned with an owned pty/tmux/hc grid.
  *
- * A read-only socket never drives the shared pane, but a writable socket may
+ * A read-only socket never drives the shared terminal, but a writable socket may
  * resize it later (and on hc, another viewer may take the size). Without a
  * fresh pin those existing followers keep rendering at their connection-time
- * dimensions until they reload the page. TmuxPipeBackend and HcBackend
- * resize/getPaneSize are synchronous, so publish the authoritative post-resize
- * grid rather than trusting the browser request.
+ * dimensions until they reload the page. tmux/hc report the authoritative size
+ * via getPaneSize(); PtyBackend has no such query, so fall back to the grid the
+ * last writable web resize applied (webResizedBackendGrid).
  */
 function broadcastOwnedPaneReadOnlyFollowerGrid(): void {
-  if ((effectiveBackendType !== 'tmux' && effectiveBackendType !== 'hc') || !isPipeMode || lastInitConfig?.adoptMode) return;
-  const size = backend?.getPaneSize?.();
-  if (!size) return;
+  if (lastInitConfig?.adoptMode) return;
+  const supported = effectiveBackendType === 'pty'
+    || effectiveBackendType === 'tmux'
+    || (effectiveBackendType === 'hc' && isPipeMode);
+  if (!supported) return;
+  const size = backend?.getPaneSize?.()
+    ?? (typeof webResizedBackendGrid !== 'undefined' && webResizedBackendGrid?.backend === backend
+      ? { cols: webResizedBackendGrid.cols, rows: webResizedBackendGrid.rows }
+      : undefined);
+  if (!size || size.cols <= 0 || size.rows <= 0) return;
   const payload = `\x1b]1989;follower;${size.cols};${size.rows}\x07`;
   for (const client of wsClients) {
     if (client.readyState === WebSocket.OPEN && !authedClients.has(client)) {
@@ -29589,8 +29578,10 @@ async function captureAndUpload(): Promise<void> {
         const term = renderer.xterm;
         const startY = term.buffer.active.baseY;
         const snap = renderer.rawSnapshot();
+        const shotCols = clamp(term.cols, MIN_RENDER_COLS, MAX_RENDER_COLS);
+        const shotRows = clamp(term.rows, MIN_RENDER_ROWS, MAX_RENDER_ROWS);
         usageLimitContent = snap;
-        pixelHash = createHash('md5').update(snap).digest('hex');
+        pixelHash = `${shotCols}x${shotRows}:${createHash('md5').update(snap).digest('hex')}`;
         if (cliAdapter?.id !== 'antigravity' && dedupKey(pixelHash) === lastShotHash) return;
         usageAware = classifyScreenUsageLimit(snap, projectedRuntimeScreenStatus());
         const key = cliAdapter?.id === 'antigravity' ? dedupKey(pixelHash, usageAware) : dedupKey(pixelHash);
@@ -29598,8 +29589,6 @@ async function captureAndUpload(): Promise<void> {
         previousShotHash = lastShotHash;
         ownedKey = key;
         lastShotHash = key;
-        const shotCols = clamp(term.cols, MIN_RENDER_COLS, MAX_RENDER_COLS);
-        const shotRows = clamp(term.rows, MIN_RENDER_ROWS, MAX_RENDER_ROWS);
         // `captureToPng` is the module-scope lazy wrapper above: the canvas native
         // is still only loaded on first use, never at worker init.
         png = await captureToPng(term, { cols: shotCols, rows: shotRows, startY });
@@ -33163,6 +33152,7 @@ async function handleTrustedCodexAppMarker(
     }
     // This is the first actual readiness proof. Authentication alone cannot
     // clear startup/reconnect failure detection or release queued input.
+    codexAppRunnerEmitsTerminalRateLimit = payload.emitsTerminalRateLimit === true;
     codexAppSignedStateObserved = true;
     codexAppInputReady = true;
     codexAppProofDeadline.clear();
@@ -33442,6 +33432,25 @@ async function handleTrustedCodexAppMarker(
       }
     }
 
+    // The real final can belong to the last steered input while capture still
+    // belongs to an earlier member. An unrelated capture change ends that proof.
+    const ownsCapture = turnId === currentBotmuxTurnId && dispatchAttempt === currentBotmuxDispatchAttempt;
+    const steerCapture = codexAppSteeredRateLimitCapture;
+    const ownsSteeredCapture = steerCapture !== undefined && steerCapture.nativeTurnId === nativeTurnId
+      && steerCapture.turnId === currentBotmuxTurnId
+      && steerCapture.dispatchAttempt === currentBotmuxDispatchAttempt;
+    const nativeRateLimit = isCodexAppCliId(lastInitConfig?.cliId) && !isSuperseded
+      && payload.errorCode === CODEX_RATE_LIMIT_ERROR_CODE
+      ? structuredRateLimitState(finalContent, new Date(completedAtMs)) : undefined;
+    if (nativeRateLimit && (ownsCapture || ownsSteeredCapture)) {
+      const usageLimit: CliUsageLimitState = { ...nativeRateLimit, source: 'codex-app-terminal' };
+      usageLimitTracker.noteStructuredLimit(usageLimit);
+      send({
+        type: 'screen_update', status: 'limited', content: currentUsageLimitSnapshot(), usageLimit,
+        structuredNativeGatewayLimit: true, ...backgroundWaitPayload(), turnId, dispatchAttempt,
+        ...(ownsSteeredCapture && codexAppDispatchId ? { codexAppSteerDispatchId: codexAppDispatchId } : {}),
+      });
+    }
     if (codexAppDispatchId) {
       if (!control || codexAppDispatchHandle === undefined) return false;
       const requestId = randomBytes(16).toString('hex');
@@ -33467,6 +33476,7 @@ async function handleTrustedCodexAppMarker(
         ...(outcome.status === 'failed' ? {
           turnFailed: true,
           turnFailureCode: outcome.errorCode,
+          ...(nativeRateLimit ? { codexAppRateLimitRetryLabel: nativeRateLimit.retryLabel } : {}),
           turnFailureNotice: deliverableContent,
         } : {}),
         codexAppSettlement: {
@@ -33531,6 +33541,7 @@ async function handleTrustedCodexAppMarker(
         ...(outcome.status === 'failed' ? {
           turnFailed: true,
           turnFailureCode: outcome.errorCode,
+          ...(nativeRateLimit ? { codexAppRateLimitRetryLabel: nativeRateLimit.retryLabel } : {}),
           turnFailureNotice: deliverableContent,
         } : {}),
       });
@@ -33558,6 +33569,9 @@ async function handleTrustedCodexAppMarker(
     // or fallback commit — a failed commit returned above without touching state):
     if (isCodexAppCliId(lastInitConfig?.cliId)) {
       if (isSuperseded) {
+        if (ownsCapture && nativeTurnId) {
+          codexAppSteeredRateLimitCapture = { nativeTurnId, turnId, dispatchAttempt };
+        }
         // A superseded member retires exactly ONE extra logical liveness slot
         // (worker flush created N slots for the group; the single native
         // activity:completed already retired the first). Keep awaiting-final TRUE
@@ -33568,6 +33582,7 @@ async function handleTrustedCodexAppMarker(
         // the old worker had already acknowledged activity:completed.
         codexAppCompletionAwaitingFinal = true;
       } else {
+        codexAppSteeredRateLimitCapture = undefined;
         if (!codexAppCompletionAwaitingFinal) {
           // turn/start failures emit a final transaction without an app-server
           // completed activity edge. Close exactly one liveness slot here.
@@ -49129,10 +49144,18 @@ async function spawnCliBody(
         if (!willReattachPersistent) {
           writeCredentialSourceStamp(config.session.dataDir, cfg.sessionId, credentialSourceDir);
         }
+        // An in-worker CLI restart builds a fresh PtyBackend; inherit the grid
+        // the last writable web resize applied (the saved record may still point
+        // at the previous instance, so read dimensions without an identity
+        // check). Otherwise the replacement PTY comes back at 160x50 while the
+        // renderer and read-only pins keep the browser grid.
+        const inheritedPtyGrid = effectiveBackendType === 'pty'
+          ? resolveInheritedSpawnGrid(webResizedBackendGrid)
+          : null;
         backend.spawn(spawnBin, spawnArgs, {
           cwd: spawnCwd,
-          cols: PTY_COLS,
-          rows: PTY_ROWS,
+          cols: inheritedPtyGrid?.cols ?? PTY_COLS,
+          rows: inheritedPtyGrid?.rows ?? PTY_ROWS,
           env: spawnEnvPlan.childEnv as Record<string, string>,
           injectEnv: spawnEnvPlan.injectEnv,
           gitConfigPairs,
@@ -49161,6 +49184,12 @@ async function spawnCliBody(
           retryPaneAgentStart: opts.retryPaneAgentStart,
           resumeCliSessionId: resolveHerdrResumeCliSessionId(effectiveResume, cfg.forkSession, nativeResumeTarget),
         });
+        // Re-bind the inherited grid to the replacement instance so identity
+        // checks (read-only pin fallback, follower broadcast) resolve against
+        // the live backend instead of the disposed predecessor.
+        if (inheritedPtyGrid && backend) {
+          webResizedBackendGrid = { backend, cols: inheritedPtyGrid.cols, rows: inheritedPtyGrid.rows };
+        }
       },
     });
     if (cfg.codexModelPinApply && !codexRpcEngine && nativeModelLaunch?.nativeSessionId
@@ -51376,6 +51405,7 @@ async function spawnCliBody(
     codexAppTurnLiveness.clear();
     codexAppReadyAuthority.reset();
     codexAppCompletionAwaitingFinal = false;
+    codexAppSteeredRateLimitCapture = undefined;
     const terminalTail = recentTerminalLogTail();
     const logTail = sandboxWrapperAwaitingFirstPrompt
       ? [terminalTail, wrapperSandboxExitHint(sandboxWrapperAwaitingFirstPrompt.wrapperCli, sandboxWrapperAwaitingFirstPrompt.mode)].filter(Boolean).join('\n')
@@ -52001,6 +52031,7 @@ function killCli(opts: {
   codexAppTurnLiveness.clear();
   codexAppReadyAuthority.reset();
   codexAppCompletionAwaitingFinal = false;
+  codexAppSteeredRateLimitCapture = undefined;
   if (!opts.preservePending) cleanupPiInitialPromptFiles();
   destroyCrashDiagnosticTerminal('killCli');
   idleDetector?.dispose();
@@ -53076,7 +53107,7 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
         ws.on('message', bindSessionInputCallback(async (raw) => {
           try {
             const msg = JSON.parse(String(raw));
-            if (msg.type === 'resize' && msg.cols > 0 && msg.rows > 0) {
+            if (msg.type === 'resize' && isValidTerminalGrid(msg.cols, msg.rows)) {
               if (!cp) {
                 clearTimeout(spawnTimer);
                 startAttach(msg.cols, msg.rows);
@@ -53158,7 +53189,7 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
         ws.on('message', bindSessionInputCallback(async (raw) => {
           try {
             const msg = JSON.parse(String(raw));
-            if (msg.type === 'resize' && msg.cols > 0 && msg.rows > 0) {
+            if (msg.type === 'resize' && isValidTerminalGrid(msg.cols, msg.rows)) {
               if (!cp) { clearTimeout(spawnTimer); startAttach(msg.cols, msg.rows); }
               else cp.resize(msg.cols, msg.rows);
             } else if (msg.type === 'input' && typeof msg.data === 'string') {
@@ -53185,12 +53216,15 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
         const initialHerdrSize = herdrWebBinding.sync().initialSize;
         // A view capability is observational: it must not resize a shared
         // terminal. Remote Runner already follows the provider grid; owned
-        // tmux pipe and hc sessions need the same rule because their live pane also
-        // drives the Lark screenshot. Letting a narrow read-only browser resize
-        // that pane leaves later screenshots permanently wrapped at its width.
+        // tmux, pty, and hc sessions need the same rule because their live pane/PTY
+        // also drives the Lark screenshot. Letting a read-only browser resize
+        // that shared terminal desyncs or permanently wraps later screenshots.
         const readOnlyFollowsBackendGrid = !hasWrite
           && (effectiveBackendType === 'remote-runner'
-            || ((effectiveBackendType === 'tmux' || effectiveBackendType === 'hc') && isPipeMode && !lastInitConfig?.adoptMode));
+            || (!lastInitConfig?.adoptMode
+              && (effectiveBackendType === 'pty'
+                || effectiveBackendType === 'tmux'
+                || (effectiveBackendType === 'hc' && isPipeMode))));
         if (initialHerdrSize) {
           ws.send(`\x1b]1989;follower;${initialHerdrSize.cols};${initialHerdrSize.rows}\x07`);
         }
@@ -53221,7 +53255,7 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
         // seed. Its FitAddon may still report the browser viewport below, but
         // that resize stays display-local and is not forwarded to the backend.
         if (readOnlyFollowsBackendGrid) {
-          const sz = backend?.getPaneSize?.() ?? { cols: renderCols, rows: renderRows };
+          const sz = backend?.getPaneSize?.() ?? currentWebResizedGridFor(backend) ?? { cols: renderCols, rows: renderRows };
           ws.send(`\x1b]1989;${sz.cols};${sz.rows}\x07`);
         }
         const seed = backend instanceof OrcaBackend
@@ -53254,11 +53288,22 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
         ws.on('message', bindSessionInputCallback(async (raw) => {
           try {
             const msg = JSON.parse(String(raw));
-            if (msg.type === 'resize' && msg.cols > 0 && msg.rows > 0) {
+            if (msg.type === 'resize' && isValidTerminalGrid(msg.cols, msg.rows)) {
               const result = herdrWebBinding.resize(msg.cols, msg.rows);
               applyHerdrWebBindingResult(ws, result);
               if (!result.backend && !readOnlyFollowsBackendGrid) {
                 backend?.resize(msg.cols, msg.rows);
+                if (backend && headlessRendererFollowsWebResize(effectiveBackendType, backend) && renderer) {
+                  // Local PTY backends render Lark screenshots from the long-lived
+                  // headless renderer. Keep its grid aligned with the live PTY so
+                  // wide Ink/TUI relative redraws (`\x1b[<n>A`) do not wrap and stack
+                  // duplicated frames in the screenshot while looking normal in the
+                  // web terminal. Remote Runner is excluded: its provider grid is
+                  // authoritative and its resize may be a no-op/async (see helper).
+                  renderer.resize(msg.cols, msg.rows);
+                  renderCols = msg.cols;
+                  renderRows = msg.rows;
+                }
                 if (backend) webResizedBackendGrid = { backend, cols: msg.cols, rows: msg.rows };
                 observedPaneGridRevision++;
                 if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();

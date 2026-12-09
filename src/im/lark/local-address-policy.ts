@@ -55,7 +55,13 @@ const ROOT_PATH = /^(?:\/(?:home|Users|root|tmp|private|var|run|mnt|media|Volume
 // Scheme-like prose needs a path marker so OAuth scopes and code keys stay
 // readable. File URLs accept Windows drives, explicit relative paths and
 // percent-encoded path separators as well as literal slashes and backslashes.
-const ADDRESS_TOKEN = /(?:\b(?:file:(?:(?:[a-z][:|])?[\\/]|\.{1,2}[\\/]|%(?:2f|5c))|(?:vscode(?:-insiders)?|vscode-remote|cursor|idea|jetbrains|subl|atom|skill):\/)[^\s<>"'\x60，。、；！？]*|(?<![\w/])(?!\/dev\/(?:null|stdin|stdout|stderr|fd\/\d+)(?![\w.\/-])|\/(?:proc|sys)(?:\/|$)(?!(?:self|thread-self|\d+)\/(?:task\/\d+\/)?(?:cwd|root)(?:\/|$)))(?:\/(?:home|Users|root|tmp|private|var|run|mnt|media|Volumes|opt|srv|etc|usr|bin|sbin|dev|proc|sys|data\d*|workspace|workspaces)(?=\/|$)|~(?=\/|$)|\$(?:HOME|\{HOME\})(?=\/|$)|%USERPROFILE%(?=[\\/]|$)|[a-z]:[\\/]|\\\\)[^\s<>"'\x60，。、；！？()[\]]*)/giu;
+// UNC paths require a server/device segment and a single-backslash share/target
+// separator so regex escapes like `(?:\\.|[^'\\])*` and `\\n` stay intact.
+// Multi-character servers (ASCII or Unicode) use the same one-character share
+// lookahead as the original ASCII branch. A one-character server is ambiguous
+// with escape text such as `(?:\\a\b)`, so it only matches when the share is
+// substantial or a deeper path follows.
+const ADDRESS_TOKEN = /(?:\b(?:file:(?:(?:[a-z][:|])?[\\/]|\.{1,2}[\\/]|%(?:2f|5c))|(?:vscode(?:-insiders)?|vscode-remote|cursor|idea|jetbrains|subl|atom|skill):\/)[^\s<>"'\x60，。、；！？]*|(?<![\w/])(?!\/dev\/(?:null|stdin|stdout|stderr|fd\/\d+)(?![\w.\/-])|\/(?:proc|sys)(?:\/|$)(?!(?:self|thread-self|\d+)\/(?:task\/\d+\/)?(?:cwd|root)(?:\/|$)))(?:\/(?:home|Users|root|tmp|private|var|run|mnt|media|Volumes|opt|srv|etc|usr|bin|sbin|dev|proc|sys|data\d*|workspace|workspaces)(?=\/|$)|~(?=\/)|\$(?:HOME|\{HOME\})(?=\/|$)|%USERPROFILE%(?=[\\/]|$)|[a-z]:[\\/]|(?<!\\)\\\\(?:[?.]\\(?:[a-z]:|[a-z0-9]{2,})|[\p{L}\p{N}][\p{L}\p{N}._$-]+\\(?=[^\s\\<>"'\x60，。、；！？()[\]])|[\p{L}\p{N}]\\(?=(?:[^\s\\<>"'\x60，。、；！？()[\]]{2,}|[^\s\\<>"'\x60，。、；！？()[\]]+\\))))[^\s<>"'\x60，。、；！？()[\]]*)/giu;
 const LINK_KEYS = new Set(['href', 'url', 'pc_url', 'android_url', 'ios_url', 'default_url']);
 const STRUCTURAL_KEYS = new Set([
   'tag', 'element_id', 'name', 'data_type', 'img_key', 'image_key', 'file_key',

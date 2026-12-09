@@ -162,6 +162,15 @@ function completeTurn(request) {
   // Exercise duplicate pre-response lifecycle notifications: the runner must
   // buffer one edge and must not misclassify a duplicate as autonomous work.
   if (responseLast) notify('turn/started', { threadId, turn: { id: turnId } });
+  if (behavior === 'retry-exhausted-429' || behavior === 'quoted-429') {
+    const completion = { threadId, turn: { id: turnId, status: 'failed',
+      error: { message: 'exceeded retry limit, last status: 429 Too Many Requests',
+        codexErrorInfo: behavior === 'quoted-429' ? 'badRequest'
+          : { responseTooManyFailedAttempts: { httpStatusCode: 429 } } } } };
+    notify('turn/completed', completion);
+    notify('turn/completed', completion);
+    return;
+  }
   if (behavior === 'capacity-error') {
     notify('turn/completed', { threadId, turn: { id: turnId, status: 'failed',
       error: { message: 'Selected model is at capacity. Please try a different model.', codexErrorInfo: 'ServerOverloaded' } } });
@@ -840,7 +849,7 @@ function handle(request) {
     }
     // THEIRS: explicit steer scenario drives a pending turn/start (activeTurn)
     // to completion after the 2nd steer. steer-started-first completes after 1.
-    if (behavior === 'steer' || behavior === 'steer-started-first') {
+    if (behavior === 'steer' || behavior === 'steer-429' || behavior === 'steer-started-first') {
       if (!activeTurn || request.params.expectedTurnId !== activeTurn.turnId) {
         reject(request.id, -32602, 'expectedTurnId does not match active turn');
         return;
@@ -849,7 +858,15 @@ function handle(request) {
       respond(request.id, { turnId: activeTurn.turnId });
       const completeAfter = behavior === 'steer-started-first' ? 1 : 2;
       if (steerCount >= completeAfter) {
-        emitTurnCompletion(activeTurn.threadId, activeTurn.turnId, activeTurn.outputSchema);
+        if (behavior === 'steer-429') {
+          notify('turn/completed', { threadId: activeTurn.threadId, turn: {
+            id: activeTurn.turnId, status: 'failed',
+            error: { message: 'exceeded retry limit, last status: 429 Too Many Requests',
+              codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 429 } } },
+          } });
+        } else {
+          emitTurnCompletion(activeTurn.threadId, activeTurn.turnId, activeTurn.outputSchema);
+        }
         activeTurn = undefined;
       }
       return;
@@ -1140,7 +1157,7 @@ function handle(request) {
     reject(request.id, -32000, 'model overloaded');
     return;
   }
-  if (behavior.startsWith('effort-') || behavior === 'steer' || behavior === 'steer-capacity' || behavior === 'steer-capacity-history' || behavior === 'steer-failed-no-error' || behavior === 'steer-group-mismatch' || behavior === 'steer-noncanonical' || behavior === 'steer-group-history-match' || behavior === 'steer-group-history-multi') {
+  if (behavior.startsWith('effort-') || behavior === 'steer' || behavior === 'steer-429' || behavior === 'steer-capacity' || behavior === 'steer-capacity-history' || behavior === 'steer-failed-no-error' || behavior === 'steer-group-mismatch' || behavior === 'steer-noncanonical' || behavior === 'steer-group-history-match' || behavior === 'steer-group-history-multi') {
     const threadId = request.params.threadId;
     const turnId = `turn-fake-${turnAttempt}`;
     activeTurn = { threadId, turnId, outputSchema: request.params.outputSchema };
