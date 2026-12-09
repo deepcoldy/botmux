@@ -8848,7 +8848,7 @@ const workflowNodeDaemon = createWorkflowNodeDaemon({
   deliverSelfTurn: (input) => withBotTurnAdmission(input.larkAppId,
     () => deliverWorkflowNodeTurn(input, activeSessions, refreshCliVersion)),
   prepareTurnIdentity: (ds, turnId) => prepareTurnCliIdentity(ds, turnId),
-  attachmentsDir: getAttachmentsDir,
+  attachmentsDir: getHostAttachmentsDir,
   loadRun: workflowLoadBotRun,
   // The executing bot's directory configuration as this daemon runs it now
   // (design §15.4); a bot this daemon does not host has none to offer.

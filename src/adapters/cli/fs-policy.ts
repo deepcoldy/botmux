@@ -1600,11 +1600,11 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
 
   // Deepest-prefix grants inside a withheld keystore must not survive at all:
   // otherwise a sibling/token/future-file grant would beat the mandatory parent.
-  const readonlyCeilings = [hostAttachmentsBucket, ...(ctx.protectedReadOnlyPaths ?? []).map(path => {
+  const readonlyCeilings = (ctx.protectedReadOnlyPaths ?? []).map(path => {
     const normalized = normalizeFsPath(path);
     if (!normalized) throw new Error('invalid protected read-only root');
     return normalized;
-  })];
+  });
   if ((ctx.protectedDenyPaths ?? []).some(path => !normalizeFsPath(path))) throw new Error('invalid protected credential root');
   // A RW ancestor can rename a directory containing a protected mount and
   // replace the host pathname used by a future worker/credential lookup.
@@ -1629,7 +1629,8 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     !nativeForbiddenRoots.some(root => coversPath(root, path)));
   const nativeHostBytedcliPathSet = new Set(effectiveNativeHostBytedcliPaths);
   const rules = mergeFsRules(candidates.map(rule => rule.access === 'readWrite'
-    && (readonlyCeilings.some(root => coversPath(root, rule.path))
+    && (coversPath(hostAttachmentsBucket, rule.path)
+      || readonlyCeilings.some(root => coversPath(root, rule.path))
       || protectedAncestors.some(root => coversPath(rule.path, root)))
     ? { ...rule, access: 'readOnly' as const } : rule)).filter(rule =>
     rule.access === 'deny'
