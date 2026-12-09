@@ -98,8 +98,11 @@ export async function botInChat(larkAppId: string, chatId: string): Promise<bool
       getBotClient(larkAppId),
       `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/is_in_chat`,
     );
-    if (res.code === 0 || res.code === undefined) return !!res.data?.is_in_chat;
-    return BOT_OUT_OF_CHAT_CODES.has(res.code) ? false : undefined;
+    if (res?.code === 0) {
+      const membership = res.data?.is_in_chat;
+      return typeof membership === 'boolean' ? membership : undefined;
+    }
+    return BOT_OUT_OF_CHAT_CODES.has(res?.code) ? false : undefined;
   } catch (error) {
     const code = getLarkErrorCode(error);
     return code !== undefined && BOT_OUT_OF_CHAT_CODES.has(code) ? false : undefined;

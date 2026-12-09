@@ -14,7 +14,7 @@ vi.mock('../src/bot-registry.js', async (importOriginal) => {
 const mockIsInChat = vi.fn(async () => true);
 vi.mock('../src/services/groups-store.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/services/groups-store.js')>();
-  return { ...actual, isInChat: (...a: any[]) => mockIsInChat(...a) };
+  return { ...actual, botInChat: (...a: any[]) => mockIsInChat(...a) };
 });
 
 import { triggerSessionTurn, externalEventOpensOwnTopic } from '../src/core/trigger-session.js';

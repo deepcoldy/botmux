@@ -6,6 +6,12 @@ import {
   nativeGatewayInterruptPath,
   nativeGatewayProgressPath,
   nativeGatewayReminderStatePath,
+  nativeGatewaySendsPath,
+  nativeGatewaySendSettlePath,
+  type NativeGatewaySendSettleResponse,
+  type NativeGatewaySendSettlement,
+  type NativeGatewaySendSnapshot,
+  type NativeGatewaySendsResponse,
   nativeGatewaySessionActionPath,
   nativeGatewaySlashPath,
   nativeGatewayTriggerResultPath,
@@ -92,6 +98,20 @@ export class WecomHttpCore implements WecomCore {
       & Partial<Pick<NativeGatewayProgressResponse, 'progress'>>;
     // A null `progress` (not the live turn) passes through; callers only test it for truthiness.
     return response.ok ? response.progress as WecomProgress | undefined : undefined;
+  }
+
+  /** The messages the model of the live turn sent and nobody settled yet (gateway/bridge/model-sends.ts). */
+  async sends(sessionId: string, triggerId: string): Promise<NativeGatewaySendSnapshot[]> {
+    const response = await this.json(nativeGatewaySendsPath(sessionId, triggerId)) as TriggerResponse
+      & Partial<Pick<NativeGatewaySendsResponse, 'sends'>>;
+    return response.ok ? response.sends ?? [] : [];
+  }
+
+  /** Report how one of them was settled; false when the core no longer holds it. */
+  async settleSend(sessionId: string, settlement: NativeGatewaySendSettlement): Promise<boolean> {
+    const response = await this.json(nativeGatewaySendSettlePath(sessionId), settlement) as TriggerResponse
+      & Partial<Pick<NativeGatewaySendSettleResponse, 'settled'>>;
+    return response.ok === true && response.settled === true;
   }
 
   async reminderState(sessionId: string, triggerId: string): Promise<CoreOnlyReminderState | undefined> {

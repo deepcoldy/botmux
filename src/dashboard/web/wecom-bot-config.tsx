@@ -199,6 +199,8 @@ export function wecomProfilePatch(operation: string, body: any, current?: WecomB
     'launch-shell': 'launchShell',
     'prompt-injection': 'promptInjection',
     'no-progress-notify': 'noProgressNotify',
+    // Lives in the connection's message settings; the server files it there (dashboard/wecom/config.ts).
+    'reply-delivery': 'replyDelivery',
   };
   const key = fields[operation];
   if (key) return { botConfig: { [key]: b[key] } };
