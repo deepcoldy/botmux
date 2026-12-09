@@ -11,7 +11,7 @@ import { readOutputJournalPage, type OutputPagePosition } from './output-journal
 import { beginPinnedRead } from './readonly-sqlite.js';
 import { readGroupContextPage, readGroupContextExistingIds, type GroupChange } from './group-context.js';
 import { entrySchema, docSchema, finalEntry, groupEntry, inboundEntry, kindPriority, replyEntry, titleEntry,
-  type Entry, type AnchorLookup } from './documents.js';
+  type Entry, type TopicDocument, type AnchorLookup } from './documents.js';
 
 const APPLICATION_ID = 0x42545331;
 const SCHEMA_VERSION = 5;
@@ -203,10 +203,11 @@ function removeSource(db: DatabaseSyncLike, path: string, touched: Set<string>):
 function mergeDocuments(db: DatabaseSyncLike, touched: ReadonlySet<string>): void {
   if (!touched.size) return;
   const keys = JSON.stringify([...touched]);
+  const existing = new Map<string, TopicDocument[]>();
   for (const raw of db.prepare('SELECT * FROM docs WHERE dedup_key IN (SELECT value FROM json_each(?))').all(keys)) {
-      const doc = docSchema.parse(raw);
-      db.prepare("INSERT INTO docs_fts(docs_fts,rowid,text) VALUES('delete',?,?)").run(doc.id,doc.text);
-      db.prepare('DELETE FROM docs WHERE id=?').run(doc.id);
+    const doc = docSchema.parse(raw);
+    const group = existing.get(doc.dedup_key);
+    if (group) group.push(doc); else existing.set(doc.dedup_key,[doc]);
   }
   const groups = new Map<string,Entry[]>();
   for (const raw of db.prepare('SELECT * FROM entries WHERE dedup_key IN (SELECT value FROM json_each(?)) ORDER BY source_path,source_key').all(keys)) {
@@ -214,19 +215,66 @@ function mergeDocuments(db: DatabaseSyncLike, touched: ReadonlySet<string>): voi
     const group = groups.get(entry.dedup_key);
     if (group) group.push(entry); else groups.set(entry.dedup_key,[entry]);
   }
+  const deleteDocument = (doc: TopicDocument): void => {
+    db.prepare("INSERT INTO docs_fts(docs_fts,rowid,text) VALUES('delete',?,?)").run(doc.id,doc.text);
+    db.prepare('DELETE FROM docs WHERE id=?').run(doc.id);
+  };
+  interface MergePlan {
+    key: string;
+    oldDocs: TopicDocument[];
+    winner: Entry | undefined;
+    recalled: boolean;
+    sources: string[];
+    relatedJson: string | null;
+  }
+  const plans: MergePlan[] = [];
+  // The in-place fast path is only valid for a homogeneous batch where every
+  // touched key already has exactly one doc and its indexed text is unchanged.
+  // Any content, recall or row-structure change falls back to the legacy
+  // delete-and-rebuild path for the whole batch, preserving id ordering.
+  let metadataOnly = true;
   for (const key of touched) {
+    const oldDocs = existing.get(key) ?? [];
     const entries = groups.get(key) ?? [];
     entries.sort((a,b) => kindPriority(a.kind)-kindPriority(b.kind) || a.source_path.localeCompare(b.source_path) || a.source_key.localeCompare(b.source_key));
     const winner = entries[0];
-    if (!winner || (winner.message_id && db.prepare('SELECT 1 FROM recalled WHERE message_id=? LIMIT 1').get(winner.message_id))) continue;
-    const sources = [...new Set(entries.map(entry => entry.kind))].sort((a,b) => kindPriority(a)-kindPriority(b));
-    const related = [...new Set(entries.flatMap(entry => [
+    const recalled = !winner || (!!winner.message_id &&
+      !!db.prepare('SELECT 1 FROM recalled WHERE message_id=? LIMIT 1').get(winner.message_id));
+    const sources = winner ? [...new Set(entries.map(entry => entry.kind))].sort((a,b) => kindPriority(a)-kindPriority(b)) : [];
+    const related = winner ? [...new Set(entries.flatMap(entry => [
       ...(entry.session_id ? [entry.session_id] : []),...(entry.related_session_ids ?? []),
-    ]))].sort();
-    const inserted = db.prepare(`INSERT INTO docs(anchor,dedup_key,kind,sources,message_id,session_id,lark_app_id,sender_type,sender_id,sender_name,time_ms,text,related_session_ids)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(winner.anchor,key,winner.kind,JSON.stringify(sources),winner.message_id,winner.session_id,
+    ]))].sort() : [];
+    plans.push({ key,oldDocs,winner,recalled,sources,relatedJson: related.length ? JSON.stringify(related) : null });
+    if (recalled || oldDocs.length !== 1 || !winner || oldDocs[0].text !== winner.text) metadataOnly = false;
+  }
+  if (metadataOnly) {
+    // docs_fts is an external-content FTS5 table over docs.text only. Relation
+    // backfills can touch every inbound row of an anchor without changing text;
+    // update those docs rows in place and keep their FTS rowids instead of
+    // rebuilding all FTS entries (large delete/insert batches drive segment
+    // merges and index write amplification, see #4873).
+    const updateDocument = db.prepare(`UPDATE docs SET anchor=?,kind=?,sources=?,message_id=?,session_id=?,lark_app_id=?,
+      sender_type=?,sender_id=?,sender_name=?,time_ms=?,text=?,related_session_ids=? WHERE id=?`);
+    for (const plan of plans) {
+      const winner = plan.winner;
+      const oldDoc = plan.oldDocs[0];
+      if (!winner || !oldDoc) continue;
+      updateDocument.run(winner.anchor,winner.kind,JSON.stringify(plan.sources),winner.message_id,winner.session_id,
         winner.lark_app_id,winner.sender_type,winner.sender_id,winner.sender_name,winner.time_ms,winner.text,
-        related.length ? JSON.stringify(related) : null);
+        plan.relatedJson,oldDoc.id);
+    }
+    return;
+  }
+  for (const key of touched) {
+    for (const doc of existing.get(key) ?? []) deleteDocument(doc);
+  }
+  for (const plan of plans) {
+    const winner = plan.winner;
+    if (plan.recalled || !winner) continue;
+    const inserted = db.prepare(`INSERT INTO docs(anchor,dedup_key,kind,sources,message_id,session_id,lark_app_id,sender_type,sender_id,sender_name,time_ms,text,related_session_ids)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(winner.anchor,plan.key,winner.kind,JSON.stringify(plan.sources),winner.message_id,winner.session_id,
+        winner.lark_app_id,winner.sender_type,winner.sender_id,winner.sender_name,winner.time_ms,winner.text,
+        plan.relatedJson);
     db.prepare('INSERT INTO docs_fts(rowid,text) VALUES(?,?)').run(inserted.lastInsertRowid,winner.text);
   }
 }

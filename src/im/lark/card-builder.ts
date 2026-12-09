@@ -2527,6 +2527,11 @@ export function buildGrantCard(o: GrantCardOpts, locale?: Locale): string {
                       default_value: quota === undefined ? '' : String(quota),
                       placeholder: { tag: 'plain_text', content: t('card.grant.quota_placeholder', undefined, locale) },
                     },
+                    {
+                      tag: 'markdown',
+                      text_size: 'notation',
+                      content: `<font color="grey">${t('card.grant.quota_hint', { max: MAX_GRANT_QUOTA }, locale)}</font>`,
+                    },
                   ],
                 },
               ],

@@ -207,15 +207,19 @@ describe('POST /api/current-execution', () => {
     expect((await classify()).status).toBe(403);
   });
 
-  it('serves only the current request credential, including after expiry or loss of its binding', async () => {
-    const { ds, dataDir } = await startProvenPlatformTurn();
+  it.each(['bytedcli', 'bitscli', 'codebase'] as const)('serves only the current request credential for %s without operation admission', async tool => {
+    const { ds, botConfig, dataDir } = await startProvenPlatformTurn();
     const turnId = 'trg_runas_webhook_bound';
+    botConfig.triggerUserAuth.gitTokenExchangeUrl = 'https://code.example.test/exchange';
+    vi.spyOn(await import('../src/platform/platform-http.js'), 'postJson').mockResolvedValue({
+      status: 200, json: { code: 0, data: { code_base_token: 'current.code.token' } },
+    });
     ds.managedTurnOrigin.turnId = turnId;
     const credentials = await import('../src/core/webhook-tool-credential.js');
     const allow = vi.spyOn(await import('../src/im/lark/event-dispatcher.js'), 'canOperate').mockReturnValue(true);
     const fetchIdentity = (fields: Record<string, unknown> = {}) => fetch(`http://127.0.0.1:${ipc!.port}/api/current-execution-identity`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ sessionId: ds.session.sessionId, tool: 'bytedcli', ...fields }),
+      body: JSON.stringify({ sessionId: ds.session.sessionId, tool, ...fields }),
     });
     try {
       writeSessionIdentity(dataDir, ds.session.sessionId, {
@@ -227,13 +231,16 @@ describe('POST /api/current-execution', () => {
         async () => ({ status: 200, json: { jwt: token, username: 'caller', expiresAt: Date.now() + 60_000 } }),
         { machineId: 'test-machine', machineToken: 'test-token', platformUrl: 'https://platform.example.test' },
       )).toBe(true);
-      const verified = await (await fetchIdentity({ region: 'cn' })).json();
-      expect(verified.env).toContain(token);
+      const verifiedResponse = await fetchIdentity(tool === 'bytedcli' ? { region: 'cn' } : {});
+      expect(verifiedResponse.status).toBe(200);
+      const verified = await verifiedResponse.json();
+      expect(verified.env).toContain(tool === 'codebase' ? 'current.code.token' : token);
       expect(verified.env).not.toContain('stored.user.token');
-      expect(allow).toHaveBeenCalledWith(ds.larkAppId, ds.chatId, ds.managedTurnOrigin.callerOpenId, 'on_caller');
+      expect(allow).not.toHaveBeenCalled();
       expect((await fetchIdentity({ as: 'ou_else' })).status).toBe(403);
       allow.mockReturnValue(false);
-      expect((await (await fetchIdentity()).json()).env).toContain("BOTMUX_IDENTITY_MODE='denied'");
+      expect((await (await fetchIdentity()).json()).env).toBe(verified.env);
+      expect(allow).not.toHaveBeenCalled();
       allow.mockReturnValue(true);
       credentials.clearWebhookToolCredential(turnId);
       const missing = await (await fetchIdentity()).json();

@@ -1440,6 +1440,25 @@ export interface DaemonSession {
     workerGeneration: number;
     tokens: Set<string>;
   };
+  /** Authenticated managed-origin publication/revoke order for one worker
+   * generation. The session-contract sequence is worker-wide, so the global
+   * publication high-water also fences delayed older turns. Per-execution
+   * publication/revoke evidence distinguishes a current revoke from an old-token
+   * revoke; eviction promotes that evidence into the global fail-closed fence. */
+  managedTurnOriginContractOrder?: {
+    workerGeneration: number;
+    highestSequence: number;
+    /** Latest publication observed for an execution before primary-flush
+     * admission, plus its newest proven live-revoke boundary. The global
+     * high-water preserves the ordering guarantee when this map evicts. */
+    publications: Map<string, { capability: string; sequence: number; revokedSequence?: number }>;
+    current?: {
+      capability: string;
+      turnId?: string;
+      dispatchAttempt?: number;
+      sequence: number;
+    };
+  };
   /** Turns the worker typed behind the running turn (type-ahead), oldest
    *  first. Prompt-context claims evaluate them together with the managed
    *  origin and only consume a globally unique match. */

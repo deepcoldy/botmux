@@ -1,5 +1,6 @@
+import { type VerifiedWebhookUser } from '../platform/webhook-user.js';
 import { requiresTemplateProtocol } from '../core/agent-template-selector.js';
-import { webhookCredentialProofHeader } from '../platform/webhook-user.js';
+import { webhookCredentialProofHeader, webhookChatScopeHeader } from '../platform/webhook-user.js';
 import type { ConnectorAgent } from '../core/agent-template-selector.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
@@ -113,7 +114,7 @@ export async function dispatchTriggerRequest(
   body: TriggerRequest,
   deps: TriggerApiDeps,
   logContext?: TriggerDispatchLogContext,
-  webhookUser?: { email: string; credentialProof?: string },
+  webhookUser?: VerifiedWebhookUser,
   connectorAgent?: ConnectorAgent,
 ): Promise<{ status: number; body: TriggerResponse }> {
   // Both turn and workflow are proxied by botId to the owning daemon. Requests
@@ -145,6 +146,7 @@ export async function dispatchTriggerRequest(
       method: 'POST',
       headers: {
         'content-type': 'application/json',
+        ...(webhookUser?.chatScope !== undefined ? { [webhookChatScopeHeader]: JSON.stringify(webhookUser.chatScope) } : {}),
         ...(webhookUser?.credentialProof ? { [webhookCredentialProofHeader]: webhookUser.credentialProof } : {}),
       },
       // Connector configuration travels outside the public request and its durable retry hash.

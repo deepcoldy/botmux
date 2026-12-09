@@ -964,3 +964,53 @@ describe('TRAE saved prompt recovery', () => {
     expect(ds.session.lastFailedTurn?.retryCount).toBe(0);
   });
 });
+
+// 🔊 语音总结 opens its turn through the same manual-turn admission as
+// retry_last_task when the worker has exited.
+describe('voice_summary cold admission', () => {
+  const event = (cardId: string) => ({ operator: { open_id: OWNER },
+    context: { open_message_id: cardId }, action: { value: {
+      action: 'voice_summary', root_id: ROOT, session_id: SID, chat_id: 'oc_chat',
+    } } });
+  const coldDs = () => {
+    const ds = makeDs({ worker: null, lastCliInputTurnId: TURN });
+    ds.session.turnReplyContexts = { [TURN]: { target: { mode: 'thread', rootMessageId: ROOT } } };
+    return ds;
+  };
+
+  it('starts the worker with the voice instruction under a turn of its own, destination saved first', async () => {
+    const ds = coldDs();
+    const saved: Session[] = [];
+    updateSessionMock.mockImplementation(row => { saved.push(structuredClone(row)); });
+
+    const res = await handleCardAction(event('om_voice_cold'), depsWith(ds), LARK_APP_ID);
+
+    expect(res?.toast?.type).toBe('success');
+    expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+    const [target, input, options] = forkWorkerMock.mock.calls[0];
+    expect(target).toBe(ds);
+    expect(input.content).toContain('botmux send --voice');
+    expect(options).toEqual({ resume: true, turnId: expect.any(String) });
+    expect(options.turnId).not.toBe(TURN);
+    expect(saved[0]?.turnReplyContexts?.[options.turnId]?.target).toEqual({ mode: 'thread', rootMessageId: ROOT });
+    expect(updateSessionMock.mock.invocationCallOrder[0]).toBeLessThan(forkWorkerMock.mock.invocationCallOrder[0]);
+  });
+
+  it.each([false, true])('keeps the button usable when the start is rejected (fork returns %s)', async handled => {
+    const ds = coldDs();
+    forkWorkerMock.mockImplementationOnce((_ds, _input, _resume, options) => {
+      options?.onAdmission?.('rejected');
+      return handled;
+    });
+
+    // A card of its own per case: the handler dedupes voice clicks by card id.
+    const card = `om_voice_rejected_${handled}`;
+    const rejected = await handleCardAction(event(card), depsWith(ds), LARK_APP_ID);
+
+    expect(rejected?.toast?.type).toBe('warning');
+    expect(Object.keys(ds.session.turnReplyContexts ?? {})).toEqual([TURN]);
+    const again = await handleCardAction(event(card), depsWith(ds), LARK_APP_ID);
+    expect(again?.toast?.type).toBe('success');
+    expect(forkWorkerMock).toHaveBeenCalledTimes(2);
+  });
+});

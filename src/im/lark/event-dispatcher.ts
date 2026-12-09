@@ -24,6 +24,7 @@ import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
 import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage } from './client.js';
 import { rememberVisibleThreadMessage } from './visible-thread-fallback.js';
+import { threadPositionCache } from './thread-position-cache.js';
 import { buildMarkdownCard } from './md-card.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from './turn-reply-card-size.js';
 import * as larkClient from './client.js';
@@ -10230,6 +10231,8 @@ export function createLarkEventDispatcherRuntime(
     'im.message.reaction.created_v1': () => {},
     'im.message.reaction.deleted_v1': () => {},
     'im.message.receive_v1': function receiveMessage(rawData: any, privateReceiptSettled = false): any {
+      threadPositionCache.markDirty(larkAppId, rawData?.message?.thread_id);
+      threadPositionCache.observeMessage(larkAppId, rawData?.message?.thread_id, rawData?.message?.message_id);
       // Redact and unwrap `<p>…</p>` rich-text wrappers at the earliest synchronous
       // boundary, before pre-ACK capture, slash-command routing, or durable Inbox
       // persistence can observe an alternate raw representation. The settled-receipt
@@ -10364,6 +10367,7 @@ export function createLarkEventDispatcherRuntime(
         }));
         return;
       }
+      threadPositionCache.markMessageRecalled(larkAppId, messageId);
       ingestGroupContextRecall(larkAppId, { chatId, messageId, recallTime });
     },
     'im.message.updated_v1': async (data: any) => {
@@ -10789,6 +10793,7 @@ export function createLarkEventDispatcherRuntime(
                 || typeof messageId !== 'string' || !messageId) {
               throw new Error('durable primary recall is missing chat/message identity');
             }
+            threadPositionCache.markMessageRecalled(larkAppId, messageId);
             if (isGroupContextEnabled(larkAppId, chatId)) {
               if (!runtimeOptions.persistPrimaryGroupContextRecall) {
                 throw new Error('durable primary recall persistence is not configured');
@@ -10811,6 +10816,12 @@ export function createLarkEventDispatcherRuntime(
           // inside the claimed partition lane. InputCaptureRuntime is
           // message-id idempotent; a claim retry after an uncertain process
           // outcome therefore cannot duplicate the accepted answer.
+          const rawMessage = (message.data as any)?.message ?? (message.data as any)?.event?.message;
+          if (message.eventType === 'lark.im.message.receive_v1') {
+            if (threadPositionCache.observeMessage(larkAppId, rawMessage?.thread_id, rawMessage?.message_id ?? message.messageId)) {
+              threadPositionCache.markDirty(larkAppId, rawMessage?.thread_id);
+            }
+          }
           if (message.eventType === 'lark.im.message.receive_v1' && !hasPrivateOncallIngress(larkAppId, message.data)) {
             try {
               if (handlers.captureHumanInput?.(message.data)) {
@@ -10829,7 +10840,6 @@ export function createLarkEventDispatcherRuntime(
               });
             }
           }
-          const rawMessage = (message.data as any)?.message ?? (message.data as any)?.event?.message;
           const chatId = rawMessage?.chat_id;
           if (rawMessage?.chat_type !== 'p2p'
               && typeof chatId === 'string'

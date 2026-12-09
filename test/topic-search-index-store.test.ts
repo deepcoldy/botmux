@@ -243,6 +243,41 @@ describe('topic index synchronization and merge', () => {
     expect(documents().find(doc => doc.message_id === 'om_late_1')).toMatchObject({ related_session_ids: null });
   });
 
+  it('updates relation metadata in place without rebuilding the FTS row when text is unchanged', async () => {
+    session('om_target');
+    jsonl('queues/om_source.jsonl',[
+      { messageId: 'om_link', content: 'stable link body', rootId: 'om_target', chatId: 'oc_target', createTime: 1000, senderType: 'user' },
+      { messageId: 'om_other', content: 'untouched other body', rootId: 'om_target', chatId: 'oc_target', createTime: 2000, senderType: 'user' },
+    ]);
+    await syncTopicIndex(dataDir);
+    const beforeLink = documents().find(doc => doc.message_id === 'om_link');
+    const beforeOther = documents().find(doc => doc.message_id === 'om_other');
+    expect(beforeLink).toMatchObject({ anchor: 'om_target', related_session_ids: null });
+    expect(beforeOther?.id).toBeGreaterThan(beforeLink!.id);
+    const ftsRowidsForStableTerm = (): number[] => {
+      const db = openTopicIndex(dataDir,{ readOnly: true });
+      try {
+        return db.prepare("SELECT rowid FROM docs_fts WHERE docs_fts MATCH 'stable' ORDER BY rowid").all()
+          .map(raw => z.object({ rowid: z.number() }).parse(raw).rowid);
+      } finally { db.close(); }
+    };
+    expect(ftsRowidsForStableTerm()).toEqual([beforeLink!.id]);
+
+    const source = session('om_source');
+    await syncTopicIndex(dataDir);
+
+    const afterLink = documents().find(doc => doc.message_id === 'om_link');
+    expect(afterLink?.id).toBe(beforeLink!.id);
+    expect(afterLink).toMatchObject({ anchor: 'om_target', related_session_ids: [source.sessionId], lark_app_id: app });
+    // The higher-id untouched row stays in place too; the previous delete+insert
+    // rebuild would have allocated om_link a fresh id above om_other.
+    expect(documents().find(doc => doc.message_id === 'om_other')?.id).toBe(beforeOther!.id);
+    expect(ftsRowidsForStableTerm()).toEqual([beforeLink!.id]);
+    const visible = searchTopics(dataDir,{ query: 'stable link' },[],{ visibleSessionIds: new Set([source.sessionId]) }).results[0];
+    expect(visible).toMatchObject({ anchor: 'om_target' });
+    expect(visible.relatedSessions?.map(item => item.sessionId)).toEqual([source.sessionId]);
+  });
+
   it('preserves every app link when a non-first source store is unreadable', async () => {
     const appA = 'cli_multi_a'; const appB = 'cli_multi_b';
     init(appA); const sourceA = createSession('oc_source','om_source','source A','group','thread');
@@ -318,6 +353,8 @@ describe('topic index synchronization and merge', () => {
     jsonl(`turn-sends/${own.sessionId}.jsonl`,[{ sessionId: own.sessionId,messageId: 'om_reply',sentAtMs: 2000,previewText: 'reply body' }]);
     const pending = group('group body');
     await syncTopicIndex(dataDir);
+    const replyDocBefore = documents().find(doc => doc.message_id === 'om_reply');
+    expect(replyDocBefore).toMatchObject({ anchor: 'om_fallback' });
     const db = openTopicIndex(dataDir);
     const sql = "SELECT id,kind,anchor FROM entries WHERE kind IN ('reply','final') ORDER BY kind";
     const rowSchema = z.object({ id: z.number(),kind: z.string(),anchor: z.string() });
@@ -344,6 +381,10 @@ describe('topic index synchronization and merge', () => {
         .toEqual(before.map(row => ({ ...row,anchor: 'om_root' })));
     } finally { check.close(); }
     expect(documents().find(doc => doc.kind === 'group')?.anchor).toBe('om_root');
+    // The metadata-only fast path moves the reply doc's anchor in place and keeps its id.
+    const replyDocAfter = documents().find(doc => doc.message_id === 'om_reply');
+    expect(replyDocAfter?.id).toBe(replyDocBefore?.id);
+    expect(replyDocAfter).toMatchObject({ anchor: 'om_root' });
   });
 
   it('keeps explicit reply/final targets through merges and later source-session metadata changes', async () => {
