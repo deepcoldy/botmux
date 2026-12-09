@@ -8,7 +8,7 @@ export type AnalyzerConfig = { kind: 'isolated-cli' } | {
   endpoint: string;
   model: string;
   apiKeyEnv?: string;
-} | { kind: 'unsupported' };
+} | { kind: 'bot-cli'; scope: 'current-bot' } | { kind: 'unsupported' };
 
 export function validatePlaybookSkillName(name: string): boolean {
   return /^[a-z0-9][a-z0-9-]{0,47}$/.test(name);
@@ -88,12 +88,17 @@ export function normalizeOncallSelfImprovementConfig(raw: unknown): OncallSelfIm
   if (enabled && !teamRole && !paths.length && !playbookSkillName) throw new Error('target_required');
 
   const rawAnalyzer = value.analyzer ?? { kind: 'isolated-cli' };
-  // Keep configurations written by the preview readable without running another analyzer.
-  const legacy = typeof rawAnalyzer === 'object' && !Array.isArray(rawAnalyzer)
+  // The preview could route through another Bot or a host-wide CLI selection.
+  // Only an explicit opt-in to the current Bot enables the isolated successor.
+  const requestedBotCli = typeof rawAnalyzer === 'object' && !Array.isArray(rawAnalyzer)
     && (rawAnalyzer as Record<string, unknown>).kind === 'bot-cli';
-  const a = legacy ? { kind: 'unsupported' } : record(rawAnalyzer, ['kind', 'endpoint', 'model', 'apiKeyEnv']);
+  const a = requestedBotCli ? rawAnalyzer as Record<string, unknown>
+    : record(rawAnalyzer, ['kind', 'endpoint', 'model', 'apiKeyEnv']);
   let analyzer: AnalyzerConfig;
-  if ((a.kind === 'isolated-cli' || a.kind === 'unsupported') && Object.keys(a).length === 1) {
+  if (requestedBotCli) {
+    analyzer = a.scope === 'current-bot' && Object.keys(a).every(key => key === 'kind' || key === 'scope')
+      ? { kind: 'bot-cli', scope: 'current-bot' } : { kind: 'unsupported' };
+  } else if ((a.kind === 'isolated-cli' || a.kind === 'unsupported') && Object.keys(a).length === 1) {
     analyzer = { kind: a.kind };
   } else if (a.kind === 'openai-compatible' && typeof a.endpoint === 'string' && a.endpoint.length <= 2048
     && typeof a.model === 'string' && a.model.trim().length > 0 && a.model.length <= 150
