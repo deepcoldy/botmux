@@ -23,7 +23,12 @@ import { getSessionUsageWithContext, type SessionTokenUsage } from './cost-calcu
 import { buildContextUsage } from './session-context-usage.js';
 import { sanitizeSessionUsageCredits } from './dashboard-usage-patch.js';
 import { mergeAtomcodeLiveUsageWithRowUsage } from '../services/atomcode-live-notifications.js';
-import { mergeQoderLiveUsageWithRowUsage } from '../services/qoder-live-notifications.js';
+import {
+  boundQoderAvailableCommands,
+  mergeQoderLiveUsageWithRowUsage,
+  sanitizeQoderRuntimeMode,
+  type QoderAvailableCommandSummary,
+} from '../services/qoder-live-notifications.js';
 import type { ObserveContext } from '../services/session-observe.js';
 import { readStatuslineSnapshot } from '../services/statusline-snapshot.js';
 import { config } from '../config.js';
@@ -84,6 +89,10 @@ export interface SessionRow extends SessionMessagePreview {
    * sessions expose a basename-derived legacy identity. */
   runtimeId?: string;
   runtimeDisplayName?: string;
+  /** Live permission/execution mode reported by the executor (e.g. Qoder ACP `currentModeId`). */
+  runtimeMode?: string;
+  /** Live CLI-native ACP slash commands advertised by Qoder CLI (`available_commands_update`). */
+  qoderAvailableCommands?: QoderAvailableCommandSummary[];
   entryAgent?: NonNullable<Session['cliLaunchSnapshot']>['entryAgent'];
   entryAgentHit?: Session['entryAgentHit'];
   status: StreamStatus | 'closed' | 'dormant';
@@ -422,6 +431,20 @@ function sessionRuntimeFields(s: Session): Pick<SessionRow, 'runtimeId' | 'runti
   return {};
 }
 
+function qoderLiveMetadataFields(
+  ds: DaemonSession,
+): Pick<SessionRow, 'runtimeMode' | 'qoderAvailableCommands'> {
+  if (ds.session.cliId && ds.session.cliId !== 'qodercli') return {};
+  const out: Pick<SessionRow, 'runtimeMode' | 'qoderAvailableCommands'> = {};
+  const mode = sanitizeQoderRuntimeMode(ds.activeRuntimeMode);
+  if (mode !== undefined) out.runtimeMode = mode;
+  if (Array.isArray(ds.qoderAvailableCommands)) {
+    const bounded = boundQoderAvailableCommands(ds.qoderAvailableCommands);
+    if (bounded !== undefined) out.qoderAvailableCommands = bounded;
+  }
+  return out;
+}
+
 function modelPinField(s: Session, ds?: DaemonSession): Pick<SessionRow, 'modelPin'> {
   if (!s.modelPin) return {};
   let cfg: { cliId?: string } | undefined;
@@ -517,6 +540,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     entryAgent: ds.session.entryAgentHit?.agent ?? ds.session.cliLaunchSnapshot?.entryAgent,
     entryAgentHit: ds.session.entryAgentHit,
     ...sessionRuntimeFields(ds.session),
+    ...qoderLiveMetadataFields(ds),
     ...modelPinField(ds.session, ds),
     // 待办池(queued)会话 CLI 没起，不该算「忙」——报 'idle' 免得 overview 的忙碌
     // 计数/小圆点把它当在跑。看板列由 deriveKanbanColumn 按手动 backlog 定，不受此影响。

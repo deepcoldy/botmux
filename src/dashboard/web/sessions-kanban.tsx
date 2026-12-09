@@ -2,6 +2,7 @@ import { isWecomSource, sessionSupports } from './providers/registry.js';
 import { useSessionWaitingNow } from './session-waiting-clock.js';
 import { sessionDisplayTitle, sessionLastActivityAt } from './sessions.js';
 import { ModelPinChip } from './model-pin.js';
+import { RuntimeModeBadge } from './session-qoder-metadata.js';
 import type React from 'react';
 import {
   memo,
@@ -698,7 +699,7 @@ function KanbanCardBase(props: {
         <SessionSnapshotBadge stale={row.snapshotStale} />
         {row.adopt ?<span className="badge">adopt</span> : null}
         {row.locked ? <span className="session-lock-badge" title={t('sessions.locked')}>{t('sessions.locked')}</span> : null}
-        <SandboxDriftChip row={row} />{sessionSupports(row, 'modelPin') ? <ModelPinChip row={row} /> : null}
+        <RuntimeModeBadge row={row} /><SandboxDriftChip row={row} />{sessionSupports(row, 'modelPin') ? <ModelPinChip row={row} /> : null}
         {menuItems.length ? <CardMenu items={menuItems} /> : null}
       </div>
       <div className="kanban-card-title-row">
