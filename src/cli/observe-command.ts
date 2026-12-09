@@ -105,18 +105,21 @@ const HELP_TEXT = `botmux observe — 读取 daemon 实时 SessionRow 投影（v
   turn (working|idle|starting|analyzing|limited|stalled|interrupted|unknown),
   phase (仅 'unknown'), queued/parkedOrSuspended/closed (boolean|'unknown'),
   executionActivity: 已验证阶段(tool|model_queue|unknown)、来源、运行时长与最后活动；缺少时长时不填 0。
-  pendingRepo, queuedActivationPending, queuedActivationTailCount, lastActivityAt, workingDirectory, rawStatus, context.
+  backgroundTaskCount, pendingRepo, queuedActivationPending, queuedActivationTailCount, lastActivityAt, workingDirectory, rawStatus, context, credits.
   probe.status: ok|unauthorized|unreachable|not_found|daemon_offline|not_hosted_here。
   not_hosted_here：指定的 Bot 不在本机（在别的机器上），本机看不到，不代表离线。
 
-context（上下文占用，仅 --session 单会话查询；Claude Code / Codex / AtomCode）：
-  { usedTokens, windowTokens|null, compactions|null, measuredAt, source }
-  usedTokens    最近一次请求的提示大小（不是累计 token）。
+context（上下文占用，仅 --session 单会话查询；Claude Code / Codex / AtomCode / Qoder CLI）：
+  { usedTokens, windowTokens|null, percentUsed?, compactions|null, measuredAt, source }
+  usedTokens    最近一次请求的提示大小（不是累计 token）；仅当 CLI 原生只报占用比例
+                （如 Qoder 托管模型）时为 0 并附带 percentUsed。
   windowTokens  CLI 自己报的上下文窗口；Claude 取 statusline 快照（超过 10 分钟即
-                null），Codex 取 rollout、AtomCode 取 .index；从不按模型名猜。
+                null），Codex 取 rollout、AtomCode 取 .index、Qoder CLI 取 JSONL；从不按模型名猜。
+  percentUsed   原生上下文占用百分比（0–100，仅在 CLI 原生提供比例且无 token 计数时出现）。
   compactions   上下文被压缩的次数；无法可靠统计时为 null（不是 0）。
   measuredAt    原生测量时间；没有逐条时间戳时取文件 mtime 上界（epoch ms）。
-  source        claude-transcript | codex-rollout | atomcode-index。
+  source        claude-transcript | codex-rollout | atomcode-index | qoder-jsonl。
+  credits       累计 provider credit 消耗（如 Qoder 托管订阅模型，仅 > 0 时出现在会话顶层）。
   拿不到（别的 CLI、无 transcript、尚无用量、transcript 过大）时整块缺省——
   不会填 0 或猜测值。列表模式为避免批量扫 transcript 不带 context，要读请用 --session。
 

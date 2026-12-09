@@ -10,6 +10,7 @@ import { join } from 'node:path';
 let minted: { cloudJwt: string } | null = null;
 let mintImpl: (() => Promise<{ cloudJwt: string } | null>) | null = null;
 let authEpoch = 0;
+const epochRoot = join(tmpdir(), 'botmux-adopt-local-cli-auth-epoch');
 const trackRenewal = vi.fn();
 vi.mock('../src/utils/user-token.js', () => ({
   // im/lark/client.ts imports this (attachment download); bun rejects a mock
@@ -36,6 +37,8 @@ vi.mock('../src/services/cli-auth-epoch.js', () => ({
   cliAuthEpochChangedAt: () => Number.NEGATIVE_INFINITY,
   withCliAuthEpochLock: (_key: string, fn: (epoch: number) => unknown) => fn(authEpoch),
   stampCliAuthEpoch: () => undefined,
+  CLI_AUTH_EPOCH_ROOT: epochRoot,
+  captureCliAuthEpochFile: (key: string) => ({ path: join(epochRoot, key), epoch: authEpoch }),
 }));
 vi.mock('../src/core/bytedcli-identity-renewal.js', () => ({
   trackBytedcliIdentityRenewal: (...args: unknown[]) => trackRenewal(...args),

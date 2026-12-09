@@ -87,6 +87,27 @@ export { splitCodexEventsByCutoff as splitTraexEventsByCutoff };
 export { extractLastCodexTurn as extractLastTraexTurn };
 export type { CodexBridgeEvent as TraexBridgeEvent };
 
+export const TRAEX_CAPACITY_ERROR_CODE = 'traex_capacity_exceeded';
+
+/** Inspect only a failed native terminal, never assistant/tool/screen text.
+ * TraeX reports capacity refusal 3004 as codex_error_info="other". */
+function isTraexCapacityError(error: unknown): boolean {
+  let value = error;
+  for (let depth = 0; depth < 6; depth++) {
+    if (typeof value === 'string') {
+      if (value.length > 8_192) return false;
+      const message = value;
+      try { value = JSON.parse(message); } catch {
+        return /^The model is experiencing high traffic, please try again later \(3004\)\.?$/i.test(message.trim());
+      }
+    } else if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const record = value as Record<string, unknown>;
+      value = record.error ?? record.message;
+    } else return false;
+  }
+  return false;
+}
+
 /** A terminal may be adopted while its native turn is already running. Keep
  * that unfinished input with the live partition, preserving its real timestamp
  * and identity; completed history stays absorbed and can never be replayed. */
@@ -1367,6 +1388,8 @@ export function drainTraexRollout(
           terminalStatus: 'failed' as const,
           terminalErrorCode: isTraexToolImageUploadError(payload.error)
             ? TRAEX_TOOL_IMAGE_UPLOAD_ERROR_CODE
+            : isTraexCapacityError(payload.error)
+            ? TRAEX_CAPACITY_ERROR_CODE
             : isTraexModelAccessError(payload.error)
             ? TRAEX_MODEL_ACCESS_ERROR_CODE
             : isTraexQuotaError(payload.error)

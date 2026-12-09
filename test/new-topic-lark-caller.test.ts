@@ -3,6 +3,7 @@ import { describe, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { sessionCliPathOverride } from '../src/core/cli-selection-snapshot.js';
+import { resolveBotToBotSerialInput } from '../src/core/bot-to-bot-serial-input.js';
 function stripTypeScriptTypes(source: string, _options?: unknown) {
   return ts.transpileModule(source, {compilerOptions: {target: ts.ScriptTarget.ES2022}}).outputText;
 }
@@ -115,6 +116,12 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     botSteerDirective:{requested:false},newTopicGrill:undefined,messageListener:undefined,ctx:{},
     ownerOpenIdForSession:'ou_real_sender',initialTurnTitle:'test',topicSpec:undefined,
     trustedCaller:verifiedCaller,
+    // The sliced new-topic ds literal builds the Codex App steer facts with the
+    // bot-to-bot serial policy (PR #4762 wiring). The eval runs the real pure
+    // resolver; the global reader is stubbed to an empty layer (the fixture
+    // supplies botCfg={}), so the effective default is ON.
+    resolveBotToBotSerialInput,
+    readGlobalConfig: () => ({}),
   });
   assert.equal(gatewayCaller(ds,turnId),'ou_real_sender','exact reply target knows sender before worker publication');
   // Caller must come from the real initializer, never from the fixture.
@@ -176,6 +183,9 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     sessionCliId: () => ds.session.cliId, getAvailableBots: async () => [], ensureSessionWhiteboard: noop,
     buildNewTopicCliInput: () => ({ content: 'test prompt' }), plannedOpeningBackendType: () => 'pty', sessionPromptInjection: () => undefined,
     rememberLastCliInput: noop, publishAttentionPatch: noop, markInitialUserTurnPending: noop,
+    // This caller-identity slice has no durable opening marker. Keep the new
+    // producer-side claim neutral while allowing preparation/fork to proceed.
+    claimInitialUserTurn: () => false, releaseInitialUserTurn: noop,
     markRepoCardConsumed: noop, deferRepoCardWithdraw: noop,
     // commitRepoSelection 的被 @ 回执记录（#3039）：本 harness 只验证 worktree 调用者身份，
     // 不校验静默回执；mentions 夹具恒为空，门判 false 即中性语义——把恒 false 换成真实
@@ -277,5 +287,45 @@ describe('new topic caller through auto worktree and Lark user gateway', () => {
   });
   it('denies an auto-created turn that has no trusted caller', async () => {
     await runCase('auto-create callerless', {autoCreate:true, anonymous:true});
+  });
+});
+
+// 行为断言（非文本断言）：这里执行的是从 src/daemon.ts 抽出的真实新话题 ds
+// 字面量表达式（与上面 12 个用例同一 harness），只把 computeCodexAppSteerable
+// 换成捕获桩、全局读取换成空层；钉住 PR #4762 在新话题入口把三态配置解析结果
+// 接到 allowForeignBotSteer 传参。把生产调用点传参固定为 false 时本块咬红。
+describe('PR #4762 new-topic ds literal — bot-to-bot switch wiring into Codex App steer facts', () => {
+  function evalNewTopicWithSteerCapture(botCfg: Record<string, unknown>) {
+    const captured: any[] = [];
+    const ds = newTopic({
+      openingPostMention,
+      session: {sessionId:'test-session', status:'active', cliId:'codex', createdAt:new Date().toISOString(),
+        replyTargets: { firstTurn: { senderOpenId:'ou_real_sender' } }},
+      larkAppId:'test-app',chatId:'test-chat',chatType:'p2p',scope:'thread',now:Date.now(),
+      cliVersionCache:new Map(),cliRuntimeVersionKey:()=>'',botCfg,pinnedWorkingDir:'/test/base',autoWt:true,
+      promptContent:'new ticket',replyAnchorId:'firstTurn',codexAppVisibleText:undefined,
+      codexAppApplicationContext:undefined,codexAppMessageContext:undefined,attachments:[],
+      parsed:{senderType:'user',mentions:[]},substituteTrigger:undefined,shouldSendSubstituteControlCard:false,
+      newTopicSender:{openId:'ou_real_sender'},
+      computeCodexAppSteerable:(facts:any)=>{ captured.push(facts); return false; },
+      isKnownPeerBot:()=>false,
+      config:{session:{dataDir:'/not-used'}},senderOpenId:'ou_real_sender',isBotSenderType:false,
+      botSteerDirective:{requested:false},newTopicGrill:undefined,messageListener:undefined,ctx:{},
+      ownerOpenIdForSession:'ou_real_sender',initialTurnTitle:'test',topicSpec:undefined,
+      trustedCaller:{requestLarkAppId:'test-app',requestUserOpenId:'ou_real_sender',senderType:'user'},
+      resolveBotToBotSerialInput,
+      readGlobalConfig:()=>({}),
+    });
+    return { ds, facts: captured[0] as Record<string, unknown> };
+  }
+
+  it('passes allowForeignBotSteer=true when the per-bot switch is explicitly OFF', () => {
+    const { facts } = evalNewTopicWithSteerCapture({ botToBotSerialInput: false });
+    assert.equal(facts.allowForeignBotSteer, true);
+  });
+
+  it('defaults allowForeignBotSteer=false when no layer configures the switch (legacy ON)', () => {
+    const { facts } = evalNewTopicWithSteerCapture({});
+    assert.equal(facts.allowForeignBotSteer, false);
   });
 });

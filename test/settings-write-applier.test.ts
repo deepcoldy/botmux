@@ -46,6 +46,7 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     groupNamePrefix: '',
     worktreeRoot: '',
     publicReadOnly: false,
+    trustLocalPeer: false,
     openTerminalInFeishu: false,
     enableLocalCliOpen: false,
     localCliOpenMode: 'attach',
@@ -71,6 +72,7 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     vcMeetingAgent: { enabled: true },
     workflow: { enabled: true },
     sessionCleanup: { enabled: false, olderThanHours: 168, intervalMinutes: 60 },
+    executionConcurrency: null,
     promptCache: null,
     providerRecovery: null,
     multiTopic: { enabled: true },
@@ -229,6 +231,20 @@ describe('applySettingsWrite happy paths', () => {
     expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ publicReadOnly: true });
     expect(deps.mergeMaintenanceConfig).not.toHaveBeenCalled();
     expect(deps.resolveDashboardSettings).toHaveBeenCalledOnce();
+  });
+
+  it('writes trustLocalPeer toggle and rejects non-boolean values', async () => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ trustLocalPeer: true }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ trustLocalPeer: true });
+
+    const badString = await applySettingsWrite({ trustLocalPeer: 'true' }, makeDeps());
+    expect(badString.ok).toBe(false);
+    if (!badString.ok) expect(badString.error).toBe('invalid_trustLocalPeer');
+
+    const badNumber = await applySettingsWrite({ trustLocalPeer: 1 }, makeDeps());
+    expect(badNumber.ok).toBe(false);
   });
 
   it('writes openTerminalInFeishu toggle', async () => {
@@ -1530,6 +1546,25 @@ describe('applySettingsWrite providerRecovery', () => {
     const deps = makeDeps();
     expect(await applySettingsWrite({ providerRecovery: { enabled: true, maxWaitMinutes: 999 } }, deps))
       .toEqual({ ok: false, error: 'invalid_providerRecovery' });
+    expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+});
+
+describe('applySettingsWrite executionConcurrency', () => {
+  it('validates and replaces the global layer, and clears it with null', async () => {
+    const deps = makeDeps();
+    const value = { enabled: true, defaultPerInitiator: 2, totalPerBot: 4,
+      perInitiator: { ou_example: 1 }, maxQueuedSessions: 20, maxWaitMs: 30_000 };
+    expect((await applySettingsWrite({ executionConcurrency: value }, deps)).ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ executionConcurrency: value });
+    expect((await applySettingsWrite({ executionConcurrency: null }, deps)).ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenLastCalledWith({ executionConcurrency: null });
+  });
+
+  it('rejects invalid limits instead of writing an unlimited fallback', async () => {
+    const deps = makeDeps();
+    expect(await applySettingsWrite({ executionConcurrency: { enabled: true, totalPerBot: -1 } }, deps))
+      .toEqual({ ok: false, error: 'invalid_executionConcurrency' });
     expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
   });
 });

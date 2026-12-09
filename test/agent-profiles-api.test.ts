@@ -77,10 +77,13 @@ describe('/api/agents', () => {
     expect((await call('POST', '/api/agents', { agent, linkBots: ['cli_unknown'] })).status).toBe(404);
   });
 
-  it('accepts a Claude config profile only for a CLI that supports it, and only if it exists', async () => {
+  it('accepts a config profile only for a CLI that supports it, and only if it exists', async () => {
     const ok = await call('POST', '/api/agents', { agent: { name: 'api', exec: { cliId: 'claude-code', configDir: '~/.claude-api' } } });
     expect(ok.body.agent.exec).toMatchObject({ cliId: 'claude-code', configDir: '~/.claude-api' });
-    expect((await call('POST', '/api/agents', { agent: { name: 'x', exec: { cliId: 'codex', configDir: '~/.claude-api' } } })).body.error)
+    // PR #4811 extends cliConfigDir to Codex (CODEX_HOME), so the same dir is accepted.
+    const codexOk = await call('POST', '/api/agents', { agent: { name: 'codex-api', exec: { cliId: 'codex', configDir: '~/.claude-api' } } });
+    expect(codexOk.body.agent.exec).toMatchObject({ cliId: 'codex', configDir: '~/.claude-api' });
+    expect((await call('POST', '/api/agents', { agent: { name: 'x', exec: { cliId: 'traex', configDir: '~/.claude-api' } } })).body.error)
       .toBe('exec:config_dir_unsupported');
     expect((await call('POST', '/api/agents', { agent: { name: 'x', exec: { cliId: 'claude-code', configDir: '/missing' } } })).body)
       .toMatchObject({ error: 'exec:invalid_config_dir', message: 'not found' });

@@ -16,6 +16,13 @@ interface CommandHelp {
   usage: string;
 }
 
+/** Hidden flags omitted from Cobra `--help` that legitimate CLI workflows invoke. */
+const HIDDEN_COMMAND_FLAGS: Readonly<Record<string, readonly { name: string; takesValue: boolean }[]>> = {
+  // `lark-cli apps +git-credential-init` writes `!lark-cli apps git-credential-helper --app-id '<id>'`
+  // into ~/.gitconfig, while Cobra marks `--app-id` hidden so `--help` omits it.
+  'apps git-credential-helper': [{ name: '--app-id', takesValue: true }],
+};
+
 /** Read flag arity from this exact CLI version, including shortcut aliases.
  * Never infer arity from the spelling of a business argument's value. */
 function parseHelp(text: string): CommandHelp {
@@ -125,18 +132,29 @@ export function parseLarkToolInvocation(
       }
       next.flags = new Map([...inheritedFlags, ...next.flags]);
       command.push(arg); metadata = next;
+      for (const hidden of HIDDEN_COMMAND_FLAGS[command.join(' ')] ?? []) {
+        if (!metadata.flags.has(hidden.name)) metadata.flags.set(hidden.name, hidden);
+      }
     }
     output.push(arg);
   }
   const root = command[0], sub = command[1];
+  if (!sawAs && root === 'apps' && sub === 'git-credential-helper') {
+    // Miaoda apps git credentials belong to the user identity (`--as user`),
+    // while git invokes the helper without `--as` and Cobra does not accept it.
+    mode = 'user';
+  }
   const offline = showHelp || version || !root || metadata.commands.size > 0 || root === 'help' || root === 'schema'
     || root === 'skills' && ['read', 'list'].includes(sub)
     || root === 'event' && ['list', 'schema'].includes(sub)
     || root === 'doctor' && doctorOffline;
   const supportsAs = metadata.flags.has('--as');
   if (sawAs && !supportsAs && !showHelp) throw new Error('This lark-cli command does not accept --as');
+  // auth check has no --as flag; it checks the user token's scopes, never tenant ones.
+  if (!passthroughProfile && root === 'auth' && sub === 'check') mode = 'user';
+  // Read-only auth diagnostics run against the bound identity; anything else here changes accounts.
   if (!offline && !passthroughProfile && ['auth', 'profile', 'config', 'update'].includes(root)
-    && !(root === 'auth' && sub === 'status')) {
+    && !(root === 'auth' && ['status', 'scopes', 'check'].includes(sub))) {
     throw new Error('Managed lark-cli cannot change accounts. For this application authorization use botmux auth request --scope "<required scopes>" --json');
   }
   return { args: output, mode, sawAs, offline, supportsAs, showHelp, literalIndex, passthroughProfile };

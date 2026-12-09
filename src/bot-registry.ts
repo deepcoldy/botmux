@@ -1,3 +1,5 @@
+import { parseAgentAliases, type AgentAlias } from './core/agent-template-selector.js';
+import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
 import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from './services/oncall-improvement/policy.js';
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
@@ -12,7 +14,7 @@ import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from '
 import { normalizeReplyFooter, parseReplyFooterEnv, type ReplyFooterPreferences } from './services/reply-footer.js';
 import { parseGroupCreationDefaults, type GroupCreationDefaults } from './services/group-creation-options.js';
 import { parseInviteConfig, type InviteConfig } from './services/invite-config.js';
-import { readGlobalConfig } from './global-config.js';
+import { readGlobalConfigBestEffort } from './global-config.js';
 import { getTurnResultRuntime } from './core/turn-result-runtime.js';
 import { parseSandboxNetworkPolicy } from './core/sandbox-network-policy.js';
 import type { Client as LarkClient } from '@larksuiteoapi/node-sdk';
@@ -73,6 +75,7 @@ import { normalizeSessionTagConfig } from './services/session-tag-config-validat
 import { normalizeCardFooterExtension, type CardFooterExtensionConfig } from './services/card-footer-extension.js';
 import { normalizeModelDisplayNames, type ModelDisplayNames } from './services/model-display-name.js';
 import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
+import { parseExternalActorAuthorizationConfig } from './services/external-actor-authorizer.js';
 import { parseBudgetConfig } from './services/budget-tracker.js';
 import { type Brand, normalizeBrand, assertEffectiveClientAssertionCombo } from './im/lark/lark-runtime-hosts.js';
 import { assertLarkClientAssertionConfig, normalizeLarkClientAssertionConfig, larkCredentialParams, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
@@ -111,6 +114,7 @@ import { normalizeOncallGroupPolicy, type OncallGroupPolicy } from './services/o
 import { normalizeNoProgressNotifyPolicy, type NoProgressNotifyPolicy } from './services/no-progress-notify-policy.js';
 import { normalizePromptCacheConfig, type PromptCacheConfig } from './services/prompt-cache-policy.js';
 import { normalizeProviderRecoveryConfig, type ProviderRecoveryConfig } from './services/provider-recovery-policy.js';
+import { normalizeIdleAutoCompactConfig, type IdleAutoCompactConfig } from './services/idle-auto-compact-policy.js';
 import { normalizeLinkRefConfig } from './services/link-ref-config.js';
 import type { LinkRefConfig } from './services/link-ref-types.js';
 import { normalizeFeedbackPolicyLayer } from './services/feedback-policy-resolver.js';
@@ -155,6 +159,7 @@ import {
 } from './services/traex-auto-model.js';
 import { normalizeCardActionAckTimeoutMs } from './core/card-action-ack.js';
 import { normalizeSettledReplyCardProcess, normalizeSettledReplyCardProcessDelayMs } from './services/settled-reply-card-process.js';
+import { validateCodexConfigHome } from './services/codex-config-home.js';
 import { cliConfigDirEnvKey, cliSupportsConfigDir, normalizeCliConfigDir } from './core/cli-config-dir.js';
 import { normalizeStewardConfig, type StewardConfig } from './core/decision-board/model.js';
 import { normalizeBotTaskRoutingConfig, type BotTaskRoutingConfig } from './core/task-routing/model.js';
@@ -1328,6 +1333,7 @@ export interface BotDefaultOncall {
   enabled: boolean;
   workingDir: string;
   since: number;
+  traceDir?: string;
 }
 
 export interface SubstituteTarget {
@@ -1516,6 +1522,8 @@ export interface SessionGroupConfig {
 export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApprovalPolicy {
   larkAppId: string;
   larkAppSecret: string;
+  /** Per-Bot executing-session limits, overriding config.json field by field. */
+  executionConcurrency?: import('./core/execution-capacity-policy.js').ExecutionConcurrencyConfig;
   /** Keyless Lark credential provider. When configured, it takes precedence over larkAppSecret. */
   clientAssertion?: LarkClientAssertionConfig;
   /**
@@ -1525,6 +1533,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   botActorOwnerBindings?: BotActorOwnerBinding[];
   /** Agent for new Feishu topics started by a human mentioning this bot. */
+  agentAliases?: AgentAlias[];
   feishuMentionAgent?: EntryAgent;
   /** Per-Bot LinkRef rollout override. Missing inherits the global setting. */
   linkRefs?: LinkRefConfig;
@@ -1615,12 +1624,14 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** @deprecated Prefer cliRuntime.executable for newly configured runtimes. */
   cliPathOverride?: string;
   /**
-   * CLI 配置目录（config profile）。目前仅 claude-code：以
+   * CLI 配置目录（config profile）。claude-code 以
    * `CLAUDE_CONFIG_DIR=<dir>` 启动，settings.json / 登录态 / transcript 全部来自该
    * 目录，全局 `~/.claude/settings.json`（其 env 与 model 优先级高于进程环境）不再
    * 参与。botmux 推导的 hook 安装位置、transcript、`.claude.json`、MCP 网关也跟随该
    * 目录（见 core/cli-config-dir.ts）。绝对路径或 `~/` 开头；其它 CLI 读到时丢弃。
-   * 与文件沙盒兼容：沙盒仍重定向到 BOT_HOME，但改为从此目录预置 env / 凭证 / 状态。
+   * Claude 与文件沙盒兼容：沙盒仍重定向到 BOT_HOME，从此目录预置 env / 凭证 / 状态。
+   * 本地 Codex pty/tmux 以 CODEX_HOME 启动，profile、history 和 rollout 使用同一目录；
+   * 不与实例池、隔离认证、沙盒或外部 launcher 组合。
    * 按会话冻结（`Session.cliConfigDir`），改动只影响新会话。
    */
   cliConfigDir?: string;
@@ -1762,6 +1773,15 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   providerRecovery?: ProviderRecoveryConfig;
   /**
+   * Default `/idlecompact` for this bot's sessions that set none themselves,
+   * and which idle-compact notices reach the topic (`notify`). Each field
+   * overrides the machine-wide `idleAutoCompact` in config.json; unset fields
+   * inherit it (services/idle-auto-compact-policy.ts). Missing on both layers =
+   * off unless a session turns it on, every notice sent. Read live by the
+   * daemon's idle sweep.
+   */
+  idleAutoCompact?: IdleAutoCompactConfig;
+  /**
    * Codex App only, explicit opt-in: expose a restricted browser dynamic tool
    * backed by the locally installed Codex Chrome/Edge extension plugin.
    */
@@ -1880,6 +1900,9 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** Includes dormant bytecloudExecution and per-capability/owner/delegation/git
    * choices; parseTriggerUserAuthConfig is shared with saves and Dashboard. */
   triggerUserAuth?: import('./services/trigger-user-auth.js').TriggerUserAuthConfig;
+  /** Optional per-actor external authorization. Missing/false is fully off:
+   * no authorizer process, polling timer, card, or held-message store is used. */
+  externalActorAuthorization?: import('./services/external-actor-authorizer.js').ExternalActorAuthorizationConfig;
   /**
    * lark-cli 应用绑定开关（默认开启）。
    * 默认开启（未配置或 true）：会话内 lark-cli 默认以当前 Bot 应用凭证以 bot 身份调用，支持 --as user 与 --profile 透传；
@@ -2141,6 +2164,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * createRepoWorktree。见 services/default-worktree.ts。
    */
   defaultWorkingDirAutoWorktree?: boolean;
+  /** 自动 worktree 的创建中/成功提示，默认开启；false 时静默，异常仍提示。 */
+  defaultWorkingDirAutoWorktreeNotify?: boolean;
   /** Per-bot default: auto-bind every new group chat to oncall on first new-topic. */
   defaultOncall?: BotDefaultOncall;
   /** Opt-in: accept app/chat-bound signed ambient defaults from a trusted creator. No grants. */
@@ -2427,6 +2452,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   replyFooterEnabled?: boolean;
   replyFooterBrand?: boolean;
   replyFooterModel?: boolean;
+  /** Show selected/last-execution qualifiers beside reasoning effort. Default on; display only. */
+  replyFooterEffortSource?: boolean;
   replyFooterUsage?: boolean;
   replyFooterRecipients?: boolean;
   replyFooterVoice?: boolean;
@@ -2512,6 +2539,10 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   silentTurnReactions?: boolean;
   /** Omit the ordinary successful Feishu session-resume receipt. */
   suppressResumeSuccessNotice?: boolean;
+  /** Hide the working directory in closed cards, including cleanup results. Default off. */
+  hideClosedCardWorkingDir?: boolean;
+  /** Hide terminal resume commands in closed cards; Resume remains available. Default off. */
+  hideClosedCardResumeCommand?: boolean;
   /**
    * Feishu emoji_type for the "received" turn reaction in card-off sessions.
    * Undefined → default GoGoGo (冲!). Free-form string; a bad emoji_type just
@@ -2625,6 +2656,17 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   taskProgressInCard?: boolean;
   /** Optional per-bot step threshold override (2..10); undefined inherits dashboard.taskProgressMinSteps (default 3). */
   taskProgressMinSteps?: number;
+  /** Tri-state override for the #4583 bot-to-bot serial queue (messages from
+   *  OTHER bots wait behind the active turn unless they carry a first-line
+   *  `@steer`): undefined = inherit the global top-level
+   *  `botToBotSerialInput` (config.json, itself default ON), true = force
+   *  serial queueing on, false = let foreign-bot messages enter the normal
+   *  busy-input/steer path like human messages on steer-capable CLIs
+   *  (Claude Code / Codex / Codex App / Remote Runner). Resolved by
+   *  resolveBotToBotSerialInput in core/bot-to-bot-serial-input.ts; read live
+   *  on every ingress decision, so a Dashboard save is hot without restart.
+   *  Independent of the per-group `groupSerialInput` rule. */
+  botToBotSerialInput?: boolean;
   /**
    * bot@bot 同目录拉起 (cross-bot working-dir inheritance). When a bot is @-ed
    * into a chat/thread where a sibling bot already has an active session, it
@@ -3766,7 +3808,7 @@ export function isCardBrandLabelEnabled(larkAppId?: string): boolean {
     && process.env.BOTMUX_CARD_BRAND_ENABLED === 'false') {
     return false;
   }
-  return readGlobalConfig().dashboard?.cardBrandLabel !== false;
+  return readGlobalConfigBestEffort().dashboard?.cardBrandLabel !== false;
 }
 
 /**
@@ -4566,6 +4608,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     let cliConfigDir: string | undefined;
     try {
       cliConfigDir = cliSupportsConfigDir(entryCliId) ? normalizeCliConfigDir(entry.cliConfigDir) : undefined;
+      validateCodexConfigHome({ ...entry, cliId: entryCliId, cliConfigDir });
     } catch (e) {
       throw new Error(`Bot config [${i}]: ${(e as Error).message}`);
     }
@@ -4655,8 +4698,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     // a tool name would otherwise believe a credential boundary is enforced
     // when it is not — worse than not having the feature.
     let triggerUserAuth;
+    let externalActorAuthorization;
     try {
       triggerUserAuth = parseTriggerUserAuthConfig(entry.triggerUserAuth) ?? undefined;
+      externalActorAuthorization = parseExternalActorAuthorizationConfig(entry.externalActorAuthorization);
     } catch (e) {
       throw new Error(`Bot config [${i}]: ${(e as Error).message}`);
     }
@@ -4725,7 +4770,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       const since = typeof rawDefault.since === 'number' && Number.isFinite(rawDefault.since)
         ? rawDefault.since
         : 0;
-      defaultOncall = { enabled: enabled && !!workingDir, workingDir, since };
+      const traceDir = typeof rawDefault.traceDir === 'string' ? rawDefault.traceDir.trim() : '';
+      defaultOncall = { enabled: enabled && !!workingDir, workingDir, since, ...(traceDir ? { traceDir } : {}) };
     }
 
     let defaultOncallAutoboundChats: string[] | undefined;
@@ -4889,8 +4935,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     if (droppedReservedEnv.length > 0 && shouldWarnDroppedReservedEnv(entry.larkAppId, droppedReservedEnv)) {
       // The hint names the field that ACTUALLY carries this CLI's profile dir.
       // cliConfigDir only applies to clis for which cliConfigDirEnvKey() is set
-      // (claude-code → CLAUDE_CONFIG_DIR); a codex bot's CODEX_HOME has no
-      // cliConfigDir mapping, so pointing there would be a second silent failure.
+      // (Claude → CLAUDE_CONFIG_DIR, Codex → CODEX_HOME). Other CLIs must
+      // not be directed to a field their adapters ignore.
       const configDirKey = cliConfigDirEnvKey(entryCliId);
       const cliHomeKeys = configDirKey && droppedReservedEnv.includes(configDirKey) ? [configDirKey] : [];
       const cliHomeHint = cliHomeKeys.length > 0
@@ -5085,6 +5131,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       larkAppSecret: entry.larkAppSecret ?? '',
       clientAssertion,
       botActorOwnerBindings,
+      executionConcurrency: normalizeExecutionConcurrencyConfig(entry.executionConcurrency),
+      agentAliases: parseAgentAliases(entry.agentAliases),
       feishuMentionAgent: parseEntryAgent(entry.feishuMentionAgent),
       linkRefs: normalizeLinkRefConfig(entry.linkRefs),
       apiOnly: entry.apiOnly === true || undefined,
@@ -5127,6 +5175,18 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         } catch (error) {
           logger.warn(
             `[bot-registry:${entry.larkAppId}] ignoring invalid providerRecovery: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          return undefined;
+        }
+      })(),
+      idleAutoCompact: (() => {
+        if (entry.idleAutoCompact === undefined) return undefined;
+        try {
+          return normalizeIdleAutoCompactConfig(entry.idleAutoCompact);
+        } catch (error) {
+          logger.warn(
+            `[bot-registry:${entry.larkAppId}] ignoring invalid idleAutoCompact: `
             + `${error instanceof Error ? error.message : String(error)}`,
           );
           return undefined;
@@ -5225,6 +5285,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : normalizeRemoteRunnerConfig(entry.remoteRunner),
       codexInstancePool,
       ...(triggerUserAuth ? { triggerUserAuth } : {}),
+      ...(externalActorAuthorization ? { externalActorAuthorization } : {}),
       larkToolBinding: typeof entry.larkToolBinding === 'boolean' ? entry.larkToolBinding : undefined,
       larkUserOwnerFallback: typeof entry.larkUserOwnerFallback === 'boolean' ? entry.larkUserOwnerFallback : undefined,
       // Wire representation stays backwards compatible: oncall = legacy `true`;
@@ -5313,6 +5374,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // Only meaningful alongside defaultWorkingDir (仅默认目录 mode); only explicit
       // true is persisted (undefined = off) so bots.json stays clean.
       defaultWorkingDirAutoWorktree: entry.defaultWorkingDirAutoWorktree === true || undefined,
+      defaultWorkingDirAutoWorktreeNotify: entry.defaultWorkingDirAutoWorktreeNotify === false ? false : undefined,
       chatReplyModes,
       chatMentionModes,
       chatSoloGroupMentionBypass,
@@ -5421,6 +5483,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : undefined,
       silentTurnReactions: entry.silentTurnReactions === true || undefined,
       suppressResumeSuccessNotice: entry.suppressResumeSuccessNotice === true || undefined,
+      hideClosedCardWorkingDir: entry.hideClosedCardWorkingDir === true || undefined,
+      hideClosedCardResumeCommand: entry.hideClosedCardResumeCommand === true || undefined,
       receivedReactionEmoji: typeof entry.receivedReactionEmoji === 'string' && entry.receivedReactionEmoji.trim()
         ? entry.receivedReactionEmoji.trim() : undefined,
       doneReactionEmoji: typeof entry.doneReactionEmoji === 'string' && entry.doneReactionEmoji.trim()
@@ -5484,6 +5548,12 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         && Number.isFinite(entry.taskProgressMinSteps)
         && entry.taskProgressMinSteps >= 2 && entry.taskProgressMinSteps <= 10
         ? Math.round(entry.taskProgressMinSteps)
+        : undefined,
+      // Tri-state bot-to-bot serial queue override: an explicit boolean is kept
+      // (true/false both meaningful); absent/garbage → undefined = follow the
+      // global config.json default (which itself defaults ON).
+      botToBotSerialInput: typeof entry.botToBotSerialInput === 'boolean'
+        ? entry.botToBotSerialInput
         : undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       botToBotSameDir: entry.botToBotSameDir === false ? false : undefined,

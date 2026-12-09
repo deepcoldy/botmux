@@ -12,6 +12,8 @@ const chatCreateStub = vi.fn();
 const chatUpdateStub = vi.fn();
 // chat.link mocks the share-link fetch.
 const chatLinkStub = vi.fn();
+// chatMembers.create mocks the bot-add call (configurable per test).
+const chatMembersCreateStub = vi.fn();
 let chatListItems: Array<Record<string, unknown>>;
 
 // Mock bot-registry's getBotClient — that's where groups-store imports from.
@@ -47,10 +49,7 @@ vi.mock('../src/bot-registry.js', () => ({
           link: chatLinkStub,
         },
         chatMembers: {
-          create: vi.fn().mockResolvedValue({
-            code: 0,
-            data: { invalid_id_list: ['cli_X'] },
-          }),
+          create: chatMembersCreateStub,
         },
         chatManagers: {
           addManagers: chatManagersAddStub,
@@ -79,6 +78,11 @@ describe('groups-store wrappers', () => {
     chatUpdateStub.mockClear();
     chatLinkStub.mockReset();
     chatManagersAddStub.mockReset();
+    chatMembersCreateStub.mockReset();
+    chatMembersCreateStub.mockResolvedValue({
+      code: 0,
+      data: { invalid_id_list: ['cli_X'] },
+    });
     chatListItems = [{
       chat_id: 'c1',
       name: 'one',
@@ -217,6 +221,114 @@ describe('groups-store wrappers', () => {
 
   it('addBotToChat with empty list returns empty', async () => {
     expect(await addBotToChat('appA', 'c1', [])).toEqual([]);
+  });
+
+  it('addBotToChat stamps a definitive non-zero business response as outcome=rejected', async () => {
+    chatMembersCreateStub.mockResolvedValueOnce({ code: 230003, msg: 'bot cannot be added' });
+    const r = await addBotToChat('appA', 'c1', ['cli_Y']);
+    expect(r).toEqual([
+      { id: 'cli_Y', ok: false, error: 'bot cannot be added (code: 230003)', outcome: 'rejected' },
+    ]);
+  });
+
+  it('addBotToChat stamps a thrown transport failure as outcome=unknown', async () => {
+    chatMembersCreateStub.mockRejectedValueOnce(new Error('connect ETIMEDOUT 10.0.0.1:443'));
+    const r = await addBotToChat('appA', 'c1', ['cli_Y', 'cli_X']);
+    expect(r.every(x => x.ok === false && x.outcome === 'unknown')).toBe(true);
+    expect(r.map(x => x.id).sort()).toEqual(['cli_X', 'cli_Y']);
+    expect(r[0].error).toContain('ETIMEDOUT');
+  });
+
+  it('addBotToChat stamps invalid_id_list entries as rejected and accepted ids without outcome', async () => {
+    const r = await addBotToChat('appA', 'c1', ['cli_Y', 'cli_X']);
+    expect(r.find(x => x.id === 'cli_Y')).toMatchObject({ ok: true });
+    expect(r.find(x => x.id === 'cli_Y')!.outcome).toBeUndefined();
+    expect(r.find(x => x.id === 'cli_X')).toMatchObject({ ok: false, error: 'invalid_id', outcome: 'rejected' });
+  });
+
+  it('addBotToChat classifies an SDK-thrown HTTP 400 with a business body as rejected and preserves the reason', async () => {
+    // R14 P2: the SDK throws on explicit 4xx; the response reached us and the
+    // server gave a definitive business refusal (code 230003).
+    const thrown = Object.assign(new Error('Request failed with status code 400'), {
+      response: { status: 400, data: { code: 230003, msg: 'bot cannot be added' } },
+    });
+    chatMembersCreateStub.mockRejectedValueOnce(thrown);
+    const r = await addBotToChat('appA', 'c1', ['cli_Y']);
+    expect(r).toHaveLength(1);
+    expect(r[0]).toMatchObject({ id: 'cli_Y', ok: false, outcome: 'rejected' });
+    expect(r[0].error).toContain('230003');
+    expect(r[0].error).toContain('bot cannot be added');
+    expect(r[0].error).toContain('400');
+  });
+
+  it('addBotToChat classifies a plain HTTP 400 throw (no business body) as rejected', async () => {
+    const thrown = Object.assign(new Error('Request failed with status code 400'), {
+      response: { status: 400, data: {} },
+    });
+    chatMembersCreateStub.mockRejectedValueOnce(thrown);
+    const r = await addBotToChat('appA', 'c1', ['cli_Y']);
+    expect(r[0].outcome).toBe('rejected');
+  });
+
+  it('addBotToChat keeps an SDK-thrown HTTP 500 as unknown even with a business body', async () => {
+    const thrown = Object.assign(new Error('Request failed with status code 500'), {
+      response: { status: 500, data: { code: 99991663, msg: 'internal error' } },
+    });
+    chatMembersCreateStub.mockRejectedValueOnce(thrown);
+    const r = await addBotToChat('appA', 'c1', ['cli_Y']);
+    expect(r[0].outcome).toBe('unknown');
+  });
+
+  it('addBotToChat classifies a thrown numeric Lark business code without an HTTP response as rejected', async () => {
+    const thrown = Object.assign(new Error('business error'), { code: 230003, msg: 'bot cannot be added' });
+    chatMembersCreateStub.mockRejectedValueOnce(thrown);
+    const r = await addBotToChat('appA', 'c1', ['cli_Y']);
+    expect(r[0].outcome).toBe('rejected');
+    expect(r[0].error).toContain('230003');
+  });
+
+  it.each([
+    ['ENETUNREACH', 'network unreachable'],
+    ['EPIPE', 'write epipe'],
+    ['ERR_STREAM_PREMATURE_CLOSE', 'stream closed prematurely'],
+    ['ECONNRESET', 'connection reset'],
+    ['ETIMEDOUT', 'connect timed out'],
+  ])('addBotToChat classifies response-less Node transport code %s as unknown', async (code, message) => {
+    // Generic message text that the string classifier would not recognize on
+    // its own: the structured string code must drive the unknown verdict.
+    const thrown = Object.assign(new Error(message), { code });
+    chatMembersCreateStub.mockRejectedValueOnce(thrown);
+    const r = await addBotToChat('appA', 'c1', ['cli_Y']);
+    expect(r[0].outcome).toBe('unknown');
+  });
+
+  it('addBotToChat parses a JSON-string response body for the business rejection', async () => {
+    const thrown = Object.assign(new Error('Request failed with status code 400'), {
+      response: { status: 400, data: JSON.stringify({ code: 230003, msg: 'bot cannot be added' }) },
+    });
+    chatMembersCreateStub.mockRejectedValueOnce(thrown);
+    const r = await addBotToChat('appA', 'c1', ['cli_Y']);
+    expect(r[0].outcome).toBe('rejected');
+    expect(r[0].error).toContain('230003');
+    expect(r[0].error).toContain('bot cannot be added');
+  });
+
+  it('addBotToChat defaults response-undetermined thrown errors to unknown (R16 boundary)', async () => {
+    // Kimi R15 review probes: string codes outside any table and a fully
+    // unstructured error must NOT fall through to the text helper's rejected
+    // default — a thrown add has no definitive Feishu refusal.
+    const cases: Array<[unknown, string]> = [
+      [Object.assign(new Error('canceled'), { code: 'ERR_CANCELED' }), 'ERR_CANCELED'],
+      [Object.assign(new Error('Socket is closed'), { code: 'ERR_SOCKET_CLOSED' }), 'ERR_SOCKET_CLOSED'],
+      [new Error('unrecognized socket failure'), 'unstructured'],
+    ];
+    for (const [thrown, label] of cases) {
+      chatMembersCreateStub.mockReset();
+      chatMembersCreateStub.mockRejectedValueOnce(thrown);
+      const r = await addBotToChat('appA', 'c1', ['cli_Y']);
+      expect(r[0].ok, label).toBe(false);
+      expect(r[0].outcome, label).toBe('unknown');
+    }
   });
 
   it('createChat returns chatId and forwards bot list (excluding creator)', async () => {

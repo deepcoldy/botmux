@@ -28,8 +28,9 @@ import {
   shouldRunStartupCommandsOnSpawn,
 } from '../src/core/startup-commands.js';
 import { spawnHasStartupWork } from '../src/core/initial-native-rename.js';
-import { shouldSkipAtomcodeScratchResumeProbe } from '../src/services/atomcode-sessions.js';
+import { shouldSkipScratchResumeProbe } from '../src/services/atomcode-sessions.js';
 import { withCodexAppContext } from '../src/utils/codex-app-context.js';
+import { applyOncallTraceDirEnv } from '../src/utils/child-env.js';
 import type { CodexAppTurnInput } from '../src/types.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
@@ -88,6 +89,7 @@ function buildInitHandlerHarness(overrides: Record<string, any> = {}) {
     refreshTerminalWriteToken: noop,
     refreshTerminalCardViewToken: noop,
     applySessionOwnerEnv: noop,
+    applyOncallTraceDirEnv,
     setDefaultLocale: noop,
     registerPromptOverrideResolver: noop,
     // spawnCliBody 启动时经 sessionStore.getSessionFresh 重读会话行（attention
@@ -172,8 +174,7 @@ function buildInitHandlerHarness(overrides: Record<string, any> = {}) {
   };
 }
 
-async function runRealSpawnBodyThroughTraexGate(opts: {
-  mode: 'snapshot' | 'viewer';
+async function runRealSpawnBody(opts: {
   initialPrompt: string;
   cliPathOverride?: string;
   promptCodexAppInput?: CodexAppTurnInput;
@@ -222,12 +223,7 @@ async function runRealSpawnBodyThroughTraexGate(opts: {
     remoteWsUrl: undefined,
     remoteThreadId: undefined,
     codexRpcEngine: null,
-    traexRpcLeaseContext: undefined,
-    traexSpawnLeaseContext: undefined,
-    traexRuntimeLeaseContext: undefined,
-    traexConfiguredEntryAtSpawn: undefined,
-    traexLaunchTargetAtSpawn: undefined,
-    traexLaunchHelperPath: undefined,
+    traexInstallAtSpawn: undefined,
     traexAutoModelController: null,
     traexQuestionBridge: { reset: noop },
     closeRequested: false,
@@ -347,50 +343,15 @@ async function runRealSpawnBodyThroughTraexGate(opts: {
     attentionSendSupported,
     // master #4103 在 spawnCliBody 新增的 atomcode scratch 预检依赖；TraeX
     // 用例的 cliId 下该纯函数返回 false，注入真实实现以保持抽取执行完整。
-    shouldSkipAtomcodeScratchResumeProbe,
+    shouldSkipScratchResumeProbe,
     hostEntryExistsNoFollow: () => false,
     readIsolationOriginChannelId: undefined,
     shouldColdStartCodexAppReattach: () => false,
     isRemoteBackendType: () => false,
-    traexLaunchUsesSharedRuntimeGate: () => true,
     resolveCommandEntry: (entry: string) => entry,
-    resolveCommandReal: (entry: string) => entry,
-    resolveTraexRpcViewerLease: () => (opts.mode === 'viewer' ? { fake: true } : undefined),
-    prepareTraexRpcViewerLease: async () => ({
-      context: { abandon: async () => {} },
-      cliPathOverride: '/tmp/traex-snapshots/viewer-snap/traex',
-      configuredEntry: { entry: opts.cliPathOverride ?? '/opt/traex/current/traex', identity: undefined },
-      launchTarget: { path: '/tmp/traex-snapshots/viewer-snap/traex', identity: undefined, comboKey: 'viewer-combo' },
-      helperPath: undefined,
-    }),
-    readProcessStartIdentity: () => undefined,
-    daemonBirthIdentity: () => ({ daemonPid: 1 }),
-    resolveTraexChildHome: () => '/tmp/trae-home',
     botInjectedEnv: () => ({}),
-    releaseDirForExecutable: () => '/opt/traex/current',
-    acquireTraexRuntimeLease: async () => ({
-      kind: 'granted',
-      lease: {
-        occupancyOnly: false,
-        snapshot: {
-          snapshot: true,
-          traexPath: '/tmp/traex-snapshots/snap-1/traex',
-          dir: '/tmp/traex-snapshots/snap-1',
-          comboKey: 'snap-combo-1234',
-        },
-        abandon: async () => {},
-      },
-    }),
-    acquireTraexRuntimeOccupancy: async () => ({
-      kind: 'granted',
-      lease: {
-        occupancyOnly: true,
-        snapshot: { snapshot: false, traexPath: '/opt/traex/current/traex', comboKey: '' },
-        abandon: async () => {},
-      },
-    }),
+    readProcessStartIdentity: () => undefined,
     isTraexProcess: () => false,
-    createTraexSpawnLeaseContext: (lease: unknown) => ({ lease, abandon: async () => {} }),
     resolveInstallIdentity: () => undefined,
     prepareCodexAppControlGeneration: async () => {},
     decideCodexRunnerFreshness: () => ({ state: 'fresh', reason: 'fresh', persistOnReady: false }),
@@ -423,7 +384,7 @@ async function runRealSpawnBodyThroughTraexGate(opts: {
     isCodexFamilyCliId: () => false,
     isMessageListenerTaskAnchor: () => false,
     capabilityOn: () => false,
-    shouldSkipAtomcodeScratchResumeProbe,
+    shouldSkipScratchResumeProbe,
     nativeSubagentRuntimeHookCommand: () => undefined,
     FROZEN_NETWORK_POLICY_HINT: '',
     resolvePluginGenerationBot: () => ({ larkAppId: 'app-traex' }),
@@ -559,53 +520,35 @@ describe('pure initial prompt delivery helpers', () => {
   });
 });
 
-describe('Issue #4080: TraeX snapshot/viewer PTY initial prompt keeps <botmux_skills>', () => {
-  it.each(['snapshot', 'viewer'] as const)(
-    'delivers <botmux_skills> on the opening PTY turn under TraeX %s override without mutating configured cliPathOverride',
-    async (mode) => {
-      const configuredPath = '/opt/traex/current/traex';
-      const baseCodexAppInput: CodexAppTurnInput = {
-        text: '请帮我排查线上问题',
-      };
-      const result = await runRealSpawnBodyThroughTraexGate({
-        mode,
-        initialPrompt: '请帮我排查线上问题',
-        cliPathOverride: configuredPath,
-        promptCodexAppInput: baseCodexAppInput,
-      });
+describe('TraeX direct PTY initial prompt', () => {
+  it('delivers <botmux_skills> on the opening PTY turn without changing the configured executable', async () => {
+    const configuredPath = '/opt/traex/current/traex';
+    const result = await runRealSpawnBody({
+      initialPrompt: '请帮我排查线上问题',
+      cliPathOverride: configuredPath,
+      promptCodexAppInput: { text: '请帮我排查线上问题' },
+    });
 
-      // Adapter rebuilt against the frozen snapshot/viewer binary
-      expect(result.createdOverrides.at(-1)).toBe(
-        mode === 'snapshot'
-          ? '/tmp/traex-snapshots/snap-1/traex'
-          : '/tmp/traex-snapshots/viewer-snap/traex',
-      );
-      // Configured path on msg/lastInitConfig stays untouched and codexRpcEligible sees configured path
-      expect(result.initMsg.cliPathOverride).toBe(configuredPath);
-      expect(result.scope.lastInitConfig.cliPathOverride).toBe(configuredPath);
-      expect(result.observedCodexRpcEligibleOverrides).toContain(configuredPath);
-      expect(result.observedCodexRpcEligibleOverrides).not.toContain('/tmp/traex-snapshots/snap-1/traex');
-      expect(result.observedCodexRpcEligibleOverrides).not.toContain('/tmp/traex-snapshots/viewer-snap/traex');
+    expect(result.createdOverrides.at(-1)).toBe(configuredPath);
+    expect(result.initMsg.cliPathOverride).toBe(configuredPath);
+    expect(result.scope.lastInitConfig.cliPathOverride).toBe(configuredPath);
+    expect(result.observedCodexRpcEligibleOverrides).toContain(configuredPath);
+    expect(result.buildArgsCalls).toEqual([{ initialPrompt: undefined }]);
+    expect(result.pendingMessages).toHaveLength(1);
+    expect(result.pendingMessages[0].content).toBe(`请帮我排查线上问题
 
-      // Non-argv TraeX never passes initialPrompt on argv
-      expect(result.buildArgsCalls).toEqual([{ initialPrompt: undefined }]);
-      // Opening PTY turn carries the full <botmux_skills> catalog and structured app context
-      expect(result.pendingMessages).toHaveLength(1);
-      expect(result.pendingMessages[0].content).toBe(`请帮我排查线上问题\n\n${SKILL_CATALOG}`);
-      expect(result.pendingMessages[0].codexAppInput?.additionalContext?.botmux_plugin_skills).toEqual({
-        kind: 'application',
-        value: SKILL_CATALOG,
-      });
-      // Fingerprint is staged on the queued item, NOT prematurely marked delivered before write
-      expect(result.pendingMessages[0].skillCatalogFingerprint).toBe('fp-traex-1');
-      expect(result.scope.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
-    },
-  );
+${SKILL_CATALOG}`);
+    expect(result.pendingMessages[0].codexAppInput?.additionalContext?.botmux_plugin_skills).toEqual({
+      kind: 'application',
+      value: SKILL_CATALOG,
+    });
+    expect(result.pendingMessages[0].skillCatalogFingerprint).toBe('fp-traex-1');
+    expect(result.scope.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
+  });
 
-  it('keeps scheduled TraeX snapshot opening turn queued once with <botmux_skills> and serial flag', async () => {
+  it('keeps scheduled TraeX direct opening turn queued once with <botmux_skills> and serial flag', async () => {
     const scheduledTurnId = 'schedule:abcdef12:00000000-0000-4000-8000-000000000001';
-    const result = await runRealSpawnBodyThroughTraexGate({
-      mode: 'snapshot',
+    const result = await runRealSpawnBody({
       initialPrompt: '每日巡检任务',
       cliPathOverride: '/opt/traex/current/traex',
       turnId: scheduledTurnId,
@@ -623,8 +566,7 @@ describe('Issue #4080: TraeX snapshot/viewer PTY initial prompt keeps <botmux_sk
   });
 
   it('keeps empty prompt cold start empty and defers <botmux_skills> until the first real turn', async () => {
-    const result = await runRealSpawnBodyThroughTraexGate({
-      mode: 'snapshot',
+    const result = await runRealSpawnBody({
       initialPrompt: '',
       cliPathOverride: '/opt/traex/current/traex',
     });
@@ -637,8 +579,7 @@ describe('Issue #4080: TraeX snapshot/viewer PTY initial prompt keeps <botmux_sk
   });
 
   it('keeps persistent reattach skipping plugin generation and preserving original opening prompt', async () => {
-    const result = await runRealSpawnBodyThroughTraexGate({
-      mode: 'snapshot',
+    const result = await runRealSpawnBody({
       initialPrompt: 'reattach waking turn',
       cliPathOverride: '/opt/traex/current/traex',
       willReattachPersistent: true,

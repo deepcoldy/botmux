@@ -1,3 +1,4 @@
+import { TRAEX_CAPACITY_ERROR_CODE } from '../src/services/traex-transcript.js';
 import { InputDeliveryEvidenceTracker } from '../src/services/input-delivery-evidence.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -27,7 +28,7 @@ function fixture(extra: Record<string, unknown> = {}) {
     traexAutoModelRuntimeEligible: () => true, traexAutoModelController: controller,
     activeTurnAuthority: authority, currentBotmuxTurnId: 'turn', cliSpawnGeneration: 1,
     lastInitConfig: { cliSessionId: 'native', model: models[0] }, backend: {},
-    TRAEX_MODEL_ACCESS_ERROR_CODE, TRAEX_QUOTA_ERROR_CODE, TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS, TRAEX_AUTO_MODEL_DEFAULT_OVERLOAD_THRESHOLD_PERCENT,
+    TRAEX_CAPACITY_ERROR_CODE, TRAEX_MODEL_ACCESS_ERROR_CODE, TRAEX_QUOTA_ERROR_CODE, TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS, TRAEX_AUTO_MODEL_DEFAULT_OVERLOAD_THRESHOLD_PERCENT,
     currentTraexLoadSnapshot: vi.fn(() => catalog), currentTraexQuotas: vi.fn(), rememberTraexModelLoadSnapshot: vi.fn(),
     publishActiveRuntime: vi.fn(), emitReadyCodexTurns: vi.fn(), idleDetector: { fireIdle: vi.fn() },
     inflightInputs: tracker, pendingMessages: [], currentBotmuxCallerOpenId: 'caller',
@@ -72,6 +73,82 @@ const queuedScreen = '◆ Queued for capacity (20s • esc to interrupt)\n  You 
 async function drainPromises() { for (let i = 0; i < 12; i++) await Promise.resolve(); }
 
 describe('model access recovery Worker boundary', () => {
+  it('continues a confirmed 3004 on the same native session instead of settling the original failure', async () => {
+    const f = fixture();
+    f.turn.terminalErrorCode = TRAEX_CAPACITY_ERROR_CODE;
+    expect(f.recover(f.turn)).toBe(true);
+    await switched(f);
+    expect(f.controller.currentModel()).toBe(models[1]);
+    expect(f.scope.restartCliProcess).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      exactResumeSessionId: 'native', preservePending: true, skipRestartBudget: true,
+    }));
+    expect(f.retirement).toHaveBeenCalledWith('turn');
+    expect(f.scope.pendingMessages).toHaveLength(1);
+    expect(f.scope.pendingMessages[0]).toMatchObject({ turnId: 'turn', traexAutoModelRecovery: true });
+    expect(f.scope.emitReadyCodexTurns).not.toHaveBeenCalled();
+    // The scheduling reason is preserved for commitSwitch's final-wait latch;
+    // the 3004 class rides the capacityFailure marker instead of rewriting it.
+    expect(f.scope.log).toHaveBeenCalledWith(expect.stringContaining('model_access_restricted'));
+    // The 3004 refusal must take the dedicated capacity notice, not fall through
+    // to the generic new-turn switch copy when the branch wiring regresses.
+    expect(f.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'user_notify', turnId: 'turn', message: 'card.model_fallback.unavailable',
+    }));
+  });
+
+  it.each(['cancel', 'generation', 'disabled'])('does not rotate a 3004 after %s during catalog IO', async change => {
+    const f = fixture();
+    f.turn.terminalErrorCode = TRAEX_CAPACITY_ERROR_CODE;
+    expect(f.recover(f.turn)).toBe(true);
+    if (change === 'cancel') f.controller.requestRecoveryStop('turn');
+    if (change === 'generation') f.scope.cliSpawnGeneration++;
+    if (change === 'disabled') f.scope.traexAutoModelRuntimeEligible = () => false;
+    f.resolve(loads());
+    await drainPromises();
+    expect(f.scope.restartCliProcess).not.toHaveBeenCalled();
+  });
+
+  it('leaves a 3004 failure on the ordinary failure path when Auto is disabled', () => {
+    const f = fixture({ traexAutoModelRuntimeEligible: () => false });
+    f.turn.terminalErrorCode = TRAEX_CAPACITY_ERROR_CODE;
+    expect(f.recover(f.turn)).toBe(false);
+    expect(f.scope.currentTraexLoadSnapshot).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: 'configured 20s timeout on 3004', preflightTimeoutMs: 20_000, errorCode: TRAEX_CAPACITY_ERROR_CODE, expected: 20_000 },
+    { label: 'configured 20s timeout on access refusal', preflightTimeoutMs: 20_000, errorCode: TRAEX_MODEL_ACCESS_ERROR_CODE, expected: 20_000 },
+    { label: 'default 8s timeout when unset', preflightTimeoutMs: undefined, errorCode: TRAEX_CAPACITY_ERROR_CODE, expected: TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS },
+  ])('forwards $label when reading catalog during refusal recovery', ({ preflightTimeoutMs, errorCode, expected }) => {
+    const controller = new TraexAutoModelController({
+      enabled: true, models, queueTimeoutMs: 5000,
+      ...(preflightTimeoutMs !== undefined ? { preflightTimeoutMs } : {}),
+    });
+    controller.beginTurn('turn');
+    const f = fixture({ traexAutoModelController: controller });
+    f.turn.terminalErrorCode = errorCode;
+    expect(f.recover(f.turn)).toBe(true);
+    expect(f.scope.currentTraexLoadSnapshot).toHaveBeenCalledExactlyOnceWith(expected);
+  });
+
+  it.each([
+    { label: 'configured 20s timeout', preflightTimeoutMs: 20_000, expected: 20_000 },
+    { label: 'default 8s timeout when unset', preflightTimeoutMs: undefined, expected: TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS },
+  ])('forwards $label when reading catalog during queued load_check', async ({ preflightTimeoutMs, expected }) => {
+    vi.useFakeTimers();
+    const controller = new TraexAutoModelController({
+      enabled: true, models, queueTimeoutMs: 5000,
+      ...(preflightTimeoutMs !== undefined ? { preflightTimeoutMs } : {}),
+    });
+    controller.beginTurn('turn');
+    const f = fixture({ traexAutoModelController: controller });
+    const observe = capacityObserver(f, new Promise(() => {}));
+    observe(queuedScreen);
+    await vi.advanceTimersByTimeAsync(5001);
+    observe(queuedScreen);
+    expect(f.scope.currentTraexLoadSnapshot).toHaveBeenCalledExactlyOnceWith(expected, f.scope.lastInitConfig);
+  });
+
   it('records the confirmed refusal before a pending directory read or process loss', () => {
     const f = fixture(); f.recover(f.turn);
     const persisted = JSON.parse(JSON.stringify(f.controller.runtimeState('native')));

@@ -79,6 +79,13 @@ describe('onboarding result when the version waits for enterprise review', () =>
     expect(statusText(job)).toContain('botmux-7');
   });
 
+  it('shows the event subscription warning that the CLI prints', () => {
+    const eventWarning = 'Lark 应用信息接口不返回事件订阅，无法回读确认；收不到消息时请到开放平台「事件与回调」核对';
+    const view = render(completed({ ok: true, scopeCount: 9, eventWarning }));
+    expect(view.all).toContain(eventWarning);
+    expect(render(completed({ ok: true, scopeCount: 9 })).all).not.toContain(eventWarning);
+  });
+
   it('keeps the normal summary when nothing waits for review', () => {
     const ok = completed({ ok: true, scopeCount: 120, versionId: 'opaque-version-id' });
     const okView = render(ok);

@@ -25,12 +25,18 @@ const ALLOWLIST_URL = new URL('./vitest-only-allowlist.json', import.meta.url);
 const GUARD_URL = new URL('./vitest-only-allowlist.test.ts', import.meta.url);
 const ROOT = resolve(import.meta.dirname, '..');
 
+// The real selector performs an AST pass and a scanner pass over every unit
+// test. Compute this immutable repo snapshot once at module evaluation instead
+// of charging the same full-repo scan to two independent 30s test budgets.
+// This guard also owns a process boundary (BUN_ISOLATED_FILES), so concurrent
+// batch siblings cannot multiply that scan's CPU cost.
+const testFiles = collectBunTestFiles();
+const deferredFiles = scanVitestOnlyTestFiles(testFiles);
+
 describe('checked-in Vitest-only allowlist', () => {
   it('exactly matches the files selected by the real Bun deferral logic', () => {
-    const testFiles = collectBunTestFiles();
     // Fail closed if collection itself breaks; an empty scan must never look green.
     expect(testFiles.length).toBeGreaterThan(500);
-    const deferredFiles = scanVitestOnlyTestFiles(testFiles);
     expect(deferredFiles.length).toBeGreaterThan(0);
     const allowlist = JSON.parse(readFileSync(ALLOWLIST_URL, 'utf8')) as string[];
 
@@ -39,8 +45,8 @@ describe('checked-in Vitest-only allowlist', () => {
   }, 30_000);
 
   it('proves 100% disjoint partition coverage: unitTests = bunRunnable ∪ vitestAllowlist (0 gaps, 0 duplicates)', () => {
-    const allUnitTests = collectBunTestFiles();
-    const deferredSet = new Set(scanVitestOnlyTestFiles(allUnitTests).map(entry => entry.file));
+    const allUnitTests = testFiles;
+    const deferredSet = new Set(deferredFiles.map(entry => entry.file));
     const bunRunnable = allUnitTests.filter(file => !deferredSet.has(file));
     const vitestAllowlist = loadVitestOnlyAllowlist();
 

@@ -92,6 +92,10 @@ describe('emitTurnTerminal stops the structured-limit replay (#4501)', () => {
       revokeDeferredClaudePtyAuthority: vi.fn(),
       isSuppressedNonTerminalMonitorWake: () => false,
       zeroPromptTerminalSync: () => false,
+      // The wrapper now forwards genuine user-typed local turns to the sender
+      // even in default prompt mode (permission turn binding); this fixture
+      // only asserts DirectSubmitBindingTracker side effects.
+      send: vi.fn(),
     };
     const notify = loadWorkerFunction('notifyTerminalTurnStarted', scope);
     notify({ turnId: 'local-history', isLocal: true, userUuid: 'history', markTimeMs: 100 });

@@ -90,6 +90,8 @@ const findQuarantinedRoutingConflictMock = vi.fn((_key: string, _appId: string):
 const runAutoWorktreeCommitMock = vi.fn(async () => {});
 let activeRegistryMock: Map<string, DaemonSession> | null = null;
 vi.mock('../src/core/worker-pool.js', () => ({
+  reconcileExecutionCapacityBeforeRestore: vi.fn(),
+  resumeExecutionCapacityQueue: vi.fn(),
   dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   forkWorker: (...a: any[]) => forkWorkerMock(...a),
   settleOfflineReconciledQueuedActivation: vi.fn(),
@@ -146,6 +148,7 @@ vi.mock('../src/bot-registry.js', () => ({
 
 vi.mock('../src/core/dashboard-events.js', () => ({ dashboardEventBus: { publish: vi.fn() } }));
 vi.mock('../src/core/dashboard-rows.js', () => ({
+  bulkDashboardRowOptions: { includeTokenUsage: false, includeTranscriptTodos: false },
   composeRowFromActive: vi.fn((ds: DaemonSession) => ({ sessionId: ds.session.sessionId, queued: !!ds.session.queued })),
   composeRowFromPersistedActive: vi.fn((session: Session) => ({ sessionId: session.sessionId, queued: !!session.queued })),
   setDashboardRestoreFailure: vi.fn(),

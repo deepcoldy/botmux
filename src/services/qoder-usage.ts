@@ -10,7 +10,7 @@ import {
   type BigIntStats,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type {
   SessionContextUsage,
   SessionTokenUsage,
@@ -113,11 +113,15 @@ function expandHomePath(raw: string, homeDir: string = homedir()): string {
   return raw;
 }
 
-/** Resolve the active Qoder config directory (`QODER_CONFIG_DIR` or `~/.qoder`). */
-export function defaultQoderConfigDir(env: NodeJS.ProcessEnv = process.env): string {
+/** Resolve the active Qoder config directory (`QODER_CONFIG_DIR` or `~/.qoder`).
+ *  A relative override is anchored at the CLI worker's cwd (the session working
+ *  directory), not the daemon's cwd. Absolute and ~ paths ignore baseCwd. */
+export function defaultQoderConfigDir(env: NodeJS.ProcessEnv = process.env, baseCwd?: string): string {
   const homeDir = resolveHomeDir(env);
   const override = env.QODER_CONFIG_DIR?.trim();
-  if (override) return resolve(expandHomePath(override, homeDir));
+  if (override) {
+    return resolve(baseCwd?.trim() || process.cwd(), expandHomePath(override, homeDir));
+  }
   return join(homeDir, '.qoder');
 }
 
@@ -357,6 +361,83 @@ export function findQoderSessionJsonlPath(
 // EINVAL). Keep in sync with the platform value used by core/skills/snapshot.
 const O_NOFOLLOW_ANY_DARWIN = 0x20000000;
 
+/** Lexically prove that candidate is strictly below the host-trusted writable
+ *  tree root and return every component that the anchored open must walk. */
+function qoderPathComponentsUnderRoot(root: string, candidate: string): string[] | null {
+  const resolvedRoot = resolve(root);
+  const suffix = relative(resolvedRoot, resolve(candidate));
+  if (!suffix || suffix === '..' || suffix.startsWith(`..${sep}`) || isAbsolute(suffix)) return null;
+  return suffix.split(sep).filter(Boolean);
+}
+
+/** Cache hits do not open the leaf, so revalidate every agent-writable ancestor
+ *  before trusting their stat signature. The anchored open below still closes
+ *  the check→open race when a reparse is required. */
+function validateQoderNoFollowUnderRoot(root: string, candidate: string): boolean {
+  const components = qoderPathComponentsUnderRoot(root, candidate);
+  if (!components || !isRealDirectory(root)) return false;
+  let current = resolve(root);
+  for (let i = 0; i < components.length; i++) {
+    current = join(current, components[i]!);
+    const st = lstatBigInt(current);
+    if (!st) return false;
+    if (i === components.length - 1) return st.isFile();
+    if (!st.isDirectory()) return false;
+  }
+  return false;
+}
+
+/** Open a transcript below an agent-writable BOT_HOME/scratch tree without
+ *  canonicalizing any component below the trusted root. Linux pins every
+ *  directory inode before descending, so a concurrent rename/symlink swap
+ *  either fails closed or keeps reading the originally pinned tree. */
+function openQoderJsonlUnderWritableRoot(jsonlPath: string, writableTreeRoot: string): number {
+  const components = qoderPathComponentsUnderRoot(writableTreeRoot, jsonlPath);
+  if (!components || !isRealDirectory(writableTreeRoot)) {
+    throw new Error('Qoder JSONL is not strictly below its trusted writable-tree root');
+  }
+
+  if (process.platform === 'darwin') {
+    // Only the host-trusted root is canonicalized (its ancestors may include a
+    // supported symlinked HOME). O_NOFOLLOW_ANY protects every component below
+    // it, including the Qoder config root; that root itself is never realpath'd.
+    const canonicalRoot = realpathSync(writableTreeRoot);
+    return openSync(
+      join(canonicalRoot, ...components),
+      constants.O_RDONLY | constants.O_NONBLOCK | O_NOFOLLOW_ANY_DARWIN,
+    );
+  }
+  if (process.platform !== 'linux') {
+    throw new Error(`unsupported secure Qoder JSONL platform: ${process.platform}`);
+  }
+
+  let directoryFd = openSync(
+    writableTreeRoot,
+    constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+  );
+  try {
+    for (let i = 0; i < components.length - 1; i++) {
+      const nextFd = openSync(
+        `/proc/self/fd/${directoryFd}/${components[i]}`,
+        constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+      );
+      try { closeSync(directoryFd); } catch { /* best effort */ }
+      directoryFd = nextFd;
+    }
+    return openSync(
+      `/proc/self/fd/${directoryFd}/${components[components.length - 1]}`,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+  } finally {
+    try { closeSync(directoryFd); } catch { /* best effort */ }
+  }
+}
+
+function qoderMtimeMs(mtimeNs: bigint): number | undefined {
+  const value = Number(mtimeNs) / 1e6;
+  return Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
 interface QoderJsonlOpenPlan {
   /** Canonical parent above the security boundary, plus the non-followed root. */
   authorityRoot: string;
@@ -386,7 +467,8 @@ function qoderJsonlOpenPlan(jsonlPath: string): QoderJsonlOpenPlan {
  *  renames/symlink swaps cannot redirect the leaf. Darwin checks every path
  *  component atomically with O_NOFOLLOW_ANY. Other platforms fail closed rather
  *  than claiming a symlink boundary that their path-based open cannot enforce. */
-function openQoderJsonlNoSymlinks(jsonlPath: string): number {
+export function openQoderJsonlNoSymlinks(jsonlPath: string, writableTreeRoot?: string): number {
+  if (writableTreeRoot) return openQoderJsonlUnderWritableRoot(jsonlPath, writableTreeRoot);
   const plan = qoderJsonlOpenPlan(jsonlPath);
   const parentPath = plan.projectDir
     ? join(plan.authorityRoot, plan.projectDir)
@@ -432,29 +514,36 @@ function openQoderJsonlNoSymlinks(jsonlPath: string): number {
  *  without following protected-parent/leaf symlinks or stalling on a FIFO. */
 function readRegularJsonlBounded(
   jsonlPath: string,
-): { content: string; stat: BigIntStats } | null {
+  writableTreeRoot?: string,
+): { content: string; stat: BigIntStats; measuredAtMs?: number } | null {
   let fd: number | undefined;
   try {
-    fd = openQoderJsonlNoSymlinks(jsonlPath);
-    const stat = fstatSync(fd, { bigint: true });
+    fd = openQoderJsonlNoSymlinks(jsonlPath, writableTreeRoot);
+    const openedFd = fd;
+    const stat = fstatSync(openedFd, { bigint: true });
     if (!stat.isFile() || stat.size > BigInt(MAX_QODER_JSONL_BYTES)) return null;
-    if (stat.size === 0n) return { content: '', stat };
+    // This fstat is deliberately on the SAME descriptor as the content read.
+    // A second lexical path open could follow a swapped parent and pair the
+    // snapshot with another file's mtime.
+    const result = (content: string) => {
+      const current = fstatSync(openedFd, { bigint: true });
+      const measuredAtMs = qoderMtimeMs(current.mtimeNs);
+      return { content, stat, ...(measuredAtMs !== undefined ? { measuredAtMs } : {}) };
+    };
+    if (stat.size === 0n) return result('');
 
     const chunks: Buffer[] = [];
     let total = 0;
     const chunkSize = Math.min(Number(stat.size), READ_CHUNK_BYTES);
     const buf = Buffer.allocUnsafe(chunkSize);
     while (true) {
-      const bytesRead = readSync(fd, buf, 0, buf.length, null);
+      const bytesRead = readSync(openedFd, buf, 0, buf.length, null);
       if (bytesRead <= 0) break;
       total += bytesRead;
       if (total > MAX_QODER_JSONL_BYTES) return null;
       chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
     }
-    return {
-      content: total > 0 ? Buffer.concat(chunks, total).toString('utf8') : '',
-      stat,
-    };
+    return result(total > 0 ? Buffer.concat(chunks, total).toString('utf8') : '');
   } catch {
     return null;
   } finally {
@@ -889,14 +978,23 @@ export function parseQoderUsageJsonl(content: string): SessionUsageSnapshot {
  *  - Unchanged file (`dev + ino + mtimeNs + ctimeNs + size`) short-circuits
  *    immediately, even when `fresh` is true.
  *  - Grown file within `CACHE_THROTTLE_MS` reuses cache when `!fresh`, and
- *    reparses immediately when `fresh` is true or when the file shrank/truncated. */
-export function readQoderUsage(
+ *    reparses immediately when `fresh` is true or when the file shrank/truncated.
+ *  `writableTreeRoot` marks an agent-writable BOT_HOME/scratch tree: every
+ *  component below that trusted root is revalidated on cache hits and opened
+ *  through pinned directory descriptors on reads. The returned mtime comes
+ *  from the same opened descriptor as the content, never a second path open. */
+export function readQoderUsageWithMtime(
   rawJsonlPath: string,
-  freshOrOpts: boolean | { fresh?: boolean } = false,
-): SessionUsageSnapshot | null {
+  opts: { fresh?: boolean; writableTreeRoot?: string } = {},
+): { snapshot: SessionUsageSnapshot; measuredAtMs?: number } | null {
   if (!rawJsonlPath) return null;
   const jsonlPath = resolve(rawJsonlPath);
-  const fresh = typeof freshOrOpts === 'boolean' ? freshOrOpts : freshOrOpts?.fresh === true;
+  const fresh = opts.fresh === true;
+
+  if (opts.writableTreeRoot && !validateQoderNoFollowUnderRoot(opts.writableTreeRoot, jsonlPath)) {
+    usageCache.delete(jsonlPath);
+    return null;
+  }
 
   if (!isSafeParentDirs(jsonlPath)) {
     usageCache.delete(jsonlPath);
@@ -911,22 +1009,29 @@ export function readQoderUsage(
 
   const now = Date.now();
   const cached = usageCache.get(jsonlPath);
+  const cachedResult = (entry: UsageCacheEntry) => {
+    const measuredAtMs = qoderMtimeMs(entry.mtimeNs);
+    return {
+      snapshot: cloneSnapshot(entry.snapshot),
+      ...(measuredAtMs !== undefined ? { measuredAtMs } : {}),
+    };
+  };
   if (cached && cached.dev === st.dev && cached.ino === st.ino) {
     const unchanged = cached.mtimeNs === st.mtimeNs
       && cached.ctimeNs === st.ctimeNs
       && cached.size === st.size;
     if (unchanged) {
       touchCacheEntry(usageCache, jsonlPath, cached);
-      return cloneSnapshot(cached.snapshot);
+      return cachedResult(cached);
     }
     const truncated = st.size < cached.size;
     if (!fresh && !truncated && now - cached.checkedAtMs < CACHE_THROTTLE_MS) {
       touchCacheEntry(usageCache, jsonlPath, cached);
-      return cloneSnapshot(cached.snapshot);
+      return cachedResult(cached);
     }
   }
 
-  const read = readRegularJsonlBounded(jsonlPath);
+  const read = readRegularJsonlBounded(jsonlPath, opts.writableTreeRoot);
   if (!read) {
     usageCache.delete(jsonlPath);
     return null;
@@ -943,7 +1048,19 @@ export function readQoderUsage(
     checkedAtMs: now,
     snapshot: cloneSnapshot(snapshot),
   });
-  return cloneSnapshot(snapshot);
+  return {
+    snapshot: cloneSnapshot(snapshot),
+    ...(read.measuredAtMs !== undefined ? { measuredAtMs: read.measuredAtMs } : {}),
+  };
+}
+
+/** Compatibility entry point for callers that only need the usage snapshot. */
+export function readQoderUsage(
+  rawJsonlPath: string,
+  freshOrOpts: boolean | { fresh?: boolean; writableTreeRoot?: string } = false,
+): SessionUsageSnapshot | null {
+  const opts = typeof freshOrOpts === 'boolean' ? { fresh: freshOrOpts } : freshOrOpts;
+  return readQoderUsageWithMtime(rawJsonlPath, opts)?.snapshot ?? null;
 }
 
 /** Resolve and read usage for a Qoder session by `sessionId` + optional `cwd`

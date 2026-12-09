@@ -179,7 +179,7 @@ export interface SkillDeliveryCapability {
 export interface McpGatewayInstallSpec {
   /** Stable CLI-global config file that receives the single `botmux` entry. */
   readonly configPath: string;
-  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json' | 'atomcode-json';
+  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json' | 'atomcode-json' | 'qoder-json';
 }
 
 /** UTF-8 budget for a first prompt baked into launch argv.
@@ -294,6 +294,8 @@ export interface CliAdapter {
     workingDir?: string;
     /** CLI-native session id used for resume when it differs from botmux's session id. */
     resumeSessionId?: string;
+    /** Report the exact native resume target emitted in this launch's arguments. */
+    onResumeTarget?: (sessionId: string) => void;
     /** Maintenance resume with no new input: suppress automatic recap/inference
      *  and require the original thread where the adapter supports strict resume. */
     quietResume?: boolean;
@@ -393,6 +395,12 @@ export interface CliAdapter {
      *  others ignore. Note the accepted set is per-CLI: `ultra` is codex/traex
      *  only — Claude Code rejects it with a warning, so its adapter filters. */
     reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+    /** Qoder-only persisted intent; takes precedence over the legacy Codex
+     * field only in the qodercli adapter. Other adapters ignore this field. */
+    qoderReasoningEffort?: import('../../services/qoder-model-catalog.js').QoderReasoningEffort;
+    /** Qoder only: true when an inherited preference may be omitted on an
+     * incompatible model; explicit topic pin effort must fail observably. */
+    reasoningEffortOptional?: boolean;
     /** Codex App only: whether its runner may use the bare local
      * `codex debug models` catalogue when a missing-thread resume falls back to
      * a fresh thread/start. False for wrappers, Codex profiles and remote
@@ -488,6 +496,11 @@ export interface CliAdapter {
     envUnset?: readonly string[];
     /** Extra arguments passed to the CLI via CLI_EXTRA_ARGS or configuration. */
     extraArgs?: string[];
+    /** Additional workspace directories explicitly allowed for this session
+     *  (e.g. validated directory entries from `sandboxPaths.readWrite` /
+     *  `readOnly`). Adapters whose CLI supports multi-directory workspace flags
+     *  (such as Qoder CLI `--add-dir`) forward sanitized entries; others ignore it. */
+    additionalDirs?: readonly string[];
     /** Explicit project trust override passed down to adapters with trust policies. */
     trustOverride?: boolean;
     /** Project trust state from session context if resolved. */
@@ -788,7 +801,7 @@ export interface CliAdapter {
   readonly skillsDir?: string;
 
   /** Optional: resolve the effective global skills directory for a spawn's
-   *  child env override (e.g. per-bot `ATOMCODE_HOME`/`HOME` or `envUnset`).
+   *  child env override (e.g. per-bot `ATOMCODE_HOME`/`QODER_CONFIG_DIR`/`HOME` or `envUnset`).
    *  Used by zero-prompt preflight so an isolated home is neither falsely
    *  rejected nor skipped when contaminated. */
   resolveSkillsDir?(opts: { baseEnv?: NodeJS.ProcessEnv; env?: NodeJS.ProcessEnv; envUnset?: readonly string[] }): string | undefined;
@@ -1409,6 +1422,9 @@ export interface CliAdapter {
     /** The env the CLI will run with (worker env + per-bot env), for adapters
      *  whose session store moves with it (KIMI_CODE_HOME). */
     env?: NodeJS.ProcessEnv;
+    /** True when the session runs inside a full-root COW scratch overlay whose
+     *  transcripts live inside the overlay rather than the host data root. */
+    scratchMode?: boolean;
   }): boolean | undefined;
 
   /** Optional: discover sessions resumable from this CLI's on-disk transcript
@@ -1431,6 +1447,10 @@ export interface CliAdapter {
      *  store scan return only that session and are not bounded by the display
      *  `limit`; the display-cap listing calls omit it. */
     targetId?: string;
+    /** Optional working directory filter for adapters whose store is keyed by project. */
+    workingDir?: string;
+    /** Optional explicit config/data directory override (takes precedence over `env`). */
+    configDir?: string;
   }): Promise<ResumableSession[]>;
 
   /** Optional CLI version command override. Defaults to `[resolvedBin, '--version']`. */
@@ -1536,6 +1556,9 @@ export interface StructuredBridgeDrainResult {
   /** Driver-owned incremental state. The worker hands it back verbatim as
    *  {@link StructuredBridgeDrainContext.state} and never looks inside. */
   state?: unknown;
+  /** Driver re-anchored into a new byte coordinate system (Antigravity).
+   *  Recovery must discard old-generation byte-floor comparisons. */
+  reanchored?: boolean;
   /** Background tasks started / stopped in this byte range (Grok). */
   backgroundTasks?: BackgroundTaskSignals;
 }
@@ -1648,7 +1671,7 @@ export interface StructuredBridgeSpec {
   };
 }
 
-export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy';
+export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli';
 
 /**
  * "这个 CLI 是不是 Codex App" 的唯一字面量出口（CliId 级判定）。

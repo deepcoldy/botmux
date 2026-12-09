@@ -1245,6 +1245,9 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   // able to. Writable would let an agent publish its own identity.
   if (ctx.sessionId && larkTransport) {
     push([`${ctx.sessionDataDir}/cli-identity/${ctx.sessionId}.bin`], 'readOnly', 'internal');
+    // Numeric revocation metadata only; directory access observes atomic
+    // replacement across daemons. Broker sessions already check on the host.
+    if (ctx.bytedcliBrokerEnabled !== true) push([`${ctx.homeDir}/.botmux/data/cli-auth-epoch`], 'readOnly', 'internal');
   } else if (ctx.sessionId && ctx.larkToolIdentityEnabled === true) {
     const identity = `${ctx.sessionDataDir}/cli-identity/${ctx.sessionId}.bin`;
     // The no-transport exception carries only the managed bot tool. Do not
@@ -1291,7 +1294,8 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     `${bh}/cursor-plugin-workflow-node`,
     `${bh}/omp-plugin-workflow-node`,
     `${bh}/pi-skills-workflow-node`,
-    `${bh}/lark-scopes.json`,   // static scope catalog
+    `${bh}/lark-scopes.json`,   // static scope catalog (Feishu full manifest; historical path)
+    `${bh}/lark-scopes.lark.json`, // Lark international filtered import manifest (brand-split file)
     // dashboard-daemons (sibling IPC port table) is the discovery half of the
     // trusted-host escalation — a no-transport turn must NOT get it (paired with
     // .dashboard-secret it lets an agent reach sibling daemons). Granted only for

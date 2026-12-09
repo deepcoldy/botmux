@@ -31,6 +31,7 @@ const CONFIG_INVARIANT_TEXT_KEYS: Record<string, string> = {
   invalid_sandbox_network_policy: 'botDefaults.networkPolicyStoredInvalid',
   zero_prompt_unsupported: 'botDefaults.promptInjectionUnsupportedScratch',
   reply_delivery_unsupported: 'botDefaults.replyDeliverySaveUnsupported',
+  codex_config_home_conflict: 'botDefaults.codexConfigHomeConflict',
   invalid_receivedReactionEmoji: 'reactionEmoji.invalid',
   invalid_doneReactionEmoji: 'reactionEmoji.invalid',
   read_isolation_active_sessions: 'botDefaults.readIsolationClearActiveSessions',

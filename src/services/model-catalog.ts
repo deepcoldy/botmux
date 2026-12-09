@@ -28,8 +28,11 @@ import { detectAidenCodexModels } from './aiden-model-catalog.js';
 import { atomcodeConfigIdentity } from './atomcode-models.js';
 import { codexConfigIdentity } from './codex-service-tier-catalog.js';
 import { claudeConfigIdentity, readClaudeProbeSnapshot, CLAUDE_STATIC_FALLBACK_MARKER } from '../adapters/cli/claude-model-catalog.js';
+import { QODER_STATIC_FALLBACK_MARKER } from './qoder-model-catalog.js';
+import { qoderConfigDir } from './qoder-models.js';
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   catalogReasoningEffortsForModel,
   isCodexReasoningCliId,
@@ -91,6 +94,12 @@ export interface DetectedModelCatalog {
    * 标记与 models 来自同一次 settings 快照与同一条缓存条目，不会跨代际错配。
    */
   readonly claudePickerReplace?: boolean;
+  /**
+   * True when the adapter returned a degraded offline static fallback rather
+   * than a confirmed live catalog (e.g. Claude endpoint/cache unavailable or
+   * Qoder `--list-models` failed/timed out). Such entries are never cached.
+   */
+  readonly staticFallback?: boolean;
 }
 
 export interface PersistedBotRuntimeSelection {
@@ -148,6 +157,23 @@ interface DetectCacheEntry {
   readonly models: readonly string[];
   readonly modelCapabilities?: readonly DebugModelCapabilities[];
   readonly claudePickerReplace?: boolean;
+}
+
+function isStaticFallbackCatalog(value: unknown): boolean {
+  if (!Array.isArray(value)) return false;
+  const record = value as unknown as Record<string, unknown>;
+  return record[CLAUDE_STATIC_FALLBACK_MARKER] === true
+    || record[QODER_STATIC_FALLBACK_MARKER] === true;
+}
+
+function qoderConfigIdentity(env: NodeJS.ProcessEnv): string {
+  const dir = qoderConfigDir(env);
+  try {
+    const stat = statSync(join(dir, 'settings.json'));
+    return `${dir}:${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    return `${dir}:absent`;
+  }
 }
 
 async function runtimeCacheIdentity(
@@ -213,18 +239,20 @@ async function detectModelCatalogWith(
     const claudeSnapshot = opt.cliId === 'claude-code'
       ? readClaudeProbeSnapshot(probeEnv, opts?.probeConfigDir)
       : null;
-    // 配置文件身份：Codex/atomcode 在探测前一刻计算（并在写缓存前复核旋转）；
+    // 配置文件身份：Codex/atomcode/qodercli 在探测前一刻计算（并在写缓存前复核旋转）；
     // Claude 用 operation 前同源快照身份（快照注入 adapter，探测期间不变）。
     const readConfigIdentity = (): string => (
       isCodexReasoningCliId(opt.cliId)
         ? codexConfigIdentity(probeEnv ?? process.env)
         : opt.cliId === 'atomcode'
           ? atomcodeConfigIdentity(probeEnv ?? process.env)
-          : claudeSnapshot
-            ? claudeSnapshot.identity
-            : opt.cliId === 'claude-code'
-              ? claudeConfigIdentity(probeEnv, opts?.probeConfigDir)
-              : ''
+          : opt.cliId === 'qodercli'
+            ? qoderConfigIdentity(probeEnv ?? process.env)
+            : claudeSnapshot
+              ? claudeSnapshot.identity
+              : opt.cliId === 'claude-code'
+                ? claudeConfigIdentity(probeEnv, opts?.probeConfigDir)
+                : ''
     );
     const configIdentity = readConfigIdentity();
     // 与 detectClaudeModels 的 replace 短路条件逐字对齐：显式 bot/overlay
@@ -298,11 +326,10 @@ async function detectModelCatalogWith(
             // 只缓存非空成功结果；失败（null/空数组/异常）不缓存，下次调用重试。
             if (models === null) return null;
             if (models.length === 0) return { models: [] };
-            // Claude append 的「自定义项 + 静态内置表」离线回退带标记：它不是
-            // 成功 live 目录，不写 TTL 缓存，端点恢复后下次请求会重新探测。
-            const staticFallback = Array.isArray(models)
-              && (models as unknown as Record<string, unknown>)[CLAUDE_STATIC_FALLBACK_MARKER] === true;
-            const detected = {
+            // Claude append 与 Qoder 离线内置回退带不可枚举标记：它们不是
+            // 成功 live 目录，不写 TTL 缓存，端点/CLI 恢复后下次请求会重新探测。
+            const staticFallback = isStaticFallbackCatalog(models) || isStaticFallbackCatalog(capabilities);
+            const detected: DetectedModelCatalog = {
               models: [...models],
               // A wrapper can remap models or credentials. Until its probe runs
               // through the real launcher, expose only the legacy slug list.
@@ -310,9 +337,10 @@ async function detectModelCatalogWith(
                 ? { modelCapabilities: capabilities }
                 : {}),
               ...(claudePickerReplace ? { claudePickerReplace: true as const } : {}),
+              ...(staticFallback ? { staticFallback: true as const } : {}),
             };
-            // R20：Claude append 静态回退（带标记）不是成功 live 目录，不缓存；
-            // 上游旋转守卫：探测期间 Codex/atomcode 配置身份变化时，不把新读
+            // R20：离线静态回退（带标记）不是成功 live 目录，不缓存；
+            // 上游旋转守卫：探测期间 Codex/atomcode/qodercli 配置身份变化时，不把新读
             // 结果存到旧身份键下。两者任一命中即跳过缓存写入。
             const configRotated = Boolean(configIdentity) && readConfigIdentity() !== configIdentity;
             if (!staticFallback && !configRotated) {
@@ -473,7 +501,9 @@ export async function buildModelChoicesResponse(
   const live = remoteCatalog
     ? { models: remoteCatalog.map(entry => entry.slug), modelCapabilities: remoteCatalog }
     : opts?.skipRuntimeProbe ? null : await detectModelCatalogWith(key, opts, singletonCache, singletonInFlight);
-  const { models, source } = mergeModelChoices(staticChoices, live?.models ?? null);
+  const merged = mergeModelChoices(staticChoices, live?.models ?? null);
+  const models = merged.models;
+  const source: ModelSource = live?.staticFallback ? 'static' : merged.source;
   const reasoningEffortsByModel = Object.fromEntries(
     (live?.modelCapabilities ?? [])
       .map(entry => {
@@ -483,6 +513,11 @@ export async function buildModelChoicesResponse(
           return catalogReasoningEffortsForModel(entry.slug, live?.modelCapabilities)
             ? [entry.slug, [...reasoningEffortsForCliModel(selectedCliId, entry.slug, live?.modelCapabilities)]] as const
             : null;
+        }
+        if (selectedCliId === 'qodercli') {
+          if (!catalogReasoningEffortsForModel(entry.slug, live?.modelCapabilities)) return null;
+          const enforced = reasoningEffortsForCliModel(selectedCliId, entry.slug, live?.modelCapabilities);
+          return enforced.length > 0 ? [entry.slug, [...enforced]] as const : null;
         }
         const detected = (entry.reasoningEfforts ?? []).filter(isCodexReasoningEffort);
         const enforced = reasoningEffortsForCliModel(selectedCliId, entry.slug);

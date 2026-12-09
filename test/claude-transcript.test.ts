@@ -14,6 +14,7 @@ import { hasTrailingBridgeSentinelLine, shouldSuppressBridgeEmit } from '../src/
 import {
   drainTranscript,
   normaliseForFingerprint,
+  normaliseTranscriptFingerprintCandidates,
   pickAssistantTextEvents,
   extractAssistantText,
   joinAssistantText,
@@ -37,6 +38,7 @@ import {
   transcriptFilesSignature,
   classifyClaudeTerminalEvent,
   isClaudeTurnTerminalEvent,
+  isClaudeRefusalErrorEvent,
   isSyntheticNoModelReplyEvent,
   apiErrorMessageText,
   claudeGoalAbortNotice,
@@ -438,6 +440,53 @@ describe('classifyClaudeTerminalEvent', () => {
       status: 'failed',
       errorCode,
       retryable: false,
+    });
+  });
+
+  describe('API safety refusal', () => {
+    // Claude Code's terminal refusal frame (no fallback retry ran, or its own
+    // fallback refused too): `error:"invalid_request"` plus the stream's
+    // `stop_reason:"refusal"` and `stop_details`.
+    const refusal = (extra: Partial<TranscriptEvent> = {}, message: Record<string, unknown> = {}): TranscriptEvent => ({
+      type: 'assistant',
+      uuid: 'refused-1',
+      isApiErrorMessage: true,
+      error: 'invalid_request',
+      message: {
+        role: 'assistant',
+        model: '<synthetic>',
+        stop_reason: 'refusal',
+        stop_details: { category: 'cyber', explanation: null },
+        content: [{ type: 'text', text: "API Error: Claude Code can't help with this. Start a new session to continue." }],
+        ...message,
+      } as any,
+      ...extra,
+    });
+
+    it('flags the refusal frame on the unchanged invalid-request failure', () => {
+      expect(isClaudeRefusalErrorEvent(refusal())).toBe(true);
+      expect(classifyClaudeTerminalEvent(refusal())).toEqual({
+        status: 'failed', errorCode: 'provider_invalid_request', retryable: false, safetyRefusal: true,
+      });
+    });
+
+    it.each([
+      ['a model declining in an ordinary reply', refusal({ isApiErrorMessage: false, error: undefined },
+        { model: 'claude-opus-4-8', stop_reason: 'end_turn', content: [{ type: 'text', text: "I can't help with that." }] }),
+      'completed'],
+      ['a gateway error that names a refusal only in text', refusal({ apiErrorStatus: 400 },
+        { stop_reason: 'stop_sequence', stop_details: undefined, content: [{ type: 'text', text: 'API Error: 400 content refused by safety policy' }] }),
+      'provider_invalid_request'],
+      ['a sub-agent refusal', refusal({ isSidechain: true }), undefined],
+    ])('does not read %s as the turn refusal', (_name, ev, expected) => {
+      expect(isClaudeRefusalErrorEvent(ev)).toBe(false);
+      const outcome = classifyClaudeTerminalEvent(ev);
+      if (expected === undefined) expect(outcome).toBeUndefined();
+      else if (expected === 'completed') expect(outcome).toEqual({ status: 'completed' });
+      else {
+        expect(outcome).toMatchObject({ status: 'failed', errorCode: expected });
+        expect(outcome).not.toHaveProperty('safetyRefusal');
+      }
     });
   });
 
@@ -1913,6 +1962,17 @@ describe('soft-newline residue in transcript fingerprint searches', () => {
   const sent = 'echo foo\\\nbar with enough content to identify the turn';
   const recorded = 'echo foo\\\\\nbar with enough content to identify the turn';
   const fingerprint = normaliseForFingerprint(sent).slice(0, 30);
+
+  it('keeps raw candidate positions stable and appends unwrapped variants', () => {
+    const logical = '<pasted_content id="literal">\nline one\nline two\n</pasted_content id="literal">';
+    const recorded = '<pasted_content id="literal">\\\nline one\nline two\n</pasted_content id="literal">';
+    expect(normaliseTranscriptFingerprintCandidates(recorded)).toEqual([
+      normaliseForFingerprint(recorded),
+      normaliseForFingerprint(logical),
+      '\\ line one line two',
+      'line one line two',
+    ]);
+  });
 
   it('matches residue-bearing user records in direct, fan-out, and exact-content searches', () => {
     appendLine({ type: 'user', message: { role: 'user', content: recorded } });

@@ -22,8 +22,9 @@
  * bot (the catalog is genuinely per-session). Both funnel through here so the
  * two channels never disagree.
  */
+import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { readGlobalConfig } from '../global-config.js';
 import { loadBotConfigs } from '../bot-registry.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
@@ -50,6 +51,7 @@ import {
 import { renderBotmuxSendSkill } from './reply-style-guide.js';
 import { isNativeGatewayCoreProcess } from '../core/runtime-mode.js';
 import { atomcodeCliDataRedirectedForLaunch } from '../services/atomcode-launch-home.js';
+import { qoderCliDataRedirectedForLaunch } from '../services/qoder-launch-home.js';
 
 /**
  * Whether this process offers botmux's built-in skills at all — through any
@@ -152,27 +154,39 @@ export function resolveSkillInjectionMode(botOverride?: string): SkillInjectionM
 /** Prompt-side resolution for the effective session launch. */
 export function resolveSkillInjectionModeForApp(
   larkAppId?: string,
-  launch?: { cliId?: string; backendType?: string; wrapperCli?: string | null },
+  launch?: { cliId?: string; backendType?: string; wrapperCli?: string | null; redirected?: boolean },
 ): SkillInjectionMode {
   if (larkAppId) {
     try {
       const bot = loadBotConfigs().find((b) => b.larkAppId === larkAppId);
       if (bot) {
         const mode = resolveSkillInjectionMode(bot.skillInjection);
-        // A redirected AtomCode reads only BOT_HOME/atomcode. Its global host
-        // skills directory is neither visible nor a valid delivery target, so
-        // preserve skill availability through the session-scoped prompt instead.
-        // Explicit off stays off; non-redirected/other-CLI launches are unchanged.
-        if (mode === 'global' && atomcodeCliDataRedirectedForLaunch({
-          cliId: launch?.cliId ?? bot.cliId,
-          backendType: launch?.backendType ?? bot.backendType ?? 'pty',
-          mojoConfig: bot.mojo,
-          sandbox: bot.sandbox,
-          readIsolation: bot.readIsolation,
-          assistantMode: bot.assistantMode,
-          wrapperCli: launch?.wrapperCli === null ? undefined : launch?.wrapperCli ?? bot.wrapperCli,
-          sessionDataDir: process.env.SESSION_DATA_DIR,
-        })) return 'prompt';
+        // A redirected AtomCode or Qoder CLI reads only BOT_HOME/{atomcode,qoder}.
+        // Its global host skills directory is neither visible nor a valid delivery
+        // target, so preserve skill availability through the session-scoped prompt
+        // instead. Explicit off stays off; non-redirected/other-CLI launches are
+        // unchanged.
+        if (mode === 'global') {
+          // The worker knows whether THIS spawn redirected CLI data. That result is
+          // authoritative: session-frozen sandbox/wrapper facts may deliberately
+          // differ from the live bot config, and the selected CLI may differ from
+          // the bot's default. Only launches without that fact use the predicates.
+          if (launch?.redirected === true) return 'prompt';
+          if (launch?.redirected === false) return mode;
+          const redirectInput = {
+            cliId: launch?.cliId ?? bot.cliId,
+            backendType: launch?.backendType ?? bot.backendType ?? 'pty',
+            mojoConfig: bot.mojo,
+            sandbox: bot.sandbox,
+            readIsolation: bot.readIsolation,
+            assistantMode: bot.assistantMode,
+            wrapperCli: launch?.wrapperCli === null ? undefined : launch?.wrapperCli ?? bot.wrapperCli,
+            sessionDataDir: process.env.SESSION_DATA_DIR,
+          };
+          if (atomcodeCliDataRedirectedForLaunch(redirectInput) || qoderCliDataRedirectedForLaunch(redirectInput)) {
+            return 'prompt';
+          }
+        }
         return mode;
       }
     } catch { /* fall through to machine default */ }
@@ -194,6 +208,26 @@ function expandHome(p: string): string {
   return p;
 }
 
+/** Canonicalize a skills directory path by resolving the deepest existing prefix
+ *  through symlinks so symlinked `$HOME` or per-bot config dirs match canonical
+ *  adapter paths (e.g. `resolveQoderSkillsDir`) even before leaf dirs exist. */
+function canonicalizeSkillsDir(p: string): string {
+  const expanded = resolve(expandHome(p));
+  let cur = expanded;
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      const real = realpathSync(cur);
+      return tail.length ? join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return expanded;
+      tail.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
 /**
  * Install-side decision for a shared global skills dir: return true iff SOME
  * configured bot whose adapter writes to `skillsDir` resolves to `global`. Keyed
@@ -203,7 +237,7 @@ function expandHome(p: string): string {
  * per-bot daemons that each independently call this.
  */
 export function shouldInstallGlobalSkills(skillsDir: string): boolean {
-  const target = expandHome(skillsDir);
+  const target = canonicalizeSkillsDir(skillsDir);
   try {
     for (const b of loadBotConfigs()) {
       if (b.promptInjection === 'none') continue;
@@ -215,9 +249,9 @@ export function shouldInstallGlobalSkills(skillsDir: string): boolean {
         // launch path resolves through resolveSessionEnv (the worker receives
         // the composed result as cfg.env/cfg.envUnset). Using the raw bot
         // fields here would miss the machine-wide layer and resolve a different
-        // ATOMCODE_HOME than the CLI child actually uses, so the install gate
-        // could write botmux skills into another bot's (e.g. zero-injection)
-        // real skills dir and fail that bot's preflight.
+        // ATOMCODE_HOME/QODER_CONFIG_DIR than the CLI child actually uses, so
+        // the install gate could write botmux skills into another bot's (e.g.
+        // zero-injection) real skills dir and fail that bot's preflight.
         const resolvedEnv = resolveSessionEnv({
           bot: b,
           backendType: b.backendType ?? 'pty',
@@ -228,7 +262,7 @@ export function shouldInstallGlobalSkills(skillsDir: string): boolean {
           envUnset: resolvedEnv.envUnset,
         }) ?? adapter.skillsDir;
       } catch { continue; }
-      if (sd && expandHome(sd) === target) return true;
+      if (sd && canonicalizeSkillsDir(sd) === target) return true;
     }
   } catch { /* fall through */ }
   return false;
@@ -493,10 +527,15 @@ export function builtinSkillHelpPointer(
 export function builtinSkillBlockForInjectsSessionContext(
   larkAppId: string | undefined,
   locale: Locale | undefined,
-  opts: { asksViaHook?: boolean; whiteboardEnabled?: boolean; hasRoutingBlock?: boolean } = {},
+  opts: {
+    asksViaHook?: boolean;
+    whiteboardEnabled?: boolean;
+    hasRoutingBlock?: boolean;
+    launch?: { cliId?: string; backendType?: string; wrapperCli?: string | null; redirected?: boolean };
+  } = {},
 ): string {
   if (!builtinSkillsOffered()) return opts.asksViaHook ? '' : nativeGatewayAskHintBlock(locale);
-  const mode = resolveSkillInjectionModeForApp(larkAppId);
+  const mode = resolveSkillInjectionModeForApp(larkAppId, opts.launch);
   const hasRoutingBlock = opts.hasRoutingBlock !== false;
   if (mode === 'prompt') {
     return buildBuiltinSkillCatalogBlock(

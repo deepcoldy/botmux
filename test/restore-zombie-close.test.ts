@@ -88,6 +88,10 @@ const transferState = vi.hoisted(() => ({
 vi.mock('../src/core/worker-pool.js', () => ({
   dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   forkWorker: vi.fn(),
+  // These legacy restore controls keep capacity disabled. The real capacity
+  // journal/dispatch contract is exercised separately with real SQLite.
+  reconcileExecutionCapacityBeforeRestore: vi.fn(),
+  resumeExecutionCapacityQueue: vi.fn(),
   settleOfflineReconciledQueuedActivation: vi.fn(),
   forkAdoptWorker: vi.fn(),
   // Faithful union: any isolation source (live bot flag or the session's frozen
@@ -1147,7 +1151,7 @@ describe('restoreActiveSessions — persistent-backend zombie-close decision', (
     expect(announceSessionRow).toHaveBeenCalledTimes(1);
     expect(announceSessionRow).toHaveBeenCalledWith(expect.objectContaining({
       session: expect.objectContaining({ sessionId: s.sessionId }),
-    }));
+    }), { includeTokenUsage: false, includeTranscriptTodos: false, includeTurnReplyContexts: false });
     expect(closeSession).not.toHaveBeenCalled();
     const ds = map.get(sessionKey('om_missing', 'app_test'));
     expect(ds).toBeDefined();              // active record retained…

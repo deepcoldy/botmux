@@ -1,4 +1,4 @@
-import { isNativeReasoningEffort, type NativeReasoningObservation } from '../services/native-reasoning-observation.js';
+import { isNativeReasoningEffortForCli, type NativeReasoningObservation } from '../services/native-reasoning-observation.js';
 import type { DaemonSession } from './types.js';
 
 export function applyNativeReasoningObservation(
@@ -7,18 +7,18 @@ export function applyNativeReasoningObservation(
 ): boolean {
   if (!source.worker || !source.workerGeneration || ds.worker !== source.worker
     || ds.workerGeneration !== source.workerGeneration || ds.session.workerGeneration !== source.workerGeneration
-    || source.cliId !== observation.cliId || !['codex', 'traex', 'grok', 'antigravity', 'atomcode'].includes(source.cliId)
+    || source.cliId !== observation.cliId || !['codex', 'traex', 'grok', 'antigravity', 'atomcode', 'qodercli'].includes(source.cliId)
     || !['native-settings', 'native-footer', 'native-summary', 'acp-config'].includes(observation.source)
     || (observation.model !== undefined && typeof observation.model !== 'string')
     || (observation.cliId === 'grok' && observation.source !== 'native-summary')
-    || ((observation.cliId === 'antigravity' || observation.cliId === 'atomcode') && observation.source !== 'acp-config')
+    || ((observation.cliId === 'antigravity' || observation.cliId === 'atomcode' || observation.cliId === 'qodercli') && observation.source !== 'acp-config')
     || (['codex', 'traex'].includes(observation.cliId) && !['native-settings', 'native-footer'].includes(observation.source))
     || !ds.session.cliSessionId || ds.session.cliSessionId !== observation.nativeSessionId
     || (observation.cliSpawnGeneration !== undefined && (!Number.isSafeInteger(observation.cliSpawnGeneration)
       || observation.cliSpawnGeneration < 1
       || (ds.localProcessAttestation?.cliSpawnGeneration !== undefined
         && observation.cliSpawnGeneration < ds.localProcessAttestation.cliSpawnGeneration)))
-    || (observation.reasoningEffort !== null && !isNativeReasoningEffort(observation.reasoningEffort))) return false;
+    || (observation.reasoningEffort !== null && !isNativeReasoningEffortForCli(observation.cliId, observation.reasoningEffort))) return false;
   const previous = ds.nativeReasoningObservation;
   const noReading = observation.reasoningEffort === null && !observation.model && observation.observedAtMs === undefined;
   const observedAtMs = observation.observedAtMs ?? (noReading ? previous?.observedAtMs ?? 0 : Date.now());

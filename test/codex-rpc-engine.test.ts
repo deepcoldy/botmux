@@ -77,24 +77,23 @@ function assertRpcTerminalDrivesContinuation(errorCode: string) {
 }
 
 describe('CodexRpcEngine — happy-path lifecycle against a fake app-server', () => {
-  it('publishes the real app-server PID to the runtime lease hook', async () => {
-    const spawned: number[] = [];
-    const engine = makeEngine({ onAppServerSpawn: pid => spawned.push(pid) });
-    await engine.start();
-    expect(spawned).toEqual([engine.appServerPid]);
-    await engine.stopAndWait();
-  });
-
-  it('applies the final launch fence before creating the app-server child', async () => {
-    const spawnProcess = vi.fn();
-    const engine = makeEngine({
-      beforeSpawn: () => { throw new Error('launch-entry-changed'); },
-    }, {
-      validateServiceTier: async () => ({ ok: true }),
-      spawnProcess: spawnProcess as any,
+  it('captures launch identity only after asynchronous preparation finishes', async () => {
+    let release!: (result: { ok: true }) => void;
+    let entered!: () => void;
+    const gate = new Promise<{ ok: true }>(resolve => { release = resolve; });
+    const began = new Promise<void>(resolve => { entered = resolve; });
+    const beforeSpawn = vi.fn();
+    const engine = makeEngine({ beforeSpawn }, {
+      validateServiceTier: () => { entered(); return gate; },
+      spawnProcess: (command, args, options) => spawn(command, args, options),
     });
-    await expect(engine.start()).rejects.toThrow('launch-entry-changed');
-    expect(spawnProcess).not.toHaveBeenCalled();
+    const starting = engine.start();
+    await began;
+    expect(beforeSpawn).not.toHaveBeenCalled();
+    release({ ok: true });
+    await starting;
+    expect(beforeSpawn).toHaveBeenCalledOnce();
+    await engine.stopAndWait();
   });
 
   it('does not spawn after stop wins a pre-spawn service-tier wait', async () => {

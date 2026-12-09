@@ -7,6 +7,7 @@ import { normalizeStewardConfig } from '../core/decision-board/model.js';
 import { normalizeBotTaskRoutingConfig } from '../core/task-routing/model.js';
 import { normalizeIdleSpinSuspendConfig } from '../core/idle-spin-config.js';
 import { formatZcodeModelChoice, resolveZcodeModelReference, zcodeAmbiguousModelIds } from './zcode-models.js';
+import { buildQoderModelChoiceLabels } from './qoder-model-catalog.js';
 import { parseSandboxNetworkPolicy, networkPolicySupportError } from '../core/sandbox-network-policy.js';
 /**
  * `/config` 远程编辑 bot 运营字段。与 oncall-store / grant-prefs-store / brand-store
@@ -22,6 +23,7 @@ import { normalizeMojoConfig } from '../adapters/backend/mojo-types.js';
 import { normalizeHerdrBackendConfig, resolveHerdrBackendConfig } from '../adapters/backend/types.js';
 import { normalizeRemoteRunnerConfig } from '../adapters/backend/remote-runner-config.js';
 import { parseTriggerUserAuthConfig, type TriggerUserAuthConfig } from './trigger-user-auth.js';
+import { parseExternalActorAuthorizationConfig } from './external-actor-authorizer.js';
 import { sharedBotSandboxAdvice, type SharedBotSandboxAdvice } from '../core/shared-bot-sandbox-advice.js';
 import { resolveLocalSandboxMode, localSandboxApplies } from '../adapters/backend/sandbox.js';
 import { backendSandboxCompatibilityError } from '../adapters/backend/session-backend-selector.js';
@@ -62,6 +64,8 @@ import { normalizeOncallGroupPolicy } from './oncall-group-policy.js';
 import { normalizeNoProgressNotifyPolicy } from './no-progress-notify-policy.js';
 import { normalizePromptCacheConfig } from './prompt-cache-policy.js';
 import { normalizeProviderRecoveryConfig } from './provider-recovery-policy.js';
+import { normalizeIdleAutoCompactConfig } from './idle-auto-compact-policy.js';
+import { normalizeExecutionConcurrencyConfig } from '../core/execution-capacity-policy.js';
 import { normalizeFeedbackPolicyLayer, type FeedbackPolicyLayer } from './feedback-policy-resolver.js';
 import {
   notifyPinStreamingCardChanged,
@@ -106,8 +110,10 @@ import { bumpPermissionAutoApproveEpoch } from './permission-auto-approve-store.
  *   • immediate     — 运行时读取实时 `bot.config`，热更新后下一条消息/事件即生效。
  *   • next-session  — spawn CLI 时才读取，当前运行中的会话需 `/restart` 重启才换新值；
  *                     新会话直接用新值。
+ *   • mixed         — 同一字段在不同 CLI/路径上时机不同（部分路径经配置推送实时生效，
+ *                     其余沿用 spawn 时配置）；成功回执使用字段专属的混合提示文案。
  */
-export type ConfigEffect = 'immediate' | 'next-session';
+export type ConfigEffect = 'immediate' | 'next-session' | 'mixed';
 
 export type ConfigFieldKind = 'string' | 'stringList' | 'boolean' | 'number' | 'enum' | 'cli' | 'dir' | 'allowedUsers' | 'json';
 
@@ -166,6 +172,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'replyFooterEnabled', configKey: 'replyFooterEnabled', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚总开关 on|off（默认 on）；总开关关闭时保留各信息块配置' },
   { key: 'replyFooterBrand', configKey: 'replyFooterBrand', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚品牌签名 on|off（默认 on）；总开关关闭时保留各信息块配置' },
   { key: 'replyFooterModel', configKey: 'replyFooterModel', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚模型信息 on|off（默认 on）；总开关关闭时保留各信息块配置' },
+  { key: 'replyFooterEffortSource', configKey: 'replyFooterEffortSource', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚与流式卡推理强度来源后缀 on|off（默认 on）；off 隐藏已选/最近执行，保留模型名、推理强度与后台来源数据' },
   { key: 'replyFooterUsage', configKey: 'replyFooterUsage', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚用量信息 on|off（默认 on）；总开关关闭时保留各信息块配置' },
   { key: 'replyFooterRecipients', configKey: 'replyFooterRecipients', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚收件人及其 @ 通知 on|off（默认 on）；总开关关闭时保留各信息块配置' },
   { key: 'replyFooterVoice', configKey: 'replyFooterVoice', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚语音总结按钮 on|off（默认 on）；总开关关闭时保留各信息块配置' },
@@ -174,7 +181,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'showReplyTiming', configKey: 'showReplyTiming', kind: 'boolean', effect: 'immediate', clearable: false, hint: '最终回复页脚分别显示等待和执行耗时 on|off（默认 off）；普通发送显示执行至回复，结束后显示最终耗时；等待含排队/准备，缺失计时则不显示' },
   { key: 'autoStartPrompt', configKey: 'autoStartOnGroupJoinPrompt', kind: 'string', effect: 'immediate', clearable: true, hint: '被拉进新群主动开工的首轮 prompt（配合 autoStartOnGroupJoin）' },
   { key: 'allowedUsers', configKey: 'allowedUsers', kind: 'allowedUsers', effect: 'immediate', clearable: false, hint: '管理员名单（邮箱/on_/ou_，逗号或空格分隔）；改后需加 确认' },
-  { key: 'botActorOwnerBindings', configKey: 'botActorOwnerBindings', kind: 'json', effect: 'immediate', clearable: true, hint: 'Bot 调用者双 ID 到 Owner union/email 的严格 JSON 绑定；只用于 developer_default 凭据选择' },
+  { key: 'botActorOwnerBindings', configKey: 'botActorOwnerBindings', kind: 'json', effect: 'immediate', clearable: true, hint: 'Bot 调用者双 ID 到 Owner union/email 的严格 JSON 绑定；用于 developer_default 凭据选择，并在显式开启 triggerUserAuth.allowBotActorOwner 时用于本机 actor 与用户凭据解析' },
   { key: 'skills', configKey: 'skills', kind: 'json', effect: 'next-session', clearable: true, hint: 'bot 级 skill policy JSON；unset 回底层 CLI 默认行为' },
   { key: 'feedback', configKey: 'feedback', kind: 'json', effect: 'immediate', clearable: true, hint: '最终回答反馈 JSON；默认关闭，enabled=true 后按本 bot 启用；unset 关闭' },
   { key: 'feedbackPresentation', configKey: 'feedbackPresentation', kind: 'json', effect: 'immediate', clearable: true, hint: '反馈卡展示规则 JSON；按群和问题配置轮次、模板与动作；默认关闭' },
@@ -199,15 +206,18 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'replyCardNativeCot', configKey: 'replyCardNativeCot', kind: 'boolean', effect: 'immediate', clearable: false, hint: '动态单卡的 CoT 思考与工具过程 on|off（默认 off）：在答案卡外显示飞书原生 CoT，与卡内展示执行过程独立；/cot off 同时暂停两处过程展示，切换回答模式保留该值' },
   { key: 'replyCardShowTools', configKey: 'replyCardShowTools', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '动态单卡是否显示工具调用 on|off（默认 on）：仅 replyCardMode=unified 时生效，legacy 模式无效（切换模式保留该值）；off 时卡片隐藏工具节点、命令、结果与工具次数，思考摘要和公开进度仍显示；不影响原生思考气泡，/cot show 也不会显示被隐藏的工具' },
   { key: 'silentTurnReactions', configKey: 'silentTurnReactions', kind: 'boolean', effect: 'immediate', clearable: false, hint: '关闭无卡片模式下的 GoGoGo/DONE reaction 和 Codex App 追加指令确认回执 on|off' },
+  { key: 'hideClosedCardWorkingDir', configKey: 'hideClosedCardWorkingDir', kind: 'boolean', effect: 'immediate', clearable: false, hint: '隐藏关闭卡工作目录 on|off（默认 off）：同时隐藏该卡清理 worktree 结果中的路径；恢复指令可能含路径，需一并隐藏' },
+  { key: 'hideClosedCardResumeCommand', configKey: 'hideClosedCardResumeCommand', kind: 'boolean', effect: 'immediate', clearable: false, hint: '隐藏关闭卡终端恢复指令 on|off（默认 off）：保留恢复会话按钮和历史无法接回的提示' },
   { key: 'suppressResumeSuccessNotice', configKey: 'suppressResumeSuccessNotice', kind: 'boolean', effect: 'immediate', clearable: false, hint: '静默恢复成功回执 on|off（默认 off）：开启后，话题恢复按钮、/resume、/adopt <id> 与 Dashboard 恢复不再发送普通「会话已恢复」成功消息；恢复卡片原地更新、远端恢复进度、失败提示和历史无法接回时的新会话提醒仍会发送' },
   { key: 'writableTerminalLinkInCard', configKey: 'writableTerminalLinkInCard', kind: 'boolean', effect: 'immediate', clearable: false, hint: '卡片内嵌可写终端链接 on|off' },
   { key: 'goalStatusCard', configKey: 'goalStatusCard', kind: 'boolean', effect: 'next-session', clearable: false, hint: '目标状态卡 on|off（默认 off）：Codex / TRAE 设定原生目标时，在会话里发一张状态卡并原地更新进行中、完成等状态和 CLI 累计时长；新会话或会话重启后开始读取目标，关闭后已有的卡立即停止更新' },
-  { key: 'followUpReply', configKey: 'followUpReply', kind: 'boolean', effect: 'next-session', clearable: false, hint: '执行中途的即时回复 on|off（默认 off）：CLI 把执行中途收到的飞书消息并入当前一轮时（Claude Code adopt 会话、Codex 同轮转向），模型一答完就引用那条消息回复，不用等整轮结束；Codex 每轮执行中途说的进展（说完接着干活的那几句）也会回复到对应消息下；新会话或会话重启后生效，关闭立即停止发送' },
+  { key: 'followUpReply', configKey: 'followUpReply', kind: 'boolean', effect: 'mixed', clearable: false, hint: '执行中途的即时回复 on|off（默认 off）：CLI 把执行中途收到的飞书消息并入当前一轮时（Claude Code adopt 会话、Codex 同轮转向），模型一答完就引用那条消息回复，不用等整轮结束；Codex 与 Antigravity 每轮执行中途说的进展（说完接着干活的那几句）也会回复到对应消息下。关闭立即停止普通中途播报与在途重试；Antigravity 后台任务/子代理的等待汇报不受此开关影响，仍自动送达。开启后 Antigravity 与 Claude Code adopt 会话立即生效，Codex 需新会话或会话重启' },
   { key: 'foldBackgroundUpdates', configKey: 'foldBackgroundUpdates', kind: 'boolean', effect: 'immediate', clearable: false, hint: '折叠后台任务的等待进展 on|off（默认 off）：AI 帮你在后台盯着 CI、构建、日志等长任务时，等待期间的中间进展收进思考/进度折叠区，不再刷屏发新消息；开头的回复、需人工介入的提问以及任务完成/失败/超时后的最终汇报照常发送；立即生效' },
   { key: 'privateCard', configKey: 'privateCard', kind: 'boolean', effect: 'immediate', clearable: false, hint: '/card 发 owner-only 私有快照 on|off' },
   { key: 'replyCardActions', configKey: 'replyCardActions', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复卡右下角操作菜单（打开终端/切换模型/关闭会话）on|off，默认关闭' },
   { key: 'replyCardNextStep', configKey: 'replyCardNextStep', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复卡「下一步」按钮 on|off，默认关闭：把 CLI 给出的下一轮推荐输入（目前是 Claude Code 输入框里的置灰提示）放在本轮最后一张回复卡签名上方，点击即以点击人身份发给本会话；不支持的 CLI 不显示' },
   { key: 'taskProgressInCard', configKey: 'taskProgressInCard', kind: 'boolean', effect: 'immediate', clearable: true, hint: '卡片内嵌话题任务与子会话进度 on|off；unset 跟随全局设置（默认 off）：旁路读取 CLI 步骤计划（TodoWrite/update_plan/update_steps）与关联子话题/原生 Subagent 进度，嵌入流式卡与统一回复卡；零额外提示词与模型开销' },
+  { key: 'botToBotSerialInput', configKey: 'botToBotSerialInput', kind: 'boolean', effect: 'immediate', clearable: true, hint: 'Bot 间消息串行排队 on|off；unset 跟随全局 config.json 的 botToBotSerialInput（默认 on）：on 时其他 Bot 发来的消息在本 Bot 当前回合结束后再输入，仅正文首行显式 @steer 可插队；off 时其他 Bot 的消息与真人一样，在支持忙时输入的 CLI（Claude Code、Codex、Codex App、Remote Runner）上可直接插入当前回合；群级 groupSerialInput 仍独立生效；立即生效，无需重启' },
   { key: 'taskProgressMinSteps', configKey: 'taskProgressMinSteps', kind: 'number', effect: 'immediate', clearable: true, min: 2, max: 10, hint: '卡片内展示任务进度的最少步数阈值（2–10，unset 跟随全局默认 3）：步骤数达到阈值或存在关联子话题/子会话时自动显示' },
   { key: 'replyCardRecap', configKey: 'replyCardRecap', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复卡「本轮回顾」on|off，默认关闭：Claude Code 会话每轮结束、空闲且输入框为空时，botmux 让它认为终端失焦，它约 3 分钟后自己写一段回顾，放到本轮最后一张回复卡签名上方的折叠面板里；下一条消息、打开 Web 终端或回顾写完时恢复聚焦。每轮多一次后台总结（主模型以缓存读取的方式读一遍当前上下文，输出几十 token）；Claude 跳过的回合、其它 CLI 都不出面板' },
   { key: 'summaryMemory', configKey: 'summaryMemory', kind: 'boolean', effect: 'immediate', clearable: false, hint: '/summary 写入当前项目 summary.md 的问题解决记录 on|off' },
@@ -216,7 +226,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'autoInviteOwnerOnGroupAdd', configKey: 'autoInviteOwnerOnGroupAdd', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: 'bot 被拉进新群时自动把 owner 拉进群 on|off（默认 on）；off 适用于告警/oncall 批量事件群' },
   { key: 'autoStartOnNewTopic', configKey: 'autoStartOnNewTopic', kind: 'boolean', effect: 'immediate', clearable: false, hint: '话题群每个新话题自动开工 on|off' },
   { key: 'ownerGroupFollow', configKey: 'ownerGroupFollow', kind: 'json', effect: 'immediate', clearable: true, hint: '主人进新群时自动邀请本机器人，默认关闭；JSON 支持 enabled、excludeChatIds、按群名或描述匹配的 includeRules / excludeRules、pollIntervalSeconds、默认 Oncall 启用时的人数上限 maxOncallChatMembers。仅使用主人本人的用户授权，首次扫描只建立基线；被移出后不再补拉；unset 关闭' },
-  { key: 'steward', configKey: 'steward', kind: 'json', effect: 'immediate', clearable: true, hint: '管家（决策看板）JSON：{"enabled":true,"chatId":"oc_…","guideMode":"append|replace","guideText":"自定义规则","autoJoinNewGroups":false,"autoJoinSoloGroups":true,"closeHints":true,"decisionCards":false,"taskHints":true}；默认关闭；autoJoinNewGroups=拉新群时带上管家，默认开，只在关掉时写 false；autoJoinSoloGroups=只有你和一个 bot 的新群也带，默认关；closeHints=后台巡检提示可以关 / 可以推进 / 过了复查时间的事项（只提示不改状态），默认关；decisionCards=待拍板时往管家群发拍板卡片，默认开，只在关掉时写 false；taskHints=关联群里一轮交付、举手或中断时提醒管家（只提示不改状态），默认关，只在打开时写 true；unset 关闭（看板数据保留）' },
+  { key: 'steward', configKey: 'steward', kind: 'json', effect: 'immediate', clearable: true, hint: '管家（决策看板）JSON：{"enabled":true,"chatId":"oc_…","guideMode":"append|replace","guideText":"自定义规则","autoJoinNewGroups":false,"autoJoinSoloGroups":true,"closeHints":true,"decisionCards":false,"taskHints":true,"taskBoardCard":true,"vars":{"键":"值"}}；默认关闭；autoJoinNewGroups=拉新群时带上管家，默认开，只在关掉时写 false；autoJoinSoloGroups=只有你和一个 bot 的新群也带，默认关；closeHints=后台巡检提示可以关 / 可以推进 / 过了复查时间的事项（只提示不改状态），默认关；decisionCards=待拍板时往管家群发拍板卡片，默认开，只在关掉时写 false；taskHints=关联群里一轮交付、举手或中断时提醒管家（只提示不改状态），默认关，只在打开时写 true；taskBoardCard=私聊任务看板卡片，默认关；vars=规则模板变量；unset 关闭（看板数据保留）' },
   { key: 'taskRouting', configKey: 'taskRouting', kind: 'json', effect: 'immediate', clearable: true, hint: '任务分配画像 JSON：{"enabled":true,"costTier":"low|medium|high","strengths":"擅长说明","limitations":"不擅长与限制"}；默认不参与分配（enabled 须显式为 true），管家与 apiOnly Bot 默认排除；unset 清除' },
   { key: 'chatManagerEnabled', configKey: 'chatManagerEnabled', kind: 'boolean', effect: 'immediate', clearable: false, hint: '允许本 bot 被设为普通群负责人（默认接待者）on|off（默认 off）：开启后才提供会话内群负责人工具并允许 set，关闭后不免 @ 接话；clear/status 不受影响' },
   { key: 'chatManagerSharedTopic', configKey: 'chatManagerSharedTopic', kind: 'boolean', effect: 'immediate', clearable: false, hint: '群负责人免 @ 接的顶层消息也开话题 on|off（默认 off）：仅在共享回复模式（/reply-mode shared）的普通群生效，回复挂到那条消息下面、和 @ 本 bot 一样，仍是群级同一个会话；需同时开 chatManagerEnabled' },
@@ -228,11 +238,13 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'codexTransientRecovery', configKey: 'codexTransientRecovery', kind: 'boolean', effect: 'immediate', clearable: true, hint: 'Codex 网关/上游 5xx（如 503）或连接中断时自动续跑 on|off（默认 off）：15/30/60/120/240 秒后最多 5 次；每个任务最多注入五条续跑输入，可能留在原生上下文；鉴权、限流、额度错误不续跑' },
   { key: 'suppressDeliveredFinalFailureNotice', configKey: 'suppressDeliveredFinalFailureNotice', kind: 'boolean', effect: 'next-session', clearable: true, hint: '实验性：已送达 final 后不再补发失败通知 on|off（默认 off）：同一轮同一次尝试已带回执送达显式 final 后，结构化转写（Codex 等）收尾失败只记日志、不再发「模型连接失败」；信任该 final，不比对事后续写文本；执行状态仍为失败；下个 worker 启动生效' },
   { key: 'noProgressNotify', configKey: 'noProgressNotify', kind: 'json', effect: 'immediate', clearable: true, hint: '无进展提醒：Codex CLI 可用 {"cliEnabled":true} 显式开启（下一个 worker 生效，默认 5/15 分钟提醒，无自动重试）；Codex App（#1162）：{"enabled":false} 仅静默 Lark 推送（看板 stalled 状态与 requires_attention 保留，立即生效）；{"timeoutMs":300000} 调整阈值（整数 10000–3600000ms，默认 90000，下一个 worker 进程生效，不影响对账超时）；unset 回默认' },
+  { key: 'executionConcurrency', configKey: 'executionConcurrency', kind: 'json', effect: 'immediate', clearable: true, hint: '执行会话并发限额 JSON：enabled、defaultPerInitiator、perInitiator、totalPerBot、maxQueuedSessions、maxWaitMs、maxInputsPerSession、maxInputBytes、exemptScheduledPerCreator；默认关闭，空字段继承全局，0 拒绝新名额，null/unlimited 取消对应阈值；unset 回落全局' },
   { key: 'promptCache', configKey: 'promptCache', kind: 'json', effect: 'immediate', clearable: true, hint: 'Claude Code 提示缓存：{"ttl":"1h","keepalive":{"enabled":true,"idleMinutes":54,"maxPings":2,"activeHours":"10:00-23:00","minContextTokens":50000}}；逐字段覆盖全局 promptCache，未设的字段继承全局；ttl 下个会话生效，保活立即生效；unset 回落全局' },
   { key: 'providerRecovery', configKey: 'providerRecovery', kind: 'json', effect: 'immediate', clearable: true, hint: 'Claude Code 暂态模型服务故障后自动续跑（默认关）：{"enabled":true,"maxWaitMinutes":30}；开启后按上游给的恢复时间排期、读不到就退避，最长从最后一次成功请求算起 maxWaitMinutes 分钟（1–240，未设时 1 小时提示缓存为 55、否则 15）；关闭时失败直接发失败卡；逐字段覆盖全局 providerRecovery，unset 回落全局' },
+  { key: 'idleAutoCompact', configKey: 'idleAutoCompact', kind: 'json', effect: 'immediate', clearable: true, hint: '闲置自动压缩（/idlecompact）的 bot 默认值与通知：{"enabled":true,"minutes":50,"notify":"compacted"}；enabled/minutes 只作用于没单独设置过的会话（会话里 /idlecompact on|off 或卡片按钮优先，含显式 off），minutes 1–59 默认 55；notify=all（默认，每条都发）|compacted（不发「上下文太小跳过」，压缩完成与失败照发）|none（只写日志）；逐字段覆盖全局 idleAutoCompact，unset 回落全局，都没设=默认关' },
   { key: 'promptInjection', configKey: 'promptInjection', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['default', 'none'], enumDefault: 'default', hint: '零 botmux 注入：none=仅传任务与附件，自动回传最终回复；default=恢复原有提示/技能配置。支持可自动获取最终回复的本地 CLI；新会话完整生效，已有历史不清除' },
   { key: 'topicUnavailablePolicy', configKey: 'topicUnavailablePolicy', kind: 'enum', effect: 'immediate', clearable: true, enumValues: ['legacy', 'stop'], enumDefault: () => 'legacy', hint: '原话题不可用时：legacy=保持原有发送和兜底行为（默认）｜stop=停止发送，查询异常暂停且不改发；unset 回 legacy' },
-  { key: 'replyDelivery', configKey: 'replyDelivery', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['send', 'transcript'], enumDefault: cfg => defaultReplyDeliveryFor(cfg.cliId), hint: '最终回复投递方式：send=模型自己执行 botmux send（除 doubao 外所有 CLI 的默认）｜transcript=自动转发最终回复，由 botmux 从 CLI 会话记录自动取本轮最后一段回答发回飞书（默认关闭，需显式 set transcript 开启；仅 doubao 缺省 transcript）；支持 claude-code、codex、traex、coco、hermes、mtr、pi、oh-my-pi、ebsd、grok、cursor、doubao、nca、codebuddy，当前沙盒读不到会话记录时运行时回落 send（scratch 下仅 claude-code/codex/traex 可用，oncall 下 hermes 回落 send）；系统提示与转发方式在 /restart 或 CLI 重新拉起后换新值，逐轮信封立即生效；unset 回该 CLI 默认' },
+  { key: 'replyDelivery', configKey: 'replyDelivery', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['send', 'transcript'], enumDefault: cfg => defaultReplyDeliveryFor(cfg.cliId), hint: '最终回复投递方式：send=模型自己执行 botmux send（除 doubao 外所有 CLI 的默认）｜transcript=自动转发最终回复，由 botmux 从 CLI 会话记录自动取本轮最后一段回答发回飞书（默认关闭，需显式 set transcript 开启；仅 doubao 缺省 transcript）；支持 claude-code、atomcode、codex、traex、coco、hermes、mtr、pi、oh-my-pi、ebsd、grok、cursor、doubao、nca、codebuddy、qodercli、opencode2，当前沙盒读不到会话记录时运行时回落 send（scratch 下仅 claude-code、atomcode、codex、traex、qodercli 可用，oncall 下 hermes 回落 send）；系统提示与转发方式在 /restart 或 CLI 重新拉起后换新值，逐轮信封立即生效；unset 回该 CLI 默认' },
   { key: 'senderTagHideEmail', configKey: 'senderTagHideEmail', kind: 'boolean', effect: 'immediate', clearable: false, hint: '隐藏 <sender> 邮箱 on|off（默认 off）：开启后只省略 email，保留姓名和 ID；不影响鉴权与 --mention-back。下一次新构造的输入生效，不清理历史或用户正文中的邮箱' },
   { key: 'hideLocalAddresses', configKey: 'hideLocalAddresses', kind: 'boolean', effect: 'immediate', clearable: false, hint: '隐藏开发机地址 on|off（默认 off）：开启后模型回复发到飞书前，由确定性输出策略把开发机文件路径和本机服务地址换成仓库相对引用或「【内部文件】」，卡片按钮指向本机的整条拒发（宿主自己的终端/Dashboard 链接除外）；适合给别人用的 bot，只给自己用、要在回复里看到排障路径的保持 off。回复处理从下一条消息起生效' },
   { key: 'senderTag', configKey: 'senderTag', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '每轮注入 <sender> 发言人标签 on|off（默认 on）：标注本轮是谁在说话（open_id/姓名/邮箱）。关掉后模型看不到发言人身份，多人会话里无法区分谁说的；--mention-back 不受影响（走 daemon 侧独立记录）。代价：/adopt 少一条识别本 bot 自产会话的指纹，dashboard 洞察无法从标签判断发言人类型与 A2A 对方名字' },
@@ -262,6 +274,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'credentialsSourceDir', configKey: 'credentialsSourceDir', kind: 'dir', effect: 'next-session', clearable: true, hint: 'CLI 凭证来源目录（如 ~/accounts/acct-b，内按 CLI 分子目录：claude/.credentials.json）：bot 每次冷启动从这里复制凭证，而不是用本机共享登录；来源不可用即拒绝启动、绝不回退共享登录；目前仅支持 claude-code；未开沙箱的 bot 会因此改用 per-bot 数据目录（旧会话转写/记忆不迁移，全局 settings 只继承 env，CLAUDE.md/skills/plugins 等不带过去），无法重定向数据目录（wrapperCli / adapter 不支持 / 缺 SESSION_DATA_DIR）则拒绝启动；token 刷新由外部负责；unset 回共享登录' },
   { key: 'codexInstancePool', configKey: 'codexInstancePool', kind: 'json', effect: 'next-session', clearable: true, hint: '会话级 Codex 实例：显式 defaultInstanceId 与 instances[{id,codexHome,weight}]，weight默认1；scope=ordinary-feishu，strategy=random。仅新会话分配，已有会话保持绑定。使用 botmux codex-instances check 检查本机目录。' },
   { key: 'triggerUserAuth', configKey: 'triggerUserAuth', kind: 'json', effect: 'next-session', clearable: true, hint: '可选 bytecloudExecution：trigger-user（省略时的原模式）或 read-machine-write-actor（只在 enabled 且选中 ByteCloud 时启用）。新模式已审计读取用机器 profile，写入只用已核验执行人的个人授权；要求 Linux 受管 PTY/Tmux、新建冷启动、白名单文件/PID 隔离及受支持模型认证，不支持宿主 MCP、BOTMUX_AS、独立 Codebase/Bits 或 git 凭据导出。结束旧会话后新建，回退也先结束严格会话。机器 profile 在宿主 config.json 的 bytedcliBroker.machineProfile 配置，修改需新 daemon 代次。下述凭据导出与自动授权说明仅适用于原模式。按触发人身份调用 CLI（默认关闭）：开启后，勾选的能力用「发这条消息的人」自己的授权，而不是本机登录态。JSON 形如 {"enabled":true,"capabilities":["lark-user","bytecloud","meego"]}：lark-user=飞书用户身份（lark-cli --as user），bytecloud=ByteCloud（bytedcli、codebase、git push、bitscli / bits-cli，同一个开关），meego=Meego（仅 bytedcli meego，独立的 meegle 命令不受管）；bytecloud / meego 未列出时对应命令保持原生，直接用本机登录态；非法取值会被拒绝保存。省略 capabilities 时按 tools 推导（lark-cli→lark-user，bytedcli→bytecloud+meego；tools 也省略=全部）。未授权时命令一律拒绝（拒绝消息里会附授权入口，授权一次后重试即可），不会用 bot 或任何人的身份代跑；旧配置里的 fallback 字段会被忽略。可选 credentialSource：可统一设置 auto、platform 或 local，也可写 {"lark-user":"local","bytecloud":"platform"} 分别设置；对象中未指定的能力继承 default，省略 default 时用 auto。auto：未绑定平台时使用本机个人授权；绑定后使用平台，受管飞书应用优先使用已有的本应用授权。platform：只用平台，未绑定或不可达一律拒绝。local：使用本机个人授权。Meego 始终使用本机个人授权。非法取值会被拒绝保存。可选 delegateOnMention（默认 true）：本 bot 在真人直接发起的一轮里用 botmux send --mention 交接给同机 bot 时，对方以这位发起人的身份调用工具；设为 false 关闭。可选 allowSpeakerSwitch（默认 false）：设为 true 后，多人话题里可在某一条命令前加 BOTMUX_AS=<open_id> 让这一条命令用本轮另一位发言人的账号。可选 gitHost（如 code.example.com）让该代码平台的 git 推送也按当轮身份鉴权，并把 SSH 远端改写成 HTTPS；可选 gitTokenExchangeUrl（https）作为 bytedcli 取不到 JWT 时的兜底换取端点。可选 gitCommitIdentity（默认 false，仅 Linux 生效）：设为 true 后，会话 PATH 中的 git 包装器在 commit、commit-tree、merge、cherry-pick、revert、rebase、am、pull 时按本轮已核验触发人的邮箱署名，核验失败以退出码 77 拒绝（含快进 pull）；重放提交保留原作者，显式 -c/--author 身份仍生效，环境里的 GIT_AUTHOR_*/GIT_COMMITTER_* 身份变量会被清理，绝对路径 git 与别名不在覆盖范围；受管命令不支持 BOTMUX_AS，oncall 禁网或 slirp 隔离 loopback 的组合会在会话启动时拒绝。下个会话生效；unset 清除（关闭）' },
+  { key: 'externalActorAuthorization', configKey: 'externalActorAuthorization', kind: 'json', effect: 'next-session', clearable: true, hint: '可选 per-actor 外部授权器（默认不配置=完全关闭：不启动子进程、不发卡片、不建库、不定时轮询）。JSON 形如 {"enabled":true,"command":"/absolute/path/authorizer"}：command 必须是绝对路径且带可执行位的普通文件，实现 docs/external-actor-authorization.md 的 NDJSON 协议（只收到 --app-id/--open-id/--check-only，返回一个 ≤8KiB JSON 对象）；启用时必须显式持久化 command，不使用环境变量兜底，确保 daemon/setup/doctor/restart 校验一致。可选 beginTimeoutMs(100-60000，默认15000)、checkTimeoutMs(100-60000，默认5000)、pollIntervalMs(250-60000，默认5000)、waitTimeoutMs(1000-604800000，默认86400000=24h)。enabled 必须显式为 true；配置了 enabled 但 command 缺失/不可执行/取值越界会拒绝保存与启动（不会静默关闭授权边界）。授权链接只出现在私聊卡；未授权的入站回合暂存后由本人私聊卡授权、自动复核并重放。协调器在 daemon 启动时装配，修改本字段后需重启该 bot 的 daemon 生效；unset 清除（关闭）' },
   { key: 'larkUserOwnerFallback', configKey: 'larkUserOwnerFallback', kind: 'boolean', defaultOn: true, effect: 'immediate', clearable: true, hint: '没有发起人时用主人的飞书身份 on|off（默认 on）：脚本、Webhook、平台、没有创建人的定时任务等没有真人发起的回合（以及签名派发里发起人是主人的 bot 消息）里，lark-cli --as user 使用 bot 主人对本应用的授权（主人没授权时私聊主人授权链接）；有真人发起的回合仍只用发起人自己的授权，不借主人的。off = 这类回合的 --as user 直接拒绝（原来的严格行为）。按触发人鉴权开启且勾了「飞书用户身份」时不生效。即时生效' },
   { key: 'larkToolBinding', configKey: 'larkToolBinding', kind: 'boolean', defaultOn: true, effect: 'next-session', clearable: true, hint: 'lark-cli 绑定当前机器人应用身份 on|off（默认 on）：会话内 lark-cli 默认使用当前 bot 凭证并允许 --profile 切换宿主 profile；设为 off 则完全不注入当前 bot 凭据；需 /restart 重启或新建会话生效' },
   { key: 'autoAvoidApproval', configKey: 'autoAvoidApproval', kind: 'boolean', defaultOn: true, effect: 'immediate', clearable: true, hint: '飞书开放平台卡审批自动避开 on|off（默认 on）：仅在提交版本前审批预判会命中企业管理员人工审批时介入，草稿态自动二分跳过需审权限并提示手动申请链接；免审账号零改动；off 则直接按原清单提交审批' },
@@ -303,7 +316,7 @@ export function configBooleanOn(spec: Pick<ConfigFieldSpec, 'defaultOn'>, value:
 
 /** 展示某字段当前值的人类可读文本。`cfg` 供 enumDefault 为函数的字段求缺省值。 */
 function formatFieldValue(spec: ConfigFieldSpec, value: unknown, cfg: BotConfig): string {
-  if ((spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard') && typeof value !== 'boolean') return 'inherit';
+  if ((spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard' || spec.configKey === 'botToBotSerialInput') && typeof value !== 'boolean') return 'inherit';
   if (spec.kind === 'boolean') return configBooleanOn(spec, value) ? 'on' : 'off';
   if (spec.kind === 'allowedUsers' || spec.kind === 'stringList') {
     const arr = Array.isArray(value) ? value : [];
@@ -559,6 +572,8 @@ async function applyConfigFieldInternal(
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
   const expectedAllowedUsers = precondition?.actorOpenId ? JSON.stringify(bot.config.allowedUsers ?? []) : undefined;
+  const isClosedCardPrivacy = spec.configKey === 'hideClosedCardWorkingDir' || spec.configKey === 'hideClosedCardResumeCommand';
+  let committedClosedCardPrivacy: Pick<BotConfig, 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand'> | undefined;
   if (spec.configKey === 'openApiBaseUrl' && value !== null) {
     try { value = normalizeOpenApiBaseUrl(value); }
     catch { return { ok: false, reason: 'invalid_open_api_base_url' }; }
@@ -932,7 +947,7 @@ async function applyConfigFieldInternal(
       if (spec.configKey === 'cotEnabled') delete entry.thinkingCard; // [legacy-thinkingCard] 懒迁移，同上
       // 只持久化「非默认」的一侧，bots.json 保持干净：默认 OFF 的字段 true 才写、
       // false 删 key；默认 ON（defaultOn）的字段 false 才写、true 删 key。
-      if (spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard') {
+      if (spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard' || spec.configKey === 'botToBotSerialInput') {
         entry[spec.configKey] = effective === true;
       } else if (spec.defaultOn) {
         if (effective === false) entry[spec.configKey] = false;
@@ -968,9 +983,20 @@ async function applyConfigFieldInternal(
     if (prevEnvLayer && !envLayerWithinBudget(prevEnvLayer, botEnvLayer(entry))) {
       return { write: false, result: 'layer_too_large' };
     }
+    if (isClosedCardPrivacy) {
+      committedClosedCardPrivacy = {
+        hideClosedCardWorkingDir: entry.hideClosedCardWorkingDir === true,
+        hideClosedCardResumeCommand: entry.hideClosedCardResumeCommand === true,
+      };
+    }
     return { write: true, result: null };
   }, {
     onCommitted: () => {
+      if (isClosedCardPrivacy) {
+        const currentBot = getBot(larkAppId);
+        currentBot.config.hideClosedCardWorkingDir = committedClosedCardPrivacy!.hideClosedCardWorkingDir || undefined;
+        currentBot.config.hideClosedCardResumeCommand = committedClosedCardPrivacy!.hideClosedCardResumeCommand || undefined;
+      }
       if (spec.configKey === 'autoApprovePermissionRequests') {
         // A losing card/Desktop rollback may only precede this explicit write,
         // never overwrite it. Advance the shared epoch before releasing the lock.
@@ -989,7 +1015,10 @@ async function applyConfigFieldInternal(
         ? effective as ReturnType<typeof resolveCliSelection>
         : undefined
     : undefined;
-  if (cliSelection) {
+  if (isClosedCardPrivacy) {
+    // Published inside the write lock. A delayed older request must not
+    // overwrite a newer committed privacy choice after unlocking.
+  } else if (cliSelection) {
     const adapterChanged = bot.config.cliId !== cliSelection.cliId;
     bot.config.cliId = cliSelection.cliId;
     bot.config.wrapperCli = cliSelection.wrapperCli;
@@ -999,7 +1028,7 @@ async function applyConfigFieldInternal(
   } else if (effective === null) {
     (bot.config as any)[spec.configKey] = undefined;
   } else if (spec.kind === 'boolean') {
-    (bot.config as any)[spec.configKey] = spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard'
+    (bot.config as any)[spec.configKey] = spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard' || spec.configKey === 'botToBotSerialInput'
       ? effective === true : spec.defaultOn
       ? (effective === false ? false : undefined)
       : (effective || undefined);
@@ -1022,7 +1051,7 @@ async function applyConfigFieldInternal(
   const cleared = formatClearedRemoteRunnerOptions(clearedRemoteOptions) ? clearedRemoteOptions : undefined;
   const newText = spec.kind === 'cli'
     ? selectionKeyForBot(bot.config.cliId, bot.config.wrapperCli, bot.config.cliLaunchMode)
-    : formatFieldValue(spec, (bot.config as any)[spec.configKey], bot.config);
+    : formatFieldValue(spec, isClosedCardPrivacy ? effective : (bot.config as any)[spec.configKey], bot.config);
   if (spec.configKey === 'feedback') {
     try {
       const path = sendCredFilePath(config.session.dataDir, larkAppId);
@@ -1380,7 +1409,7 @@ export type CoerceResult =
   | { ok: true; value: unknown }
   // A few reasons carry detail (e.g. which keys were rejected), so this is a
   // union of literals plus those prefixed forms rather than a closed literal set.
-  | { ok: false; reason: 'invalid_bool' | 'invalid_enum' | 'invalid_cli' | 'invalid_dir' | 'invalid_number' | 'invalid_json' | 'invalid_env' | 'reserved_env' | 'empty' | 'too_long' | `invalid_mojo_config: ${string}` | `invalid_herdr_config: ${string}` | `invalid_remote_runner_config: ${string}` | `invalid_trigger_user_auth: ${string}` | `invalid_no_progress_notify: ${string}` | `invalid_prompt_cache: ${string}` | `invalid_provider_recovery: ${string}` | `invalid_steward: ${string}` | `invalid_task_routing: ${string}` | `invalid_feedback_presentation: ${string}` | `invalid_streaming_card_command_buttons: ${string}` | 'invalid_claude_advisor_button_model' | 'invalid_open_api_base_url' | 'invalid_idle_spin_suspend' };
+  | { ok: false; reason: 'invalid_bool' | 'invalid_enum' | 'invalid_cli' | 'invalid_dir' | 'invalid_number' | 'invalid_json' | 'invalid_env' | 'reserved_env' | 'empty' | 'too_long' | `invalid_mojo_config: ${string}` | `invalid_herdr_config: ${string}` | `invalid_remote_runner_config: ${string}` | `invalid_trigger_user_auth: ${string}` | `invalid_external_actor_authorization: ${string}` | `invalid_no_progress_notify: ${string}` | `invalid_execution_concurrency: ${string}` | `invalid_prompt_cache: ${string}` | `invalid_provider_recovery: ${string}` | `invalid_idle_auto_compact: ${string}` | `invalid_steward: ${string}` | `invalid_task_routing: ${string}` | `invalid_feedback_presentation: ${string}` | `invalid_streaming_card_command_buttons: ${string}` | 'invalid_claude_advisor_button_model' | 'invalid_open_api_base_url' | 'invalid_idle_spin_suspend' };
 
 /** herdr 块全部可写字段；与 normalizeHerdrBackendConfig 接受的键必须一致（有 parity 测试）。 */
 export const HERDR_FIELD_NAMES = ['sessionName', 'placement', 'workspace', 'tab', 'splitDirection', 'chatTypes'] as const;
@@ -1521,6 +1550,12 @@ export function coerceConfigValue(spec: ConfigFieldSpec, raw: unknown): CoerceRe
             return bindings ? { ok: true, value: bindings } : { ok: false, reason: 'invalid_json' };
           } catch { return { ok: false, reason: 'invalid_json' }; }
         }
+        if (spec.configKey === 'executionConcurrency') {
+          try {
+            const policy = normalizeExecutionConcurrencyConfig(parsed);
+            return policy && Object.keys(policy).length ? { ok: true, value: policy } : { ok: false, reason: 'empty' };
+          } catch (error) { return { ok: false, reason: `invalid_execution_concurrency: ${error instanceof Error ? error.message : String(error)}` }; }
+        }
         if (spec.configKey === 'promptCache') {
           try {
             const policy = normalizePromptCacheConfig(parsed);
@@ -1532,6 +1567,12 @@ export function coerceConfigValue(spec: ConfigFieldSpec, raw: unknown): CoerceRe
             const policy = normalizeProviderRecoveryConfig(parsed);
             return policy ? { ok: true, value: policy } : { ok: false, reason: 'empty' };
           } catch (error) { return { ok: false, reason: `invalid_provider_recovery: ${error instanceof Error ? error.message : String(error)}` }; }
+        }
+        if (spec.configKey === 'idleAutoCompact') {
+          try {
+            const policy = normalizeIdleAutoCompactConfig(parsed);
+            return policy ? { ok: true, value: policy } : { ok: false, reason: 'empty' };
+          } catch (error) { return { ok: false, reason: `invalid_idle_auto_compact: ${error instanceof Error ? error.message : String(error)}` }; }
         }
         if (spec.configKey === 'noProgressNotify') {
           try { return { ok: true, value: normalizeNoProgressNotifyPolicy(parsed) }; }
@@ -1611,6 +1652,18 @@ export function coerceConfigValue(spec: ConfigFieldSpec, raw: unknown): CoerceRe
             return { ok: false, reason: `invalid_trigger_user_auth: ${(e as Error).message}` };
           }
         }
+        if (spec.configKey === 'externalActorAuthorization') {
+          // Same parser as the bots.json loader (parseBotConfigsFromText), so the
+          // /botconfig and Dashboard write doors cannot drift from startup
+          // validation. An invalid enabled block is refused verbatim rather than
+          // silently disabling a credential boundary.
+          try {
+            const config = parseExternalActorAuthorizationConfig(parsed);
+            return config ? { ok: true, value: config } : { ok: true, value: null };
+          } catch (e) {
+            return { ok: false, reason: `invalid_external_actor_authorization: ${(e as Error).message}` };
+          }
+        }
         return { ok: true, value: parsed };
       } catch {
         return { ok: false, reason: 'invalid_json' };
@@ -1683,7 +1736,10 @@ export function getConfigCardData(larkAppId: string, modelChoices: readonly stri
   const options = limitModelOptions(candidates, selectedModel ?? undefined, true);
   const modelChoiceLabels = cfg.cliId === 'zcode'
     // Same model name behind two gateways must stay distinguishable in the card.
-    ? Object.fromEntries(options.map(m => [m, formatZcodeModelChoice(m, zcodeEnv, zcodeAmbiguousModelIds(zcodeEnv))])) : undefined;
+    ? Object.fromEntries(options.map(m => [m, formatZcodeModelChoice(m, zcodeEnv, zcodeAmbiguousModelIds(zcodeEnv))]))
+    : cfg.cliId === 'qodercli'
+      ? buildQoderModelChoiceLabels(selectedModel && !options.includes(selectedModel) ? [selectedModel, ...options] : options)
+      : undefined;
   return {
     larkAppId,
     botName: cfg.displayName ?? bot.botName ?? cfg.cliId,

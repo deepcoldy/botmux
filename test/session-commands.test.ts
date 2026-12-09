@@ -175,6 +175,41 @@ describe('prune', () => {
     }
   });
 
+  it('refuses while the row is within the cold-start grace window', () => {
+    const freshCreated = row({ createdAt: new Date(NOW.getTime() - 3_000).toISOString() });
+    expect(applySessionRowCommand(freshCreated, { type: 'prune' }, { now: NOW })).toEqual({
+      outcome: 'refused',
+      reason: 'cold_start_grace',
+    });
+    expect(freshCreated.status).toBe('active');
+
+    const recentMsg = row({ lastMessageAt: new Date(NOW.getTime() - 5_000).toISOString() });
+    expect(applySessionRowCommand(recentMsg, { type: 'prune' }, { now: NOW })).toEqual({
+      outcome: 'refused',
+      reason: 'cold_start_grace',
+    });
+    expect(recentMsg.status).toBe('active');
+  });
+
+  it('refuses when the row is a real managed or cold-resume-suspended session', () => {
+    for (const extra of [
+      { cliId: 'codex' },
+      { lastCliInput: 'hello' },
+      { adoptedFrom: { source: 'tmux', tmuxTarget: 't:0.0', cwd: '/tmp' } },
+      { headless: { id: 'hl_1', createdAt: '2026-01-01T00:00:00.000Z', source: 'cli' } },
+      { suspendedColdResume: true },
+      // /cli pre-launch selection: pending snapshot with no top-level cliId yet.
+      { cliLaunchSnapshot: { state: 'pending', cliId: 'codex' } as unknown as NonNullable<Session['cliLaunchSnapshot']> },
+    ]) {
+      const r = row(extra as Partial<Session>);
+      expect(applySessionRowCommand(r, { type: 'prune' }, { now: NOW })).toEqual({
+        outcome: 'refused',
+        reason: 'not_prunable_scratch',
+      });
+      expect(r.status).toBe('active');
+    }
+  });
+
   it('is a noop on a closed row even when it still carries protected fields', () => {
     const r = row({ status: 'closed', closedAt: 'c', queued: true });
     expect(applySessionRowCommand(r, { type: 'prune' }, { now: NOW })).toEqual({ outcome: 'noop' });

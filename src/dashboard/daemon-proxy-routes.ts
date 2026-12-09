@@ -262,6 +262,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('max-live-workers'),
   // no-progress-notify：`{ noProgressNotify: { enabled?, cliEnabled?, timeoutMs? } | null }`（null = App 开启/90s、CLI 关闭）。
   putBotConfig('no-progress-notify'),
+  // execution-concurrency：执行准入的全局继承/本 Bot 覆盖；由 owning daemon 校验并热更新。
+  putBotConfig('execution-concurrency'),
   // prompt-cache：`{ promptCache: { ttl?, keepalive? } | null }`（null = 删除本 bot 覆盖、回落全局）。
   putBotConfig('prompt-cache'),
   // provider-recovery：`{ providerRecovery: { enabled?, maxWaitMinutes? } | null }`（null = 删除本 bot 覆盖、回落全局）。
@@ -403,7 +405,7 @@ export async function handleOncallImprovementProxy(
   req: IncomingMessage, res: ServerResponse, url: URL, deps: DaemonProxyDeps,
   identity: DashboardRequestIdentity | null, csrfTokens: ControlCsrfTokens,
 ): Promise<boolean> {
-  const match = /^\/api\/bots\/([^/]+)\/oncall-self-improvement(?:\/(check|authorize|run|approve|reject|rollback|pair))?$/.exec(url.pathname);
+  const match = /^\/api\/bots\/([^/]+)\/oncall-self-improvement(?:\/(check|authorize|oauth-callback|run|approve|reject|rollback|pair|repair-permissions|playbook-skill))?$/.exec(url.pathname);
   if (!match) return false;
   const action = match[2];
   const method = req.method ?? 'GET';

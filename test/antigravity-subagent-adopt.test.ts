@@ -48,7 +48,9 @@ describe('Antigravity subagent waits in adopt mode', () => {
     const oldSource = state.sourceTurnId;
     expect(drain(true, true)).toEqual([]);
     append(user('Terminal follow-up'), final('Local reply'));
-    const events = drain(true, true);
+    const allEvents = drain(true, true);
+    expect(allEvents[0]).toMatchObject({ kind: 'cot', assistantMessage: 'Waiting', antigravityBackgroundProgress: true, sourceTurnId: oldSource });
+    const events = allEvents.filter(e => e.kind !== 'cot');
     expect(events[0]).toMatchObject({
       kind: 'turn_aborted',
       sourceTurnId: oldSource,
@@ -487,7 +489,9 @@ describe('Antigravity subagent waits in adopt mode', () => {
     if (idleFlush) result = drain(true, true);
     else { append({ type: 'CHECKPOINT' }); result = drain(true, true); }
     expect(result).toEqual([expect.objectContaining({ text: 'Completed', sourceTurnId: input.sourceTurnId })]);
-    expect(state).toEqual({});
+    expect(state.sourceTurnId).toBeUndefined();
+    expect(state.provisionalFinal).toBeUndefined();
+    expect(hasAntigravityPendingTasks(state)).toBe(false);
     append(reply('a'), final('Duplicate result narration'));
     expect(drain(true, true)).toEqual([]);
   });
@@ -505,7 +509,9 @@ describe('Antigravity subagent waits in adopt mode', () => {
     expect(pendingTail).not.toBe('');
     state = JSON.parse(JSON.stringify(state));
     appendFileSync(path, bytes.subarray(split));
-    const events = drain(true, true);
+    const allEvents = drain(true, true);
+    expect(allEvents[0]).toMatchObject({ kind: 'cot', assistantMessage: 'Waiting', antigravityBackgroundProgress: true });
+    const events = allEvents.filter(e => e.kind !== 'cot');
     expect(events.map(e => e.kind)).toEqual(['turn_aborted', 'user']);
     expect(events[1].text).toBe('第二问😀');
     expect(state.sourceTurnId).toBe(events[1].sourceTurnId);

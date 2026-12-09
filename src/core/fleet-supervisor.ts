@@ -19,6 +19,7 @@ import { join } from 'node:path';
 import { openRotatedAppendLog } from '../utils/log-rotate.js';
 import { isStandaloneBinary, resolveEntrySpawn, type BotmuxEntry } from './self-spawn.js';
 import { scrubExternalMemberEnv } from '../utils/child-env.js';
+import { externalParentEnv, type ExternalEnvInheritance } from './external-member-env.js';
 import { scrubSessionTempEnv } from './session-temp.js';
 import {
   canFleetIdentityProvePidReuse,
@@ -44,6 +45,7 @@ import {
   FLEET_GRACEFUL_EXIT_CODE,
   type ExternalRestartPolicy,
   type FleetProcState,
+  type FleetState,
   type RestartPolicy,
   type ChildExit,
 } from './fleet-supervisor-policy.js';
@@ -65,6 +67,12 @@ import { FLEET_DAEMON_KILL_TIMEOUT_MS } from './shutdown-budgets.js';
 export type FleetMemberGroup = 'wecom' | 'dingtalk';
 
 export const FLEET_MEMBER_GROUPS: readonly FleetMemberGroup[] = ['wecom', 'dingtalk'];
+
+/** Delay between cold-start spawns when the fleet boots more than
+ *  {@link START_STAGGER_MIN} bots at once. See `start()` for why. */
+const START_STAGGER_MS = 25;
+/** At or below this many bots to start, `start()` stays fully synchronous. */
+const START_STAGGER_MIN = 8;
 
 /**
  * The recorded intent behind one group member (today: a WeCom connection's
@@ -150,6 +158,19 @@ export interface FleetBotSpec {
      *  its own data root must resolve it internally, not via CLAUDE_CONFIG_DIR /
      *  CODEX_HOME. Anything outside the scrubbed families passes through. */
     env?: Record<string, string>;
+    /** Default all preserves legacy inheritance; system uses only OS/toolchain
+     * parent settings before merging the service's explicit env. */
+    envInheritance?: ExternalEnvInheritance;
+    /** A direct executable whose runtime must be re-read at EVERY spawn. The
+     * command/args above are the current resolved launch; these inputs let the
+     * supervisor refresh them after linked builds and before crash recovery. */
+    runtime?: {
+      resolveOnSpawn: 'shebang';
+      pluginId: string;
+      script: string;
+      args: string[];
+      baseConfigHash: string;
+    };
     /** Hash of the definition this member is being started from; persisted into
      *  fleet-state so a later reconcile can detect "running from a stale config"
      *  and restart it. See FleetProcState.configHash. */
@@ -184,6 +205,9 @@ export interface FleetSupervisorOptions {
   log?: (msg: string) => void;
   /** Injected for process-identity edge-case tests. */
   processIdentityRuntime?: FleetProcessIdentityRuntime;
+  /** Re-resolves dynamic external runtimes before explicit reconciliation and
+   * every actual spawn. Required whenever spec.external.runtime is present. */
+  resolveExternalSpec?: (spec: FleetBotSpec) => FleetBotSpec;
   /** Fresh resolution of a member group, read on every start-member /
    *  stop-member and group reconcile. May throw when the group's source cannot
    *  be read; the operation is then refused and nothing is changed. Absent →
@@ -246,9 +270,13 @@ export function shouldBlockRemovedStaleProcess(
 export class FleetSupervisor {
   private readonly children = new Map<string, ChildProcess>();
   private readonly spawnReady = new WeakMap<ChildProcess, Promise<void>>();
+  /** Failed admissions still own their child handle until the kernel confirms exit. */
+  private readonly failedAdmissions = new Map<FleetBotSpec, ChildProcess>();
   /** Per-name generation the live child was spawned with — guards stale exits. */
   private readonly liveGeneration = new Map<string, number>();
   private readonly restartTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Pending staggered cold starts from start(); cleared on spawn or stopAll. */
+  private readonly startStaggerTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Keep orphan rows addressable until their exact process generation exits. */
   private readonly orphanStops = new Map<string, Promise<void>>();
   /** Names an operator explicitly stopped (stop-bot). Their SIGTERM would look
@@ -276,6 +304,12 @@ export class FleetSupervisor {
     this.killTimeoutMs = opts.killTimeoutMs ?? FLEET_DAEMON_KILL_TIMEOUT_MS;
     this.log = opts.log ?? ((m) => console.error(`[fleet-supervisor] ${m}`));
     this.now = opts.now ?? Date.now;
+  }
+
+  private resolveExternalSpec(spec: FleetBotSpec): FleetBotSpec {
+    if (!spec.external?.runtime) return spec;
+    if (!this.opts.resolveExternalSpec) throw new Error(`fleet: external runtime resolver required:${spec.name}`);
+    return this.opts.resolveExternalSpec(spec);
   }
 
   /** Process names can change after setup/clone. Keep an active daemon's name
@@ -311,6 +345,12 @@ export class FleetSupervisor {
       this.log(`fleet is owned by live supervisor pid ${owner}; not starting a second one`);
       return false;
     }
+    // A same-process full start supersedes every outstanding cold-start slot,
+    // including names absent from the new spec set. Merely replacing a Map entry
+    // below would orphan the old timer: stopOneBot would cancel only the newest
+    // handle and the orphaned callback could still spawn after that stop.
+    for (const timer of this.startStaggerTimers.values()) clearTimeout(timer);
+    this.startStaggerTimers.clear();
     const specByName = new Map<string, FleetBotSpec>();
     const daemonApps = new Set<string>();
     for (const input of bots) {
@@ -389,11 +429,71 @@ export class FleetSupervisor {
     const current = readFleetState(this.opts.statePath)?.procs ?? [];
     const toStart = planStart([...specByName.keys()], current,
       p => p.status === 'online' && pidAlive(p.pid) && this.children.has(p.name));
+    // Stagger the cold-start spawns. Bun 1.4.4 aborts on a fraction of cold starts
+    // when every daemon is spawned in the same tick, and each abort costs a
+    // supervisor restart attempt. Spreading them over a few hundred ms keeps the
+    // fleet coming up in one pass.
+    //
+    // Only a real fleet boot is staggered. `start()` is also the synchronous
+    // primitive callers and tests use to bring up a handful of bots and then read
+    // fleet-state immediately, so anything at or below the threshold stays fully
+    // synchronous. The timers are tracked so stopAll() cancels a pending spawn
+    // instead of racing it, and startOneBot() cancels its own pending slot.
+    if (toStart.length > START_STAGGER_MIN) {
+      // Publish the deferred slots durably BEFORE any timer can fire. The CLI
+      // stop/start helpers classify a member from fleet-state alone: with no row
+      // (or a stale 'stopped' row) stopBotViaSupervisor() returns already-stopped
+      // and never enqueues the command that reaches stopOneBot()'s slot cancel.
+      // A 'launching' row with pid 0 is the same pending-work shape crash
+      // backoff uses, so every reader sees the supervisor still owns the spawn.
+      this.publishStaggerPending(toStart.slice(1), specByName);
+      toStart.forEach((name, index) => {
+        const spec = specByName.get(name);
+        if (!spec) return;
+        if (index === 0) { this.startOneBot(spec); return; }
+        const timer = setTimeout(() => {
+          this.startStaggerTimers.delete(name);
+          // A SIGHUP reconcile may have refreshed this member's definition while
+          // the slot waited; spawn the current known spec, not the boot snapshot.
+          this.startOneBot(this.knownSpecs.get(name) ?? spec);
+        }, index * START_STAGGER_MS);
+        this.startStaggerTimers.set(name, timer);
+      });
+      return true;
+    }
     for (const name of toStart) {
       const spec = specByName.get(name);
       if (spec) this.startOneBot(spec);
     }
     return true;
+  }
+
+  /**
+   * Record durable 'launching' rows for cold-start slots whose spawn is still
+   * waiting on its stagger timer. Existing rows keep their pid/generation until
+   * spawnBot records the new generation (an orphan retirement may still own the
+   * old pid); absent rows get a pid-0 pending entry.
+   */
+  private publishStaggerPending(
+    names: readonly string[],
+    specByName: ReadonlyMap<string, FleetBotSpec>,
+  ): void {
+    if (names.length === 0) return;
+    const now = new Date().toISOString();
+    mutateFleetState(this.opts.statePath, (cur) => {
+      for (const name of names) {
+        const spec = specByName.get(name);
+        if (!spec) continue;
+        const existing = cur.procs.find((p) => p.name === name);
+        if (existing) {
+          existing.appId = spec.appId;
+          existing.status = 'launching';
+        } else {
+          cur.procs.push({ ...freshProc(name, spec.appId, 0, now), status: 'launching' });
+        }
+      }
+      return cur;
+    });
   }
 
   private specForProc(proc: FleetProcState): FleetBotSpec | undefined {
@@ -541,18 +641,28 @@ export class FleetSupervisor {
     // timer makes this the single, owned (re)spawn.
     const pendingRestart = this.restartTimers.get(spec.name);
     if (pendingRestart) { clearTimeout(pendingRestart); this.restartTimers.delete(spec.name); }
+    // A boot stagger slot for this name is now owned by this spawn (an explicit
+    // start-bot, a group reconcile first-seen start, or upsertExternal). Cancel
+    // the queued slot so its timer cannot fire later and start a second
+    // generation — e.g. after this child exits with a no-restart code and is
+    // parked 'errored'.
+    const pendingStagger = this.startStaggerTimers.get(spec.name);
+    if (pendingStagger) { clearTimeout(pendingStagger); this.startStaggerTimers.delete(spec.name); }
     const proc = readFleetState(this.opts.statePath)?.procs.find((p) => p.name === spec.name);
     if (proc && proc.status === 'online' && pidAlive(proc.pid) && this.children.has(spec.name)) {
       this.log(`start-bot ${spec.name}: already online (pid ${proc.pid})`);
       return;
     }
-    this.spawnBot(spec, /* isRestart */ false);
+    this.spawnBot(spec, /* isRestart */ false, error => { throw error; });
   }
 
   /** Replace one external definition only after its previous child has exited.
    * Callers serialize this with remove/stop; a matching live definition is a no-op. */
   async upsertExternal(spec: FleetBotSpec): Promise<void> {
     if (!spec.external) throw new Error('fleet: external spec required');
+    // Refresh before comparing with the running generation. A linked shebang
+    // may have changed even when the persisted definition did not.
+    spec = this.resolveExternalSpec(spec);
     const known = this.knownSpecs.get(spec.name);
     if (known && JSON.stringify(known.external) !== JSON.stringify(spec.external)) {
       await this.stopOneBot(spec.name);
@@ -584,6 +694,10 @@ export class FleetSupervisor {
   async stopOneBot(name: string): Promise<void> {
     const timer = this.restartTimers.get(name);
     if (timer) { clearTimeout(timer); this.restartTimers.delete(name); }
+    // A cold start still waiting for its stagger slot is exactly the "nothing
+    // live yet" case below: without this cancel it would spawn after the stop.
+    const stagger = this.startStaggerTimers.get(name);
+    if (stagger) { clearTimeout(stagger); this.startStaggerTimers.delete(name); }
     const child = this.children.get(name);
     if (!child) {
       const proc = readFleetState(this.opts.statePath)?.procs.find(p => p.name === name);
@@ -875,10 +989,27 @@ export class FleetSupervisor {
     return { status: 'reconciled', started, removed, updated, failed };
   }
 
-  private spawnBot(spec: FleetBotSpec, isRestart: boolean): void {
+  // Explicit starts report admission failure to the caller. Deferred and
+  // crash-restart timers have no caller and must not take down healthy peers.
+  private spawnBot(
+    spec: FleetBotSpec, isRestart: boolean,
+    rejectAdmission: (error: unknown) => void = error => this.log(`scheduled start of ${spec.name} failed: ${error}`),
+  ): void {
     if (this.stopping) return;
     // A full reconcile may remove/reassign this member while retirement waits.
     if (this.knownSpecs.get(spec.name)?.appId !== spec.appId) return;
+    if (spec.external?.runtime) {
+      try {
+        // Crash/backoff and linked restarts must re-read the entry, not reuse
+        // the runtime decision persisted for an older file generation.
+        spec = this.resolveExternalSpec(spec);
+        this.knownSpecs.set(spec.name, spec);
+      } catch (error) {
+        if (isRestart) this.markStopped(spec.name, { code: 1, signal: null }, 'errored');
+        rejectAdmission(error);
+        return;
+      }
+    }
     const runtime = this.opts.processIdentityRuntime ?? fleetProcessIdentityRuntime;
     const unowned = (readFleetState(this.opts.statePath)?.procs ?? []).filter(p =>
       (p.name === spec.name
@@ -898,6 +1029,12 @@ export class FleetSupervisor {
       return;
     }
     const entry = spec.entry ?? 'daemon';
+    for (const failed of this.failedAdmissions.keys()) {
+      if (failed.name === spec.name || (!spec.external && !failed.external && entry === 'daemon'
+        && (failed.entry ?? 'daemon') === 'daemon' && spec.appId && spec.appId === failed.appId)) {
+        return rejectAdmission(new Error(`fleet: waiting for unrecorded child of ${failed.name} to exit`));
+      }
+    }
     if (!spec.external && entry === 'daemon' && feedbackMaintenanceActive(resolveBotmuxDataDir({ env: this.opts.daemonEnv }))) {
       this.log(`feedback maintenance: deferred ${spec.name}`);
       // Publish admission before scheduling: stop-bot must see pending work
@@ -990,7 +1127,7 @@ export class FleetSupervisor {
     // while the child resolves it back to the session scratch.
     const childCwd = spec.external?.cwd ?? this.opts.cwd;
     if (spec.external) {
-      childEnv = { ...this.opts.daemonEnv, ...(spec.external.env ?? {}) };
+      childEnv = { ...externalParentEnv(this.opts.daemonEnv, spec.external.envInheritance), ...(spec.external.env ?? {}) };
       scrubExternalMemberEnv(childEnv);
       scrubSessionTempEnv(childEnv, childCwd);
     } else if (entry === 'daemon') {
@@ -1019,7 +1156,9 @@ export class FleetSupervisor {
     const now = new Date().toISOString();
 
     // Persist the new generation + pid atomically, bumping generation on restart.
-    const generation = mutateFleetState(this.opts.statePath, (cur) => {
+    let generation = 0;
+    let expectedOwner: number | undefined;
+    const recordGeneration = (cur: FleetState): FleetState => {
       const existing = cur.procs.find((p) => p.name === spec.name);
       if (existing) {
         // Reusing an index/name for a different application must not leave the
@@ -1047,8 +1186,32 @@ export class FleetSupervisor {
         cur.procs.push({ ...freshProc(spec.name, spec.appId, child.pid ?? 0, now, spec.external?.configHash) });
         if (child.pid) cur.procs[cur.procs.length - 1].processStart = readFleetDurableProcessIdentity(child.pid);
       }
+      generation = existing?.generation ?? cur.procs[cur.procs.length - 1].generation;
+      expectedOwner = cur.supervisorPid;
       return cur;
-    }).procs.find((p) => p.name === spec.name)!.generation;
+    };
+    try {
+      mutateFleetState(this.opts.statePath, recordGeneration);
+    } catch (error) {
+      // An atomic rename may have succeeded before an error was reported. Only
+      // the exact generation from this attempted write can establish ownership.
+      const snapshot = readFleetState(this.opts.statePath);
+      const recorded = snapshot?.procs.find(p => p.name === spec.name);
+      if (!child.pid || !generation || snapshot?.supervisorPid !== expectedOwner
+        || recorded?.pid !== child.pid || recorded.appId !== spec.appId
+        || recorded.generation !== generation || recorded.status !== 'online' || recorded.startedAt !== now) {
+        if (child.pid) {
+          this.failedAdmissions.set(spec, child);
+          child.once('exit', () => this.failedAdmissions.delete(spec));
+          child.on('error', err => this.log(`unrecorded ${spec.name} child error: ${err.message}`));
+          // Signal our own child handle, never a PID retrieved from a possibly
+          // stale row. Its exit must not enter normal crash-restart accounting.
+          try { child.kill('SIGKILL'); } catch (err) { this.log(`could not stop unrecorded ${spec.name}: ${err}`); }
+        }
+        return rejectAdmission(error);
+      }
+      this.log(`verified ${spec.name} generation ${generation} after a fleet-state write error`);
+    }
 
     this.children.set(spec.name, child);
     this.liveGeneration.set(spec.name, generation);
@@ -1197,8 +1360,16 @@ export class FleetSupervisor {
     this.stopping = true;
     for (const t of this.restartTimers.values()) clearTimeout(t);
     this.restartTimers.clear();
+    // A staggered cold start that has not fired yet must not spawn after the stop.
+    for (const t of this.startStaggerTimers.values()) clearTimeout(t);
+    this.startStaggerTimers.clear();
     const pending = [...this.children.entries()];
-    await Promise.all(pending.map(([name, child]) => this.stopOne(name, child)));
+    // A failed admission owns the child handle but never the durable name.
+    // Waiting for that child must not mark a live successor's row as stopped.
+    await Promise.all([
+      ...pending.map(([name, child]) => this.stopOne(name, child)),
+      ...Array.from(this.failedAdmissions, ([spec, child]) => this.stopOne(spec.name, child)),
+    ]);
     await Promise.allSettled(this.orphanStops.values());
     // Reflect the stop in the durable record. onChildExit ignored these exits
     // (stopping=true), so without this the state file would keep the now-dead

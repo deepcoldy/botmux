@@ -95,6 +95,7 @@ const EXPECTED: ReadonlyArray<readonly [ProxyMethod, string, string, string]> = 
   ['PUT', '/api/bots/cli_a/blocked-users', '/api/blocked-users', 'raw'],
   ['POST', '/api/bots/cli_a/grants/chat', '/api/grants/chat', 'raw'],
   ['PUT', '/api/bots/cli_a/chat-group-grant', '/api/chat-group-grant', 'raw'],
+  ['PUT', '/api/bots/cli_a/execution-concurrency', '/api/bot-execution-concurrency', 'raw'],
 ];
 
 /** 把 path 正则里的捕获组换成示例值，得到能命中它的 pathname。 */
@@ -349,6 +350,17 @@ describe('handleDaemonProxyRoute: body-less and path-rewriting routes', () => {
     expect(out.proxyCalls[0]!.path).toBe('/api/feedback-effective?chatId=oc_1&x=%E4');
     const bare = await runProxyRoute({ method: 'GET', url: '/api/bots/cli_a/feedback/effective' });
     expect(bare.proxyCalls[0]!.path).toBe('/api/feedback-effective');
+  });
+
+  it.each(['/api/bots/cli_a/feedback', '/api/bots/cli_a/chats/oc_1/feedback'])('forwards reviewer warnings unchanged from %s', async url => {
+    const response = {
+      ok: true,
+      feedback: { enabled: true, audience: 'reviewers', reviewers: ['outside@example.test', 'busy@example.test'] },
+      reviewerWarnings: { unresolved: ['outside@example.test'], transient: ['busy@example.test'] },
+    };
+    const out = await runProxyRoute({ method: 'PUT', url, body: '{}', upstream: Response.json(response) });
+    expect(out.head?.[0]).toBe(200);
+    expect(JSON.parse(out.body!)).toEqual(response);
   });
 
   it('chat-feedback decodes then re-encodes the chat id into the upstream path', async () => {

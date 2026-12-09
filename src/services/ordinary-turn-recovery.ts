@@ -706,11 +706,13 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
       // independent queued turn) instead of opening another continuation.
       terminal = { ...terminal, status: 'completed' };
     }
-    if (terminal.status === 'completed') {
+    // A user stop (Esc/Ctrl-C, `/stop`) ends the owner without a failure: no
+    // failure card, no continuation, and the queue moves on like a completion.
+    if (terminal.status === 'completed' || terminal.status === 'cancelled') {
       const [next, ...rest] = current.queuedLogicalTurnIds ?? [];
       if (next === undefined) {
         const { unprocessedQueuedCount: _dropped, ...completedBase } = current;
-        return this.commit({ ...completedBase, status: 'completed' });
+        return this.commit({ ...completedBase, status: terminal.status });
       }
       // Hand the slot to the type-ahead successor Claude is about to run, so
       // its failure has a recovery consumer instead of only the fallback card.

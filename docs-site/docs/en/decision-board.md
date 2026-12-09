@@ -139,13 +139,44 @@ There are six: needs decision, needs review, in progress, waiting, done, closed.
 
 Every item links the Feishu chat where the work happens, so the board can take you there in one click.
 
-- **New items need a chat**: `botmux board add` is rejected without `--link chat=oc_…`. If there really is no chat (only an issue, not started, or the steward handles it itself), give the reason with `--no-chat "<reason>"`; adding a chat later clears it. `board set` does not enforce this and existing items are not migrated; `board list` marks items with neither a chat nor a reason as missing a chat so the steward can fill them in.
-- **Chats are verified when linked**: the steward bot's daemon looks the chat up with the credentials of bots on this machine. The steward bot goes first, then the other bots in turn (only those with the same owner, same brand and Feishu credentials; on a machine shared by several people, other people's bots are never used; if the steward does not trust same-owner bots on this machine, only the steward itself is used).
+- **New items need a chat or topic**: use `botmux board add ... --link chat=oc_…` for group-level work, or `--link thread=oc_…/omt_…` for a specific topic. Topic links aggregate only sessions with the same `larkThreadId`, preventing results from different topics in one group from leaking across items. If there really is no chat or topic (only an issue, not started, or the steward handles it itself), give the reason with `--no-chat "<reason>"`; adding a link later clears it. `board set` does not enforce this and existing items are not migrated; `board list` marks items with neither a link nor a reason as missing a chat so the steward can fill them in.
+- **Chats are verified when linked**: both `chat=` and `thread=` are checked through their containing chat. The steward bot's daemon looks the chat up with the credentials of bots on this machine. The steward bot goes first, then the other bots in turn (only those with the same owner, same brand and Feishu credentials; on a machine shared by several people, other people's bots are never used; if the steward does not trust same-owner bots on this machine, only the steward itself is used).
   - Found: the chat name becomes the default label (a label given by the steward wins).
   - Not found by any bot: the write is rejected, listing each bot's reason. To write it anyway, add `--allow-unverified-chat`; the board marks it "Unverified".
   - Credentials are only used inside the daemon process on this machine; they are never stored or printed.
   - Linking an existing chat again re-verifies it: the chat name and verification status are refreshed, the steward's own label is left alone. Older links can get their name filled in this way.
 - **Main chat**: with several chats (a task chat plus some PR review chats) the first one is the main chat, opened by the overview's Open chat button; change it with `--primary-chat oc_…`.
+
+## Private-chat task board card
+
+You can use a bot as your request entry point. You make requests only in your private chat with it. The bot opens a topic in the dispatch group, hands the task to the worker bot, and keeps an "unfinished tasks" card at the bottom of your private chat.
+
+**Prerequisites**
+- The bot recognizes you as its owner. Either you are set as its owner, or you are the first person on its allowlist.
+- The bot and the worker bot are both members of the dispatch group.
+
+**Setup**: in the Dashboard, open Bot defaults, select this bot, and go to the Steward section.
+1. Turn on "Make this bot a steward" and "Unfinished task board card".
+2. Leave "Steward chat" at "Your private chat (default)". Steward rules apply only in this chat, and the board card is sent only here.
+3. Set "Dispatch group" to the group where new task topics are created.
+4. Set "Worker bot" to the local bot that handles new tasks by default.
+5. Send this bot one private message in Feishu. The rules apply from that turn, and the card appears at the bottom of the private chat.
+
+You can also run `/botconfig set steward` with `enabled: true`, `taskBoardCard: true`, `dispatchChatId` and `workerBot`. You do not need to set `chatId`.
+
+**Where the board is**
+- In Feishu: the "unfinished tasks" card at the bottom of your private chat with this bot. The dispatch group never shows a board card.
+- On the web: the decision board in the Dashboard. To get there, use "Open decision board" at the bottom of the Steward section.
+
+You can switch "Steward chat" to a group instead. The rules and the card then move to that group. Choose "Your private chat (default)" again to switch back. `taskBoardCard` is off by default. If you turn it off, or turn the steward off, a card that was already sent shows as disabled at the next sync.
+
+The card lists up to eight unfinished items, oldest first, with their number, title, and elapsed time. A title linked to a topic opens that topic. The card shows how many more items remain and provides an All link to the board. Only the owner can mark an item done; the action records the change in history without creating a batch.
+
+The card refreshes when the ledger changes. When a private-chat turn ends with a final reply, the system posts a new card and collapses the old one if new messages follow it; otherwise it refreshes in place. A turn without a final reply does not trigger this step, so progress-only messages can temporarily leave the card above newer messages until the next sync. Use `botmux send --response-kind final` for replies that should trigger repositioning. Card failures do not prevent ledger writes.
+
+### Rule variables
+
+Steward instructions support `{{name}}` placeholders. Edit them in the Dashboard steward Variables section or set `vars` in `/botconfig set steward`, for example `"vars":{"group":"oc_…","owner":"owner"}`. `{{派活群}}`, `{{接活bot}}`, and `{{owner}}` prefer the dispatch group ID, worker App ID, and owner open ID as seen by this bot, respectively. When a source is absent, the matching `vars` entry is used; if both are absent, it is reported as missing. Keys contain 1–32 Chinese characters, letters, digits, or underscores; there can be at most 20 keys and each value can contain at most 2,000 characters. Configured variables are substituted once; missing valid variables remain in the text with a prompt to ask the owner, and values are not expanded again.
 
 ## Adding the steward to new chats
 

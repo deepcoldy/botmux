@@ -66,7 +66,7 @@ afterEach(async () => {
 });
 
 describe('Antigravity worker background task turn authority (default send mode)', () => {
-  it('keeps active turn authority across post-submit idle probe while a background run_command is running and releases it after completion', async () => {
+  it.each(['none', 'default'] as const)('keeps authority during background work and releases it after completion (prompt injection: %s)', async promptInjection => {
     const sessionId = `agy-bg-auth-${randomUUID()}`;
     const root = mkdtempSync(join(tmpdir(), 'botmux-agy-bg-auth-'));
     roots.add(root);
@@ -112,6 +112,13 @@ const preemptedTimerFinishGate = ${JSON.stringify(preemptedTimerFinishGate)};
 const nativeId = ${JSON.stringify(nativeId)};
 const taskId = nativeId + '/task-178';
 const extraTurns = {
+  QUEUED_AFTER_BG_TURN_MARKER: {
+    body: '排队的下一轮已完成。',
+    records: [
+      { step_index: 6, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\\nQUEUED_AFTER_BG_TURN_MARKER\\n</USER_REQUEST>' },
+      { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '排队的下一轮已完成。' },
+    ],
+  },
   MULTI_RECOVERY_TURN_MARKER: {
     body: '两个后台任务仍在运行，read_file 不应释放。',
     records: [
@@ -298,8 +305,7 @@ setInterval(() => {}, 1_000);
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
 
-    // Default replyDelivery=send with ordinary prompt injection. The terminal
-    // transcript supplies the answer if the model did not send it explicitly.
+    // 覆盖 zero-prompt 与默认 send 模式的原生 transcript 回退路径。
     child.send({
       type: 'init',
       sessionId,
@@ -310,6 +316,7 @@ setInterval(() => {}, 1_000);
       cliPathOverride: fakeCli,
       backendType: 'pty',
       sandbox: false,
+      promptInjection,
       prompt: '',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -356,6 +363,26 @@ setInterval(() => {}, 1_000);
       .filter(m => m.type === 'screen_update' && m.status === 'idle');
     expect(idleUpdatesAfterTurnStarted, `Unexpected idle screen_updates after turn started:\n${JSON.stringify(postTurnMessages, null, 2)}\nLogs:\n${logTextWhileRunning}`).toEqual([]);
 
+    // 正文先送达，但仍在等待的任务不能被当作成功终态。
+    await waitFor(() => messages.some(m => m.type === 'absorbed_reply' && m.turnId === turnId), logs);
+    expect(messages.filter(m => m.type === 'absorbed_reply' && m.turnId === turnId)).toMatchObject([
+      { answer: '等待 BOE 与 PPE 升级工单下发返回结果。', progress: true, backgroundProgress: true },
+    ]);
+    expect(messages.some(m => m.type === 'final_output' && m.turnId === turnId)).toBe(false);
+
+    // Reproduce an IM Queue arrival while the old command is still RUNNING.
+    // A composer-idle probe must not hand the old tool's send origin to B.
+    const queuedTurnId = 'om_bg_serial_successor';
+    const queuedLogStart = logs.join('').length;
+    child.send({
+      type: 'message', content: 'QUEUED_AFTER_BG_TURN_MARKER', turnId: queuedTurnId,
+      queueAfterActiveTurn: true, foreignBotInput: true,
+      trustedCaller: { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app_test', senderType: 'bot' },
+    } satisfies DaemonToWorker);
+    await waitFor(() => logs.join('').slice(queuedLogStart).includes('Antigravity queued-message idle probe'), logs);
+    expect(messages.slice(messageStartIndex).some(m => m.type === 'managed_turn_origin' && m.turnId === queuedTurnId)).toBe(false);
+    expect(logs.join('').slice(queuedLogStart)).not.toContain(`Released active turn authority ${turnId.slice(0, 12)}`);
+
     // Now complete the background task and emit the final planner response.
     writeFileSync(finishGate, 'done');
 
@@ -370,6 +397,12 @@ setInterval(() => {}, 1_000);
     );
     expect(messages.slice(messageStartIndex).filter(m => m.type === 'final_output' && m.turnId === turnId))
       .toMatchObject([{ content: 'BOE 与 PPE 升级均已成功。' }]);
+    await waitFor(() => messages.some(m => m.type === 'final_output' && m.turnId === queuedTurnId), logs);
+    const firstFinal = messages.findIndex(m => m.type === 'final_output' && m.turnId === turnId);
+    const successorOrigin = messages.findIndex(m => m.type === 'managed_turn_origin' && m.turnId === queuedTurnId);
+    expect(successorOrigin).toBeGreaterThan(firstFinal);
+    expect(messages.filter(m => m.type === 'final_output' && m.turnId === queuedTurnId))
+      .toMatchObject([{ content: '排队的下一轮已完成。' }]);
 
     // A second live turn exercises the mixed-batch collision in the same real
     // worker. The ordinary sibling remains RUNNING: no authority release,

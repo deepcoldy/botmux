@@ -54,8 +54,17 @@ describe('parseDeploymentValidationConfig — strict host gate configuration', (
     });
   });
 
+  it('accepts an explicit short claim handoff window without enabling it by default', () => {
+    expect(parse({ providers: [validProvider] })).not.toHaveProperty('reuseClaimForMs');
+    expect(parse({ providers: [validProvider], reuseClaimForMs: 120_000 })).toMatchObject({ reuseClaimForMs: 120_000 });
+  });
+
   it.each([
     ['top-level unknown key', { providers: [], unexpected: true }],
+    ['negative claim window', { providers: [], reuseClaimForMs: -1 }],
+    ['fractional claim window', { providers: [], reuseClaimForMs: 1.5 }],
+    ['unbounded claim window', { providers: [], reuseClaimForMs: 300_001 }],
+    ['claim window as string', { providers: [], reuseClaimForMs: '120000' }],
     ['providers is not an array', { providers: {} }],
     ['more than eight providers', { providers: Array.from({ length: 9 }, (_, i) => ({ ...validProvider, id: `p${i}` })) }],
     ['provider unknown key', { providers: [{ ...validProvider, extra: 1 }] }],

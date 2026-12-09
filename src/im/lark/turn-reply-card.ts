@@ -13,6 +13,7 @@ import { buildCardBodyElements, cardUsageFooterSegment, cardUsageRuntimeSegment,
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from './turn-reply-card-size.js';
 import { markGroupContextCardPurpose } from './group-context-card.js';
 import { repairCardStrongPunctuation } from './card-strong-punctuation.js';
+import { protectCardMarkdownUrls } from './card-markdown-urls.js';
 import { buildNextStepElement, NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
 import { buildRecapElement } from './turn-recap-card.js';
 import { buildTaskProgressElements, TASK_PROGRESS_TURN_ELEMENT_ID } from './task-progress-elements.js';
@@ -30,6 +31,7 @@ export interface TurnReplyCardPresentation {
   /** 旁路提取的话题内任务步骤与子话题/原生子会话进度（已通过开关与阈值门控）。 */
   taskProgress?: SessionTaskProgressSnapshot;
   showModelInfo?: boolean;
+  showEffortSource?: boolean;
   /** An unconnected `botmux send` process may retain the last host-rendered Ask
    *  footer instead of dropping its live-only owner hint. Recovery never opts in. */
   preserveStoredAskFooter?: boolean;
@@ -91,9 +93,13 @@ function publicText(text: string): string {
 }
 
 /** Model narration is markdown prose rendered by Feishu, like the reply body:
- * apply the same strong-emphasis punctuation repair (tool output stays raw). */
+ * apply the same strong-emphasis punctuation repair and URL protection
+ * (tool output stays raw). */
 function narrationText(text: string): string {
-  return repairCardStrongPunctuation(publicText(text));
+  const withoutMentions = text.replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, '[mention]');
+  return protectCardMarkdownUrls(
+    repairCardStrongPunctuation(stripCardMarkdownImages(withoutMentions)),
+  ).replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 /** Match the tool categories used by CoT, including Codex's exec command names. */
@@ -387,7 +393,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     ? cardUsageFooterSegment(record.usage, presentation.locale, 'streaming') : null;
   // Final cards already carry their frozen runtime identity in the footer.
   const runtime = !record.finalCard && presentation.showModelInfo !== false && record.usage
-    ? cardUsageRuntimeSegment(record.usage, presentation.locale) : null;
+    ? cardUsageRuntimeSegment(record.usage, presentation.locale, { showEffortSource: presentation.showEffortSource }) : null;
   const usageLine = [usage, runtime].filter(Boolean).join(' · ');
   if (usageLine && !compactRuntime && !simpleFinal) card.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_usage', text_size: 'notation', content: usageLine });
   if (!terminal && !record.finalCard && ['working', 'waiting'].includes(record.phase) && presentation.canStop) {
@@ -519,14 +525,15 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
 
 export function replyCardPresentation(
   config: Pick<BotConfig, 'cotEnabled' | 'thinkingCardToolResult' | 'replyCardShowTools' | 'noCotChats'
-    | 'hiddenStreamingCardButtons' | 'replyFooterEnabled' | 'replyFooterModel'>,
+    | 'hiddenStreamingCardButtons' | 'replyFooterEnabled' | 'replyFooterModel' | 'replyFooterEffortSource'>,
   chatId: string,
-): Pick<TurnReplyCardPresentation, 'showProcess' | 'showTools' | 'showToolResults' | 'canStop' | 'showModelInfo'> {
+): Pick<TurnReplyCardPresentation, 'showProcess' | 'showTools' | 'showToolResults' | 'canStop' | 'showModelInfo' | 'showEffortSource'> {
   return {
     showProcess: config.cotEnabled !== false && !config.noCotChats?.includes(chatId),
     showTools: config.replyCardShowTools !== false,
     showToolResults: config.thinkingCardToolResult !== false,
     canStop: !config.hiddenStreamingCardButtons?.includes('stop'),
     showModelInfo: resolveReplyFooterPolicy(config).model,
+    showEffortSource: resolveReplyFooterPolicy(config).effortSource,
   };
 }

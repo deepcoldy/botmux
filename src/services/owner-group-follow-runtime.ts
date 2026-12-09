@@ -13,6 +13,33 @@ import { createOwnerGroupFollower, OwnerGroupFollowError } from './owner-group-f
 const AUTH_CODES = new Set([99991661, 99991663, 99991664, 99991668, 99991672, 99991677, 99991679]);
 const FOLLOW_SCOPES = ['im:chat:read', 'im:chat.members:write_only', 'offline_access'] as const;
 
+/**
+ * Safety ceiling for one complete chat-list traversal. The OpenAPI caps
+ * page_size at 100, so 2000 pages can carry 200,000 records — far beyond any
+ * real owner's retained history (the listing also keeps dissolved groups).
+ * The former hard-coded 100 pages (10,000 records) aborted the first baseline
+ * scan for heavy accounts forever. Cursor-repeat detection is the primary
+ * infinite-loop guard; this ceiling only backstops a cursor stream that keeps
+ * minting fresh tokens.
+ */
+export const OWNER_FOLLOW_CHAT_PAGE_LIMIT = 2_000;
+/** Bounded per-page retries for rate-limit responses inside one traversal. */
+export const OWNER_FOLLOW_PAGE_RATE_LIMIT_RETRIES = 2;
+/** Backoff before the 1st/2nd rate-limit retry (ms); indexed by attempt. */
+const RATE_LIMIT_BACKOFF_MS = [500, 1_500] as const;
+
+/**
+ * Stable order for the two authoritative full chat snapshots. Create time is
+ * immutable, so cursor pages cannot shift records between requests.
+ * ByActiveTimeDesc is unsafe here: active-time order changes mid-traversal
+ * (a group receives a message and jumps toward the front), so the cursor walk
+ * can skip that group while the response still ends with has_more=false.
+ * The Feishu chat-list doc warns the skipped group must be refetched from
+ * page 1; an undetected skip excludes an old group from the baseline and the
+ * next round misclassifies it as newly joined and invites the bot.
+ */
+const OWNER_FOLLOW_CHAT_SORT_TYPE = 'ByCreateTimeAsc' as const;
+
 /** Internal cancellation: the follower releases, rather than retains, its notice claim. */
 class OwnerGroupFollowNotificationCancelled extends Error {}
 
@@ -25,9 +52,12 @@ function apiData(json: any, status = 200): any {
     throw new Error('owner group follow malformed API response');
   }
   const authorization = status === 401 || status === 403 || AUTH_CODES.has(json?.code);
-  throw new OwnerGroupFollowError(authorization || status === 429 || status >= 500
-    || json?.code === 99991400 || json?.code === 232019, authorization,
-    json?.code === 99991672 ? { authorizationRequired: true } : undefined);
+  const rateLimited = status === 429 || json?.code === 99991400;
+  throw new OwnerGroupFollowError(
+    authorization || rateLimited || status >= 500 || json?.code === 232019, authorization,
+    json?.code === 99991672 ? { authorizationRequired: true } : undefined,
+    rateLimited ? { rateLimited: true } : undefined,
+  );
 }
 
 function normalizeTransportError(error: unknown): unknown {
@@ -46,38 +76,142 @@ export interface OwnerFollowChatItem {
   description?: string;
 }
 
-/** Bound pagination: never return a partial snapshot to the diff engine. */
-export async function listOwnerFollowChatItems(
+export type OwnerFollowPageSleep = (ms: number, signal?: AbortSignal) => Promise<void>;
+
+export interface OwnerFollowChatPageOptions {
+  /** Hard ceiling on pages fetched by one traversal. Defaults to the high safety limit. */
+  maxPages?: number;
+  /** Cancellation signal; also aborts rate-limit backoff waits promptly. */
+  signal?: AbortSignal;
+  /** Sleep hook for tests; production uses a timer-backed abortable sleep. */
+  sleep?: OwnerFollowPageSleep;
+  /** Extra attempts for a single rate-limited page (default 2). */
+  rateLimitRetries?: number;
+}
+
+function positiveSafeInteger(value: number | undefined, fallback: number, name: string): number {
+  if (value === undefined) return fallback;
+  if (!Number.isSafeInteger(value) || value < 1) throw new Error(`${name} must be a positive safe integer`);
+  return value;
+}
+
+function defaultPageSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason instanceof Error ? signal.reason : new Error('owner group follow pagination aborted'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason instanceof Error ? signal.reason : new Error('owner group follow pagination aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/** Whether a rejection is a rate-limit failure classified by this module. */
+function isRateLimitFailure(error: unknown): boolean {
+  const normalized = normalizeTransportError(error);
+  return normalized instanceof OwnerGroupFollowError && normalized.detail?.rateLimited === true;
+}
+
+/** Fetch one page, retrying only rate-limited responses with bounded backoff. */
+async function fetchChatPageData(
   page: (cursor?: string) => Promise<any>,
-): Promise<OwnerFollowChatItem[]> {
-  const chats = new Map<string, OwnerFollowChatItem>();
+  cursor: string | undefined,
+  options: Required<Pick<OwnerFollowChatPageOptions, 'sleep' | 'rateLimitRetries'>> & Pick<OwnerFollowChatPageOptions, 'signal'>,
+): Promise<any> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return apiData(await page(cursor));
+    } catch (error) {
+      if (!isRateLimitFailure(error) || attempt >= options.rateLimitRetries) throw error;
+      const delay = RATE_LIMIT_BACKOFF_MS[Math.min(attempt, RATE_LIMIT_BACKOFF_MS.length - 1)];
+      await options.sleep(delay, options.signal);
+    }
+  }
+}
+
+export async function* ownerFollowChatPages(
+  page: (cursor?: string) => Promise<any>,
+  options: OwnerFollowChatPageOptions = {},
+): AsyncGenerator<{ chats: OwnerFollowChatItem[]; hasMore: boolean }> {
+  const maxPages = positiveSafeInteger(options.maxPages, OWNER_FOLLOW_CHAT_PAGE_LIMIT, 'owner follow page limit');
+  const rateLimitRetries = positiveSafeInteger(
+    options.rateLimitRetries, OWNER_FOLLOW_PAGE_RATE_LIMIT_RETRIES, 'owner follow rate-limit retries',
+  );
+  const sleep = options.sleep ?? defaultPageSleep;
+  const signal = options.signal;
+  const seen = new Set<string>();
   const cursors = new Set<string>();
   let cursor: string | undefined;
-  for (let i = 0; i < 100; i++) {
-    const data = apiData(await page(cursor));
-    if (!data || !Array.isArray(data.items)) throw new OwnerGroupFollowError(true);
+  let pagesFetched = 0;
+  let recordsScanned = 0;
+  for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+    const data = await fetchChatPageData(page, cursor, { sleep, rateLimitRetries, signal });
+    pagesFetched += 1;
+    if (!data || !Array.isArray(data.items)) {
+      throw new OwnerGroupFollowError(true, false, undefined, {
+        message: `owner group follow chat listing returned a malformed page at page ${pagesFetched}`,
+      });
+    }
+    recordsScanned += data.items.length;
+    const chats: OwnerFollowChatItem[] = [];
     for (const item of data.items) {
-      if (typeof item?.chat_id !== 'string' || !/^oc_[A-Za-z0-9_-]+$/.test(item.chat_id)) throw new OwnerGroupFollowError(true);
+      if (typeof item?.chat_id !== 'string' || !/^oc_[A-Za-z0-9_-]+$/.test(item.chat_id)) {
+        throw new OwnerGroupFollowError(true, false, undefined, {
+          message: `owner group follow chat listing returned an invalid chat id at page ${pagesFetched}`,
+        });
+      }
       // The listing retains dissolved groups for chat history; member APIs
       // reject them, so they must never become invitation candidates.
-      if (item.chat_type === 'p2p' || item.chat_status === 'dissolved' || item.chat_status === 'dissolved_save' || chats.has(item.chat_id)) continue;
-      chats.set(item.chat_id, {
+      if (item.chat_type === 'p2p' || item.chat_status === 'dissolved' || item.chat_status === 'dissolved_save' || seen.has(item.chat_id)) continue;
+      seen.add(item.chat_id);
+      chats.push({
         chatId: item.chat_id,
         name: typeof item.name === 'string' ? item.name : undefined,
         description: typeof item.description === 'string' ? item.description : undefined,
       });
     }
-    if (data.has_more === false) return [...chats.values()];
+    if (data.has_more === false) { yield { chats, hasMore: false }; return; }
     if (data.has_more !== true || typeof data.page_token !== 'string'
-        || !data.page_token || cursors.has(data.page_token)) throw new OwnerGroupFollowError(true);
+        || !data.page_token || cursors.has(data.page_token)) {
+      throw new OwnerGroupFollowError(true, false, undefined, {
+        message: `owner group follow chat listing pagination integrity failure at page ${pagesFetched}: missing or repeated page_token`,
+      });
+    }
     cursor = data.page_token;
     cursors.add(data.page_token);
+    yield { chats, hasMore: true };
   }
-  throw new OwnerGroupFollowError(true);
+  // Reaching the ceiling means the traversal never saw has_more=false. Throwing
+  // (rather than returning the prefix) keeps the "complete snapshot only"
+  // invariant: a partial baseline would make every later-page old group look
+  // like a newly joined group and trigger mass invitations.
+  throw new OwnerGroupFollowError(true, false, undefined, {
+    message: `owner group follow chat listing reached the safety page limit of ${maxPages} pages after scanning ${recordsScanned} records; `
+      + 'refusing to use a partial snapshot as the baseline (this guard only stops cursor loops; raise the limit for accounts with more retained chats)',
+  });
 }
 
-export async function listOwnerFollowChats(page: (cursor?: string) => Promise<any>): Promise<string[]> {
-  return (await listOwnerFollowChatItems(page)).map(chat => chat.chatId);
+/** Bound pagination: never return a partial snapshot to the diff engine. */
+export async function listOwnerFollowChatItems(
+  page: (cursor?: string) => Promise<any>, options?: OwnerFollowChatPageOptions,
+): Promise<OwnerFollowChatItem[]> {
+  const result: OwnerFollowChatItem[] = [];
+  for await (const { chats } of ownerFollowChatPages(page, options)) result.push(...chats);
+  return result;
+}
+
+export async function listOwnerFollowChats(
+  page: (cursor?: string) => Promise<any>, options?: OwnerFollowChatPageOptions,
+): Promise<string[]> {
+  return (await listOwnerFollowChatItems(page, options)).map(chat => chat.chatId);
 }
 
 export async function callOwnerFollowApi(
@@ -154,14 +288,21 @@ export function startOwnerGroupFollow(appId: string, dataDir: string): { stop():
     listChats: (token, signal) => {
       const host = larkHosts(normalizeBrand(getBot(appId).config.brand), getBot(appId).config.openApiBaseUrl).openApi;
       return listOwnerFollowChatItems(cursor => {
-        const params = new URLSearchParams({ page_size: '100', ...(cursor ? { page_token: cursor } : {}) });
+        // Create-time ascending is a stable cursor order (create time never
+        // changes). Active-time descending can reorder groups between pages
+        // and silently skip records, corrupting the complete baseline.
+        const params = new URLSearchParams({
+          page_size: '100', sort_type: OWNER_FOLLOW_CHAT_SORT_TYPE,
+          ...(cursor ? { page_token: cursor } : {}),
+        });
         return userApi(host, token, `/open-apis/im/v1/chats?${params}`, signal);
-      });
+      }, { signal });
     },
     listBotChats: async signal => {
       try {
         return await listOwnerFollowChats(cursor => larkGet(getBotClient(appId), '/open-apis/im/v1/chats',
-          { page_size: 100, ...(cursor ? { page_token: cursor } : {}) }, { signal, timeoutMs: 15_000 }));
+          { page_size: 100, sort_type: OWNER_FOLLOW_CHAT_SORT_TYPE, ...(cursor ? { page_token: cursor } : {}) },
+          { signal, timeoutMs: 15_000 }), { signal });
       } catch (error) {
         const normalized = normalizeTransportError(error);
         if (normalized instanceof OwnerGroupFollowError && normalized.authorization) {

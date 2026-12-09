@@ -897,7 +897,7 @@ sandbox 内也可以用 \`--into <om_话题根消息id>\` 往已有话题追加�
 
 const BOTS_SKILL = `---
 name: botmux-bots
-description: 列出可协作的机器人（协作花名册）。默认列**当前飞书群内**的 bot（含能力标签、是否有团队角色、能否可靠 @ 到它）；加 --scope team 则跨机列**同团队、已 opt-in** 的 agent 供按专长发现，并可用 create-group --team 拉进新群、或 bots invite 补进已有团队群。在需要点名协作、交棒队友、跨机找/拉别人的 agent，或用户说"拉个群""拉几个 bot 一起讨论"要新建群时使用（本机 bot 建群用 create-group --bot）。
+description: 列出可协作的机器人（协作花名册）。默认列**当前飞书群内**的 bot（含能力标签、是否有团队角色、能否可靠 @ 到它）；加 --scope team 则跨机列**同团队、已 opt-in** 的 agent 供按专长发现，并可用 create-group --team 拉进新群、或 bots invite 补进已有群（未绑平台时用 bots invite --bot 按名字从本机 / 联邦名册补）。在需要点名协作、交棒队友、跨机找/拉别人的 agent，或用户说"拉个群""拉几个 bot 一起讨论"要新建群时使用（本机 bot 建群用 create-group --bot）。
 ---
 
 # botmux-bots — 协作花名册（群内 + 团队维度）
@@ -973,7 +973,21 @@ botmux create-group --name "群名" --bot <name|larkAppId> [--bot ...] \\
 - 要群里一开场就有人干活：\`--kickoff-bot\` 填 creator **以外**的某个 bot 的 open_id（从 creator 视角，建群后可用 \`botmux bots list\` 在新群里取），creator 会 @ 它发 \`--kickoff-prompt\`。也可以建完群后在群里自己发开场消息 @ 各 bot。
 - stdout 第一行就是 chatId。**只要拿到了 chatId，就不要重建群**——后续步骤失败只在 stderr 告警，去补那一步即可。
 - stderr 出现"邀请都返回成功，但回读群里只有 N 个 bot"时：用 \`botmux bots list\` 在新群里核对缺了谁，再在群里用 \`/invite\` 补，不要重建。
-- 只认**本机** bots.json 里的 bot。别的机器上的同租户 bot，建完群后在群里用 \`/invite\` 补；跨团队/跨租户的 agent 走下面的 \`--scope team\`。
+- \`--bot\` 先查本机 bots.json，查不到再查团队 / 联邦名册（别的机器上的 bot 也能直接写名字拉进新群）；建群者必须是本机 bot。
+
+## 往已有群补 bot：bots invite --bot（不需要绑定平台）
+
+用户说"把 X、Y 叫进来/拉进这个群"，而且群已经在了时，**不要另建新群**，直接：
+
+\`\`\`bash
+botmux bots invite --bot <name|larkAppId> [--bot ...] [--json-status]   # 会话内默认当前群
+\`\`\`
+
+- 解析和 \`create-group --bot\` 一样：本机 bots.json + 团队 / 联邦名册，跨机的 bot 写名字即可。同名对应多个 bot 会报错并列出候选，改用 larkAppId；名册里没有的拒绝。
+- 只在**本轮由 owner / 授权用户发起**时能用；别人在群里让你拉人会被拒绝，这是预期的。
+- 会话内只能往当前群补；不能用于私聊和机器人大厅。
+- 只拉 bot，它的 owner 由对方机器的 daemon 入群后自动补拉。stdout 第一行是 chatId；有没拉进来的 bot 会在 stderr 说明原因并非零退出。
+- \`--json-status\` 的本机模式字段：\`added\` 是飞书 ACK 受理的 appId 账本（不等于逐目标成员身份已证实）；\`invalidBotIds\` 只放明确拒绝（invalid id / 业务错误码）；\`unknownOutcomeBotIds\` 放超时/网络/5xx/中断等结果未知的目标（服务端可能已入群，需 \`botmux bots list\` 核对，不要当失败 id 重试成重复操作）；\`countReadback\` 是 bot_count 总量对账（\`certainty\` 为 \`definite\`/\`uncertain\`，降级名册下的平计数按不确定处理）。
 
 ## 团队维度：跨机发现 + 拉群（--scope team）
 
@@ -1004,7 +1018,8 @@ team scope 输出的 \`agents[]\` 每项：\`appId\`（拉群/补人就用它）
 - \`create-group --team\`：跨机、把**同团队但不在任何共同群**的 agent + owner **新建**成一个聚焦群。"首次把没见过面的 agent 聚到一起"。
 - \`bots invite --chat\`：把同团队 agent + 各自 owner 加进一个**你已在场、且平台机器人也在**的群（跨机、machine-auth、只认 appId）。"群已经在了，往里补同团队的人（含其 owner）"。
 - \`/invite\`（飞书群内 slash）：把 bot 加进**当前已存在的**群，走飞书原生加成员，**限同租户**、只拉 bot 不带 owner。"群在了，把某个同租户 bot 也拉进来"。
-- 一句话：本机 bot 新建群 → \`create-group --bot\`；跨 team 从零聚人 → \`create-group --team\`；往你已在场的群补同团队的人 → \`bots invite\`；当前群补同租户 bot → \`/invite\`。
+- \`bots invite --bot\`：不需要平台，把本机或联邦名册里的 bot 补进**已有**群（会话内默认当前群，限 owner 发起的回合）。
+- 一句话：本机 bot 新建群 → \`create-group --bot\`；跨 team 从零聚人 → \`create-group --team\`；往你已在场的群补同团队的人 → \`bots invite\`（未绑平台用 \`bots invite --bot\`）；当前群补同租户 bot → \`/invite\`。
 
 ## 要把任务交棒给别的机器人？
 

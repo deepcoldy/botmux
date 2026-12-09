@@ -11,6 +11,7 @@ import {
   redactSettingsForPublic,
   sessionBoardAudienceFor,
 } from '../src/dashboard/public-redact.js';
+import { deriveSessionTaskStatus } from '../src/core/session-task-status.js';
 
 // A representative slice of the /api/groups `chats` payload that dashboard.ts
 // builds (memberBots[].oncallChat = { chatId, workingDir } for bound bots).
@@ -378,6 +379,39 @@ describe('session presentation redaction', () => {
     expect(workbench[0].lastTurn).toEqual(lastTurn);
   });
 
+  it('keeps blocker status facts for anonymous viewers without leaking prose or message ids', () => {
+    const turnDeliveryBlocks = {
+      t1: {
+        at: 200, dispatchAttempt: 1, messageId: 'om_private_block', reason: 'private customer blocker',
+        terminalStatus: 'completed', resolvedBy: 'om_private_result', resolvedAt: 250,
+        resultSummary: 'private auxiliary result',
+      },
+    };
+    const row = {
+      ...session, status: 'idle', lastMessageAt: 100,
+      lastTurn: { turnId: 't0', outcome: 'delivered', at: 150 },
+      turnDeliveryBlocks: { t1: { ...turnDeliveryBlocks.t1, resolvedBy: undefined, resolvedAt: undefined, resultSummary: undefined } },
+    };
+    const [anonymous] = projectSessionsForAudience([row], 'anonymous') as any[];
+    expect(anonymous.turnDeliveryBlocks).toEqual({ t1: {
+      at: 200, dispatchAttempt: 1, terminalStatus: 'completed',
+    } });
+    expect(deriveSessionTaskStatus(anonymous, 300).kind).toBe('needs_you');
+    const json = JSON.stringify(anonymous);
+    for (const secret of ['private customer blocker', 'private auxiliary result', 'om_private_block', 'om_private_result']) {
+      expect(json).not.toContain(secret);
+    }
+
+    const updated = projectSessionEventForAudience('session.update', {
+      sessionId: 's1', patch: { turnDeliveryBlocks },
+    }, 'anonymous') as any;
+    expect(updated.patch.turnDeliveryBlocks.t1).toEqual({
+      at: 200, dispatchAttempt: 1, terminalStatus: 'completed', resolvedAt: 250, resolvedBy: 'redacted',
+    });
+    const workbench = projectSessionsForAudience([{ ...session, turnDeliveryBlocks }], 'workbench') as any[];
+    expect(workbench[0].turnDeliveryBlocks).toEqual(turnDeliveryBlocks);
+  });
+
   it('applies the same policy to spawned and update SSE bodies', () => {
     const spawned = redactSessionEventForPublic('session.spawned', { session }) as any;
     expect(spawned.session).not.toHaveProperty('gitBranch');
@@ -677,6 +711,14 @@ describe('redactSettingsForPublic', () => {
     expect(out.publicReadOnly).toBe(true);
     expect('scheduleBotGrants' in out).toBe(false);
     expect(JSON.stringify(out)).not.toMatch(/oc_secret|on_controller/);
+  });
+
+  it('hides per-initiator execution-limit identities from tokenless settings', () => {
+    const out = redactSettingsForPublic({ publicReadOnly: true,
+      executionConcurrency: { enabled: true, perInitiator: { ou_private_creator: 1 } } }) as any;
+    expect(out.publicReadOnly).toBe(true);
+    expect(out.executionConcurrency).toBeUndefined();
+    expect(JSON.stringify(out)).not.toContain('ou_private_creator');
   });
 
   it('removes the complete notifier snapshot from tokenless settings', () => {

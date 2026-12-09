@@ -23,6 +23,8 @@
  * worker.ts) so the queueing policy has a unit-testable surface independent
  * of PTY/backend/session state.
  */
+import { isCompactCommandContent } from './passthrough-commands.js';
+
 export interface PendingInjection {
   command: string;
   /** True when this injection carries a cwd move (e.g. `/cd`) and must drain before any user message. */
@@ -94,5 +96,6 @@ export function minimaxCompactQueueSuppressesPromptReady(
   cliId: string | undefined,
   pendingRawInputs: readonly { content: string }[],
 ): boolean {
-  return (cliId === 'minimax' || cliId === 'atomcode') && pendingRawInputs.some(input => input.content.trim() === '/compact');
+  return (cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli')
+    && pendingRawInputs.some(input => isCompactCommandContent(input.content));
 }

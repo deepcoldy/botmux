@@ -17,7 +17,7 @@ import {
   isOffBoardKanbanRow,
 } from '../src/dashboard/web/kanban-model.js';
 import { deriveSessionBoardColumn } from '../src/dashboard/web/sessions.js';
-import { matchesStatusFilter, sessionTaskCardLine } from '../src/dashboard/web/session-task-view.js';
+import { matchesStatusFilter, sessionTaskCardLine, taskStatusLabel } from '../src/dashboard/web/session-task-view.js';
 
 const T0 = 1_800_000_000_000;
 const delivered = (at: number, summary?: string) => ({ turnId: 't1', outcome: 'delivered', at, ...(summary ? { summary } : {}) });
@@ -38,6 +38,8 @@ describe('deriveSessionTaskStatus', () => {
 
   it('maps each human-blocking fact to its own reason', () => {
     expect(deriveSessionTaskStatus({ status: 'idle', tuiPromptActive: true })).toMatchObject({ kind: 'needs_you', reason: 'tui_prompt' });
+    expect(deriveSessionTaskStatus({ status: 'working', permissionPromptActive: true })).toMatchObject({ kind: 'needs_you', reason: 'tui_prompt' });
+    expect(deriveSessionTaskStatus({ status: 'closed', permissionPromptActive: true }).kind).toBe('closed');
     expect(deriveSessionTaskStatus({ status: 'idle', pendingRepo: true })).toMatchObject({ kind: 'needs_you', reason: 'pending_repo' });
     expect(deriveSessionTaskStatus({ status: 'limited' })).toMatchObject({ kind: 'needs_you', reason: 'limited' });
     expect(deriveSessionTaskStatus({ status: 'stalled' })).toMatchObject({ kind: 'needs_you', reason: 'stalled' });
@@ -95,10 +97,63 @@ describe('deriveSessionTaskStatus', () => {
     })).toEqual({ kind: 'needs_you', reason: 'interrupted', detail: 'api_error', at: T0 });
   });
 
+  it.each(['idle', 'dormant'])('a persisted task blocker needs you without in-memory attention (%s)', status => {
+    const facts = { status, lastMessageAt: T0 - 10, lastTurn: { turnId: 't1', outcome: 'no_output', at: T0, errorCode: 'task_blocked' } };
+    expect(deriveSessionTaskStatus(facts, T0 + 1))
+      .toEqual({ kind: 'needs_you', reason: 'interrupted', detail: 'task_blocked', at: T0 });
+    expect(deriveKanbanColumn(facts, T0 + 1)).toBe('in_review');
+    expect(deriveSessionTaskStatus({ ...facts, lastMessageAt: T0 + 1 }, T0 + 2).kind).toBe('idle');
+    expect(deriveSessionTaskStatus(facts, T0 + RECENT_TURN_WINDOW_MS).kind)
+      .toBe(status === 'dormant' ? 'idle' : 'needs_you');
+  });
+
+  it('restores a live blocker before its terminal, then honors human and newer-attempt supersession', () => {
+    const previous = { ...delivered(T0 - 100, '上一轮'), dispatchAttempt: 1 };
+    const block = { at: T0, dispatchAttempt: 1, messageId: 'om_block', reason: '缺生产库权限' };
+    const facts = {
+      status: 'idle', lastMessageAt: T0 - 200, lastTurn: previous,
+      turnDeliveryBlocks: { current: block },
+    };
+    expect(deriveSessionTaskStatus(facts, T0 + 1)).toEqual({
+      kind: 'needs_you', reason: 'attention', detail: '缺生产库权限', at: T0,
+    });
+    // A human reply clears the durable hand without inventing an agent result.
+    expect(deriveSessionTaskStatus({ ...facts, lastMessageAt: T0 + 1 }, T0 + 2).kind).toBe('idle');
+    expect(deriveSessionTaskStatus({
+      ...facts, turnDeliveryBlocks: { current: { ...block, resolvedBy: 'om_human', resolvedByHuman: true } },
+    }, T0 + 1).kind).toBe('delivered');
+    // The same turnId's newer attempt no longer inherits the old block.
+    expect(deriveSessionTaskStatus({
+      ...facts,
+      lastTurn: { turnId: 'current', outcome: 'delivered', at: T0 + 100, dispatchAttempt: 2 },
+    }, T0 + 101).kind).toBe('delivered');
+  });
+
+  it('a resolved block does not leave a stale task_blocked projection behind', () => {
+    expect(deriveSessionTaskStatus({
+      status: 'idle', lastMessageAt: T0 - 10,
+      lastTurn: { turnId: 't1', outcome: 'no_output', at: T0, errorCode: 'task_blocked' },
+      turnDeliveryBlocks: { t1: { at: T0 - 10, resolvedBy: 'om_human', resolvedByHuman: true } },
+    }, T0 + 1).kind).toBe('idle');
+  });
+
   it('idle after a delivered turn is delivered, with time and first line', () => {
     expect(deriveSessionTaskStatus({ status: 'idle', lastMessageAt: T0 - 10, lastTurn: delivered(T0, 'PR 已开') }))
       .toEqual({ kind: 'delivered', at: T0, summary: 'PR 已开' });
     expect(deriveSessionTaskStatus({ status: 'dormant', lastTurn: delivered(T0) })).toEqual({ kind: 'delivered', at: T0 });
+  });
+
+  it('reports delivered with a background count only after the main turn delivered', () => {
+    expect(deriveSessionTaskStatus({
+      status: 'working', backgroundOnly: true, backgroundTaskCount: 2, lastTurn: delivered(T0, 'PR 已开'),
+    })).toEqual({ kind: 'delivered', at: T0, summary: 'PR 已开', background: 2 });
+    expect(deriveSessionTaskStatus({
+      status: 'working', backgroundOnly: true, backgroundTaskCount: 2,
+      lastTurn: { turnId: 'silent', outcome: 'no_output', at: T0 },
+    })).toEqual({ kind: 'working' });
+    expect(deriveSessionTaskStatus({
+      status: 'working', backgroundTaskCount: 2, lastTurn: delivered(T0),
+    })).toEqual({ kind: 'working' });
   });
 
   it('keeps a delivered result after a nonzero idle CLI exit, until new input invalidates it', () => {
@@ -182,6 +237,7 @@ describe('deriveSessionTaskStatus', () => {
     expect(taskStatusChangedAt({})).toBe(0);
     expect(taskStatusChangedAt({ lastMessageAt: T0, busySinceAt: T0 + 1, lastTurn: delivered(T0 + 2) })).toBe(T0 + 2);
     expect(taskStatusChangedAt({ lastMessageAt: T0, agentAttention: { kind: 'x', reason: 'y', at: T0 + 5 } })).toBe(T0 + 5);
+    expect(taskStatusChangedAt({ lastMessageAt: T0, turnDeliveryBlocks: { t1: { at: T0 + 6 } } })).toBe(T0 + 6);
   });
 });
 
@@ -299,6 +355,11 @@ describe('table and card views share the derivation', () => {
     const deliveredLine = sessionTaskCardLine({ kind: 'delivered', at: T0, summary: 'PR #12 已开' }, T0 + 12 * 60_000);
     expect(deliveredLine).toMatchObject({ tone: 'done', detail: 'PR #12 已开' });
     expect(deliveredLine!.label).toMatch(/12/);
+    // 视图层只验证后台计数被带入短语且后缀按计数有无拼接；具体文案由 i18n 一致性测试覆盖，不钉整句。
+    const backgroundLabel = taskStatusLabel({ kind: 'delivered', at: T0, background: 2 });
+    expect(backgroundLabel).toContain('2');
+    expect(backgroundLabel).not.toBe(taskStatusLabel({ kind: 'delivered', at: T0 }));
+    expect(taskStatusLabel({ kind: 'delivered', at: T0, background: 1 })).toContain('1');
     const working = sessionTaskCardLine({ kind: 'working', since: T0 }, T0 + 3 * 60_000);
     expect(working).toMatchObject({ tone: 'work' });
     expect(`${working!.label} ${working!.detail ?? ''}`).toMatch(/3/);

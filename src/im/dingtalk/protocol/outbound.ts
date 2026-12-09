@@ -20,9 +20,9 @@ export function sanitizeDingtalkText(text: string): string {
 }
 
 /** Code-point iteration: no split surrogate pair and no UTF-8 overrun. */
-export function dingtalkTextParts(text: string, budget = 3000): string[] {
+export function dingtalkTextParts(text: string, budget = 3000, { sanitize = sanitizeDingtalkText }: { sanitize?: (text: string) => string } = {}): string[] {
   if (!Number.isInteger(budget) || budget < 4) throw new Error('invalid_text_budget');
-  const content = sanitizeDingtalkText(text).trimEnd();
+  const content = sanitize(text).trimEnd();
   if (!content.trim()) return [];
   const result: string[] = [];
   let part = '', bytes = 0;
@@ -44,6 +44,7 @@ export interface DingtalkOutboundOptions {
   request?: typeof fetch;
   now?: () => number;
   signal?: AbortSignal;
+  sanitize?: (text: string) => string;
 }
 
 /** Tokens and in-flight refresh promises are memory-only. No automatic resend
@@ -64,10 +65,10 @@ export class DingtalkOutbound {
     this.refreshing = (async () => {
       const result = await postDingtalkJson(this.request,
         'https://api.dingtalk.com/v1.0/oauth2/accessToken',
-        { appKey: this.options.clientId, appSecret: this.options.secret() }, undefined, this.options.signal);
+        { appKey: this.options.clientId, appSecret: this.options.secret() }, undefined, this.options.signal, 'oauth');
       if (typeof result.accessToken !== 'string' || !result.accessToken
         || typeof result.expireIn !== 'number' || !Number.isFinite(result.expireIn) || result.expireIn <= 0) {
-        throw new DingtalkRequestRejectedError(401);
+        throw new DingtalkRequestRejectedError(401, 'oauth');
       }
       const ttl = result.expireIn * 1000;
       this.token = { value: result.accessToken, expiresAt: this.now() + ttl - Math.min(300_000, ttl / 2) };
@@ -93,12 +94,13 @@ export class DingtalkOutbound {
     };
     const path = target.chatType === 'single' ? 'oToMessages/batchSend' : 'groupMessages/send';
     for (let attempt = 0; ; attempt++) {
+      const token = await this.accessToken();
       try {
         const response = await postDingtalkJson(this.request,
-          `https://api.dingtalk.com/v1.0/robot/${path}`, body, await this.accessToken(), this.options.signal);
+          `https://api.dingtalk.com/v1.0/robot/${path}`, body, token, this.options.signal, 'proactive');
         // Both send APIs return processQueryKey. A 200 alone is not delivery proof.
         if (typeof response.processQueryKey !== 'string' || !response.processQueryKey) {
-          if (response.code || response.errcode) throw new DingtalkRequestRejectedError(400);
+          if (response.code || response.errcode) throw new DingtalkRequestRejectedError(400, 'proactive');
           throw new DingtalkDeliveryUncertainError();
         }
         return;
@@ -114,7 +116,7 @@ export class DingtalkOutbound {
 
   /** One already-bounded, journaled part. The bridge owns splitting and recovery. */
   async reply(target: DingtalkReplyTarget, raw: string): Promise<void> {
-    const text = sanitizeDingtalkText(raw);
+    const text = (this.options.sanitize ?? sanitizeDingtalkText)(raw);
     if (!text || Buffer.byteLength(text, 'utf8') > 3500) throw new DingtalkRequestRejectedError(400);
     const webhook = safeSessionWebhook(target.sessionWebhook);
     if (webhook && Number.isFinite(target.sessionWebhookExpiredTime)
@@ -124,10 +126,10 @@ export class DingtalkOutbound {
           msgtype: 'markdown', markdown: { title: 'BotMux', text },
           ...(target.chatType === 'group'
             ? { at: { atUserIds: [target.senderStaffId], isAtAll: false } } : {}),
-        }, undefined, this.options.signal);
+        }, undefined, this.options.signal, 'session_webhook');
         if (response.errcode === 0) return;
         // No guessed vendor error-code mapping (e.g. 310000 is not proof of expiry).
-        if (typeof response.errcode === 'number') throw new DingtalkRequestRejectedError(400);
+        if (typeof response.errcode === 'number') throw new DingtalkRequestRejectedError(400, 'session_webhook');
         throw new DingtalkDeliveryUncertainError();
       } catch (error) {
         // A disappeared/expired HTTP endpoint is a definite refusal. Other

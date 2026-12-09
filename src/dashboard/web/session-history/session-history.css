@@ -717,6 +717,7 @@
 }
 
 .fh-media-error {
+  cursor: pointer;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -1248,6 +1249,121 @@
 }
 
 /* ── Reactions bar ────────────────────────────────────────────────────────── */
+.fh-msg-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+  margin-top: 2px;
+}
+
+.fh-msg-self .fh-msg-actions {
+  justify-content: flex-end;
+}
+
+.fh-reaction-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+.fh-reaction-picker {
+  position: relative;
+  display: inline-flex;
+}
+
+.fh-reaction-tool,
+.fh-reply-action {
+  min-height: 24px;
+  padding: 2px 7px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.fh-reaction-tool {
+  min-width: 26px;
+  padding: 1px 5px;
+  font-size: 17px;
+}
+
+.fh-reaction-tool:hover:not(:disabled),
+.fh-reply-action:hover:not(:disabled),
+.fh-reaction-tool[aria-expanded="true"] {
+  border-color: var(--border);
+  background: var(--surface-hover);
+  color: var(--fg);
+}
+
+.fh-reaction-tool:focus-visible,
+.fh-reply-action:focus-visible,
+button.fh-reaction-pill:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.fh-reaction-palette {
+  position: absolute;
+  z-index: 20;
+  left: 0;
+  bottom: calc(100% + 5px);
+  display: grid;
+  grid-template-columns: repeat(5, 34px);
+  gap: 3px;
+  width: max-content;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface);
+  box-shadow: var(--modal-shadow);
+}
+
+.fh-msg-self .fh-reaction-palette {
+  left: auto;
+  right: 0;
+}
+
+.fh-reaction-palette .fh-reaction-pill {
+  justify-content: center;
+  min-width: 34px;
+  min-height: 30px;
+  padding: 2px 4px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.fh-reaction-palette .fh-reaction-pill:hover:not(:disabled),
+.fh-reaction-pill.is-own {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--fg);
+}
+
+.fh-reaction-error {
+  flex-basis: 100%;
+  color: var(--danger);
+  font-size: 11px;
+}
+
+button.fh-reaction-pill {
+  font-family: inherit;
+  cursor: pointer;
+}
+
+button.fh-reaction-pill:disabled,
+.fh-reaction-tool:disabled,
+.fh-reply-action:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 .fh-reactions {
   display: flex;
   flex-wrap: wrap;

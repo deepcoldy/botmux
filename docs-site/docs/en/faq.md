@@ -42,7 +42,7 @@ You need to finish the Open Platform configuration yourself when:
 - setup was run as `botmux setup --no-open-platform-auto`, explicitly skipping automatic configuration;
 - automatic configuration failed.
 
-Setup lists the remaining items and their links: enable bot capability, configure long-connection event subscriptions, import permissions, set the redirect URL, and create and publish a version. The full permission list is written to `~/.botmux/lark-scopes.json`. Choosing availability “Visible to me only” usually gets the version approved automatically. The checklist above covers the bot capability, `im.message.receive_v1`, `card.action.trigger`, and release required for ordinary messages.
+Setup lists the remaining items and their links: enable bot capability, configure long-connection event subscriptions, import permissions, set the redirect URL, and create and publish a version. The full permission list is written to `~/.botmux/lark-scopes.json`; for Lark (international) it is `~/.botmux/lark-scopes.lark.json`, which leaves out scopes the Lark console's bulk import rejects, so import that one instead. Choosing availability “Visible to me only” usually gets the version approved automatically. The checklist above covers the bot capability, `im.message.receive_v1`, `card.action.trigger`, and release required for ordinary messages.
 
 #### Let an AI run read-only diagnostics {#ai-diagnostics}
 
@@ -252,7 +252,7 @@ More commands: [CLI Commands](/en/cli-commands).
 You can follow up. What happens to a new message depends on who sent it:
 
 - **A person**: it goes to the CLI right away. CLIs that accept input while busy (such as Claude Code and Codex) may fold it into the current turn as an addition; ZCode stops the current turn and takes the new message instead; other CLIs queue it and enter it after the turn ends. With serial handling of multi-person messages turned on for the group, people's messages queue too.
-- **Another bot**: it is queued and entered in order after the current turn ends; it never joins that turn. A bot that really needs to cut in puts `@steer` on the first semantic line of the body.
+- **Another bot**: by default it is queued and entered in order after the current turn ends; it never joins that turn. A bot that really needs to cut in puts `@steer` on the first semantic line of the body. This behaviour is controlled by the **Serialize bot-to-bot messages** switch: the global toggle in Dashboard → Settings → Bot-to-bot messages is on by default, and each bot can override it with a three-state choice — follow global (currently on/off) / enabled / disabled — in Bot Defaults → Cross-bot. When the global switch or a single bot's override is off, other bots are treated like people and their messages can be inserted directly into the current turn on CLIs that accept input while busy (such as Claude Code, Codex, Codex App and Remote Runner). Even with queueing off, a peer bot can still put `@steer` on the first semantic line to cut in explicitly; the directive is stripped and never reaches the model. The setting takes effect immediately after saving, with no restart. The per-group serial handling of multi-person messages is a separate switch and is unaffected.
 
 To stop and change course right away:
 

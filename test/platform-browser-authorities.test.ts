@@ -27,10 +27,12 @@ import {
 const MACHINE_ID = 'ff27a1b1e45b4504';
 function bindTo(platformUrl: string | null): void {
   readSecureHostFileSync.mockReset();
-  readSecureHostFileSync.mockReturnValue(
-    platformUrl === null
+  readSecureHostFileSync.mockImplementation((filePath: string) =>
+    String(filePath).endsWith('platform-binding-revision')
       ? null
-      : JSON.stringify({ platformUrl, machineId: MACHINE_ID, machineToken: 'tkn' }),
+      : platformUrl === null
+        ? null
+        : JSON.stringify({ platformUrl, machineId: MACHINE_ID, machineToken: 'tkn' }),
   );
 }
 
@@ -69,8 +71,10 @@ describe('platformBrowserAuthorities', () => {
 
   it('platformUrl 不可解析 → 空数组，不抛', () => {
     readSecureHostFileSync.mockReset();
-    readSecureHostFileSync.mockReturnValue(
-      JSON.stringify({ platformUrl: 'not a url', machineId: MACHINE_ID, machineToken: 'tkn' }),
+    readSecureHostFileSync.mockImplementation((filePath: string) =>
+      String(filePath).endsWith('platform-binding-revision')
+        ? null
+        : JSON.stringify({ platformUrl: 'not a url', machineId: MACHINE_ID, machineToken: 'tkn' }),
     );
     expect(platformBrowserAuthorities()).toEqual([]);
   });

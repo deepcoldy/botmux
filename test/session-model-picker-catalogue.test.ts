@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as registry from '../src/bot-registry.js';
 import * as catalogue from '../src/services/model-catalog.js';
-import { buildDefaultModelPickerCard, buildSessionModelPickerCard, defaultModelChoices, defaultModelPickerData, authorizeSessionPinModel, readSessionStrictModels, resolveConsistentDefaultPickerData, sessionModelChoices, sessionModelPickerData, showDefaultModelPicker } from '../src/im/lark/session-model-picker.js';
+import { buildDefaultModelPickerCard, buildSessionModelPickerCard, defaultModelChoices, defaultModelPickerData, authorizeSessionPinModel, readSessionStrictModels, resolveConsistentDefaultPickerData, resolveEmptyModelHintKey, sessionModelChoices, sessionModelPickerData, showDefaultModelPicker } from '../src/im/lark/session-model-picker.js';
+import { t } from '../src/i18n/index.js';
 import { deferred } from './helpers/feedback-deferred.js';
 
 const detectModelsMock = vi.fn();
@@ -801,5 +802,136 @@ describe('R26 冻结原生 Claude 会话读写配置根同源', () => {
       rmSync(botRoot, { recursive: true, force: true });
       rmSync(hostHome, { recursive: true, force: true });
     }
+  });
+});
+
+
+it('probes live Codex models from the configured Home for both session and default menus', async () => {
+  bot.cliId = 'codex';
+  bot.cliConfigDir = '/profiles/codex-a';
+  bot.customModels = [];
+  const ds = sessionFixture();
+  Object.assign(ds.session, { cliId: 'codex', cliConfigDir: '/profiles/codex-a', agentFrozen: true });
+  expect(await sessionModelChoices(ds)).toContain('live-model');
+  expect(await defaultModelChoices(app)).toContain('live-model');
+  expect(detectModelsMock).toHaveBeenCalled();
+});
+
+describe('Relay 空模型卡的 /modelpin 指引', () => {
+  function relaySession() {
+    bot.cliId = 'relay';
+    bot.model = undefined;
+    bot.customModels = undefined;
+    bot.customModelsOnly = undefined;
+    const ds = sessionFixture();
+    ds.session.cliId = 'relay';
+    // 复现环境的 Relay Bot 没有配置默认 model，会话也没有观测模型。
+    ds.activeModel = undefined;
+    ds.session.model = undefined;
+    return ds;
+  }
+
+  function hintMarkdown(cardJson: string): string {
+    const card = JSON.parse(cardJson);
+    const markdowns = card.elements
+      .filter((element: any) => element.tag === 'markdown')
+      .map((element: any) => element.content as string);
+    // 标题是第一条 markdown；空目录指引是分支里的最后一条 markdown。
+    return markdowns[markdowns.length - 1];
+  }
+
+  function selectOptions(cardJson: string): any[] {
+    const card = JSON.parse(cardJson);
+    const select = card.elements.flatMap((element: any) => element.actions ?? [])
+      .find((action: any) => action?.tag === 'select_static');
+    return select?.options ?? [];
+  }
+
+  it('普通受管 Relay 空目录解析到 /modelpin 指引键', () => {
+    expect(resolveEmptyModelHintKey(relaySession())).toBe('card.reply_actions.model_empty_relay_pin');
+  });
+
+  it.each(['zh', 'en'] as const)('空卡（%s）把用户引向话题内 /modelpin，而不是终端原生 /model', (loc) => {
+    const ds = relaySession();
+    const card = buildSessionModelPickerCard(ds, 'root', [], undefined, loc);
+    expect(hintMarkdown(card)).toBe(t('card.reply_actions.model_empty_relay_pin', undefined, loc));
+    const rendered = JSON.stringify(card);
+    expect(rendered).toContain('/modelpin');
+    // 旧的「去终端用 /model」整句只属于通用空目录键，Relay 受管会话不应再出现。
+    expect(rendered).not.toContain(loc === 'zh' ? '在终端内使用 /model' : 'use /model inside the terminal');
+  });
+
+  it('接管 Relay 会话不继承 Bot 形态，仍走终端原生 /model 通用指引', () => {
+    const ds = relaySession();
+    ds.adoptedFrom = { cliId: 'relay' };
+    expect(resolveEmptyModelHintKey(ds)).toBe('card.reply_actions.model_empty');
+    const card = buildSessionModelPickerCard(ds, 'root', [], undefined, 'zh');
+    expect(hintMarkdown(card)).toBe(t('card.reply_actions.model_empty', undefined, 'zh'));
+    expect(JSON.stringify(card)).toContain('在终端内使用 /model');
+    expect(JSON.stringify(card)).not.toContain('/modelpin');
+  });
+
+  it('customModelsOnly 空名单优先走自定义空列表指引', () => {
+    const ds = relaySession();
+    bot.customModelsOnly = true;
+    bot.customModels = [];
+    expect(resolveEmptyModelHintKey(ds)).toBe('card.reply_actions.custom_models_empty');
+    const card = buildSessionModelPickerCard(ds, 'root', [], undefined, 'zh');
+    expect(hintMarkdown(card)).toBe(t('card.reply_actions.custom_models_empty', undefined, 'zh'));
+  });
+
+  it('非 Relay CLI 的空目录仍用通用终端 /model 指引', () => {
+    bot.cliId = 'cursor';
+    const ds = sessionFixture();
+    ds.session.cliId = 'cursor';
+    expect(resolveEmptyModelHintKey(ds)).toBe('card.reply_actions.model_empty');
+  });
+
+  it('复现回归：Relay 配置两项 customModels 后，选择器与卡片下拉恰好列出这两项', async () => {
+    detectModelsMock.mockResolvedValue([]);
+    staticModelChoicesMock.mockReturnValue([]);
+    const ds = relaySession();
+    bot.customModels = ['model_api/seed-a', 'model_api/gateway-b'];
+
+    const choices = await sessionModelChoices(ds);
+    expect(choices).toEqual(['model_api/seed-a', 'model_api/gateway-b']);
+
+    const card = buildSessionModelPickerCard(ds, 'root', choices, undefined, 'zh');
+    expect(selectOptions(card).map((option: any) => option.value))
+      .toEqual(['model_api/seed-a', 'model_api/gateway-b']);
+  });
+
+  it('Relay 未开 customModelsOnly 时 /modelpin 接受网关公布的任意完整 ID（含 /）', () => {
+    const ds = relaySession();
+    expect(authorizeSessionPinModel(ds, 'model_api/seed-serving-20261128')).toBeNull();
+  });
+
+  it('Relay 在 customModelsOnly 下 /modelpin 授权与卡片名单同源：名单内放行、名单外拒绝', () => {
+    const ds = relaySession();
+    bot.customModelsOnly = true;
+    bot.customModels = ['model_api/seed-a', 'model_api/gateway-b'];
+    expect(authorizeSessionPinModel(ds, 'model_api/seed-a')).toBeNull();
+    expect(authorizeSessionPinModel(ds, 'model_api/gateway-b')).toBeNull();
+    expect(authorizeSessionPinModel(ds, 'model_api/evil-gateway'))
+      .toEqual({ reason: 'model_not_in_custom_picker' });
+  });
+
+  it('Cursor 等非 Claude 选择键在 customModelsOnly 下同样按 Bot 名单约束 /modelpin', () => {
+    bot.cliId = 'cursor';
+    bot.customModelsOnly = true;
+    bot.customModels = ['cursor-model-a'];
+    const ds = sessionFixture();
+    ds.session.cliId = 'cursor';
+    expect(authorizeSessionPinModel(ds, 'cursor-model-a')).toBeNull();
+    expect(authorizeSessionPinModel(ds, 'other-gateway-model'))
+      .toEqual({ reason: 'model_not_in_custom_picker' });
+  });
+
+  it('接管的 Relay 会话即使 Bot 开了 customModelsOnly 也不套用 Bot 名单（沿用 adopt 边界）', () => {
+    const ds = relaySession();
+    bot.customModelsOnly = true;
+    bot.customModels = ['model_api/seed-a'];
+    ds.adoptedFrom = { cliId: 'relay' };
+    expect(authorizeSessionPinModel(ds, 'model_api/anything-else')).toBeNull();
   });
 });

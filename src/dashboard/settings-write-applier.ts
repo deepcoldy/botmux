@@ -47,6 +47,7 @@ import { expandHomePath } from '../utils/working-dir.js';
 import { canonicalScheduleBotGrant, isScheduleBotGrant, overlappingScheduleBotGrants } from '../core/schedule-bot-grant.js';
 import { normalizePromptCacheConfig, type PromptCacheConfig } from '../services/prompt-cache-policy.js';
 import { normalizeProviderRecoveryConfig, type ProviderRecoveryConfig } from '../services/provider-recovery-policy.js';
+import { normalizeExecutionConcurrencyConfig, type ExecutionConcurrencyConfig } from '../core/execution-capacity-policy.js';
 import { isLocalDevInstall } from '../utils/install-info.js';
 import { isAutoUpdateSupportedInstall } from '../utils/global-install.js';
 import { isValidTimeZone } from '../utils/timezone.js';
@@ -61,10 +62,16 @@ export interface ResolvedDashboardSettingsView {
   groupNamePrefix: string;
   /** Whether new groups @-mention their owner with the "group is ready" notice. Default ON. */
   groupOwnerNotice: boolean;
+  /** Machine-wide default for bot-to-bot serial queueing (#4583). Default ON;
+   *  only an explicit stored `false` shows the switch off. Per-bot
+   *  `botToBotSerialInput` tri-state overrides it. */
+  botToBotSerialInput: boolean;
   worktreeRoot: string;
   /** User-owned per-brand OpenAPI origins; empty string means unset. */
   larkOpenApiBaseUrls?: { feishu: string; lark: string };
   publicReadOnly: boolean;
+  /** Default-OFF switch: local TCP peers auto-resolve as legacy owner. */
+  trustLocalPeer: boolean;
   openTerminalInFeishu: boolean;
   taskProgressInCard: boolean;
   taskProgressMinSteps: number;
@@ -150,6 +157,8 @@ export interface ResolvedDashboardSettingsView {
    *  `ephemeral`) and whether their handoffs carry the initiator's identity
    *  (default off). */
   workflow: { enabled: boolean; nodeExecutor?: 'ephemeral' | 'bot'; handoffIdentity?: boolean };
+  /** Machine-wide execution admission defaults; null = not configured (off). */
+  executionConcurrency: ExecutionConcurrencyConfig | null;
   /** Machine-wide Claude Code prompt-cache default (TTL + idle keep-alive);
    *  null = not configured (off). Bots override it field by field. */
   promptCache: PromptCacheConfig | null;
@@ -312,8 +321,10 @@ export type ApplySettingsWriteResult =
 export type ApplySettingsWriteError =
   | 'invalid_groupNamePrefix'
   | 'invalid_groupOwnerNotice'
+  | 'invalid_botToBotSerialInput'
   | 'invalid_worktreeRoot'
   | 'invalid_publicReadOnly'
+  | 'invalid_trustLocalPeer'
   | 'invalid_openTerminalInFeishu'
   | 'invalid_taskProgressInCard'
   | 'invalid_taskProgressMinSteps'
@@ -374,6 +385,7 @@ export type ApplySettingsWriteError =
   | 'invalid_workflow_enabled'
   | 'invalid_workflow_nodeExecutor'
   | 'invalid_workflow_handoffIdentity'
+  | 'invalid_executionConcurrency'
   | 'invalid_promptCache'
   | 'invalid_providerRecovery'
   | 'invalid_sessionCleanup'
@@ -533,6 +545,18 @@ export async function applySettingsWrite(
     groupOwnerNoticePatch = obj.groupOwnerNotice ? null : false;
   }
 
+  // Bot-to-bot serial queue global default (#4583 companion switch). Same
+  // default-ON storage convention: an explicit `false` persists, `true`
+  // removes the top-level key so untouched installs keep the legacy behaviour
+  // and a future default change still reaches them.
+  let botToBotSerialInputPatch: false | null | undefined;
+  if ('botToBotSerialInput' in obj) {
+    if (typeof obj.botToBotSerialInput !== 'boolean') {
+      return { ok: false, error: 'invalid_botToBotSerialInput' };
+    }
+    botToBotSerialInputPatch = obj.botToBotSerialInput ? null : false;
+  }
+
   // The directory must already exist: a typo would otherwise have the next
   // `git worktree add` create it, on whatever disk holds its nearest parent.
   // Unwritable would fail every later `git worktree add`.
@@ -558,6 +582,12 @@ export async function applySettingsWrite(
       return { ok: false, error: 'invalid_publicReadOnly' };
     }
     patch.publicReadOnly = obj.publicReadOnly;
+  }
+  if ('trustLocalPeer' in obj) {
+    if (typeof obj.trustLocalPeer !== 'boolean') {
+      return { ok: false, error: 'invalid_trustLocalPeer' };
+    }
+    patch.trustLocalPeer = obj.trustLocalPeer;
   }
   if ('openTerminalInFeishu' in obj) {
     if (typeof obj.openTerminalInFeishu !== 'boolean') {
@@ -991,6 +1021,16 @@ export async function applySettingsWrite(
     touched = true;
   }
 
+  if ('executionConcurrency' in obj) {
+    // The form replaces the complete visible global layer; null clears it.
+    let next: ExecutionConcurrencyConfig | undefined;
+    try { next = normalizeExecutionConcurrencyConfig(obj.executionConcurrency); } catch {
+      return { ok: false, error: 'invalid_executionConcurrency' };
+    }
+    deps.mergeGlobalConfig({ executionConcurrency: next ?? null });
+    touched = true;
+  }
+
   if ('multiTopic' in obj) {
     const raw = obj.multiTopic;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -1179,6 +1219,11 @@ export async function applySettingsWrite(
 
   if (groupOwnerNoticePatch !== undefined) {
     deps.mergeGlobalConfig({ groupOwnerNotice: groupOwnerNoticePatch });
+    touched = true;
+  }
+
+  if (botToBotSerialInputPatch !== undefined) {
+    deps.mergeGlobalConfig({ botToBotSerialInput: botToBotSerialInputPatch });
     touched = true;
   }
 

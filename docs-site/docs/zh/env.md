@@ -161,6 +161,7 @@
 | `~/.botmux/logs/` | 后台进程日志，也可以用 `botmux logs` 查看 |
 | `~/.botmux/bin/botmux` | 全局 `botmux` 命令的入口脚本（自动写入） |
 | `~/.botmux/lark-scopes.json` | 推荐申请的飞书权限完整清单（setup 时写出，复制后到开放平台批量导入） |
+| `~/.botmux/lark-scopes.lark.json` | Lark 国际版可导入的权限清单（去掉 Lark 后台批量导入不接受的权限；Lark bot 的 setup 列出手动配置步骤时写出） |
 | `~/.botmux/.dashboard-port` | Dashboard 实际监听的端口 |
 | `~/.botmux/.dashboard-secret` | Dashboard 签名密钥（权限 0600，不要外传） |
 | `~/.botmux/audit/` | Dashboard 终端接管审计日志 |

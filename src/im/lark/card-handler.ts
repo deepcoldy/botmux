@@ -141,7 +141,7 @@ import { sessionReasoningControl, updateCodexCliEffort, topicReasoningControl, s
 import { reconcileResumedStreamingCard } from '../../core/resume-streaming-card.js';
 import { cancelQueuedCardCommand, deliverCardCommand, queueCardCommand } from '../../core/card-command-queue.js';
 import { getSessionWorkingDir, buildNewTopicCliInput, getAvailableBots, persistStreamCardState, resumeSession, rememberLastCliInput, ensureSessionWhiteboard } from '../../core/session-manager.js';
-import { markInitialUserTurnPending } from '../../core/initial-user-turn.js';
+import { claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from '../../core/initial-user-turn.js';
 import { publishAttentionPatch, publishClosedSessionPatch, announcePendingRepoSession } from '../../core/session-activity.js';
 import { fallbackTurnId, rehomeReplyTargetState, inheritTurnReplyRouting } from '../../core/reply-target.js';
 import { sendWorkerIpc } from '../../core/worker-ipc.js';
@@ -227,6 +227,8 @@ export interface CardHandlerDeps {
   /** 定时任务身份认领卡的「认领 / 改为我认领 / 重新执行」。authority 记录与调度器由
    *  daemon 单点持有；操作人身份与 canOperate 在 core/schedule-identity-claim 里校验。 */
   scheduleIdentityClaimCardAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
+  /** Provider-neutral external actor authorization cards. */
+  externalAuthorizationCardAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
   /** 授权成功后重放之前被拦截的消息，让用户无需再 @ 一遍。 */
   replayGrantedMessage?: (data: any, larkAppId: string) => void;
   /** 把 passthrough 命令（如 /compact）透传到仍存活的会话。由 daemon 接线到
@@ -861,6 +863,8 @@ export async function commitRepoSelection(
 
   if (ds.pendingRepo) {
     const targetSessionId = ds.session.sessionId;
+    let claimedInitialUserTurn = false;
+    let initialUserTurnAccepted = false;
     ds.pendingRepoCommitInFlight = true;
     try {
       const started = await withBotTurnMutation(ds.larkAppId, async () => {
@@ -919,6 +923,9 @@ export async function commitRepoSelection(
       // `/repo` path in command-handler's forkPendingCli.
       const emptyStart = !pendingRawInput && !hasBufferedInput;
       if (!pendingRawInput || hasBufferedInput) ensureSessionWhiteboard(ds);
+      // Claim exactly when this commit will construct an opening. Raw cold start
+      // may carry that opening as pendingFollowUpInput on the same accepted fork.
+      if (hasBufferedInput) claimedInitialUserTurn = claimInitialUserTurn(ds);
       const wrappedInput = hasBufferedInput
         ? buildNewTopicCliInput(
             pendingPrompt,
@@ -998,14 +1005,16 @@ export async function commitRepoSelection(
           selfBot.botOpenId,
         ));
       }
-      forkWorker(
+      const forkAccepted = forkWorker(
         ds,
         prompt,
         !emptyStart && !pendingRawInput && pendingTurnId ? {
           turnId: pendingTurnId,
           ...(ds.pendingTrustedCaller ? { trustedCaller: ds.pendingTrustedCaller } : {}),
         } : false,
-      );
+      ) !== false;
+      if (!forkAccepted) return false;
+      initialUserTurnAccepted = true;
       ds.pendingRepo = false;
       // A queued activation owns the route through its adapter-level ACK. Every
       // buffer below was synchronously folded into prompt N and is safe to clear;
@@ -1077,6 +1086,7 @@ export async function commitRepoSelection(
       logger.info(`[${tag(ds)}] Repo selected: ${dirPath}, spawning CLI`);
       return true;
     } finally {
+      if (claimedInitialUserTurn && !initialUserTurnAccepted) releaseInitialUserTurn(ds);
       ds.pendingRepoCommitInFlight = false;
     }
   } else {
@@ -1740,6 +1750,30 @@ function substituteToggleRejection(content: string, ctx: SubstituteToggleNoticeC
   };
 }
 
+/**
+ * Builder argument for the shared More-Actions pin control on a card rebuilt
+ * by a click handler. The pin callback only succeeds on the message that is
+ * the session's current live streaming card in a stable identity state — the
+ * `pin_more_actions` branch re-proves `cardMessageId === ds.streamCardId`,
+ * the card nonce, `CARD_POSTING_SENTINEL` and `isStreamingCardParkedOrPending`.
+ * A rebuild returned as the callback card (or written via updateMessage) for a
+ * clicked historical message or a parked/pending card transition therefore
+ * must pass `undefined`: `buildStreamingCard` then omits the pin button and
+ * keeps the panel collapsed, so the rebuilt card never shows a pin button
+ * whose clicks can only be rejected. Returns the persisted boolean for the
+ * stable live card, `undefined` otherwise (fail-closed).
+ */
+export function clickedCardMoreActionsPinned(
+  ds: DaemonSession | undefined,
+  cardMessageId: string | undefined,
+): boolean | undefined {
+  if (!ds || !cardMessageId || cardMessageId !== ds.streamCardId) return undefined;
+  if (ds.streamCardId === CARD_POSTING_SENTINEL || isStreamingCardParkedOrPending(ds)) {
+    return undefined;
+  }
+  return ds.session.streamMoreActionsPinned === true;
+}
+
 export async function handleCardAction(input: unknown, deps: CardHandlerDeps, larkAppId?: string): Promise<any> {
   const data = normalizeCardActionData(input);
   logCardActionDiagnostics('handler', input, data);
@@ -1767,6 +1801,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       `[card] app=${larkAppId ?? '?'} op=${data?.operator?.open_id ?? '?'} ` +
       `action=${value?.action ?? action?.option ?? '?'} root=${value?.root_id ?? '?'}`,
     );
+  }
+
+  if (value?.action?.startsWith('external_actor_authorization_') && deps.externalAuthorizationCardAction && larkAppId) {
+    return deps.externalAuthorizationCardAction(data, larkAppId);
   }
 
   // Check ALLOWED_USERS for sensitive actions.
@@ -2967,7 +3005,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         if (pickerData.generation !== defaultPickerGeneration(larkAppId, current.config)) return {};
         return { card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, models, current.config.model, loc,
           refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly,
-          current.config.cliConfigDir ?? '', replaceBuiltIn)) } };
+          current.config.cliConfigDir ?? '', replaceBuiltIn, pickerData.modelLabels)) } };
       }
       const d = getConfigCardData(larkAppId, modelChoicesFor(getBot(larkAppId)));
       return d ? { card: { type: 'raw' as const, data: JSON.parse(buildConfigCard(d, loc)) } } : {};
@@ -3177,7 +3215,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (!pickerData) {
         return { toast: { type: pickerNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText}${pickerNote}` } };
       }
-      const { models: choices, load, customModelsOnly, cliConfigDir: dataCliConfigDir, replaceBuiltIn } = pickerData;
+      const { models: choices, load, customModelsOnly, cliConfigDir: dataCliConfigDir, replaceBuiltIn, modelLabels } = pickerData;
       if (defaultModelSelectionKey(larkAppId) !== cardSelectionKey || !botAcceptsLaunchModel(current.config)
         || !current.resolvedAllowedUsers.includes(operatorOpenId)
         || dataCliConfigDir !== (current.config.cliConfigDir ?? '')) {
@@ -3186,7 +3224,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return { toast: { type: pickerNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText}${pickerNote}` },
         card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, choices, current.config.model, loc,
           cardSelectionKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly,
-          current.config.cliConfigDir ?? '', replaceBuiltIn)) } };
+          current.config.cliConfigDir ?? '', replaceBuiltIn, modelLabels)) } };
     }
     const fieldNote = await agentManagedNoteSuffix(larkAppId, spec.key, loc);
     return { toast: { type: fieldNote ? 'info' : 'success', content: `✓ ${spec.key} = ${r.newText}${fieldNote}` }, ...(await reRender()) };
@@ -3540,7 +3578,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     let candidates = getCachedAdoptCandidates(rootId, Date.now());
     if (!candidates) {
       const { discoverResumableSessionsForBot, ADOPT_RESUME_LIMIT } = await import('../../core/command-handler.js');
-      const adoptBotEnv = botCfg.cliId === 'atomcode'
+      const adoptBotEnv = (botCfg.cliId === 'atomcode' || botCfg.cliId === 'qodercli')
         ? resolveAtomcodeAdoptEnv(process.env, botCfg, ds.session)
         : undefined;
       candidates = await collectAdoptCandidates(
@@ -3640,10 +3678,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const liveSessionIds = snapshot
         ? (snapshot.liveSessionIds ?? collectLiveSessionIds(snapshot.sessions))
         : undefined;
-      const adoptBotEnv = botCfg.cliId === 'atomcode'
+      const adoptBotEnv = (botCfg.cliId === 'atomcode' || botCfg.cliId === 'qodercli')
         ? resolveAtomcodeAdoptEnv(process.env, botCfg, ds.session)
         : undefined;
-      const resumable = botCfg.cliId === 'atomcode'
+      const resumable = (botCfg.cliId === 'atomcode' || botCfg.cliId === 'qodercli')
         ? await discoverResumableSessionsForBot(
             botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds, adoptBotEnv, cliSessionId,
           )
@@ -4127,7 +4165,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (changingModel && actionType !== pickerAction) return warning('card.session_settings.stale');
       const selected = typeof action?.option === 'string' ? action.option : '';
       const selection = await sessionModelPickerData(ds, { includeLoad: false });
-      const { models } = selection;
+      const { models, modelLabels: selectionModelLabels } = selection;
       const mutation = await tryWithBotTurnMutation(ds.larkAppId, 1000, () => {
         const current = getSessionByActionValue(activeSessions, rootId, ds.larkAppId, value.session_id, actionType);
         const currentConfig = getBot(ds.larkAppId).config;
@@ -4181,7 +4219,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       };
       if (!selection.isCurrent()) return feedback;
       const card = buildSessionModelPickerCard(ds, rootId, models, ds.activeModel ?? ds.session.model, loc, pickerAction,
-        undefined, privateRecipient);
+        undefined, privateRecipient, selectionModelLabels);
       if (!privateRecipient) return { ...feedback, card: { type: 'raw' as const, data: JSON.parse(card) } };
       const refreshVersion = claudeSettingsPickerVersion(ds);
       return { ...feedback, afterAck: async () => {
@@ -4234,12 +4272,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (!mutation.acquired) return warning('card.effort.busy');
       if (mutation.value !== 'saved') return warning(mutation.value === 'stale' ? 'card.topic_effort.stale' : `card.effort.${mutation.value}`);
       if (requested) return { toast: { type: 'info', content: t('card.topic_effort.restart_in_progress', undefined, loc) } };
-      const { models, load } = await sessionModelPickerData(ds);
+      const { models, load, modelLabels } = await sessionModelPickerData(ds);
       if (getSessionByActionValue(activeSessions, rootId, ds.larkAppId, value.session_id, actionType) !== ds
         || !canOperate(ds.larkAppId, ds.chatId, operatorOpenId)) return warning('card.topic_effort.stale');
       return { toast: { type: 'success', content: t('card.topic_effort.saved', undefined, loc) },
         card: { type: 'raw' as const, data: JSON.parse(buildSessionModelPickerCard(ds, rootId, models,
-          ds.activeModel ?? ds.session.model, loc, 'session_model_pick', load)) } };
+          ds.activeModel ?? ds.session.model, loc, 'session_model_pick', load, undefined, modelLabels)) } };
     }
 
     if (actionType === 'set_reasoning_effort') {
@@ -4842,6 +4880,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+          undefined,
+          clickedCardMoreActionsPinned(ds, cardMessageId),
+          getBot(ds.larkAppId).config,
         );
         scheduleCardPatch(ds, cardJson);
       }
@@ -5622,6 +5663,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+          undefined,
+          // Historical/frozen clicked messages are repainted in place but are
+          // not ds.streamCardId: omit the pin control (the helper also covers
+          // the nonce-mismatch frozen case via the message identity check).
+          clickedCardMoreActionsPinned(ds, cardMessageId),
+          getBot(ds.larkAppId).config,
         );
         return { cardJson, unavailable };
       };
@@ -5761,6 +5808,36 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return;
     }
 
+    // Native header clicks are local to each viewer. Only this explicit
+    // operator action changes the default shared by future card refreshes.
+    if (actionType === 'pin_more_actions') {
+      const loc = localeForBot(larkAppId);
+      if (!ds || coordinationModeIsPrimary() || ds.session.status !== 'active'
+        || !resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config)
+        || !larkTransportEnabled({ chatId: ds.chatId, apiOnly: getBot(ds.larkAppId).config.apiOnly })
+        || isSessionTransferring(ds) || !ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL || isStreamingCardParkedOrPending(ds)
+        || cardMessageId !== ds.streamCardId || !ds.streamCardNonce || value?.card_nonce !== ds.streamCardNonce
+        || value.session_id !== ds.session.sessionId || (value.desired !== 'open' && value.desired !== 'closed')) {
+        return { toast: { type: 'warning', content: t('card.action.more_panel_unavailable', undefined, loc) } };
+      }
+      const pinned = value.desired === 'open';
+      if ((ds.session.streamMoreActionsPinned === true) !== pinned) {
+        const previous = ds.session.streamMoreActionsPinned;
+        ds.session.streamMoreActionsPinned = pinned;
+        try { sessionStore.updateSession(ds.session); }
+        catch {
+          if (previous === undefined) delete ds.session.streamMoreActionsPinned;
+          else ds.session.streamMoreActionsPinned = previous;
+          return { toast: { type: 'warning', content: t('card.action.more_panel_save_failed', undefined, loc) } };
+        }
+      }
+      const card = buildStreamingCardJson(ds);
+      if (scheduleCardPatch(ds, card, undefined, { userInitiated: true })) {
+        return { toast: { type: 'info', content: t('toast.action_received_bg', undefined, loc) } };
+      }
+      return { toast: { type: 'info', content: t('card.action.more_panel_saved', undefined, loc) } };
+    }
+
     // Terminal-key grid expand/collapse. Pure daemon render state — no worker
     // IPC, unlike display toggles: apply the state the clicked card asked for,
     // persist it, then PATCH the live card through the same serialized queue.
@@ -5865,6 +5942,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+          undefined,
+          clickedCardMoreActionsPinned(ds, cardMessageId),
+          getBot(ds.larkAppId).config,
         );
         if (cardMessageId && cardMessageId !== ds.streamCardId) {
           updateMessage(ds.larkAppId, cardMessageId, cardJson).catch(err =>
@@ -5981,6 +6061,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+          undefined,
+          clickedCardMoreActionsPinned(ds, cardMessageId),
+          getBot(ds.larkAppId).config,
         );
         return {
           toast: { type: 'success', content: t('card.action.stop_sent', { cliName: sessionCliDisplayName(ds) }, locDs) },
@@ -6017,7 +6100,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // the model as an ordinary user message. Refuse here too, so the button path can
       // never reopen a channel the router deliberately closed.
       const compactCliId = sessionCliId(ds);
-      const isAcpCompact = compactCliId === 'minimax' || compactCliId === 'atomcode';
+      const isAcpCompact = compactCliId === 'minimax' || compactCliId === 'atomcode' || compactCliId === 'qodercli';
       if (!cliSupportsCompactAction(compactCliId, { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
         return { toast: { type: 'warning', content: t('card.action.compact_unsupported', undefined, locDs) } };
       }
@@ -6414,6 +6497,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+          undefined,
+          clickedCardMoreActionsPinned(ds, cardMessageId),
+          getBot(ds.larkAppId).config,
         );
         try { return JSON.parse(cardJson); } catch { /* fall through */ }
       }

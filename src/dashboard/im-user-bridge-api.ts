@@ -13,11 +13,25 @@ import { readGlobalConfig } from '../global-config.js';
 import { resolveEffectivePluginIds } from '../core/plugins/effective.js';
 import { isValidPluginId, normalizePluginIdList } from '../core/plugins/ids.js';
 import {
+  isValidImUserBridgeEmojiMediaKey,
   isValidImUserBridgePlatform,
+  parseImUserBridgeAttachments,
+  PLUGIN_IM_USER_BRIDGE_ATTACHMENT_REQUEST_MAX_BYTES,
+  PLUGIN_IM_USER_BRIDGE_MAX_EMOJIS,
+  PLUGIN_IM_USER_BRIDGE_MAX_MEMBER_LIMIT,
+  PLUGIN_IM_USER_BRIDGE_MAX_MEMBER_QUERY_LENGTH,
+  PLUGIN_IM_USER_BRIDGE_MAX_MENTIONS,
   PLUGIN_IM_USER_BRIDGE_MAX_TEXT_LENGTH,
+  PLUGIN_IM_USER_BRIDGE_MAX_TITLE_LENGTH,
   sanitizeBridgeText,
+  type ImUserBridgeAttachment,
+  type ImUserBridgeEditorType,
+  type ImUserBridgeEmoji,
+  type ImUserBridgeMembersRequest,
+  type ImUserBridgeMention,
   type ImUserBridgeMentionBot,
   type ImUserBridgeMessageAnchor,
+  type ImUserBridgeReactRequest,
   type ImUserBridgeSendRequest,
 } from '../core/plugins/im-user-bridge/protocol.js';
 import {
@@ -45,15 +59,25 @@ import { logger } from '../utils/logger.js';
 
 const DEFAULT_PLATFORM = 'lark';
 const MAX_SEND_BODY_BYTES = 32 * 1024;
+const MAX_SEND_WITH_ATTACHMENTS_BODY_BYTES = PLUGIN_IM_USER_BRIDGE_ATTACHMENT_REQUEST_MAX_BYTES;
 const ROOT_ANCHOR_CACHE_TTL_MS = 5 * 60_000;
 const ROOT_ANCHOR_CACHE_MAX_ENTRIES = 256;
 const ROOT_ANCHOR_FETCH_TIMEOUT_MS = 2_500;
 const REPLY_TARGET_VERIFY_TIMEOUT_MS = 2_500;
 const SEND_AS_USER_TOTAL_DEADLINE_MS = 18_000;
+const SEND_AS_USER_ATTACHMENTS_TOTAL_DEADLINE_MS = 42_000;
+const SEND_AS_USER_PROXY_TIMEOUT_MS = 20_000;
+const SEND_AS_USER_ATTACHMENTS_PROXY_TIMEOUT_MS = 45_000;
+const REACT_AS_USER_TOTAL_DEADLINE_MS = 13_000;
+const REACT_AS_USER_PROXY_TIMEOUT_MS = 15_000;
+const MEMBERS_TOTAL_DEADLINE_MS = 13_000;
+const MEMBERS_PROXY_TIMEOUT_MS = 15_000;
+const BRIDGE_OPERATION_PROXY_TIMEOUT_MS = 12_000;
 const MIN_SEND_RESERVE_FOR_ANCHOR_MS = 3_000;
 const MIN_USER_PROFILE_BUDGET_MS = 200;
 const CHAT_MODE_FETCH_TIMEOUT_MS = 2_000;
 const SAFE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const SAFE_EMOJI_TYPE_RE = /^[A-Za-z0-9_+-]{1,64}$/;
 
 /**
  * Target-routing fields that are strictly host-authoritative. A client body
@@ -65,6 +89,7 @@ const FORBIDDEN_TARGET_OVERRIDE_FIELDS: ReadonlySet<string> = new Set([
   'scope',
   'rootMessageId',
   'rootMessageAnchor',
+  'messageAnchor',
   'sessionId',
   'appId',
   'larkAppId',
@@ -127,8 +152,10 @@ export interface ImUserBridgeApiDeps {
     rootMessageId: string,
     options?: { timeoutMs?: number; signal?: AbortSignal },
   ) => Promise<ImUserBridgeMessageAnchor | undefined>;
-  /** End-to-end deadline for `POST /api/sessions/:id/send-as-user` (default 18s, below Dashboard's 20s proxy timeout). */
+  /** End-to-end deadline for send-as-user. Text stays at 18s; attachment sends use a separate bounded budget. */
   sendDeadlineMs?: number;
+  /** End-to-end deadline for `POST /api/sessions/:id/react-as-user` (default 13s). */
+  reactDeadlineMs?: number;
   readBody?: (req: IncomingMessage, maxBytes: number) => Promise<unknown>;
   forbiddenPorts?: () => ReadonlySet<number>;
   log?: {
@@ -141,6 +168,11 @@ export interface ImUserBridgeApiDeps {
 
 export interface ParsedSendAsUserInput {
   text: string;
+  editorType?: ImUserBridgeEditorType;
+  title?: string;
+  mentions?: ImUserBridgeMention[];
+  emojis?: ImUserBridgeEmoji[];
+  attachments?: ImUserBridgeAttachment[];
   mentionBot?: boolean;
   replyToMessageId?: string;
   replyToAnchor?: ImUserBridgeMessageAnchor;
@@ -148,8 +180,30 @@ export interface ParsedSendAsUserInput {
   clientRequestId?: string;
 }
 
+export interface ParsedReactAsUserInput {
+  messageId: string;
+  emojiType: string;
+  action: 'add' | 'remove';
+  bridgePluginId?: string;
+}
+
 export type ParseSendAsUserInputResult =
   | { ok: true; value: ParsedSendAsUserInput }
+  | { ok: false; status: 400; code: string; message: string };
+
+export type ParseReactAsUserInputResult =
+  | { ok: true; value: ParsedReactAsUserInput }
+  | { ok: false; status: 400; code: string; message: string };
+
+export interface ParsedImUserBridgeMembersInput {
+  sessionId: string;
+  pluginId?: string;
+  q?: string;
+  limit?: number;
+}
+
+export type ParseImUserBridgeMembersInputResult =
+  | { ok: true; value: ParsedImUserBridgeMembersInput }
   | { ok: false; status: 400; code: string; message: string };
 
 interface RootAnchorCacheEntry {
@@ -186,7 +240,10 @@ class BodyTooLargeError extends Error {
   }
 }
 
-async function readBoundedJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
+async function readBoundedJsonBodyWithSize(
+  req: IncomingMessage,
+  maxBytes: number,
+): Promise<{ value: unknown; byteLength: number }> {
   const contentLength = Number(req.headers['content-length']);
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
     throw new BodyTooLargeError();
@@ -202,8 +259,12 @@ async function readBoundedJsonBody(req: IncomingMessage, maxBytes: number): Prom
     chunks.push(buf);
   }
   const text = Buffer.concat(chunks, total).toString('utf8').trim();
-  if (!text) return {};
-  return JSON.parse(text);
+  if (!text) return { value: {}, byteLength: total };
+  return { value: JSON.parse(text), byteLength: total };
+}
+
+async function readBoundedJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
+  return (await readBoundedJsonBodyWithSize(req, maxBytes)).value;
 }
 
 function parseOptionalMessageAnchor(raw: unknown): ImUserBridgeMessageAnchor | null {
@@ -232,6 +293,24 @@ function parseOptionalMessageAnchor(raw: unknown): ImUserBridgeMessageAnchor | n
   return anchor;
 }
 
+function attachmentValidationMessage(code: string): string {
+  switch (code) {
+    case 'too_many_attachments': return '附件数量超过上限（最多 5 个，且不得超过插件声明的上限）';
+    case 'attachment_too_large': return '附件超过单张图片或单个文件的大小上限';
+    case 'attachments_total_too_large': return '附件解码后的总大小不能超过 25 MiB';
+    case 'invalid_attachment_name': return '附件文件名不能为空，且不能包含路径、控制字符或超过 255 个字符';
+    case 'invalid_attachment_mime_type': return '附件 MIME 类型无效，图片附件必须使用 image/* 类型';
+    case 'invalid_attachment_base64': return '附件内容必须为不含 data: 前缀的标准 base64';
+    case 'invalid_attachment_size': return '附件 size 必须与实际解码字节数一致';
+    case 'invalid_attachment_dimensions': return '图片尺寸必须为合理的正整数';
+    case 'attachment_image_unsupported': return '该桥接插件未声明发图片能力';
+    case 'attachment_file_unsupported': return '该桥接插件未声明传文件能力';
+    case 'invalid_attachment_inline_id': return 'inlineId 仅可用于图片，且必须是标准 RFC-4122 UUID（36 位，形如 123e4567-e89b-42d3-a456-426614174000）';
+    case 'attachment_inline_image_unsupported': return '该桥接插件未声明支持内联图片';
+    default: return '附件格式无效';
+  }
+}
+
 export function parseSendAsUserClientBody(raw: unknown): ParseSendAsUserInputResult {
   if (!isPlainObject(raw)) {
     return { ok: false, status: 400, code: 'invalid_body', message: '请求体必须为 JSON 对象' };
@@ -248,6 +327,18 @@ export function parseSendAsUserClientBody(raw: unknown): ParseSendAsUserInputRes
     }
   }
 
+  const parsedAttachments = parseImUserBridgeAttachments(raw.attachments);
+  if (!parsedAttachments.ok) {
+    return {
+      ok: false,
+      status: 400,
+      code: parsedAttachments.code,
+      message: attachmentValidationMessage(parsedAttachments.code),
+    };
+  }
+  const attachments = parsedAttachments.value;
+  const hasAttachments = (attachments?.length ?? 0) > 0;
+
   if (typeof raw.text !== 'string') {
     return { ok: false, status: 400, code: 'empty_text', message: '消息内容不能为空' };
   }
@@ -255,7 +346,7 @@ export function parseSendAsUserClientBody(raw: unknown): ParseSendAsUserInputRes
     return { ok: false, status: 400, code: 'invalid_text', message: '消息内容包含非法控制字符' };
   }
   const trimmed = raw.text.trim();
-  if (!trimmed) {
+  if (!trimmed && !hasAttachments) {
     return { ok: false, status: 400, code: 'empty_text', message: '消息内容不能为空' };
   }
   if (Array.from(trimmed).length > PLUGIN_IM_USER_BRIDGE_MAX_TEXT_LENGTH) {
@@ -265,6 +356,70 @@ export function parseSendAsUserClientBody(raw: unknown): ParseSendAsUserInputRes
       code: 'text_too_long',
       message: `消息内容超过最大长度限制（${PLUGIN_IM_USER_BRIDGE_MAX_TEXT_LENGTH} 字符）`,
     };
+  }
+
+  let editorType: ImUserBridgeEditorType | undefined;
+  if (raw.editorType !== undefined) {
+    if (raw.editorType !== 'simple' && raw.editorType !== 'rich' && raw.editorType !== 'markdown' && raw.editorType !== 'post') {
+      return { ok: false, status: 400, code: 'invalid_editor_type', message: 'editorType 格式非法' };
+    }
+    editorType = raw.editorType;
+  }
+
+  let title: string | undefined;
+  if (raw.title !== undefined) {
+    if (typeof raw.title !== 'string') {
+      return { ok: false, status: 400, code: 'invalid_title', message: 'title 必须为字符串' };
+    }
+    title = raw.title.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+    if (Array.from(title).length > PLUGIN_IM_USER_BRIDGE_MAX_TITLE_LENGTH) {
+      return { ok: false, status: 400, code: 'title_too_long', message: 'title 不能超过 256 个字符' };
+    }
+  }
+
+  const cleanComposerString = (value: unknown): string | undefined => {
+    if (typeof value !== 'string') return undefined;
+    const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+    if (!cleaned || Array.from(cleaned).length > 128) return undefined;
+    return cleaned;
+  };
+
+  let mentions: ImUserBridgeMention[] | undefined;
+  if (raw.mentions !== undefined) {
+    if (!Array.isArray(raw.mentions) || raw.mentions.length > PLUGIN_IM_USER_BRIDGE_MAX_MENTIONS) {
+      return { ok: false, status: 400, code: 'invalid_mentions', message: 'mentions 最多支持 50 项' };
+    }
+    mentions = [];
+    for (const entry of raw.mentions) {
+      if (!isPlainObject(entry)) {
+        return { ok: false, status: 400, code: 'invalid_mention', message: 'mention 格式非法' };
+      }
+      const id = cleanComposerString(entry.id);
+      const name = cleanComposerString(entry.name);
+      if (!id || !name || (entry.isAll !== undefined && typeof entry.isAll !== 'boolean')) {
+        return { ok: false, status: 400, code: 'invalid_mention', message: 'mention 格式非法' };
+      }
+      mentions.push({ id, name, ...(entry.isAll !== undefined ? { isAll: entry.isAll } : {}) });
+    }
+  }
+
+  let emojis: ImUserBridgeEmoji[] | undefined;
+  if (raw.emojis !== undefined) {
+    if (!Array.isArray(raw.emojis) || raw.emojis.length > PLUGIN_IM_USER_BRIDGE_MAX_EMOJIS) {
+      return { ok: false, status: 400, code: 'invalid_emojis', message: 'emojis 最多支持 100 项' };
+    }
+    emojis = [];
+    for (const entry of raw.emojis) {
+      if (!isPlainObject(entry)) {
+        return { ok: false, status: 400, code: 'invalid_emoji', message: 'emoji 格式非法' };
+      }
+      const key = cleanComposerString(entry.key);
+      const label = cleanComposerString(entry.label);
+      if (!key || !label) {
+        return { ok: false, status: 400, code: 'invalid_emoji', message: 'emoji 格式非法' };
+      }
+      emojis.push({ key, label });
+    }
   }
 
   let mentionBot: boolean | undefined;
@@ -332,11 +487,123 @@ export function parseSendAsUserClientBody(raw: unknown): ParseSendAsUserInputRes
     ok: true,
     value: {
       text: trimmed,
+      ...(editorType !== undefined ? { editorType } : {}),
+      ...(title !== undefined ? { title } : {}),
+      ...(mentions !== undefined ? { mentions } : {}),
+      ...(emojis !== undefined ? { emojis } : {}),
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
       ...(mentionBot !== undefined ? { mentionBot } : {}),
       ...(replyToMessageId ? { replyToMessageId } : {}),
       ...(replyToAnchor ? { replyToAnchor } : {}),
       ...(bridgePluginId ? { bridgePluginId } : {}),
       ...(clientRequestId ? { clientRequestId } : {}),
+    },
+  };
+}
+
+export function parseReactAsUserClientBody(raw: unknown): ParseReactAsUserInputResult {
+  if (!isPlainObject(raw)) {
+    return { ok: false, status: 400, code: 'invalid_body', message: '请求体必须为 JSON 对象' };
+  }
+  for (const key of Object.keys(raw)) {
+    if (FORBIDDEN_TARGET_OVERRIDE_FIELDS.has(key) && raw[key] !== undefined) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'forbidden_target_override',
+        message: '不允许客户端覆盖回应目标字段',
+      };
+    }
+  }
+  if (typeof raw.messageId !== 'string') {
+    return { ok: false, status: 400, code: 'invalid_message_id', message: 'messageId 格式非法' };
+  }
+  const messageId = raw.messageId.trim();
+  if (!messageId.startsWith('om_') || !SAFE_ID_RE.test(messageId)) {
+    return { ok: false, status: 400, code: 'invalid_message_id', message: 'messageId 格式非法' };
+  }
+  if (typeof raw.emojiType !== 'string') {
+    return { ok: false, status: 400, code: 'invalid_emoji_type', message: 'emojiType 格式非法' };
+  }
+  const emojiType = raw.emojiType.trim();
+  if (!SAFE_EMOJI_TYPE_RE.test(emojiType)) {
+    return { ok: false, status: 400, code: 'invalid_emoji_type', message: 'emojiType 格式非法' };
+  }
+  const action = raw.action ?? 'add';
+  if (action !== 'add' && action !== 'remove') {
+    return { ok: false, status: 400, code: 'invalid_react_action', message: 'action 仅支持 add 或 remove' };
+  }
+  let bridgePluginId: string | undefined;
+  if (raw.bridgePluginId !== undefined) {
+    if (typeof raw.bridgePluginId !== 'string' || !isValidPluginId(raw.bridgePluginId.trim())) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'invalid_bridge_plugin_id',
+        message: 'bridgePluginId 格式非法',
+      };
+    }
+    bridgePluginId = raw.bridgePluginId.trim();
+  }
+  return {
+    ok: true,
+    value: {
+      messageId,
+      emojiType,
+      action,
+      ...(bridgePluginId ? { bridgePluginId } : {}),
+    },
+  };
+}
+
+export function parseImUserBridgeMembersClientBody(raw: unknown): ParseImUserBridgeMembersInputResult {
+  if (!isPlainObject(raw)) {
+    return { ok: false, status: 400, code: 'invalid_body', message: '请求体必须为 JSON 对象' };
+  }
+  const allowedFields = new Set(['sessionId', 'pluginId', 'q', 'limit']);
+  if (Object.keys(raw).some(key => !allowedFields.has(key))) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'forbidden_target_override',
+      message: '成员查询目标只能由所属会话确定，且请求体不能包含未知字段',
+    };
+  }
+  if (typeof raw.sessionId !== 'string') {
+    return { ok: false, status: 400, code: 'invalid_session_id', message: 'sessionId 格式非法' };
+  }
+  const sessionId = raw.sessionId.trim();
+  if (!sessionId || sessionId.length > 256 || /[\u0000-\u001f\u007f]/.test(sessionId)) {
+    return { ok: false, status: 400, code: 'invalid_session_id', message: 'sessionId 格式非法' };
+  }
+  let pluginId: string | undefined;
+  if (raw.pluginId !== undefined) {
+    if (typeof raw.pluginId !== 'string' || !isValidPluginId(raw.pluginId.trim())) {
+      return { ok: false, status: 400, code: 'invalid_bridge_plugin_id', message: 'pluginId 格式非法' };
+    }
+    pluginId = raw.pluginId.trim();
+  }
+  let q: string | undefined;
+  if (raw.q !== undefined) {
+    if (typeof raw.q !== 'string') {
+      return { ok: false, status: 400, code: 'invalid_member_query', message: 'q 必须为字符串' };
+    }
+    q = sanitizeBridgeText(raw.q, PLUGIN_IM_USER_BRIDGE_MAX_MEMBER_QUERY_LENGTH);
+  }
+  let limit: number | undefined;
+  if (raw.limit !== undefined) {
+    if (typeof raw.limit !== 'number' || !Number.isFinite(raw.limit)) {
+      return { ok: false, status: 400, code: 'invalid_member_limit', message: 'limit 必须为有限数字' };
+    }
+    limit = Math.min(PLUGIN_IM_USER_BRIDGE_MAX_MEMBER_LIMIT, Math.max(1, Math.floor(raw.limit)));
+  }
+  return {
+    ok: true,
+    value: {
+      sessionId,
+      ...(pluginId ? { pluginId } : {}),
+      ...(q ? { q } : {}),
+      ...(limit !== undefined ? { limit } : {}),
     },
   };
 }
@@ -498,6 +765,31 @@ function extractThreadIdFromDetail(detail: any): string | null {
   return null;
 }
 
+function extractMessageAnchorFromDetail(detail: any): ImUserBridgeMessageAnchor | undefined {
+  const item = detail?.items?.[0];
+  if (!item) return undefined;
+  try {
+    const parsed = parseApiMessage(item);
+    const createTimeMsRaw = Number(parsed.createTime ?? item.create_time);
+    const createTimeMs = Number.isFinite(createTimeMsRaw) && createTimeMsRaw > 0
+      ? Math.floor(createTimeMsRaw)
+      : undefined;
+    const senderName = sanitizeBridgeText(parsed.senderName, 128);
+    const collapsed = typeof parsed.content === 'string'
+      ? parsed.content.replace(/\s+/g, ' ').trim()
+      : '';
+    const textSnippet = sanitizeBridgeText(collapsed, 200);
+    const anchor: ImUserBridgeMessageAnchor = {
+      ...(createTimeMs !== undefined ? { createTimeMs } : {}),
+      ...(senderName ? { senderName } : {}),
+      ...(textSnippet ? { textSnippet } : {}),
+    };
+    return Object.keys(anchor).length > 0 ? anchor : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 async function verifyReplyTargetInSession(params: {
   appId: string;
   replyToMessageId: string;
@@ -510,7 +802,10 @@ async function verifyReplyTargetInSession(params: {
   now: () => number;
   fetchMessageDetail: NonNullable<ImUserBridgeApiDeps['fetchMessageDetail']>;
   fetchMessageThreadId: NonNullable<ImUserBridgeApiDeps['fetchMessageThreadId']>;
-}): Promise<{ ok: true } | { ok: false; kind: 'not_in_session' | 'deadline' }> {
+}): Promise<
+  | { ok: true; anchor?: ImUserBridgeMessageAnchor }
+  | { ok: false; kind: 'not_in_session' | 'deadline' }
+> {
   const isParentDeadlineExpired = () =>
     params.parentSignal.aborted || params.now() >= params.parentDeadlineAt;
 
@@ -523,7 +818,15 @@ async function verifyReplyTargetInSession(params: {
 
   const verifyDeadlineAt = Math.min(params.now() + params.timeoutMs, params.parentDeadlineAt);
   const remainingVerifyMs = () => Math.max(0, verifyDeadlineAt - params.now());
-  const { controller, cleanup } = createSubDeadlineController(params.timeoutMs, params.parentSignal);
+  // Arm the sub-deadline with the *truncated* remaining window rather than the
+  // caller's budget: the caller computed timeoutMs before the body/target
+  // resolution awaits, so passing it verbatim can schedule the sub-timer a
+  // millisecond past the effective verify deadline.
+  const verifyBudgetMs = remainingVerifyMs();
+  if (verifyBudgetMs <= 0 || isParentDeadlineExpired()) {
+    return { ok: false, kind: 'deadline' };
+  }
+  const { controller, cleanup } = createSubDeadlineController(verifyBudgetMs, params.parentSignal);
   try {
     const detail = await raceWithSignal(
       params.fetchMessageDetail(params.appId, params.replyToMessageId, {
@@ -551,6 +854,7 @@ async function verifyReplyTargetInSession(params: {
     if (typeof item.chat_id !== 'string' || item.chat_id !== params.chatId) {
       return { ok: false, kind: 'not_in_session' };
     }
+    const anchor = extractMessageAnchorFromDetail(detail);
     if (params.scope === 'thread') {
       if (!params.rootMessageId) {
         return { ok: false, kind: 'not_in_session' };
@@ -562,7 +866,7 @@ async function verifyReplyTargetInSession(params: {
         if (rootId && rootId !== params.rootMessageId) {
           return { ok: false, kind: 'not_in_session' };
         }
-        return { ok: true };
+        return { ok: true, ...(anchor ? { anchor } : {}) };
       }
 
       // Authoritative Lark thread membership signal is `thread_id` (`omt_...`).
@@ -578,7 +882,11 @@ async function verifyReplyTargetInSession(params: {
       if (isParentDeadlineExpired()) return { ok: false, kind: 'deadline' };
       const rootResolveBudgetMs = remainingVerifyMs();
       if (rootResolveBudgetMs <= 0) {
-        return { ok: false, kind: isParentDeadlineExpired() ? 'deadline' : 'not_in_session' };
+        // The verify window is exhausted before the root-thread lookup starts.
+        // Whether the cap is the verify sub-budget itself or the parent
+        // deadline, this is a deadline expiry, not evidence that the target
+        // is outside the session (#4309 review R2).
+        return { ok: false, kind: 'deadline' };
       }
 
       const rootThreadId = await raceWithSignal(
@@ -593,9 +901,17 @@ async function verifyReplyTargetInSession(params: {
         return { ok: false, kind: 'not_in_session' };
       }
     }
-    return { ok: true };
+    return { ok: true, ...(anchor ? { anchor } : {}) };
   } catch {
-    if (isParentDeadlineExpired()) return { ok: false, kind: 'deadline' };
+    // The verification controller aborts only from its own budget timer or from
+    // the parent deadline signal; both are end-to-end deadline expiries. Its
+    // timer can fire a moment before the parent's wall-clock predicate flips
+    // (integer-ms clock rounding / timer ordering under load), so checking only
+    // isParentDeadlineExpired() would misclassify that timeout as
+    // not_in_session and answer 400 instead of 504 (#4309).
+    if (isParentDeadlineExpired() || controller.signal.aborted) {
+      return { ok: false, kind: 'deadline' };
+    }
     return { ok: false, kind: 'not_in_session' };
   } finally {
     cleanup();
@@ -832,6 +1148,30 @@ async function resolveSessionTarget(
   };
 }
 
+function messageVerificationFetchers(deps: ImUserBridgeApiDeps): {
+  fetchMessageDetail: NonNullable<ImUserBridgeApiDeps['fetchMessageDetail']>;
+  fetchMessageThreadId: NonNullable<ImUserBridgeApiDeps['fetchMessageThreadId']>;
+} {
+  const fetchMessageDetail = deps.fetchMessageDetail ?? getMessageDetail;
+  const fetchMessageThreadId: NonNullable<ImUserBridgeApiDeps['fetchMessageThreadId']> =
+    deps.fetchMessageThreadId
+    ?? (deps.fetchMessageDetail
+      ? async (a, id, opts) => {
+          try {
+            const detail = await deps.fetchMessageDetail!(a, id, {
+              userCardContent: false,
+              ...opts,
+            });
+            return extractThreadIdFromDetail(detail);
+          } catch (err) {
+            if (opts?.signal?.aborted) throw err;
+            return null;
+          }
+        }
+      : getMessageThreadId);
+  return { fetchMessageDetail, fetchMessageThreadId };
+}
+
 function getGateway(deps: ImUserBridgeApiDeps): ImUserBridgeGateway {
   return deps.gateway ?? createImUserBridgeGateway({
     forbiddenPorts: deps.forbiddenPorts,
@@ -904,19 +1244,20 @@ export async function handleSendAsUserRequest(
   const log = deps.log ?? logger;
   const now = deps.now ?? Date.now;
   const startedAt = now();
-  const totalDeadlineMs = typeof deps.sendDeadlineMs === 'number'
+  const requestedDeadlineMs = typeof deps.sendDeadlineMs === 'number'
     && Number.isFinite(deps.sendDeadlineMs)
     && deps.sendDeadlineMs > 0
-    ? Math.min(SEND_AS_USER_TOTAL_DEADLINE_MS, Math.floor(deps.sendDeadlineMs))
-    : SEND_AS_USER_TOTAL_DEADLINE_MS;
-  const deadlineAt = startedAt + totalDeadlineMs;
+    ? Math.floor(deps.sendDeadlineMs)
+    : undefined;
+  let totalDeadlineMs = Math.min(
+    SEND_AS_USER_TOTAL_DEADLINE_MS,
+    requestedDeadlineMs ?? SEND_AS_USER_TOTAL_DEADLINE_MS,
+  );
+  let deadlineAt = startedAt + totalDeadlineMs;
   const remainingBudgetMs = () => Math.max(0, deadlineAt - now());
 
   const deadlineController = new AbortController();
-  const deadlineTimer = setTimeout(() => {
-    deadlineController.abort(new DOMException('send_as_user_deadline_exceeded', 'AbortError'));
-  }, totalDeadlineMs);
-  deadlineTimer.unref?.();
+  let deadlineTimer: NodeJS.Timeout | undefined;
   const onClientDisconnect = () => {
     if (!res.writableEnded) {
       deadlineController.abort(new DOMException('client_disconnected', 'AbortError'));
@@ -926,9 +1267,16 @@ export async function handleSendAsUserRequest(
 
   try {
     let rawBody: unknown;
+    let rawBodyBytes = 0;
     try {
-      const readBody = deps.readBody ?? readBoundedJsonBody;
-      rawBody = await readBody(req, MAX_SEND_BODY_BYTES);
+      if (deps.readBody) {
+        rawBody = await deps.readBody(req, MAX_SEND_WITH_ATTACHMENTS_BODY_BYTES);
+        rawBodyBytes = Buffer.byteLength(JSON.stringify(rawBody) ?? '');
+      } else {
+        const read = await readBoundedJsonBodyWithSize(req, MAX_SEND_WITH_ATTACHMENTS_BODY_BYTES);
+        rawBody = read.value;
+        rawBodyBytes = read.byteLength;
+      }
     } catch (error) {
       if (error instanceof BodyTooLargeError || (error instanceof Error && error.message === 'body_too_large')) {
         writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' });
@@ -948,6 +1296,22 @@ export async function handleSendAsUserRequest(
       });
       return;
     }
+    const hasAttachments = (parsedInput.value.attachments?.length ?? 0) > 0;
+    if (!hasAttachments && rawBodyBytes > MAX_SEND_BODY_BYTES) {
+      writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '纯文本请求体过大' });
+      return;
+    }
+    totalDeadlineMs = Math.min(
+      hasAttachments ? SEND_AS_USER_ATTACHMENTS_TOTAL_DEADLINE_MS : SEND_AS_USER_TOTAL_DEADLINE_MS,
+      requestedDeadlineMs ?? (hasAttachments
+        ? SEND_AS_USER_ATTACHMENTS_TOTAL_DEADLINE_MS
+        : SEND_AS_USER_TOTAL_DEADLINE_MS),
+    );
+    deadlineAt = startedAt + totalDeadlineMs;
+    deadlineTimer = setTimeout(() => {
+      deadlineController.abort(new DOMException('send_as_user_deadline_exceeded', 'AbortError'));
+    }, totalDeadlineMs);
+    deadlineTimer.unref?.();
 
     const target = await resolveSessionTarget(sessionId, DEFAULT_PLATFORM, deps, {
       allowChatModeNetwork: false,
@@ -969,23 +1333,7 @@ export async function handleSendAsUserRequest(
     const scope = target.scope;
     const rootMessageId = target.rootMessageId;
     const textLength = Array.from(parsedInput.value.text).length;
-    const fetchMessageDetail = deps.fetchMessageDetail ?? getMessageDetail;
-    const fetchMessageThreadId: NonNullable<ImUserBridgeApiDeps['fetchMessageThreadId']> =
-      deps.fetchMessageThreadId
-      ?? (deps.fetchMessageDetail
-        ? async (a, id, opts) => {
-            try {
-              const detail = await deps.fetchMessageDetail!(a, id, {
-                userCardContent: false,
-                ...opts,
-              });
-              return extractThreadIdFromDetail(detail);
-            } catch (err) {
-              if (opts?.signal?.aborted) throw err;
-              return null;
-            }
-          }
-        : getMessageThreadId);
+    const { fetchMessageDetail, fetchMessageThreadId } = messageVerificationFetchers(deps);
 
     const failDeadline = (pluginId?: string) => {
       const durationMs = Math.max(0, now() - startedAt);
@@ -1007,6 +1355,7 @@ export async function handleSendAsUserRequest(
       return;
     }
 
+    let verifiedReplyAnchor: ImUserBridgeMessageAnchor | undefined;
     if (parsedInput.value.replyToMessageId) {
       const verifyBudgetMs = Math.min(REPLY_TARGET_VERIFY_TIMEOUT_MS, remainingBudgetMs());
       const verified = await verifyReplyTargetInSession({
@@ -1035,6 +1384,7 @@ export async function handleSendAsUserRequest(
         });
         return;
       }
+      verifiedReplyAnchor = verified.anchor;
     }
 
     if (deadlineController.signal.aborted || remainingBudgetMs() <= 0) {
@@ -1087,6 +1437,9 @@ export async function handleSendAsUserRequest(
       appId,
     };
 
+    const replyToAnchor = verifiedReplyAnchor || parsedInput.value.replyToAnchor
+      ? { ...parsedInput.value.replyToAnchor, ...verifiedReplyAnchor }
+      : undefined;
     const sendPayload: ImUserBridgeSendRequest = {
       platform: DEFAULT_PLATFORM,
       sessionId,
@@ -1095,8 +1448,13 @@ export async function handleSendAsUserRequest(
       ...(scope === 'thread' && rootMessageId ? { rootMessageId } : {}),
       ...(rootMessageAnchor ? { rootMessageAnchor } : {}),
       ...(parsedInput.value.replyToMessageId ? { replyToMessageId: parsedInput.value.replyToMessageId } : {}),
-      ...(parsedInput.value.replyToAnchor ? { replyToAnchor: parsedInput.value.replyToAnchor } : {}),
+      ...(replyToAnchor ? { replyToAnchor } : {}),
       text: parsedInput.value.text,
+      ...(parsedInput.value.editorType !== undefined ? { editorType: parsedInput.value.editorType } : {}),
+      ...(parsedInput.value.title !== undefined ? { title: parsedInput.value.title } : {}),
+      ...(parsedInput.value.mentions !== undefined ? { mentions: parsedInput.value.mentions } : {}),
+      ...(parsedInput.value.emojis !== undefined ? { emojis: parsedInput.value.emojis } : {}),
+      ...(parsedInput.value.attachments ? { attachments: parsedInput.value.attachments } : {}),
       mentionBot,
       ...(parsedInput.value.clientRequestId ? { clientRequestId: parsedInput.value.clientRequestId } : {}),
     };
@@ -1154,6 +1512,391 @@ export async function handleSendAsUserRequest(
   }
 }
 
+export async function handleReactAsUserRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  sessionId: string,
+  deps: ImUserBridgeApiDeps = {},
+): Promise<void> {
+  const log = deps.log ?? logger;
+  const now = deps.now ?? Date.now;
+  const startedAt = now();
+  const requestedDeadlineMs = typeof deps.reactDeadlineMs === 'number'
+    && Number.isFinite(deps.reactDeadlineMs)
+    && deps.reactDeadlineMs > 0
+    ? Math.floor(deps.reactDeadlineMs)
+    : REACT_AS_USER_TOTAL_DEADLINE_MS;
+  const totalDeadlineMs = Math.min(REACT_AS_USER_TOTAL_DEADLINE_MS, requestedDeadlineMs);
+  const deadlineAt = startedAt + totalDeadlineMs;
+  const remainingBudgetMs = () => Math.max(0, deadlineAt - now());
+  const deadlineController = new AbortController();
+  const deadlineTimer = setTimeout(() => {
+    deadlineController.abort(new DOMException('react_as_user_deadline_exceeded', 'AbortError'));
+  }, totalDeadlineMs);
+  deadlineTimer.unref?.();
+  const onClientDisconnect = () => {
+    if (!res.writableEnded) {
+      deadlineController.abort(new DOMException('client_disconnected', 'AbortError'));
+    }
+  };
+  res.on('close', onClientDisconnect);
+
+  try {
+    let rawBody: unknown;
+    try {
+      const readBody = deps.readBody ?? readBoundedJsonBody;
+      rawBody = await readBody(req, MAX_SEND_BODY_BYTES);
+    } catch (error) {
+      if (error instanceof BodyTooLargeError || (error instanceof Error && error.message === 'body_too_large')) {
+        writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' });
+        return;
+      }
+      writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' });
+      return;
+    }
+    const parsedInput = parseReactAsUserClientBody(rawBody);
+    if (!parsedInput.ok) {
+      writeJson(res, parsedInput.status, {
+        ok: false,
+        code: parsedInput.code,
+        error: parsedInput.code,
+        message: parsedInput.message,
+      });
+      return;
+    }
+
+    const target = await resolveSessionTarget(sessionId, DEFAULT_PLATFORM, deps, {
+      allowChatModeNetwork: false,
+    });
+    if (!target.supported) {
+      const status = target.reason === 'session_not_found' ? 404 : 422;
+      const code = target.reason ?? 'session_not_supported';
+      writeJson(res, status, {
+        ok: false,
+        code,
+        error: code,
+        message: status === 404 ? '会话不存在' : '当前会话不支持以真人身份添加表情回应',
+      });
+      return;
+    }
+    const appId = target.appId!;
+    const chatId = target.chatId!;
+    const scope = target.scope;
+    const rootMessageId = target.rootMessageId;
+    const failDeadline = (pluginId?: string) => {
+      log.warn(
+        `[im-user-bridge] action=react-as-user status=error sessionId=${sessionId} appId=${appId} `
+        + `chatId=${chatId} pluginId=${pluginId ?? '-'} reactAction=${parsedInput.value.action} `
+        + `code=plugin_im_user_bridge_timeout httpStatus=504`,
+      );
+      writeJson(res, 504, {
+        ok: false,
+        code: 'plugin_im_user_bridge_timeout',
+        error: 'plugin_im_user_bridge_timeout',
+        message: '表情回应超时，已中止本次请求',
+      });
+    };
+    if (deadlineController.signal.aborted || remainingBudgetMs() <= 0) {
+      failDeadline();
+      return;
+    }
+
+    const { fetchMessageDetail, fetchMessageThreadId } = messageVerificationFetchers(deps);
+    const verified = await verifyReplyTargetInSession({
+      appId,
+      replyToMessageId: parsedInput.value.messageId,
+      chatId,
+      scope,
+      rootMessageId,
+      timeoutMs: Math.min(REPLY_TARGET_VERIFY_TIMEOUT_MS, remainingBudgetMs()),
+      parentDeadlineAt: deadlineAt,
+      parentSignal: deadlineController.signal,
+      now,
+      fetchMessageDetail,
+      fetchMessageThreadId,
+    });
+    if (!verified.ok) {
+      if (verified.kind === 'deadline') {
+        failDeadline();
+        return;
+      }
+      writeJson(res, 400, {
+        ok: false,
+        code: 'react_target_not_in_session',
+        error: 'react_target_not_in_session',
+        message: '指定的表情回应目标消息不属于当前会话或无法校验',
+      });
+      return;
+    }
+    const reactBudgetMs = remainingBudgetMs();
+    if (deadlineController.signal.aborted || reactBudgetMs <= 0) {
+      failDeadline();
+      return;
+    }
+
+    const payload: ImUserBridgeReactRequest = {
+      platform: DEFAULT_PLATFORM,
+      chatId,
+      messageId: parsedInput.value.messageId,
+      ...(verified.anchor ? { messageAnchor: verified.anchor } : {}),
+      emojiType: parsedInput.value.emojiType,
+      action: parsedInput.value.action,
+    };
+    const resolveEnabled = deps.resolveEnabledPluginIds ?? defaultResolveEnabledBridgePluginIds;
+    const outcome = await getGateway(deps).react(DEFAULT_PLATFORM, payload, {
+      enabledPluginIds: resolveEnabled(appId),
+      bridgePluginId: parsedInput.value.bridgePluginId,
+      signal: deadlineController.signal,
+      timeoutMs: reactBudgetMs,
+    });
+    if (deadlineController.signal.aborted) {
+      failDeadline(outcome.pluginId);
+      return;
+    }
+    if (outcome.ok) {
+      log.info(
+        `[im-user-bridge] action=react-as-user status=ok sessionId=${sessionId} appId=${appId} `
+        + `chatId=${chatId} pluginId=${outcome.pluginId} reactAction=${parsedInput.value.action} `
+        + `messageId=${parsedInput.value.messageId}`,
+      );
+      writeJson(res, 200, { ok: true, pluginId: outcome.pluginId });
+      return;
+    }
+    log.warn(
+      `[im-user-bridge] action=react-as-user status=error sessionId=${sessionId} appId=${appId} `
+      + `chatId=${chatId} pluginId=${outcome.pluginId ?? '-'} reactAction=${parsedInput.value.action} `
+      + `code=${outcome.code} httpStatus=${outcome.status}`,
+    );
+    writeJson(res, outcome.status, {
+      ok: false,
+      code: outcome.code,
+      error: outcome.code,
+      message: outcome.message,
+      ...(outcome.candidates ? { candidates: outcome.candidates } : {}),
+    });
+  } finally {
+    clearTimeout(deadlineTimer);
+    res.off('close', onClientDisconnect);
+  }
+}
+
+export async function handleImUserBridgeMembersRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: ImUserBridgeApiDeps = {},
+): Promise<void> {
+  const now = deps.now ?? Date.now;
+  const startedAt = now();
+  const deadlineController = new AbortController();
+  const deadlineTimer = setTimeout(() => {
+    deadlineController.abort(new DOMException('members_deadline_exceeded', 'AbortError'));
+  }, MEMBERS_TOTAL_DEADLINE_MS);
+  deadlineTimer.unref?.();
+  const onClientDisconnect = () => {
+    if (!res.writableEnded) deadlineController.abort(new DOMException('client_disconnected', 'AbortError'));
+  };
+  res.on('close', onClientDisconnect);
+  try {
+    let rawBody: unknown;
+    try {
+      rawBody = await (deps.readBody ?? readBoundedJsonBody)(req, MAX_SEND_BODY_BYTES);
+    } catch (error) {
+      if (error instanceof BodyTooLargeError || (error instanceof Error && error.message === 'body_too_large')) {
+        writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' });
+      } else {
+        writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' });
+      }
+      return;
+    }
+    const parsed = parseImUserBridgeMembersClientBody(rawBody);
+    if (!parsed.ok) {
+      writeJson(res, parsed.status, { ok: false, code: parsed.code, error: parsed.code, message: parsed.message });
+      return;
+    }
+    const target = await resolveSessionTarget(parsed.value.sessionId, DEFAULT_PLATFORM, deps, {
+      allowChatModeNetwork: true,
+    });
+    if (!target.supported) {
+      const status = target.reason === 'session_not_found' ? 404 : 422;
+      const code = target.reason ?? 'session_not_supported';
+      writeJson(res, status, {
+        ok: false,
+        code,
+        error: code,
+        message: status === 404 ? '会话不存在' : '当前会话不支持查询成员',
+      });
+      return;
+    }
+    if (!target.chatType) {
+      writeJson(res, 422, {
+        ok: false,
+        code: 'chat_type_unavailable',
+        error: 'chat_type_unavailable',
+        message: '无法权威确定会话类型',
+      });
+      return;
+    }
+    const appId = target.appId!;
+    const payload: ImUserBridgeMembersRequest = {
+      platform: DEFAULT_PLATFORM,
+      sessionId: parsed.value.sessionId,
+      chatId: target.chatId!,
+      scope: target.scope,
+      chatType: target.chatType,
+      ...(parsed.value.q ? { q: parsed.value.q } : {}),
+      ...(parsed.value.limit !== undefined ? { limit: parsed.value.limit } : {}),
+    };
+    const resolveEnabled = deps.resolveEnabledPluginIds ?? defaultResolveEnabledBridgePluginIds;
+    const outcome = await getGateway(deps).members(DEFAULT_PLATFORM, payload, {
+      enabledPluginIds: resolveEnabled(appId),
+      bridgePluginId: parsed.value.pluginId,
+      signal: deadlineController.signal,
+      timeoutMs: Math.max(0, MEMBERS_TOTAL_DEADLINE_MS - (now() - startedAt)),
+    });
+    if (deadlineController.signal.aborted && !res.writableEnded) {
+      writeJson(res, 504, {
+        ok: false,
+        code: 'plugin_im_user_bridge_timeout',
+        error: 'plugin_im_user_bridge_timeout',
+        message: '成员查询超时',
+      });
+      return;
+    }
+    if (outcome.ok) {
+      writeJson(res, 200, outcome.result);
+      return;
+    }
+    writeJson(res, outcome.status, {
+      ok: false,
+      code: outcome.code,
+      error: outcome.code,
+      message: outcome.message,
+      ...(outcome.candidates ? { candidates: outcome.candidates } : {}),
+    });
+  } finally {
+    clearTimeout(deadlineTimer);
+    res.off('close', onClientDisconnect);
+  }
+}
+
+function parseBridgeOperationQuery(url: URL): { platform: string; pluginId?: string } | { error: string } {
+  const platform = url.searchParams.get('platform')?.trim() || DEFAULT_PLATFORM;
+  if (!isValidImUserBridgePlatform(platform)) return { error: 'invalid_platform' };
+  const rawPluginId = url.searchParams.get('pluginId')?.trim();
+  if (rawPluginId && !isValidPluginId(rawPluginId)) return { error: 'invalid_bridge_plugin_id' };
+  return { platform, ...(rawPluginId ? { pluginId: rawPluginId } : {}) };
+}
+
+function createLocalBridgeOperationDeadline(res: ServerResponse): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException('bridge_operation_deadline_exceeded', 'AbortError'));
+  }, BRIDGE_OPERATION_PROXY_TIMEOUT_MS);
+  timer.unref?.();
+  const onClose = () => {
+    if (!res.writableEnded) controller.abort(new DOMException('client_disconnected', 'AbortError'));
+  };
+  res.on('close', onClose);
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      res.off('close', onClose);
+    },
+  };
+}
+
+export async function handleImUserBridgeEmojisRequest(
+  _req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  deps: ImUserBridgeApiDeps = {},
+): Promise<void> {
+  const query = parseBridgeOperationQuery(url);
+  if ('error' in query) {
+    writeJson(res, 400, { ok: false, code: query.error, error: query.error, message: '查询参数格式非法' });
+    return;
+  }
+  const deadline = createLocalBridgeOperationDeadline(res);
+  try {
+    const resolveEnabled = deps.resolveEnabledPluginIds ?? defaultResolveEnabledBridgePluginIds;
+    const outcome = await getGateway(deps).emojis(query.platform, {
+      enabledPluginIds: resolveEnabled(),
+      bridgePluginId: query.pluginId,
+      signal: deadline.signal,
+      timeoutMs: BRIDGE_OPERATION_PROXY_TIMEOUT_MS,
+    });
+    if (outcome.ok) {
+      writeJson(res, 200, outcome.result);
+      return;
+    }
+    writeJson(res, outcome.status, {
+      ok: false,
+      code: outcome.code,
+      error: outcome.code,
+      message: outcome.message,
+      ...(outcome.candidates ? { candidates: outcome.candidates } : {}),
+    });
+  } finally {
+    deadline.cleanup();
+  }
+}
+
+export async function handleImUserBridgeEmojiMediaRequest(
+  _req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  deps: ImUserBridgeApiDeps = {},
+): Promise<void> {
+  const query = parseBridgeOperationQuery(url);
+  if ('error' in query) {
+    writeJson(res, 400, { ok: false, code: query.error, error: query.error, message: '查询参数格式非法' });
+    return;
+  }
+  const key = url.searchParams.get('key');
+  if (!isValidImUserBridgeEmojiMediaKey(key)) {
+    writeJson(res, 400, {
+      ok: false,
+      code: 'invalid_emoji_media_key',
+      error: 'invalid_emoji_media_key',
+      message: '表情媒体 key 格式非法',
+    });
+    return;
+  }
+  const deadline = createLocalBridgeOperationDeadline(res);
+  try {
+    const resolveEnabled = deps.resolveEnabledPluginIds ?? defaultResolveEnabledBridgePluginIds;
+    const outcome = await getGateway(deps).emojiMedia(query.platform, key, {
+      enabledPluginIds: resolveEnabled(),
+      bridgePluginId: query.pluginId,
+      signal: deadline.signal,
+      timeoutMs: BRIDGE_OPERATION_PROXY_TIMEOUT_MS,
+    });
+    if (outcome.ok) {
+      res.writeHead(200, {
+        'content-type': outcome.result.contentType,
+        'content-length': String(outcome.result.bytes.byteLength),
+        'cache-control': 'private, max-age=86400',
+        'x-content-type-options': 'nosniff',
+      });
+      res.end(outcome.result.bytes);
+      return;
+    }
+    writeJson(res, outcome.status, {
+      ok: false,
+      code: outcome.code,
+      error: outcome.code,
+      message: outcome.message,
+      ...(outcome.candidates ? { candidates: outcome.candidates } : {}),
+    });
+  } finally {
+    deadline.cleanup();
+  }
+}
+
 export interface DashboardImUserBridgeHttpDeps {
   identity: DashboardRequestIdentity | null;
   csrfTokens: ControlCsrfTokens;
@@ -1163,10 +1906,10 @@ export interface DashboardImUserBridgeHttpDeps {
 }
 
 /**
- * Dashboard HTTP server gateway for `GET /api/im-user-bridge/status` and
- * `POST /api/sessions/:sessionId/send-as-user`. Enforces admin authority and
- * control CSRF/Origin checks before proxying session-scoped calls to the owning
- * daemon IPC server.
+ * Dashboard HTTP server gateway for bridge status/runtime operations and
+ * session-scoped send/react actions. Enforces admin authority and control
+ * CSRF/Origin checks; session-scoped member queries are proxied to the owning
+ * daemon IPC server while emoji catalog/media queries use local plugin access.
  */
 export async function handleDashboardImUserBridgeHttp(
   req: IncomingMessage,
@@ -1174,6 +1917,149 @@ export async function handleDashboardImUserBridgeHttp(
   url: URL,
   deps: DashboardImUserBridgeHttpDeps,
 ): Promise<boolean> {
+  if (url.pathname === '/api/im-user-bridge/emojis' || url.pathname === '/api/im-user-bridge/emoji-media') {
+    if (req.method !== 'GET') {
+      res.setHeader('allow', 'GET');
+      writeJson(res, 405, {
+        ok: false,
+        code: 'method_not_allowed',
+        error: 'method_not_allowed',
+        message: '仅支持 GET 请求',
+      });
+      return true;
+    }
+    if (!deps.identity || !deps.identity.canManageHost) {
+      writeJson(res, 403, {
+        ok: false,
+        code: 'admin_required',
+        error: 'admin_required',
+        message: '仅管理员可查询用户身份桥接表情',
+      });
+      return true;
+    }
+    const originState = controlRequestOriginState(req.headers);
+    if (
+      originState === 'foreign'
+      || (originState === 'unknown' && req.headers.referer && !refererMatchesHost(req.headers))
+    ) {
+      writeJson(res, 403, {
+        ok: false,
+        code: 'control_origin_forbidden',
+        error: 'control_origin_forbidden',
+        message: '拒绝跨站来源请求',
+      });
+      return true;
+    }
+    if (url.pathname.endsWith('/emoji-media')) {
+      await handleImUserBridgeEmojiMediaRequest(req, res, url, deps.statusDeps);
+    } else {
+      await handleImUserBridgeEmojisRequest(req, res, url, deps.statusDeps);
+    }
+    return true;
+  }
+
+  if (url.pathname === '/api/im-user-bridge/members') {
+    if (req.method !== 'POST') {
+      res.setHeader('allow', 'POST');
+      writeJson(res, 405, {
+        ok: false,
+        code: 'method_not_allowed',
+        error: 'method_not_allowed',
+        message: '仅支持 POST 请求',
+      });
+      return true;
+    }
+    if (!deps.identity || !deps.identity.canManageHost) {
+      writeJson(res, 403, {
+        ok: false,
+        code: 'admin_required',
+        error: 'admin_required',
+        message: '仅管理员可查询会话成员',
+      });
+      return true;
+    }
+    const csrfVerdict = guardControlRequest({
+      headers: req.headers,
+      authSessionId: deps.identity.authSessionId,
+      tokens: deps.csrfTokens,
+    });
+    if (!csrfVerdict.ok) {
+      writeJson(res, csrfVerdict.status, {
+        ok: false,
+        code: csrfVerdict.error,
+        error: csrfVerdict.error,
+        message: '跨站或 CSRF 校验失败，请刷新页面后重试',
+      });
+      return true;
+    }
+    let rawBody: unknown;
+    try {
+      rawBody = await readBoundedJsonBody(req, MAX_SEND_BODY_BYTES);
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) {
+        writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' });
+      } else {
+        writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' });
+      }
+      return true;
+    }
+    const parsed = parseImUserBridgeMembersClientBody(rawBody);
+    if (!parsed.ok) {
+      writeJson(res, parsed.status, { ok: false, code: parsed.code, error: parsed.code, message: parsed.message });
+      return true;
+    }
+    const owner = deps.ownerOf(parsed.value.sessionId);
+    if (!owner) {
+      writeJson(res, 404, {
+        ok: false,
+        code: 'unknown_session',
+        error: 'unknown_session',
+        message: '会话不存在',
+      });
+      return true;
+    }
+    const proxyController = new AbortController();
+    const proxyTimer = setTimeout(() => {
+      proxyController.abort(new DOMException('daemon_members_timeout', 'TimeoutError'));
+    }, MEMBERS_PROXY_TIMEOUT_MS);
+    proxyTimer.unref?.();
+    const onClientClose = () => {
+      if (!res.writableEnded) proxyController.abort(new DOMException('client_disconnected', 'AbortError'));
+    };
+    res.on('close', onClientClose);
+    if (res.destroyed || res.writableEnded) onClientClose();
+    try {
+      const upstream = await deps.proxyToDaemon(owner, '/api/im-user-bridge/members', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(parsed.value),
+        signal: proxyController.signal,
+      });
+      if (proxyController.signal.aborted || res.destroyed || res.writableEnded) return true;
+      const text = await upstream.text();
+      if (proxyController.signal.aborted || res.destroyed || res.writableEnded) return true;
+      res.writeHead(upstream.status, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      });
+      res.end(text);
+    } catch (err: any) {
+      if (res.destroyed || res.writableEnded) return true;
+      const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+      writeJson(res, timedOut ? 504 : 502, {
+        ok: false,
+        code: timedOut ? 'daemon_timeout' : 'daemon_unreachable',
+        error: timedOut ? 'daemon_timeout' : 'daemon_unreachable',
+        message: '查询会话成员失败',
+      });
+    } finally {
+      clearTimeout(proxyTimer);
+      res.off('close', onClientClose);
+    }
+    return true;
+  }
+
   if (url.pathname === '/api/im-user-bridge/status') {
     if (req.method !== 'GET') {
       res.setHeader('allow', 'GET');
@@ -1258,8 +2144,9 @@ export async function handleDashboardImUserBridgeHttp(
     return true;
   }
 
-  const sendMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/send-as-user$/);
-  if (sendMatch) {
+  const actionMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/(send-as-user|react-as-user)$/);
+  if (actionMatch) {
+    const actionKind = actionMatch[2] as 'send-as-user' | 'react-as-user';
     if (req.method !== 'POST') {
       writeJson(res, 405, {
         ok: false,
@@ -1274,7 +2161,7 @@ export async function handleDashboardImUserBridgeHttp(
         ok: false,
         code: 'admin_required',
         error: 'admin_required',
-        message: '仅管理员可使用真人身份发送消息',
+        message: actionKind === 'send-as-user' ? '仅管理员可使用真人身份发送消息' : '仅管理员可使用真人身份添加表情回应',
       });
       return true;
     }
@@ -1295,7 +2182,7 @@ export async function handleDashboardImUserBridgeHttp(
 
     let sid: string;
     try {
-      sid = decodeURIComponent(sendMatch[1]);
+      sid = decodeURIComponent(actionMatch[1]);
     } catch {
       writeJson(res, 400, {
         ok: false,
@@ -1307,8 +2194,14 @@ export async function handleDashboardImUserBridgeHttp(
     }
 
     let rawBody: unknown;
+    let rawBodyBytes = 0;
     try {
-      rawBody = await readBoundedJsonBody(req, MAX_SEND_BODY_BYTES);
+      const read = await readBoundedJsonBodyWithSize(
+        req,
+        actionKind === 'send-as-user' ? MAX_SEND_WITH_ATTACHMENTS_BODY_BYTES : MAX_SEND_BODY_BYTES,
+      );
+      rawBody = read.value;
+      rawBodyBytes = read.byteLength;
     } catch (error) {
       if (error instanceof BodyTooLargeError) {
         writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' });
@@ -1318,16 +2211,39 @@ export async function handleDashboardImUserBridgeHttp(
       return true;
     }
 
-    // Fail fast at the Dashboard edge on target tampering / empty text before touching any daemon.
-    const parsedInput = parseSendAsUserClientBody(rawBody);
-    if (!parsedInput.ok) {
-      writeJson(res, parsedInput.status, {
-        ok: false,
-        code: parsedInput.code,
-        error: parsedInput.code,
-        message: parsedInput.message,
-      });
-      return true;
+    // Fail fast at the Dashboard edge on target tampering and malformed input
+    // before touching any daemon. Text-only sends retain their original cap.
+    let parsedBody: ParsedSendAsUserInput | ParsedReactAsUserInput;
+    let hasAttachments = false;
+    if (actionKind === 'send-as-user') {
+      const parsedInput = parseSendAsUserClientBody(rawBody);
+      if (!parsedInput.ok) {
+        writeJson(res, parsedInput.status, {
+          ok: false,
+          code: parsedInput.code,
+          error: parsedInput.code,
+          message: parsedInput.message,
+        });
+        return true;
+      }
+      parsedBody = parsedInput.value;
+      hasAttachments = (parsedInput.value.attachments?.length ?? 0) > 0;
+      if (!hasAttachments && rawBodyBytes > MAX_SEND_BODY_BYTES) {
+        writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '纯文本请求体过大' });
+        return true;
+      }
+    } else {
+      const parsedInput = parseReactAsUserClientBody(rawBody);
+      if (!parsedInput.ok) {
+        writeJson(res, parsedInput.status, {
+          ok: false,
+          code: parsedInput.code,
+          error: parsedInput.code,
+          message: parsedInput.message,
+        });
+        return true;
+      }
+      parsedBody = parsedInput.value;
     }
 
     const owner = deps.ownerOf(sid);
@@ -1341,10 +2257,15 @@ export async function handleDashboardImUserBridgeHttp(
       return true;
     }
 
+    const proxyTimeoutMs = actionKind === 'react-as-user'
+      ? REACT_AS_USER_PROXY_TIMEOUT_MS
+      : hasAttachments
+        ? SEND_AS_USER_ATTACHMENTS_PROXY_TIMEOUT_MS
+        : SEND_AS_USER_PROXY_TIMEOUT_MS;
     const sendProxyController = new AbortController();
     const sendProxyTimer = setTimeout(() => {
       sendProxyController.abort(new DOMException('daemon_send_timeout', 'TimeoutError'));
-    }, 20_000);
+    }, proxyTimeoutMs);
     sendProxyTimer.unref?.();
     const onSendClientClose = () => {
       if (!res.writableEnded) {
@@ -1355,12 +2276,16 @@ export async function handleDashboardImUserBridgeHttp(
     if (res.destroyed || res.writableEnded) onSendClientClose();
 
     try {
-      const upstream = await deps.proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/send-as-user`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(parsedInput.value),
-        signal: sendProxyController.signal,
-      });
+      const upstream = await deps.proxyToDaemon(
+        owner,
+        `/api/sessions/${encodeURIComponent(sid)}/${actionKind}`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(parsedBody),
+          signal: sendProxyController.signal,
+        },
+      );
       if (sendProxyController.signal.aborted || res.destroyed || res.writableEnded) return true;
       const text = await upstream.text();
       if (sendProxyController.signal.aborted || res.destroyed || res.writableEnded) return true;
@@ -1377,7 +2302,9 @@ export async function handleDashboardImUserBridgeHttp(
         ok: false,
         code: timedOut ? 'daemon_timeout' : 'daemon_unreachable',
         error: timedOut ? 'daemon_timeout' : 'daemon_unreachable',
-        message: timedOut ? '发送超时，请检查飞书或插件状态' : '无法连接到所属 Bot 进程',
+        message: timedOut
+          ? actionKind === 'send-as-user' ? '发送超时，请检查飞书或插件状态' : '表情回应超时，请检查插件状态'
+          : '无法连接到所属 Bot 进程',
       });
     } finally {
       clearTimeout(sendProxyTimer);

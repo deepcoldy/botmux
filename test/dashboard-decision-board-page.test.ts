@@ -18,6 +18,7 @@ import { SearchableGroupPicker } from '../src/dashboard/web/searchable-group-pic
 import { ConfirmModalRoot } from '../src/dashboard/web/confirm-modal.js';
 import { pendingLeavePrompt } from '../src/dashboard/web/leave-guard.js';
 import type { BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
+import { DecisionBoardService } from '../src/core/decision-board/service.js';
 
 const zh = createDashboardTranslator('zh');
 
@@ -111,7 +112,7 @@ describe('close item UI', () => {
     serve();
     await act(async () => { renderer = TestRenderer.create(React.createElement(ItemDetailView, { appId: 'cli_a', seq: 31 })); });
     await flush();
-    expect(action('close-in-chat').children).toContain('关闭此项');
+    expect(action('close-in-chat').children).toContain(zh('decisionBoard.closeInChat'));
     await act(async () => action('close-in-chat').props.onClick());
     expect(text()).toContain(zh('decisionBoard.closeInChatBody'));
     expect(calls('POST', '/close-in-chat')).toHaveLength(0);
@@ -133,7 +134,7 @@ describe('close item UI', () => {
     serve(true);
     await act(async () => { renderer = TestRenderer.create(React.createElement(BoardSummaryView, { route: { appId: 'cli_a', view: 'all' } })); });
     for (let i = 0; i < 4; i++) await flush();
-    expect(action('close-in-chat').children).toContain('关闭此项');
+    expect(action('close-in-chat').children).toContain(zh('decisionBoard.closeInChat'));
     await act(async () => action('close-in-chat').props.onClick());
     expect(text()).toContain(zh('decisionBoard.closeInChatBody'));
     await act(async () => action('confirm-close-in-chat').props.onClick());
@@ -154,6 +155,127 @@ describe('close item UI', () => {
     expect(calls('POST', '/close-in-chat')).toHaveLength(1);
     expect(calls('POST', '/submit')).toEqual([]);
     expect(renderer!.root.findAll(n => n.type === 'button' && n.props['data-action'] === 'close-in-chat')).toEqual([]);
+  });
+});
+
+describe('all-state close and step progress UI', () => {
+  beforeEach(() => {
+    resetBoardNavMemory();
+    vi.stubGlobal('location', { hash: '#/board/cli_a/31', pathname: '/', search: '' });
+    vi.stubGlobal('history', { state: null, replaceState: () => {} });
+  });
+  const action = (name: string) => renderer!.root.find(n => n.type === 'button' && n.props['data-action'] === name);
+  const byClass = (name: string) => renderer!.root.findAll(n => typeof n.type === 'string' && String(n.props.className ?? '').split(' ').includes(name));
+
+  it.each(['decide', 'accept', 'active', 'waiting'] as const)('%s 详情都有关闭按钮，原因与默认联动子任务准确透传', async state => {
+    let posted: any;
+    let closed = false;
+    const children = [
+      { seq: 41, title: '已完成', state: 'done' as const },
+      { seq: 42, title: '进行中', state: 'active' as const },
+      { seq: 43, title: '等待中', state: 'waiting' as const },
+    ];
+    routes = (_url, init) => {
+      if (_url.endsWith('/items/31') && (init.method ?? 'GET') === 'GET') {
+        return json({ ok: true, ...detail(31, {
+          item: boardItem(31, { state: closed ? 'closed' : state }), children, childStats: { total: 3, done: 1, closed: 0 },
+        }) });
+      }
+      if (_url.endsWith('/seen')) return json({ ok: true });
+      if (_url.endsWith('/close-in-chat')) {
+        posted = JSON.parse(String(init.body)); closed = true; return json({ ok: true, item: { state: 'closed' }, duplicate: false, closedSeqs: [31, 42, 43] });
+      }
+      return json({ ok: false, error: 'unexpected' }, 404);
+    };
+    await act(async () => { renderer = TestRenderer.create(React.createElement(ItemDetailView, { appId: 'cli_a', seq: 31 })); });
+    await flush();
+    await act(async () => action('close-in-chat').props.onClick());
+    const reason = renderer!.root.find(n => n.type === 'input' && n.props['data-action'] === 'close-reason');
+    const cascade = renderer!.root.find(n => n.type === 'input' && n.props['data-action'] === 'close-children');
+    expect(cascade.props.checked).toBe(true);
+    expect(text()).toContain(zh('decisionBoard.closeChildren', { n: 2 }));
+    await act(async () => reason.props.onChange({ currentTarget: { value: '  停止推进  ' } }));
+    if (state === 'active') await act(async () => cascade.props.onChange({ currentTarget: { checked: false } }));
+    await act(async () => action('confirm-close-in-chat').props.onClick());
+    await flush();
+    expect(posted).toEqual({ baseRev: 5, confirmed: true, reason: '停止推进', closeChildren: state !== 'active' });
+    expect(calls('POST', '/submit')).toEqual([]);
+  });
+
+  it('列表渲染显式与子任务派生的分段进度条，active / waiting 行可关闭；总览也有关闭入口', async () => {
+    const items = [
+      {
+        ...boardItem(41, { state: 'active', steps: [
+          { label: '设计', status: 'done' as const }, { label: '开发', status: 'active' as const }, { label: '验收', status: 'pending' as const },
+        ] }), links: [], hasDraft: false, pendingDecisions: 0, unseen: false,
+      },
+      {
+        ...boardItem(42, { state: 'waiting', steps: undefined }), links: [], hasDraft: false, pendingDecisions: 0, unseen: false,
+        childStats: { total: 3, done: 1, closed: 1 },
+        children: [
+          { seq: 51, title: '需求', state: 'done' as const }, { seq: 52, title: '旧方案', state: 'closed' as const }, { seq: 53, title: '评审', state: 'waiting' as const },
+        ],
+      },
+    ];
+    routes = url => {
+      if (url.endsWith('/boards')) return json({ ok: true, boards: [{ larkAppId: 'cli_a', botName: 'Steward', online: true, steward: { enabled: true, ready: true } }] });
+      if (url.includes('/items?')) return json({ ok: true, view: 'all', steward: { enabled: true, ready: true }, counts: { decide: 0, active: 2, all: 2 }, items, drafts: [], batches: [] });
+      return json({ ok: false, error: 'unexpected' }, 404);
+    };
+    await act(async () => { renderer = TestRenderer.create(React.createElement(BoardSummaryView, { route: { appId: 'cli_a', view: 'all' } })); });
+    for (let i = 0; i < 4; i++) await flush();
+    const minis = byClass('dboard-step-mini');
+    expect(minis.map(n => n.props['data-step-source'])).toEqual(['explicit', 'children']);
+    expect(minis[0]!.props.title).toContain('开发');
+    const segments = renderer!.root.findAll(n => n.props['data-step-status'] && String(n.props.className ?? '').includes('dboard-step-segment'));
+    expect(segments.map(n => n.props['data-step-status'])).toEqual(['done', 'active', 'pending', 'done', 'skipped', 'blocked']);
+    expect(renderer!.root.findAll(n => n.type === 'button' && n.props['data-action'] === 'close-in-chat')).toHaveLength(2);
+
+    await act(async () => renderer!.unmount());
+    await act(async () => { renderer = TestRenderer.create(React.createElement(BoardSummaryView, { route: { appId: 'cli_a', view: 'overview' } })); });
+    for (let i = 0; i < 4; i++) await flush();
+    expect(byClass('dboard-step-mini')).toHaveLength(2);
+    expect(renderer!.root.findAll(n => n.type === 'button' && n.props['data-action'] === 'close-in-chat')).toHaveLength(2);
+  });
+
+  it('详情 Stepper 展示每步状态、备注与当前阻塞', async () => {
+    routes = url => {
+      if (url.endsWith('/items/31')) return json({ ok: true, ...detail(31, { item: boardItem(31, { state: 'active', steps: [
+        { label: '设计', status: 'done' }, { label: '开发', status: 'active', note: '补测试' }, { label: '联调', status: 'blocked', note: '等环境' },
+        { label: '验收', status: 'pending' }, { label: '旧方案', status: 'skipped' },
+      ] }) }) });
+      if (url.endsWith('/seen')) return json({ ok: true });
+      return json({ ok: false, error: 'unexpected' }, 404);
+    };
+    await act(async () => { renderer = TestRenderer.create(React.createElement(ItemDetailView, { appId: 'cli_a', seq: 31 })); });
+    await flush();
+    const panel = renderer!.root.find(n => n.type === 'section' && String(n.props.className ?? '').includes('dboard-steps'));
+    expect(panel.props['data-step-source']).toBe('explicit');
+    expect(textOf(panel)).toContain(zh('decisionBoard.stepCount', { done: 1, total: 5 }));
+    expect(textOf(panel)).toContain(zh('decisionBoard.stepCurrentBlocked', { summary: '1/5', label: '联调' }));
+    expect(textOf(panel)).toContain('补测试');
+    expect(textOf(panel)).toContain('等环境');
+    expect(renderer!.root.findAll(n => n.props['data-child-step'])).toEqual([]);
+  });
+
+  it('详情由子任务派生 Stepper，步骤节点链接到对应子任务', async () => {
+    routes = url => {
+      if (url.endsWith('/items/31')) return json({ ok: true, ...detail(31, {
+        item: boardItem(31, { state: 'active', steps: undefined }),
+        children: [{ seq: 61, title: '需求', state: 'done' }, { seq: 62, title: '开发', state: 'active' }, { seq: 63, title: '旧方案', state: 'closed' }],
+        childStats: { total: 3, done: 1, closed: 1 },
+      }) });
+      if (url.endsWith('/seen')) return json({ ok: true });
+      return json({ ok: false, error: 'unexpected' }, 404);
+    };
+    await act(async () => { renderer = TestRenderer.create(React.createElement(ItemDetailView, { appId: 'cli_a', seq: 31 })); });
+    await flush();
+    const links = renderer!.root.findAll(n => n.type === 'a' && n.props['data-child-step'] !== undefined);
+    expect(links.map(n => [n.props['data-child-step'], n.props.href])).toEqual([
+      [61, '#/board/cli_a/61'], [62, '#/board/cli_a/62'], [63, '#/board/cli_a/63'],
+    ]);
+    expect(textOf(links[1]!)).toContain('开发');
+    expect(textOf(links[1]!)).toContain(zh('decisionBoard.stepActive'));
   });
 });
 
@@ -826,14 +948,101 @@ describe('Bot config steward section', () => {
     return patchBot;
   }
 
+  it('shows the effective default DM, saves a group and clears it on return to default, and saves dispatch and worker', async () => {
+    serve();
+    const fallback = routes;
+    routes = (url, init) => url.endsWith('/boards') ? json({ ok: true, boards: [{ larkAppId: 'cli_s', online: true, steward: { enabled: true, ready: true, chatId: 'oc_owner_dm' } }] }) : fallback(url, init);
+    const patchBot = vi.fn();
+    let steward: any = { enabled: true, taskBoardCard: true };
+    const bot = () => ({ larkAppId: 'cli_s', steward } as BotDefaultsRow);
+    const bots = [bot(), { larkAppId: 'cli_worker', botName: 'Worker' } as BotDefaultsRow];
+    const update = async () => { await act(async () => renderer!.update(React.createElement(StewardSection, { bot: bot(), bots, patchBot, active: true }))); await flush(); };
+    await act(async () => { renderer = TestRenderer.create(React.createElement(StewardSection, { bot: bot(), bots, patchBot, active: true })); });
+    await flush();
+    const pickers = () => renderer!.root.findAllByType(SearchableGroupPicker);
+    expect(pickers()[0]!.props.selectedContent).toContain('oc_owner_dm');
+    expect(text()).toContain(zh('botDefaults.stewardVarsAutoHelp'));
+    await act(async () => pickers()[0]!.props.onChange('oc_1'));
+    steward = calls('PUT', '/api/bots/cli_s/steward').at(-1)!.body.steward;
+    expect(steward.chatId).toBe('oc_1');
+    await update();
+    await act(async () => pickers()[0]!.props.onChange('__steward_default__'));
+    steward = calls('PUT', '/api/bots/cli_s/steward').at(-1)!.body.steward;
+    expect(steward.chatId).toBeUndefined();
+    await update();
+    await act(async () => pickers()[1]!.props.onChange('oc_2'));
+    steward = calls('PUT', '/api/bots/cli_s/steward').at(-1)!.body.steward;
+    expect(steward.dispatchChatId).toBe('oc_2');
+    await update();
+    const worker = renderer!.root.find(n => n.type === 'select' && n.props['aria-label'] === zh('botDefaults.stewardWorker'));
+    expect(worker.findAllByType('option').map(n => n.props.value)).toEqual(['', 'cli_worker']);
+    await act(async () => worker.props.onChange({ currentTarget: { value: 'cli_worker' } }));
+    steward = calls('PUT', '/api/bots/cli_s/steward').at(-1)!.body.steward;
+    expect(steward.workerBot).toBe('cli_worker');
+    await update();
+    expect(renderer!.root.find(n => n.type === 'select' && n.props['aria-label'] === zh('botDefaults.stewardWorker')).props.value).toBe('cli_worker');
+    expect(pickers()[1]!.props.value).toBe('oc_2');
+  });
+
+  it('shows the current non-group chat without changing the group choices', async () => {
+    serve();
+    await render({ enabled: true, chatId: 'oc_private' });
+    const picker = renderer!.root.findAllByType(SearchableGroupPicker)[0]!;
+    expect(picker.props.value).toBe('oc_private');
+    expect(picker.props.selectedContent).toBe(zh('botDefaults.stewardChatCurrent', { chatId: 'oc_private' }));
+    expect(picker.props.groups.map((g: { chatId: string }) => g.chatId)).toEqual(['oc_1', 'oc_2', 'oc_private']);
+  });
+
+  it('saves the task board switch and reads it back with the other steward settings intact', async () => {
+    serve();
+    const original = { enabled: true, chatId: 'oc_private', guideMode: 'replace' as const, guideText: '派给 {{bot}}', vars: { bot: 'helper' } };
+    const patchBot = await render(original);
+    const toggle = () => renderer!.root.find(n => n.type === 'input' && n.props['data-action'] === 'toggle-steward-task-board-card');
+    expect(toggle().props.checked).toBe(false);
+    await act(async () => toggle().props.onChange({ currentTarget: { checked: true } }));
+    const saved = calls('PUT', '/api/bots/cli_s/steward').at(-1)!.body.steward;
+    expect(saved).toEqual({ ...original, taskBoardCard: true });
+    expect(patchBot).toHaveBeenCalledWith('cli_s', { steward: saved });
+    await act(async () => renderer!.update(React.createElement(StewardSection, { bot: { larkAppId: 'cli_s', steward: saved } as BotDefaultsRow, patchBot, active: true })));
+    expect(toggle().props.checked).toBe(true);
+    await act(async () => toggle().props.onChange({ currentTarget: { checked: false } }));
+    expect(calls('PUT', '/api/bots/cli_s/steward').at(-1)!.body.steward).toEqual(original);
+  });
+
+  it.each(['append', 'replace'] as const)('shows a read-only %s preview identical to board guide, including missing variables', async guideMode => {
+    let steward = { enabled: true, chatId: 'oc_private', guideMode, guideText: '派给 {{bot}}，{{missing}}；{{派活群}} {{接活bot}} {{owner}}', dispatchChatId: 'oc_dispatch', workerBot: 'cli_worker', vars: { bot: 'helper', owner: 'ou_old' } };
+    const unused = () => { throw new Error('guide must not access task storage or deliver messages'); };
+    const service = new DecisionBoardService({
+      dataDir: '', larkAppId: () => 'cli_s', steward: () => steward, locale: () => 'zh', brand: () => 'feishu',
+      dashboardOrigin: () => undefined, ownerOpenId: () => 'ou_actual', ownerName: async () => undefined,
+      timeZone: () => 'UTC', batchAttachmentsDir: unused, banner: unused, deliver: unused, log: unused, lookupChat: unused,
+    });
+    try {
+      serve(body => { steward = body.steward; return json({ ok: true, steward }); });
+      const fallback = routes;
+      routes = (url, init) => url.endsWith('/api/decision-board/cli_s/guide') ? json({ ok: true, ...service.guide() }) : fallback(url, init);
+      await render(steward);
+      const preview = renderer!.root.find(n => n.type === 'textarea' && n.props['aria-label'] === zh('botDefaults.stewardEffective'));
+      expect(preview.props.readOnly).toBe(true);
+      expect(preview.props.value).toBe((await service.cli({ action: 'guide' }, { sessionId: 'preview-test' })).guide);
+      expect(preview.props.value).toContain('helper');
+      expect(preview.props.value).toContain('oc_dispatch cli_worker ou_actual');
+      expect(preview.props.value).toContain('{{missing}}');
+      act(() => renderer!.root.findAllByProps({ 'aria-label': zh('botDefaults.stewardVarValue') })[0]!.props.onChange({ currentTarget: { value: 'saved-helper' } }));
+      await act(async () => buttonByText(zh('botDefaults.stewardGuideSave')).props.onClick());
+      expect(preview.props.value).toBe((await service.cli({ action: 'guide' }, { sessionId: 'preview-test' })).guide);
+      expect(preview.props.value).toContain('saved-helper');
+    } finally { service.close(); }
+  });
+
   it('saves the switch immediately with the saved instructions, not the unsaved text box', async () => {
     serve();
     const patchBot = await render({ enabled: true, chatId: 'oc_1', guideText: '规则A' });
     expect(text()).toContain('预置规则正文');
     // 只列本 Bot 在的群。
-    expect(renderer!.root.findByType(SearchableGroupPicker).props.groups.map((g: { chatId: string }) => g.chatId)).toEqual(['oc_1', 'oc_2']);
+    expect(renderer!.root.findAllByType(SearchableGroupPicker)[0]!.props.groups.map((g: { chatId: string }) => g.chatId)).toEqual(['oc_1', 'oc_2']);
 
-    act(() => renderer!.root.findByType('textarea').props.onChange({ currentTarget: { value: '规则B（没点保存）' } }));
+    act(() => renderer!.root.findByProps({ 'aria-label': zh('botDefaults.stewardGuide') }).props.onChange({ currentTarget: { value: '规则B（没点保存）' } }));
     const toggle = renderer!.root.find(n => n.type === 'input' && n.props['data-action'] === 'toggle-steward');
     await act(async () => { toggle.props.onChange({ currentTarget: { checked: false } }); });
 
@@ -907,10 +1116,29 @@ describe('Bot config steward section', () => {
     expect(calls('PUT', '/api/bots/cli_s/steward').at(-1)!.body).toEqual({ steward: { enabled: true, autoJoinNewGroups: false } });
   });
 
+  it('edits variables with the guide, saves them, and reads the saved values back without dropping the hidden card flag', async () => {
+    serve();
+    const patchBot = await render({ enabled: true, chatId: 'oc_1', taskBoardCard: true, vars: { owner: 'old' } });
+    const fields = (label: string) => renderer!.root.findAll(n => n.props['aria-label'] === label);
+    act(() => fields(zh('botDefaults.stewardVarValue'))[0]!.props.onChange({ currentTarget: { value: 'new\nowner' } }));
+    act(() => buttonByText(zh('botDefaults.stewardVarAdd')).props.onClick());
+    act(() => fields(zh('botDefaults.stewardVarKey'))[1]!.props.onChange({ currentTarget: { value: '派活群' } }));
+    act(() => fields(zh('botDefaults.stewardVarValue'))[1]!.props.onChange({ currentTarget: { value: 'oc_2' } }));
+    await act(async () => { buttonByText(zh('botDefaults.stewardGuideSave')).props.onClick(); });
+    const saved = { enabled: true, chatId: 'oc_1', taskBoardCard: true, vars: { owner: 'new\nowner', 派活群: 'oc_2' } };
+    expect(calls('PUT', '/api/bots/cli_s/steward').at(-1)!.body).toEqual({ steward: saved });
+    expect(patchBot).toHaveBeenCalledWith('cli_s', { steward: saved });
+    await act(async () => { renderer!.update(React.createElement(StewardSection, { bot: { larkAppId: 'cli_s', steward: saved } as BotDefaultsRow, patchBot, active: true })); });
+    expect(fields(zh('botDefaults.stewardVarKey')).map(n => n.props.value)).toEqual(['owner', '派活群']);
+    expect(fields(zh('botDefaults.stewardVarValue')).map(n => n.props.value)).toEqual(['new\nowner', 'oc_2']);
+    act(() => renderer!.root.findAll(n => n.type === 'button' && n.children.includes(zh('botDefaults.stewardVarRemove')))[0]!.props.onClick());
+    expect(fields(zh('botDefaults.stewardVarKey')).map(n => n.props.value)).toEqual(['派活群']);
+  });
+
   it('saves the chosen chat and points out topic groups', async () => {
     serve();
     await render({ enabled: true, chatId: 'oc_1' });
-    await act(async () => { renderer!.root.findByType(SearchableGroupPicker).props.onChange('oc_2'); });
+    await act(async () => { renderer!.root.findAllByType(SearchableGroupPicker)[0]!.props.onChange('oc_2'); });
     expect(calls('PUT', '/api/bots/cli_s/steward').at(-1)!.body).toEqual({ steward: { enabled: true, chatId: 'oc_2' } });
     expect(text()).toContain(zh('botDefaults.stewardChatTopic'));
   });
@@ -924,7 +1152,7 @@ describe('Bot config steward section', () => {
     expect(calls('PUT', '/api/bots/cli_s/steward')).toHaveLength(0);
     expect(text()).toContain(zh('botDefaults.stewardGuideReplaceEmpty'));
 
-    act(() => renderer!.root.findByType('textarea').props.onChange({ currentTarget: { value: '只汇报' } }));
+    act(() => renderer!.root.findByProps({ 'aria-label': zh('botDefaults.stewardGuide') }).props.onChange({ currentTarget: { value: '只汇报' } }));
     await act(async () => { buttonByText(zh('botDefaults.stewardGuideSave')).props.onClick(); });
     expect(calls('PUT', '/api/bots/cli_s/steward').at(-1)!.body).toEqual({ steward: { enabled: true, chatId: 'oc_1', guideMode: 'replace', guideText: '只汇报' } });
     expect(text()).toContain('steward.chatId 必须是 oc_ 开头的群 ID');

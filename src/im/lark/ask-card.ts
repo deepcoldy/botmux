@@ -11,7 +11,7 @@ import type {
   PendingAsk,
 } from '../../core/ask-types.js';
 import { AskDispatchError, isNativeAsyncAskOrigin } from '../../core/ask-types.js';
-import { applyAskForm, getAskSnapshot, submitAsk, submitAskChoices, submitAskForm, toggleAsk, tryResolveAsk } from '../../core/ask-broker.js';
+import { applyAskForm, getAskSnapshot, isPermissionAskOriginCurrent, submitAsk, submitAskChoices, submitAskForm, toggleAsk, tryResolveAsk } from '../../core/ask-broker.js';
 import { askChoiceProblem } from '../../core/ask-choice.js';
 import { logger } from '../../utils/logger.js';
 import { t, localeForBot, type Locale } from '../../i18n/index.js';
@@ -30,6 +30,7 @@ import { isBotAdmin } from './grant-owner.js';
 import { publishReplyCardAsk, replyCardAskCanAct } from '../../core/turn-reply-ask.js';
 import {
   isHookPermissionAsk,
+  isPermissionApprovalAsk,
   PERMISSION_ALLOW_ALWAYS_KEY,
   permissionAnswerAllowsAlways,
 } from '../../core/ask-hook/types.js';
@@ -152,20 +153,31 @@ export function createLarkAskCardDispatcher(
       // returns the ORIGINAL message_id instead of posting a second card.
       const uuid = ask.dispatchUuid;
       const truncated = promptTruncated || descriptionsTruncated;
+      // 权限确认卡（hook 权限请求与 Codex App native-permission）批准的是真实
+      // 操作：审批人看不到完整内容时不能发出「允许」按钮。isPermissionApprovalAsk
+      // 是 isHookPermissionAsk 的超集（后者保留 daemon 派生 permissionRequest=false
+      // 时排除 CoCo 普通 allow/deny 提问的语义）；renderAskCard 按真实 UTF-8 线预算
+      // 测量，截到最小仍放不下时附件优先的降级也不安全，整卡不发。
+      const permissionApproval = isPermissionApprovalAsk(ask);
+      if (permissionApproval && truncated && !fits) {
+        throw new AskDispatchError('Permission approval card cannot show the full operation', false);
+      }
       const sendAttachment = () => sendPromptAttachment(ask, upload, (content, fileUuid) => canReplyToRoot
         ? reply(ask.larkAppId, replyRoot!, content, 'file', true, fileUuid)
         : sendToRecipient(content, 'file', fileUuid));
       const attachmentFailed = (err: unknown) => logger.warn(`[ask:${ask.askId}] failed to send full-question attachment; sending truncated card only: ${
         err instanceof Error ? err.message : String(err)}`);
       try {
-        // 问题正文或选项说明超出整卡 30KB 预算时卡片内只展示截断版，全文先作为附件发出，
+        // 问题正文或选项说明超出整卡预算时卡片内只展示截断版，全文先作为附件发出，
         // 让审批人始终能看到完整信息（对齐 turn reply card 的 sendOverflow）。
         // 附件先于卡片发送：瞬时失败整体按同一分类重试，附件 uuid 由 dispatchUuid
-        // 派生，重试/重启重发都会被飞书去重；确定性失败（如缺上传权限）不阻断
-        // 卡片——宁可只看到截断版，也不能让审批卡整张发不出、被误报「未获确认」。
+        // 派生，重试/重启重发都会被飞书去重；普通提问卡的确定性附件失败不阻断发卡
+        // （宁可只看到截断版，也不能让提问整张发不出）。权限确认卡（hook 与
+        // native-permission）例外：附件失败或全文不可见就整张不发，由 broker 以
+        // 投递失败结束、bridge 回绝操作。
         if (truncated && fits) {
           try { await sendAttachment(); } catch (err) {
-            if (classifyAskDispatchError(err).retryable) throw err;
+            if (permissionApproval || classifyAskDispatchError(err).retryable) throw err;
             attachmentFailed(err);
           }
         }
@@ -694,7 +706,9 @@ function renderAskCardWithCap(
   const locale = localeForBot(ask.larkAppId);
   const mention = askMention(ask, result);
   const presentation = askPresentation(ask);
-  const prompt = (text: string) => (ask.literalPrompt ? escapeMd : escapeQuestion)(capPrompt(text, promptCap, locale));
+  const prompt = (text: string) => (isPermissionApprovalAsk(ask)
+    ? escapeAnswerText
+    : ask.literalPrompt ? escapeMd : escapeQuestion)(capPrompt(text, promptCap, locale));
   const elements: Array<Record<string, unknown>> = [];
   if (ask.deliveryTarget) {
     elements.push({ tag: 'markdown', text_size: 'notation', content: t('card.ask.document_origin', {
@@ -916,9 +930,10 @@ function needsPermissionAllowAlways(
   if (allSelections.length !== 1 || allSelections[0]?.length !== 1 || allSelections[0][0] !== PERMISSION_ALLOW_ALWAYS_KEY) {
     return false;
   }
-  // Stale, settled, expired, or responder-locked asks fall through to the broker
-  // without mutating bots.json so the caller receives the accurate outcome.
+  // Stale, settled, expired, origin-changed, or responder-locked asks fall through
+  // to the broker without mutating bots.json so the caller receives the accurate outcome.
   if (pending.settled || pending.nonce !== nonce) return false;
+  if (!isPermissionAskOriginCurrent(pending.askId)) return false;
   if (pending.deadlineAt !== 0 && Date.now() >= pending.deadlineAt) return false;
   if (pending.answererOpenId && pending.answererOpenId !== by) return false;
   return true;

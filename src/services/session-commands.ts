@@ -21,6 +21,7 @@
  *
  * Design: docs/design/2026-08-12-session-restage-store-first.md §1, §3 Stage 2.
  */
+import { isPruneProtectedSession, isWithinScratchPruneGrace } from '../cli/session-list-liveness.js';
 import { hasProtectedSessionMutationOwnership } from '../core/session-mutation-guard.js';
 import type { LarkAttachment, Session } from '../types.js';
 
@@ -97,6 +98,10 @@ export type _HostCloseCannotNameDaemonOptions =
 export type SessionRowRefusal =
   /** prune: the row still owns a dispatch/activation/setup an ordinary mutation may not abandon. */
   | 'protected_ownership'
+  /** prune: the row is still inside the cold-start grace window after creation/activity. */
+  | 'cold_start_grace'
+  /** prune: the row is a real/dormant managed session, not a disposable scratch. */
+  | 'not_prunable_scratch'
   /** whiteboard: `expectWhiteboardId` no longer matches the row. */
   | 'whiteboard_changed'
   /** worker-exited: the row's pid is not the one that exited. */
@@ -135,6 +140,12 @@ export function applySessionRowCommand(
       if (row.status === 'closed') return { outcome: 'noop' };
       if (hasProtectedSessionMutationOwnership(row)) {
         return { outcome: 'refused', reason: 'protected_ownership' };
+      }
+      if (isWithinScratchPruneGrace(row, ctx.now.getTime())) {
+        return { outcome: 'refused', reason: 'cold_start_grace' };
+      }
+      if (isPruneProtectedSession(row) || row.suspendedColdResume === true) {
+        return { outcome: 'refused', reason: 'not_prunable_scratch' };
       }
       return applyClose(row, { type: 'close' }, ctx.now);
     case 'whiteboard': {

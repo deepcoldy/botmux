@@ -185,7 +185,7 @@ describe('isForkCapableSession', () => {
   });
 
   it('accepts native fork-capable CLIs on a local terminal', () => {
-    for (const cliId of ['claude-code', 'seed', 'relay', 'codex', 'traex', 'grok', 'antigravity'] as const) {
+    for (const cliId of ['claude-code', 'seed', 'relay', 'codex', 'traex', 'grok', 'antigravity', 'qodercli'] as const) {
       const ds = makeSourceDs({ cliId });
       expect(isForkCapableSession(ds)).toBe(true);
     }
@@ -234,6 +234,20 @@ describe('isForkCapableSession', () => {
   it('keeps Antigravity forkable under the oncall sandbox and other CLIs under scratch', () => {
     expect(isForkCapableSession(makeSourceDs({ cliId: 'antigravity', sandbox: true }))).toBe(true);
     expect(isForkCapableSession(makeSourceDs({ cliId: 'claude-code', sandbox: 'scratch' }))).toBe(true);
+  });
+
+  it('refuses Qoder in the scratch COW sandbox (fork child overlay cannot see source transcript)', () => {
+    expect(isForkCapableSession(makeSourceDs({ cliId: 'qodercli', sandbox: 'scratch' }))).toBe(false);
+    // The oncall policy sandbox bind-mounts the Qoder config/auth directory, so
+    // the source JSONL stays visible to the fork child.
+    expect(isForkCapableSession(makeSourceDs({ cliId: 'qodercli', sandbox: true }))).toBe(true);
+    // A machine-wide BOTMUX_SANDBOX=scratch force applies to the fork child too.
+    vi.stubEnv('BOTMUX_SANDBOX', 'scratch');
+    try {
+      expect(isForkCapableSession(makeSourceDs({ cliId: 'qodercli', sandbox: false }))).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('refuses aiden because its adapter has no native fork contract', () => {
@@ -1263,9 +1277,35 @@ describe('sessionAgentConfig — cliConfigDir (Claude config profile) is frozen 
   });
 
   it('drops the profile for a CLI that does not support it', () => {
-    const ds = makeSourceDs({ cliId: 'codex', agentFrozen: false, cliConfigDir: undefined });
-    const cfg = sessionAgentConfig(ds, { cliId: 'codex', cliConfigDir: '~/.claude-api' });
+    const ds = makeSourceDs({ cliId: 'traex', agentFrozen: false, cliConfigDir: undefined });
+    const cfg = sessionAgentConfig(ds, { cliId: 'traex', cliConfigDir: '~/.claude-api' });
     expect(cfg.cliConfigDir).toBeUndefined();
+  });
+
+  it('freezes the Codex home on first fork and preserves it after bot edits', () => {
+    const ds = makeSourceDs({ cliId: 'codex', agentFrozen: false, cliConfigDir: undefined });
+    expect(sessionAgentConfig(ds, { cliId: 'codex', cliConfigDir: '~/.codex-a' }).cliConfigDir).toBe('~/.codex-a');
+    expect(sessionAgentConfig(ds, { cliId: 'codex', cliConfigDir: '~/.codex-b' }).cliConfigDir).toBe('~/.codex-a');
+  });
+
+  it('uses the profile home frozen at creation when bot config changes before first fork', () => {
+    const ds = makeSourceDs({ cliId: 'codex', agentFrozen: false, cliConfigDir: undefined,
+      codexProfile: 'selected', codexProfileHome: '/old-home' });
+    const cfg = sessionAgentConfig(ds, { cliId: 'codex', cliConfigDir: '/new-home' });
+    expect(cfg.cliConfigDir).toBe('/old-home');
+    expect(cfg.codexProfileHome).toBe('/old-home');
+  });
+
+  it.each([false, true])('preserves an existing instance home during first launch (profile=%s)', withProfile => {
+    const binding = { version: 1 as const, source: 'legacy' as const, instanceId: null,
+      cliId: 'codex' as const, codexHome: '/old-home', authMode: 'global' as const };
+    const ds = makeSourceDs({ cliId: 'codex', agentFrozen: false, cliInstanceBinding: binding,
+      ...(withProfile ? { codexProfile: 'selected', codexProfileHome: '/old-home' } : {}) });
+    const cfg = sessionAgentConfig(ds, { cliId: 'codex', cliConfigDir: '/new-home' });
+    expect(cfg.cliConfigDir).toBeUndefined();
+    expect(ds.session.cliInstanceBinding).toEqual(binding);
+    expect(cfg.codexProfileHome).toBe(withProfile ? '/old-home' : undefined);
+    expect(sessionAgentConfig(ds, { cliId: 'codex', cliConfigDir: '/another-home' }).cliConfigDir).toBeUndefined();
   });
 
   it('does not hand the bot profile to a per-session /cli selection', () => {

@@ -199,6 +199,84 @@ describe('botmux observe real daemon IPC', () => {
     const listing = await run(['--lark-app', 'cli_observe_ctx']);
     expect(listing.daemons[0].sessions[0]).not.toHaveProperty('context');
   });
+
+  it('prints ratio-only Qoder context (percentUsed) and credits on single-session probe over real IPC', async () => {
+    root = mkdtempSync(join(tmpdir(), 'botmux-observe-qoder-'));
+    const home = join(root, 'home');
+    const dataDir = join(root, 'data');
+    const configDir = join(home, '.botmux');
+    const registryDir = join(dataDir, 'dashboard-daemons');
+    mkdirSync(configDir, { recursive: true, mode: 0o700 });
+    mkdirSync(registryDir, { recursive: true });
+    const secretPath = join(configDir, '.dashboard-secret');
+    writeFileSync(secretPath, SECRET, { mode: 0o600 });
+    chmodSync(secretPath, 0o600);
+
+    const ratioContext = {
+      usedTokens: 0, windowTokens: null, percentUsed: 12, compactions: null,
+      measuredAt: 1_790_000_000_000, source: 'qoder-jsonl',
+    };
+    const baseRow = {
+      sessionId: 'session-qoder-1', larkAppId: 'cli_observe_qoder', chatId: 'oc_observe', rootMessageId: 'om_observe',
+      scope: 'thread', botName: 'observe-qoder', cliId: 'qodercli', backendType: 'pty', adopt: false,
+      status: 'idle', queued: false, workingDir: '/workspace/demo',
+    };
+    server = createServer((req, res) => {
+      const port = (server!.address() as { port: number }).port;
+      const pathname = new URL(req.url ?? '/', `http://127.0.0.1:${port}`).pathname;
+      const ok = verifyHmac(
+        SECRET,
+        {
+          ts: String(req.headers['x-botmux-cli-ts'] ?? ''),
+          nonce: String(req.headers['x-botmux-cli-nonce'] ?? ''),
+          sig: String(req.headers['x-botmux-cli-auth'] ?? ''),
+        },
+        req.socket.remoteAddress ?? '',
+        cliAuthBind(req.method ?? 'GET', pathname, port),
+      ).ok;
+      if (!ok) { res.writeHead(401).end('unauthorized'); return; }
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify(pathname === '/api/sessions'
+        ? { sessions: [baseRow] }
+        : { session: { ...baseRow, contextUsage: ratioContext, credits: 2.81 } }));
+    });
+    await new Promise<void>((resolve, reject) => {
+      server!.once('error', reject);
+      server!.listen(0, '127.0.0.1', resolve);
+    });
+    const port = (server.address() as { port: number }).port;
+    writeFileSync(join(registryDir, 'cli_observe_qoder.json'), JSON.stringify({
+      larkAppId: 'cli_observe_qoder', ipcPort: port, pid: process.pid, lastHeartbeat: Date.now(),
+    }));
+
+    const run = async (args: string[]) => {
+      const child = spawnTsEvalWithRepoImports(
+        `import { runObserveCommand } from './src/cli/observe-command.js';
+         process.exitCode = await runObserveCommand(${JSON.stringify(args)});`,
+        { cwd: process.cwd(), env: { ...process.env, HOME: home, SESSION_DATA_DIR: dataDir }, stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      let stdout = '';
+      let stderr = '';
+      child.stdout!.setEncoding('utf8');
+      child.stderr!.setEncoding('utf8');
+      child.stdout!.on('data', chunk => { stdout += chunk; });
+      child.stderr!.on('data', chunk => { stderr += chunk; });
+      const status = await new Promise<number | null>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('close', resolve);
+      });
+      expect(status, stderr).toBe(0);
+      return JSON.parse(stdout);
+    };
+
+    const single = await run(['--session', 'session-qoder-1', '--lark-app', 'cli_observe_qoder']);
+    expect(single.context).toEqual(ratioContext);
+    expect(single.credits).toBe(2.81);
+
+    const listing = await run(['--lark-app', 'cli_observe_qoder']);
+    expect(listing.daemons[0].sessions[0]).not.toHaveProperty('context');
+    expect(listing.daemons[0].sessions[0]).not.toHaveProperty('credits');
+  });
 });
 
 describe('botmux observe task block and active filter over real daemon IPC', () => {

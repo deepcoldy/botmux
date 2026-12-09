@@ -16,7 +16,7 @@ vi.mock('../src/services/codex-service-tier-catalog.js', async importOriginal =>
 }));
 import type { ChildProcess } from 'node:child_process';
 import { createHmac, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { promises as fsp, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -2839,6 +2839,69 @@ describe('PUT /api/bot-card-prefs — streaming card auto title (streamingCardAu
       handle = null;
       if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
       else process.env.BOTS_CONFIG = prevBotsConfig;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('PUT /api/bot-card-prefs — closed card privacy', () => {
+  it('rejects malformed values atomically, persists both choices and returns them after card-off', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-closed-privacy-'));
+    const path = join(dir, 'bots.json');
+    const appId = 'test-closed-privacy-app';
+    const previous = process.env.BOTS_CONFIG;
+    const fields = ['hideClosedCardWorkingDir', 'hideClosedCardResumeCommand'] as const;
+    let releaseWrite = () => {};
+    try {
+      process.env.BOTS_CONFIG = path;
+      writeFileSync(path, JSON.stringify([{ larkAppId: appId, larkAppSecret: 'fixture', cliId: 'codex' }]));
+      loadBotConfigs().forEach(registerBot);
+      setLarkAppId(appId);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const base = `http://127.0.0.1:${handle.port}`;
+      const put = (body: unknown) => fetch(`${base}/api/bot-card-prefs`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+      const read = () => JSON.parse(readFileSync(path, 'utf8'))[0];
+      expect(await (await fetch(`${base}/api/bot-default-oncall`)).json())
+        .toMatchObject({ hideClosedCardWorkingDir: false, hideClosedCardResumeCommand: false });
+      for (const field of fields) {
+        const before = read();
+        const bad = await put({ hideClosedCardWorkingDir: true, hideClosedCardResumeCommand: true, [field]: 'true' });
+        expect(bad.status).toBe(400);
+        expect(read()).toEqual(before);
+      }
+      let entered!: () => void;
+      const reached = new Promise<void>(resolve => { entered = resolve; });
+      const held = new Promise<void>(resolve => { releaseWrite = resolve; });
+      const rename = fsp.rename;
+      const renameSpy = vi.spyOn(fsp, 'rename').mockImplementation(async (from, to) => {
+        if (String(to) === path) { entered(); await held; }
+        return rename(from, to);
+      });
+      const saving = put({ hideClosedCardWorkingDir: true, hideClosedCardResumeCommand: true });
+      await reached;
+      expect(await (await fetch(`${base}/api/bot-default-oncall`)).json()).toMatchObject({ cardVisibilityWritePending: true });
+      releaseWrite();
+      const saved = await saving;
+      renameSpy.mockRestore();
+      expect(saved.status).toBe(200);
+      expect(await saved.json()).toMatchObject({ hideClosedCardWorkingDir: true, hideClosedCardResumeCommand: true });
+      expect(read()).toMatchObject({ hideClosedCardWorkingDir: true, hideClosedCardResumeCommand: true });
+      expect(read()).not.toHaveProperty('cardVisibilityWritePending');
+      expect(await (await fetch(`${base}/api/bot-default-oncall`)).json()).toMatchObject({ cardVisibilityWritePending: false });
+      expect((await put({ disableStreamingCard: true })).status).toBe(200);
+      expect(await (await fetch(`${base}/api/bot-default-oncall`)).json())
+        .toMatchObject({ disableStreamingCard: true, hideClosedCardWorkingDir: true, hideClosedCardResumeCommand: true });
+      expect((await put({ hideClosedCardWorkingDir: false })).status).toBe(200);
+      expect(read()).not.toHaveProperty('hideClosedCardWorkingDir');
+      expect(read().hideClosedCardResumeCommand).toBe(true);
+    } finally {
+      releaseWrite();
+      await handle?.close();
+      handle = null;
+      if (previous === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previous;
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -5975,6 +6038,34 @@ describe('GET /api/sessions', () => {
     expect(Array.isArray(body.sessions)).toBe(true);
   });
 
+  it('adds taskStatus only when include=taskStatus is requested', async () => {
+    process.env.BOTMUX_COORDINATION_MODE = 'primary';
+    const deliveredAt = 1_800_000_000_000;
+    setDurableSessionListHandler(async () => [{
+      sessionId: 'session-task-status',
+      chatId: 'oc_chat',
+      rootMessageId: 'om_root',
+      scope: 'thread',
+      title: 'Task status include',
+      status: 'active',
+      createdAt: new Date(deliveredAt - 60_000).toISOString(),
+      lastMessageAt: new Date(deliveredAt - 30_000).toISOString(),
+      larkAppId: 'cli_test',
+      lastTurn: { turnId: 't1', outcome: 'delivered', at: deliveredAt, summary: 'done' },
+    } as any]);
+    workerPool.setActiveSessionsRegistry(new Map());
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+
+    const plain = await (await fetch(`http://127.0.0.1:${handle.port}/api/sessions`)).json();
+    expect(plain.sessions[0]).not.toHaveProperty('taskStatus');
+
+    const included = await (await fetch(`http://127.0.0.1:${handle.port}/api/sessions?include=taskStatus`)).json();
+    expect(included.sessions[0]).toMatchObject({
+      sessionId: 'session-task-status',
+      taskStatus: { kind: 'delivered', at: deliveredAt, summary: 'done' },
+    });
+  });
+
   it('does not scan transcripts while composing the bulk sessions list', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-token-list-'));
     const prevConfigDataDir = config.session.dataDir;
@@ -6479,6 +6570,21 @@ describe('POST /api/sessions/:sessionId/rename', () => {
 });
 
 describe('POST /api/sessions/:sessionId/close', () => {
+  it('admin recovery requires a host signature and an exact token; stale receipts do not stop a session', async () => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const path = '/api/sessions/nonexistent/close';
+    const url = `http://127.0.0.1:${handle.port}${path}`;
+    expect((await fetch(url, {method:'POST', body:JSON.stringify({executionCapacityRecovery:{token:'stale'}})})).status).toBe(403);
+    const malformed = await fetch(url, {method:'POST', headers:trustedHostHeaders('POST',path,handle.port),
+      body:JSON.stringify({executionCapacityRecovery:{}})});
+    expect(malformed.status).toBe(400);
+    const result = await fetch(url, {method:'POST', headers:trustedHostHeaders('POST',path,handle.port),
+      body:JSON.stringify({executionCapacityRecovery:{token:'stale'}})});
+    expect(result.status).toBe(200);
+    expect((await result.json()).capacityRecovery?.released).toBe(false);
+  });
+
   it('returns 200 with ok=true even when session does not exist (idempotent)', async () => {
     setIpcAuthSecret(TEST_IPC_SECRET);
     handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
@@ -14079,6 +14185,92 @@ describe('role profile IPC routes', () => {
     }
   });
 
+  it('keeps unverified preview history out of human creator identity', async () => {
+    setLarkAppId('cli_listener_run');
+    sessionStore.init('cli_listener_run');
+    registerBot({
+      larkAppId: 'cli_listener_run',
+      larkAppSecret: 'secret',
+      cliId: 'codex',
+      workingDir: process.cwd(),
+      executionConcurrency: { enabled: true },
+    });
+    const activeSessions = new Map<string, any>();
+    const now = Date.now();
+    const historySpy = vi.spyOn(larkClient, 'listChatMessagesUntil').mockResolvedValue([
+      {
+        message_id: 'om_match_run',
+        create_time: String(now - 5_000),
+        msg_type: 'text',
+        body: { content: JSON.stringify({ text: 'CPU 告警' }) },
+        sender: { id: 'ou_allowed', sender_type: 'user', sender_name: '张三' },
+      },
+    ]);
+    const inChatSpy = vi.spyOn(groupsStore, 'isInChat').mockResolvedValue(true);
+    const chatModeSpy = vi.spyOn(larkClient, 'getChatMode').mockResolvedValue('topic');
+    const messageChatSpy = vi.spyOn(larkClient, 'getMessageChatId').mockResolvedValue('oc_alerts');
+    const forkSpy = vi.spyOn(workerPool, 'forkWorker').mockImplementation(() => true);
+    try {
+      workerPool.setActiveSessionsRegistry(activeSessions);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const base = `http://127.0.0.1:${handle.port}`;
+      const res = await fetch(`${base}/api/message-listeners/oc_alerts/run-preview`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          limit: 5,
+          listener: {
+            enabled: true,
+            prompt: '分析告警',
+            senderPolicy: {
+              mode: 'include_only',
+              includeSenderOpenIds: ['ou_allowed'],
+              includeSenderTypes: ['user'],
+            },
+            messagePolicy: { includeMsgTypes: ['text'], scope: 'top_level' },
+          },
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.ok, JSON.stringify(body.results)).toBe(true);
+      expect(body.runId).toMatch(/^mlrp_/);
+      expect(body.matches).toHaveLength(1);
+      expect(body.matches[0].messageId).toBe('om_match_run');
+      expect(body.matches[0].messageText).toBe('CPU 告警');
+      expect(body.results).toHaveLength(1);
+      expect(body.results[0]).toMatchObject({
+        messageId: 'om_match_run',
+        ok: true,
+        action: 'queued',
+        state: 'triggered',
+      });
+      expect(body.results[0].runId).toMatch(/^mlrp_/);
+      expect(body.results[0].triggerId).toMatch(/^mlrp_turn_/);
+      expect(body.results[0].runId).toBe(body.runId);
+      expect(messageChatSpy).toHaveBeenCalledWith('cli_listener_run', 'om_match_run');
+      expect(forkSpy).toHaveBeenCalledTimes(1);
+      expect(forkSpy.mock.calls[0][2]).toMatch(/^mlrp_turn_/);
+      const created = forkSpy.mock.calls[0][0].session;
+      // A service-selected preview has no authenticated birth event. Its
+      // historical human is context only: retain the explicit capped alarm
+      // rather than inventing a Dashboard-to-person identity bridge.
+      expect(created.creatorOpenId).toBeUndefined();
+      expect(created.creatorBirth).toMatchObject({ kind: 'unattributed', alarm: 'run_preview_history_is_not_birth_event' });
+      const persisted = sessionStore.getSession(created.sessionId);
+      expect(persisted?.creatorOpenId).toBeUndefined();
+      expect(persisted?.creatorBirth).toEqual(created.creatorBirth);
+    } finally {
+      workerPool.setActiveSessionsRegistry(new Map());
+      forkSpy.mockRestore();
+      messageChatSpy.mockRestore();
+      chatModeSpy.mockRestore();
+      inChatSpy.mockRestore();
+      historySpy.mockRestore();
+    }
+  });
+
   it('isolates silent run-preview tasks and preserves completion before trigger returns', async () => {
     const appId = 'cli_listener_silent_run';
     setLarkAppId(appId);
@@ -15527,17 +15719,20 @@ describe('PUT /api/bot-card-prefs — reply footer master and blocks', () => {
       handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
       const base = `http://127.0.0.1:${handle.port}`;
       const save = (body: unknown) => fetch(`${base}/api/bot-card-prefs`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-      const disabled = await save({ replyFooterEnabled: false, replyFooterUsage: false, showReplyTiming: true });
+      const disabled = await save({ replyFooterEnabled: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
       expect(disabled.status).toBe(200);
-      expect(await disabled.json()).toMatchObject({ ok: true, replyFooterEnabled: false, replyFooterModel: false, replyFooterUsage: false, showReplyTiming: true });
+      expect(await disabled.json()).toMatchObject({ ok: true, replyFooterEnabled: false, replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
+      expect((await save({ replyFooterEffortSource: 'false' })).status).toBe(400);
       const invalid = await save({ replyFooterEnabled: 'true', replyFooterModel: true });
       expect(invalid.status).toBe(400);
       expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({ replyFooterEnabled: false, replyFooterModel: false });
       const enabled = await save({ replyFooterEnabled: true });
       expect(enabled.status).toBe(200);
       const readback = await (await fetch(`${base}/api/bot-default-oncall`)).json();
-      expect(readback).toMatchObject({ replyFooterModel: false, replyFooterUsage: false, showReplyTiming: true });
+      expect(readback).toMatchObject({ replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
       expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({ replyFooterModel: false, replyFooterUsage: false, brandLabel: 'KEEP' });
+      expect((await save({ replyFooterEffortSource: true })).status).toBe(200);
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('replyFooterEffortSource');
     } finally {
       if (handle) await handle.close();
       handle = null;

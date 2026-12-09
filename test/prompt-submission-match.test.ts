@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { fingerprintPromptText, prefixOf } from '../src/services/prompt-context-store.js';
+import {
+  buildHookPromptKeyCandidates,
+  fingerprintPromptText,
+  prefixOf,
+} from '../src/services/prompt-context-store.js';
 import { WrittenInputLedger } from '../src/services/prompt-submission-match.js';
 
 const WAKE = '[workflow] run r1: checkpoint after node a. Review its result, then reply.';
@@ -179,6 +183,80 @@ describe('WrittenInputLedger', () => {
     });
     expect(ledger.takeSubmittedIdentity(submitted('same durable payload'))).toEqual({
       turnId: 'om_retry', dispatchAttempt: 2,
+    });
+  });
+
+  it('a literal wrapper reported without an outer shell attributes to the literal turn via the raw candidate', () => {
+    // R3 P2 回归：hook 直接收到字面包装原文（旧版 Claude / 无传输壳输入）时，
+    // raw 候选等于写侧字面原文键，必须优先归 turn-literal；unwrapped 候选虽等于
+    // 内部 foo，但 raw 精确命中后不再下探，普通 foo 轮不被误消费。
+    const literal = '<pasted_content id="literal">\nfoo\n</pasted_content id="literal">';
+    const ledger = new WrittenInputLedger();
+    ledger.noteWritten('turn-literal', literal, 1);
+    ledger.noteWritten('turn-plain', 'foo', 1);
+
+    const candidates = buildHookPromptKeyCandidates(literal);
+    expect(candidates[0]!.fingerprint).toBe(fingerprintPromptText(literal));
+    expect(candidates[1]!.fingerprint).toBe(fingerprintPromptText('foo'));
+
+    expect(ledger.takeSubmittedIdentity({
+      fingerprint: candidates[0]!.fingerprint,
+      prefix: candidates[0]!.prefix,
+      keyCandidates: candidates,
+    })).toEqual({ turnId: 'turn-literal', dispatchAttempt: 1 });
+
+    // 字面报告只消费字面轮；普通 foo 轮仍在，按自己的 raw 键正确归属。
+    expect(ledger.takeSubmittedIdentity(submitted('foo'))).toEqual({
+      turnId: 'turn-plain', dispatchAttempt: 1,
+    });
+  });
+
+  it('an outer-wrapped literal report attributes to the literal turn via the one-layer unwrapped candidate', () => {
+    // R2 场景保持：用户正文本身是字面包装，Claude 再套一层 outer 壳。候选只脱
+    // outer 一层，unwrapped 候选等于写侧字面原文键（不是递归剥出的内部 foo）。
+    const literal = '<pasted_content id="literal">\nfoo\n</pasted_content id="literal">';
+    const outerWrapped = `\n\n<pasted_content id="outer1">\n${literal}\n</pasted_content id="outer1">\n`;
+    const ledger = new WrittenInputLedger();
+    ledger.noteWritten('turn-literal', literal, 1);
+    ledger.noteWritten('turn-plain', 'foo', 1);
+
+    const candidates = buildHookPromptKeyCandidates(outerWrapped);
+    expect(candidates).toHaveLength(2);
+    expect(candidates[1]!.fingerprint).toBe(fingerprintPromptText(literal));
+
+    expect(ledger.takeSubmittedIdentity({
+      fingerprint: candidates[0]!.fingerprint,
+      prefix: candidates[0]!.prefix,
+      keyCandidates: candidates,
+    })).toEqual({ turnId: 'turn-literal', dispatchAttempt: 1 });
+  });
+
+  it('does not credit a replayed consumed literal wrapper to the later plain turn (spent raw guard)', () => {
+    // R4 复审 P2 完整序列（台账侧）：首次字面提交消费旧字面轮 → 普通 foo 轮
+    // 入台账 → Up-arrow 重放旧字面正文时 raw 已 spent，不得降级到 unwrapped
+    // 候选认领到普通轮 → 普通轮真实提交仍归属自己。
+    const literal = '<pasted_content id="literal">\nfoo\n</pasted_content id="literal">';
+    const keys = buildHookPromptKeyCandidates(literal);
+    const ledger = new WrittenInputLedger();
+    ledger.noteWritten('turn-old-literal', literal, 1);
+    ledger.noteWritten('turn-new-plain', 'foo', 1);
+
+    expect(ledger.takeSubmittedIdentity({
+      fingerprint: keys[0]!.fingerprint,
+      prefix: keys[0]!.prefix,
+      keyCandidates: keys,
+    })).toEqual({ turnId: 'turn-old-literal', dispatchAttempt: 1 });
+
+    // 重放同一旧字面正文：必须无归属（而不是 turn-new-plain）。
+    expect(ledger.takeSubmittedIdentity({
+      fingerprint: keys[0]!.fingerprint,
+      prefix: keys[0]!.prefix,
+      keyCandidates: keys,
+    })).toBeUndefined();
+
+    // 普通轮条目未被重放消费，其真实提交正确归属。
+    expect(ledger.takeSubmittedIdentity(submitted('foo'))).toEqual({
+      turnId: 'turn-new-plain', dispatchAttempt: 1,
     });
   });
 });

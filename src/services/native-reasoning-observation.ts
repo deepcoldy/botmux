@@ -1,11 +1,10 @@
 import type { CodexReasoningEffort } from './codex-reasoning-effort.js';
+import { isQoderReasoningEffort, type QoderReasoningEffort } from './qoder-model-catalog.js';
 
-export type ObservedReasoningCli = 'codex' | 'traex' | 'grok' | 'antigravity' | 'atomcode';
+export type ObservedReasoningCli = 'codex' | 'traex' | 'grok' | 'antigravity' | 'atomcode' | 'qodercli';
 export type NativeReasoningSource = 'native-settings' | 'native-footer' | 'native-summary' | 'acp-config';
-export interface NativeReasoningObservation {
-  cliId: ObservedReasoningCli;
+interface NativeReasoningObservationBase {
   nativeSessionId: string;
-  reasoningEffort: CodexReasoningEffort | null;
   source: NativeReasoningSource;
   /** Time of the native ACK/file write or the start of its viewport capture. */
   observedAtMs?: number;
@@ -15,9 +14,24 @@ export interface NativeReasoningObservation {
   userSelection?: import('./terminal-effort-choice.js').TerminalEffortChoice;
 }
 
+/** Keep each CLI's native vocabulary inside its own observation branch. In
+ * particular Qoder-only values must never become Codex launch/persistence data. */
+export type NativeReasoningObservation = NativeReasoningObservationBase & (
+  | { cliId: 'qodercli'; reasoningEffort: QoderReasoningEffort | null }
+  | { cliId: Exclude<ObservedReasoningCli, 'qodercli'>; reasoningEffort: CodexReasoningEffort | null }
+);
+
 export function isNativeReasoningEffort(value: unknown): value is CodexReasoningEffort {
   return value === 'low' || value === 'medium' || value === 'high'
     || value === 'xhigh' || value === 'max' || value === 'ultra';
+}
+
+/** CLI-aware marker validation; the legacy Codex-only predicate above is unchanged. */
+export function isNativeReasoningEffortForCli(
+  cliId: ObservedReasoningCli,
+  value: unknown,
+): value is CodexReasoningEffort | QoderReasoningEffort {
+  return cliId === 'qodercli' ? isQoderReasoningEffort(value) : isNativeReasoningEffort(value);
 }
 
 export interface AppliedReasoningSelection {

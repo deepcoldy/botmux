@@ -86,11 +86,7 @@ function harness(cliId = 'pi', backendType = 'pty') {
     usageLimitTracker: { beginTurn: () => 0 },
     currentUsageLimitSnapshot: () => ({}),
     rememberTurnLinkRefMode: vi.fn(),
-    traexRuntimeLeaseContext: undefined, traexSpawnLeaseContext: undefined,
-    traexLeaseSettlements: new Set(),
     turnInputCommitDeferredForMaterialization: new WeakSet(),
-    pendingTraexSpawnAbandon: undefined, stopTraexLeaseHeartbeat: vi.fn(),
-    settleTraexLeasesForShutdown: vi.fn(async () => {}),
   };
   scope.killCli = vi.fn(() => { scope.backend = null; scope.isPromptReady = false; });
   scope.ordinaryImTurnDedupe = new InputTurnDeduper(256);
@@ -540,15 +536,16 @@ describe('native startup evidence and real backend exit classification', () => {
 });
 
 describe('pre-ready input receipts', () => {
-  it('keeps the daemon\'s bot→bot marker on the queued input and adds it to nothing else', async () => {
+  it('keeps the daemon\'s bot→bot markers on the queued input and adds them to nothing else', async () => {
     const h = harness('claude-code');
     h.scope.initPromptMaterialized = false;
     const bot = { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const };
     const handle = loadWorkerMessageHandler('message', h.scope);
     await handle({ type: 'message', content: 'review result', turnId: 'om_bot', queueAfterActiveTurn: true, foreignBotInput: true, trustedCaller: bot });
     await handle({ type: 'message', content: 'group fifo', turnId: 'om_serial', queueAfterActiveTurn: true, trustedCaller: bot });
-    expect(h.scope.pendingMessages.map((entry: any) => [entry.turnId, entry.foreignBotInput === true])).toEqual([
-      ['om_bot', true], ['om_serial', false],
+    await handle({ type: 'message', content: 'stop now', turnId: 'om_steer', steeredBotInput: true, trustedCaller: bot });
+    expect(h.scope.pendingMessages.map((entry: any) => [entry.turnId, entry.foreignBotInput === true, entry.steeredBotInput === true])).toEqual([
+      ['om_bot', true, false], ['om_serial', false, false], ['om_steer', false, true],
     ]);
   });
 
@@ -692,27 +689,5 @@ describe('pre-ready input receipts', () => {
     });
   });
 
-  it.each([false, true])('settles only the exiting backend lease when a replacement is current (running=%s)', running => {
-    const h = exitHarness('traex');
-    const oldLease = { release: vi.fn(async () => {}), abandon: vi.fn(async () => {}) };
-    const newLease = { release: vi.fn(async () => {}), abandon: vi.fn(async () => {}) };
-    const oldContext = { lease: oldLease, running, settled: false, heartbeat: undefined, abandon: vi.fn() };
-    const newContext = { lease: newLease, running: false, settled: false, heartbeat: undefined, abandon: vi.fn() };
-    h.scope.traexSpawnLeaseContext = oldContext;
-    h.scope.traexRuntimeLeaseContext = newContext;
-    h.scope.pendingTraexSpawnAbandon = newContext.abandon;
-    h.scope.settleTraexSpawnLease = loadWorkerFunction('settleTraexSpawnLease', h.scope);
-    const replacement = { name: 'replacement' };
-    h.scope.observedBackend = { name: 'old' };
-    h.scope.backend = replacement;
 
-    h.onExit(0);
-    expect(oldLease.release).toHaveBeenCalledTimes(running ? 1 : 0);
-    expect(oldLease.abandon).toHaveBeenCalledTimes(running ? 0 : 1);
-    expect(newLease.release).not.toHaveBeenCalled();
-    expect(newLease.abandon).not.toHaveBeenCalled();
-    expect(h.scope.traexRuntimeLeaseContext).toBe(newContext);
-    expect(h.scope.pendingTraexSpawnAbandon).toBe(newContext.abandon);
-    expect(h.scope.backend).toBe(replacement);
-  });
 });

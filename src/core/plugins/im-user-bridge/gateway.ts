@@ -15,17 +15,30 @@ import type {
   PluginRegistryFile,
 } from '../types.js';
 import {
+  isValidImUserBridgeEmojiMediaKey,
   isValidImUserBridgePlatform,
+  parseImUserBridgeAttachments,
+  parseImUserBridgeEmojisResponse,
   parseImUserBridgeErrorBody,
+  parseImUserBridgeMembersResponse,
   parseImUserBridgeReactResponse,
   parseImUserBridgeSendResponse,
   parseImUserBridgeStatusResponse,
   parsePluginImUserBridgeContribution,
+  PLUGIN_IM_USER_BRIDGE_ATTACHMENT_REQUEST_MAX_BYTES,
+  PLUGIN_IM_USER_BRIDGE_EMOJI_MEDIA_MAX_BYTES,
+  PLUGIN_IM_USER_BRIDGE_OPERATION_TIMEOUT_MS,
   PLUGIN_IM_USER_BRIDGE_REACT_TIMEOUT_MS,
   PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES,
   PLUGIN_IM_USER_BRIDGE_RESPONSE_MAX_BYTES,
   PLUGIN_IM_USER_BRIDGE_SEND_TIMEOUT_MS,
+  PLUGIN_IM_USER_BRIDGE_SEND_WITH_ATTACHMENTS_TIMEOUT_MS,
   PLUGIN_IM_USER_BRIDGE_STATUS_TIMEOUT_MS,
+  type ImUserBridgeFeatures,
+  type ImUserBridgeEmojiMediaContentType,
+  type ImUserBridgeEmojisResponse,
+  type ImUserBridgeMembersRequest,
+  type ImUserBridgeMembersResponse,
   type ImUserBridgeReactRequest,
   type ImUserBridgeSendRequest,
   type ImUserBridgeSendSuccessResponse,
@@ -46,8 +59,11 @@ export interface ImUserBridgeGatewayOptions {
   log?: ImUserBridgeGatewayLogger;
   statusTimeoutMs?: number;
   sendTimeoutMs?: number;
+  sendWithAttachmentsTimeoutMs?: number;
   reactTimeoutMs?: number;
+  operationTimeoutMs?: number;
   requestMaxBytes?: number;
+  attachmentRequestMaxBytes?: number;
   responseMaxBytes?: number;
   now?: () => number;
 }
@@ -64,6 +80,7 @@ export interface ImUserBridgeProbeEntry {
   ready: boolean;
   authenticated: boolean;
   capabilities: PluginImUserBridgeCapability[];
+  features?: ImUserBridgeFeatures;
   /** Confirmed `#/plugins/...` route only when the plugin declares a dashboard entry. */
   dashboardRoute?: string;
   reason?: string | null;
@@ -96,6 +113,39 @@ export type ImUserBridgeSendOutcome =
 export type ImUserBridgeReactOutcome =
   | { ok: true; status: 200; pluginId: string }
   | { ok: false; status: number; code: string; message: string; pluginId?: string; candidates?: string[] };
+
+export interface ImUserBridgeOperationOptions {
+  enabledPluginIds: readonly string[];
+  bridgePluginId?: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+export type ImUserBridgeOperationFailure = {
+  ok: false;
+  status: number;
+  code: string;
+  message: string;
+  pluginId?: string;
+  candidates?: string[];
+};
+
+export type ImUserBridgeMembersOutcome =
+  | { ok: true; status: 200; pluginId: string; result: ImUserBridgeMembersResponse }
+  | ImUserBridgeOperationFailure;
+
+export type ImUserBridgeEmojisOutcome =
+  | { ok: true; status: 200; pluginId: string; result: ImUserBridgeEmojisResponse }
+  | ImUserBridgeOperationFailure;
+
+export interface ImUserBridgeEmojiMedia {
+  contentType: ImUserBridgeEmojiMediaContentType;
+  bytes: Buffer;
+}
+
+export type ImUserBridgeEmojiMediaOutcome =
+  | { ok: true; status: 200; pluginId: string; result: ImUserBridgeEmojiMedia }
+  | ImUserBridgeOperationFailure;
 
 const boundedLimit = (candidate: number | undefined, fallback: number, max: number): number => {
   if (candidate === undefined || !Number.isFinite(candidate) || candidate < 1) return fallback;
@@ -135,6 +185,54 @@ const mapUpstreamErrorStatus = (upstreamStatus: number): number => {
   if (upstreamStatus === 504) return 504;
   return 502;
 };
+
+function hasBytes(bytes: Buffer, offset: number, expected: readonly number[]): boolean {
+  return expected.every((value, index) => bytes[offset + index] === value);
+}
+
+function matchesEmojiMediaSignature(bytes: Buffer, contentType: ImUserBridgeEmojiMediaContentType): boolean {
+  switch (contentType) {
+    case 'image/png':
+      return bytes.length >= 8 && hasBytes(bytes, 0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    case 'image/gif': {
+      if (bytes.length < 6) return false;
+      const signature = bytes.subarray(0, 6).toString('ascii');
+      return signature === 'GIF89a' || signature === 'GIF87a';
+    }
+    case 'image/jpeg':
+      return bytes.length >= 3 && hasBytes(bytes, 0, [0xff, 0xd8, 0xff]);
+    case 'image/webp':
+      return bytes.length >= 12 && bytes.subarray(0, 4).toString('ascii') === 'RIFF'
+        && bytes.subarray(8, 12).toString('ascii') === 'WEBP';
+  }
+}
+
+async function readResponseBytesLimited(response: Response, maxBytes: number): Promise<Buffer> {
+  const contentLength = Number(response.headers.get('content-length'));
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error('plugin_im_user_bridge_media_too_large');
+  }
+  if (!response.body) return Buffer.alloc(0);
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error('plugin_im_user_bridge_media_too_large');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks.map(chunk => Buffer.from(chunk)), total);
+}
 
 const displayNameFor = (record: InstalledPluginRecord): string =>
   record.manifest.displayName?.trim() || record.id;
@@ -197,15 +295,30 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
     PLUGIN_IM_USER_BRIDGE_SEND_TIMEOUT_MS,
     30_000,
   );
+  const sendWithAttachmentsTimeoutMs = boundedLimit(
+    options.sendWithAttachmentsTimeoutMs,
+    PLUGIN_IM_USER_BRIDGE_SEND_WITH_ATTACHMENTS_TIMEOUT_MS,
+    PLUGIN_IM_USER_BRIDGE_SEND_WITH_ATTACHMENTS_TIMEOUT_MS,
+  );
   const reactTimeoutMs = boundedLimit(
     options.reactTimeoutMs,
     PLUGIN_IM_USER_BRIDGE_REACT_TIMEOUT_MS,
+    30_000,
+  );
+  const operationTimeoutMs = boundedLimit(
+    options.operationTimeoutMs,
+    PLUGIN_IM_USER_BRIDGE_OPERATION_TIMEOUT_MS,
     30_000,
   );
   const requestMaxBytes = boundedLimit(
     options.requestMaxBytes,
     PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES,
     PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES,
+  );
+  const attachmentRequestMaxBytes = boundedLimit(
+    options.attachmentRequestMaxBytes,
+    PLUGIN_IM_USER_BRIDGE_ATTACHMENT_REQUEST_MAX_BYTES,
+    PLUGIN_IM_USER_BRIDGE_ATTACHMENT_REQUEST_MAX_BYTES,
   );
   const responseMaxBytes = boundedLimit(
     options.responseMaxBytes,
@@ -353,6 +466,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
         ready: status.ready,
         authenticated: status.authenticated,
         capabilities: status.capabilities ?? declaredCaps,
+        ...(status.features ? { features: status.features } : {}),
         ...(status.reason !== undefined ? { reason: status.reason } : {}),
         ...(status.detail ? { detail: status.detail } : {}),
         ...(status.user ? { user: status.user } : {}),
@@ -396,7 +510,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
     requiredCapability?: PluginImUserBridgeCapability,
     probeOpts: { signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<
-    | { ok: true; candidate: ImUserBridgeCandidate }
+    | { ok: true; candidate: ImUserBridgeCandidate; probe?: ImUserBridgeProbeEntry }
     | { ok: false; status: number; code: string; message: string; candidates?: string[] }
   > => {
     const candidates = listCandidates(platform, enabledPluginIds).filter(candidate => (
@@ -464,7 +578,263 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       };
     }
     const selected = candidates.find(candidate => candidate.record.id === readyEntries[0].pluginId)!;
-    return { ok: true, candidate: selected };
+    const probe = probed.find(entry => entry.pluginId === readyEntries[0].pluginId);
+    return { ok: true, candidate: selected, ...(probe ? { probe } : {}) };
+  };
+
+  const runFeaturedOperation = async <T>(params: {
+    platform: string;
+    operation: 'members' | 'emojis' | 'emoji-media';
+    feature: 'mentions' | 'emojis';
+    endpointKey: 'members' | 'emojis' | 'media';
+    method: 'GET' | 'POST';
+    query?: Record<string, string>;
+    body?: unknown;
+    opts: ImUserBridgeOperationOptions;
+    parseSuccess: (response: Response, secrets: readonly string[]) => Promise<T>;
+  }): Promise<
+    | { ok: true; status: 200; pluginId: string; result: T }
+    | ImUserBridgeOperationFailure
+  > => {
+    const { opts, operation, platform } = params;
+    const budgetMs = opts.timeoutMs !== undefined
+      ? Math.min(operationTimeoutMs, Math.max(0, Math.floor(opts.timeoutMs)))
+      : operationTimeoutMs;
+    const deadlineAt = now() + budgetMs;
+    const remainingMs = () => Math.max(0, deadlineAt - now());
+    const timeoutFailure = (pluginId?: string): ImUserBridgeOperationFailure => ({
+      ok: false,
+      status: 504,
+      code: 'plugin_im_user_bridge_timeout',
+      message: '桥接插件操作超时',
+      ...(pluginId ? { pluginId } : {}),
+    });
+    if (opts.signal?.aborted || remainingMs() <= 0) return timeoutFailure();
+
+    const selection = await selectCandidate(platform, opts.enabledPluginIds, opts.bridgePluginId, 'send', {
+      signal: opts.signal,
+      timeoutMs: Math.min(statusTimeoutMs, remainingMs()),
+    });
+    if (!selection.ok) return selection;
+    const { record } = selection.candidate;
+    const pluginId = record.id;
+    const probe = selection.probe ?? await probeOne(platform, selection.candidate, {
+      signal: opts.signal,
+      timeoutMs: Math.min(statusTimeoutMs, remainingMs()),
+    });
+    if (!probe.ready || !probe.authenticated || !probe.capabilities.includes('send')) {
+      if (probe.reason === 'plugin_im_user_bridge_timeout' || opts.signal?.aborted) {
+        return timeoutFailure(pluginId);
+      }
+      return {
+        ok: false,
+        status: 503,
+        code: 'bridge_not_ready',
+        message: '用户身份桥接插件未就绪或未完成登录',
+        pluginId,
+      };
+    }
+    const endpoint = probe.features?.endpoints?.[params.endpointKey];
+    if (probe.features?.[params.feature] !== true || !endpoint) {
+      return {
+        ok: false,
+        status: 400,
+        code: `${params.feature}_unsupported`,
+        message: '该桥接插件未声明所需能力或运行时端点',
+        pluginId,
+      };
+    }
+    if (opts.signal?.aborted || remainingMs() <= 0) return timeoutFailure(pluginId);
+
+    const target = resolveTarget(pluginId);
+    if (!target.ok) {
+      return {
+        ok: false,
+        status: 503,
+        code: target.error,
+        message: '用户身份桥接服务不可用',
+        pluginId,
+      };
+    }
+
+    const serialized = params.body === undefined ? undefined : JSON.stringify(params.body);
+    const bodyBytes = serialized === undefined ? 0 : Buffer.byteLength(serialized);
+    if (bodyBytes > requestMaxBytes) {
+      return {
+        ok: false,
+        status: 413,
+        code: 'plugin_im_user_bridge_request_too_large',
+        message: '请求体超出大小限制',
+        pluginId,
+      };
+    }
+    const operationBudgetMs = remainingMs();
+    if (opts.signal?.aborted || operationBudgetMs <= 0) return timeoutFailure(pluginId);
+    const { controller, cleanup } = createLinkedDeadlineController(operationBudgetMs, opts.signal);
+    const secrets = [target.token];
+    try {
+      const query = new URLSearchParams(params.query).toString();
+      const response = await request(`http://127.0.0.1:${target.port}${endpoint}${query ? `?${query}` : ''}`, {
+        method: params.method,
+        headers: {
+          authorization: `Bearer ${target.token}`,
+          'x-botmux-plugin-id': pluginId,
+          accept: operation === 'emoji-media' ? 'image/*' : 'application/json',
+          ...(serialized !== undefined ? {
+            'content-type': 'application/json',
+            'content-length': String(bodyBytes),
+          } : {}),
+        },
+        ...(serialized !== undefined ? { body: serialized } : {}),
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || opts.signal?.aborted) {
+        await response.body?.cancel().catch(() => {});
+        return timeoutFailure(pluginId);
+      }
+      if (response.status >= 300 && response.status < 400) {
+        await response.body?.cancel().catch(() => {});
+        return {
+          ok: false,
+          status: 502,
+          code: 'plugin_im_user_bridge_redirect',
+          message: '桥接插件返回了非法重定向响应',
+          pluginId,
+        };
+      }
+      if (!response.ok) {
+        const rawBody = await readResponseBodyLimited(response, responseMaxBytes);
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(rawBody);
+        } catch {
+          return {
+            ok: false,
+            status: mapUpstreamErrorStatus(response.status),
+            code: `plugin_im_user_bridge_http_status:${response.status}`,
+            message: '桥接插件返回了无法解析的错误响应',
+            pluginId,
+          };
+        }
+        const errBody = parseImUserBridgeErrorBody(
+          parsedJson,
+          `plugin_im_user_bridge_http_status:${response.status}`,
+          '桥接插件操作失败',
+          secrets,
+        );
+        return {
+          ok: false,
+          status: mapUpstreamErrorStatus(response.status),
+          code: errBody.code,
+          message: errBody.message,
+          pluginId,
+        };
+      }
+      const result = await params.parseSuccess(response, secrets);
+      if (controller.signal.aborted || opts.signal?.aborted) return timeoutFailure(pluginId);
+      return { ok: true, status: 200, pluginId, result };
+    } catch (error) {
+      const code = (controller.signal.aborted || opts.signal?.aborted)
+        ? 'plugin_im_user_bridge_timeout'
+        : safeErrorCode(error, `plugin_im_user_bridge_${operation.replace(/-/g, '_')}_failed`);
+      const timedOut = code === 'plugin_im_user_bridge_timeout';
+      log.warn(`[im-user-bridge] operation=${operation} plugin=${pluginId} platform=${platform} error=${code}`);
+      return {
+        ok: false,
+        status: code === 'plugin_im_user_bridge_media_too_large' ? 413 : timedOut ? 504 : 502,
+        code,
+        message: timedOut ? '桥接插件操作超时' : '调用桥接插件操作失败',
+        pluginId,
+      };
+    } finally {
+      cleanup();
+    }
+  };
+
+  const parseJsonSuccess = async (response: Response, invalidCode: string): Promise<unknown> => {
+    const rawBody = await readResponseBodyLimited(response, responseMaxBytes);
+    try {
+      return JSON.parse(rawBody);
+    } catch {
+      throw new Error(invalidCode);
+    }
+  };
+
+  const members = async (
+    platform: string,
+    payload: ImUserBridgeMembersRequest,
+    opts: ImUserBridgeOperationOptions,
+  ): Promise<ImUserBridgeMembersOutcome> => runFeaturedOperation({
+    platform,
+    operation: 'members',
+    feature: 'mentions',
+    endpointKey: 'members',
+    method: 'POST',
+    body: payload,
+    opts,
+    parseSuccess: async (response, secrets) => parseImUserBridgeMembersResponse(
+      await parseJsonSuccess(response, 'invalid_plugin_im_user_bridge_members_json'),
+      platform,
+      payload.chatType,
+      secrets,
+    ),
+  });
+
+  const emojis = async (
+    platform: string,
+    opts: ImUserBridgeOperationOptions,
+  ): Promise<ImUserBridgeEmojisOutcome> => runFeaturedOperation({
+    platform,
+    operation: 'emojis',
+    feature: 'emojis',
+    endpointKey: 'emojis',
+    method: 'GET',
+    query: { platform },
+    opts,
+    parseSuccess: async (response, secrets) => parseImUserBridgeEmojisResponse(
+      await parseJsonSuccess(response, 'invalid_plugin_im_user_bridge_emojis_json'),
+      platform,
+      secrets,
+    ),
+  });
+
+  const emojiMedia = async (
+    platform: string,
+    key: string,
+    opts: ImUserBridgeOperationOptions,
+  ): Promise<ImUserBridgeEmojiMediaOutcome> => {
+    if (!isValidImUserBridgeEmojiMediaKey(key)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'invalid_emoji_media_key',
+        message: '表情媒体 key 格式非法',
+      };
+    }
+    return runFeaturedOperation({
+      platform,
+      operation: 'emoji-media',
+      feature: 'emojis',
+      endpointKey: 'media',
+      method: 'GET',
+      query: { key },
+      opts,
+      parseSuccess: async (response) => {
+        const rawContentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+        const contentType = rawContentType === 'image/png'
+          || rawContentType === 'image/webp'
+          || rawContentType === 'image/gif'
+          || rawContentType === 'image/jpeg'
+          ? rawContentType
+          : undefined;
+        if (!contentType) throw new Error('invalid_plugin_im_user_bridge_emoji_media');
+        const bytes = await readResponseBytesLimited(response, PLUGIN_IM_USER_BRIDGE_EMOJI_MEDIA_MAX_BYTES);
+        if (bytes.length === 0 || !matchesEmojiMediaSignature(bytes, contentType)) {
+          throw new Error('invalid_plugin_im_user_bridge_emoji_media');
+        }
+        return { contentType, bytes };
+      },
+    });
   };
 
   const send = async (
@@ -477,9 +847,23 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       timeoutMs?: number;
     },
   ): Promise<ImUserBridgeSendOutcome> => {
+    const hasAttachments = (payload.attachments?.length ?? 0) > 0;
+    const parsedAttachments = parseImUserBridgeAttachments(payload.attachments);
+    if (!parsedAttachments.ok) {
+      return {
+        ok: false,
+        status: 400,
+        code: parsedAttachments.code,
+        message: '附件格式、类型或大小不符合桥接协议限制',
+      };
+    }
+    const timeoutLimitMs = hasAttachments ? sendWithAttachmentsTimeoutMs : sendTimeoutMs;
+    const normalizedPayload: ImUserBridgeSendRequest = parsedAttachments.value && payload.attachments
+      ? { ...payload, attachments: parsedAttachments.value }
+      : payload;
     const budgetMs = opts.timeoutMs !== undefined
-      ? Math.min(sendTimeoutMs, Math.max(0, Math.floor(opts.timeoutMs)))
-      : sendTimeoutMs;
+      ? Math.min(timeoutLimitMs, Math.max(0, Math.floor(opts.timeoutMs)))
+      : timeoutLimitMs;
     const deadlineAt = now() + budgetMs;
     const remainingMs = () => Math.max(0, deadlineAt - now());
 
@@ -500,6 +884,105 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
 
     const { record, contribution } = selection.candidate;
     const pluginId = record.id;
+
+    // Attachments, explicit quote/reply, and v0.3 composer fields depend on
+    // runtime feature advertisement; plain text sends keep the original
+    // no-probe fast path. A simple editor marker alone preserves baseline text
+    // semantics, while rich/markdown require richText and a titled Post is
+    // gated independently by postTitle.
+    const needsFeatureProbe = hasAttachments
+      || Boolean(payload.replyToMessageId)
+      || payload.mentions !== undefined
+      || payload.emojis !== undefined
+      || payload.title !== undefined
+      || (payload.editorType !== undefined && payload.editorType !== 'simple');
+    if (needsFeatureProbe) {
+      const probe = selection.probe ?? await probeOne(platform, selection.candidate, {
+        signal: opts.signal,
+        timeoutMs: Math.min(statusTimeoutMs, remainingMs()),
+      });
+      if (!probe.ready || !probe.authenticated || !probe.capabilities.includes('send')) {
+        const timedOut = probe.reason === 'plugin_im_user_bridge_timeout' || opts.signal?.aborted;
+        return {
+          ok: false,
+          status: timedOut ? 504 : 503,
+          code: timedOut ? 'plugin_im_user_bridge_timeout' : 'bridge_not_ready',
+          message: timedOut ? '桥接插件能力探测已超时' : '用户身份桥接插件未就绪或未完成登录',
+          pluginId,
+        };
+      }
+      // Legacy plugins do not return features. Their text/react behavior stays
+      // unchanged, but attachments fail closed before any bytes reach the plugin.
+      const featureCheck = parseImUserBridgeAttachments(normalizedPayload.attachments, probe.features ?? {});
+      if (!featureCheck.ok) {
+        const message = featureCheck.code === 'attachment_image_unsupported'
+          ? '该桥接插件未声明发图片能力'
+          : featureCheck.code === 'attachment_file_unsupported'
+            ? '该桥接插件未声明传文件能力'
+            : '附件超过该桥接插件声明的类型、数量或大小限制';
+        return {
+          ok: false,
+          status: 400,
+          code: featureCheck.code,
+          message,
+          pluginId,
+        };
+      }
+      if (payload.mentions !== undefined && probe.features?.mentions !== true) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'mentions_unsupported',
+          message: '该桥接插件未声明支持显式提及',
+          pluginId,
+        };
+      }
+      if (payload.emojis !== undefined && probe.features?.emojis !== true) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'emojis_unsupported',
+          message: '该桥接插件未声明支持表情',
+          pluginId,
+        };
+      }
+      if (
+        (payload.editorType === 'rich' || payload.editorType === 'markdown')
+        && probe.features?.richText !== true
+      ) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'rich_text_unsupported',
+          message: '该桥接插件未声明支持富文本编辑器',
+          pluginId,
+        };
+      }
+      if (
+        (payload.title !== undefined || payload.editorType === 'post')
+        && probe.features?.postTitle !== true
+      ) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'post_title_unsupported',
+          message: '该桥接插件未声明支持帖子标题',
+          pluginId,
+        };
+      }
+      // Quote/reply is a v1 operation, but an explicit features.quote === false
+      // narrows it (mirrors the Dashboard predicate `features.quote !== false`);
+      // an absent features descriptor keeps legacy plugin compatibility.
+      if (payload.replyToMessageId && probe.features?.quote === false) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'quote_unsupported',
+          message: '该桥接插件未声明支持引用回复',
+          pluginId,
+        };
+      }
+    }
 
     if (opts.signal?.aborted || remainingMs() <= 0) {
       return {
@@ -522,9 +1005,10 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       };
     }
 
-    const serialized = JSON.stringify(payload);
+    const serialized = JSON.stringify(normalizedPayload);
     const bodyBytes = Buffer.byteLength(serialized);
-    if (bodyBytes > requestMaxBytes) {
+    const effectiveRequestMaxBytes = hasAttachments ? attachmentRequestMaxBytes : requestMaxBytes;
+    if (bodyBytes > effectiveRequestMaxBytes) {
       return {
         ok: false,
         status: 413,
@@ -703,6 +1187,46 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       };
     }
 
+    // Runtime feature narrowing at the protocol boundary. Legacy plugins omit
+    // `features` and keep the v1 add behavior; an explicit
+    // `features.react === false` narrows even the v1 add operation. `remove`
+    // is a v0.2 enhancement that requires an explicit `react: true`. The
+    // Dashboard hides the controls accordingly, but crafted requests are
+    // rejected here before any byte reaches the plugin.
+    const reactProbe = selection.probe ?? await probeOne(platform, selection.candidate, {
+      signal: opts.signal,
+      timeoutMs: Math.min(statusTimeoutMs, remainingMs()),
+    });
+    if (!reactProbe.ready || !reactProbe.authenticated || !reactProbe.capabilities.includes('react')) {
+      const timedOut = reactProbe.reason === 'plugin_im_user_bridge_timeout' || opts.signal?.aborted;
+      return {
+        ok: false,
+        status: timedOut ? 504 : 503,
+        code: timedOut ? 'plugin_im_user_bridge_timeout' : 'bridge_not_ready',
+        message: timedOut ? '桥接插件能力探测已超时' : '用户身份桥接插件未就绪或未完成登录',
+        pluginId,
+      };
+    }
+    if (payload.action === 'remove') {
+      if (reactProbe.features?.react !== true) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'react_remove_unsupported',
+          message: '该桥接插件未声明支持取消表情回应',
+          pluginId,
+        };
+      }
+    } else if (reactProbe.features?.react === false) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'react_unsupported',
+        message: '该桥接插件未声明支持表情回应',
+        pluginId,
+      };
+    }
+
     const target = resolveTarget(pluginId);
     if (!target.ok) {
       return {
@@ -714,7 +1238,10 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       };
     }
 
-    const serialized = JSON.stringify(payload);
+    // v1 already means "add" when action is absent. Keep that exact wire shape
+    // for legacy plugins; only the new remove operation needs the added field.
+    const { action, ...payloadWithoutAction } = payload;
+    const serialized = JSON.stringify(action === 'remove' ? payload : payloadWithoutAction);
     const bodyBytes = Buffer.byteLength(serialized);
     if (bodyBytes > requestMaxBytes) {
       return {
@@ -838,6 +1365,9 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
   return {
     listCandidates,
     probeStatus,
+    members,
+    emojis,
+    emojiMedia,
     send,
     react,
   };

@@ -148,7 +148,7 @@ function contextPointForUsage(turnIndex: number, msg: any): TurnContextPoint | u
 }
 
 export function parseClaudeInsight(path: string, opts: InsightReaderOptions = {}): InsightParseResult {
-  const read = readCompleteJsonlObjects(path);
+  const read = readCompleteJsonlObjects(path, opts.maxTranscriptBytes);
   const spans: RawInsightSpan[] = [];
   const pending = new Map<string, RawInsightSpan>();
   let firstEventMs: number | undefined;

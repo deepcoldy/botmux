@@ -3,7 +3,11 @@
  * CLI / 后端 / 沙盒实时计算开关是否可用，不依赖 daemon 下发的快照）。
  * 不得 import bot-registry 等 node 模块；core/prompt-injection.ts 重新导出。
  */
-import { supportsTranscriptReplyDelivery, supportsZeroPromptStructuredBridge } from '../services/structured-bridge-clis.js';
+import {
+  isStructuredBridgeSpawnOnlyCli,
+  supportsTranscriptReplyDelivery,
+  supportsZeroPromptStructuredBridge,
+} from '../services/structured-bridge-clis.js';
 
 export type ZeroPromptSandboxValue = boolean | 'off' | 'oncall' | 'scratch';
 
@@ -84,7 +88,7 @@ export function zeroPromptInjectionUnsupportedReason(
   cliId: string | undefined,
   opts?: ZeroPromptSupportOpts,
 ): ZeroPromptUnsupportedReason | null {
-  const localTranscript = supportsTranscriptReplyDelivery(cliId)
+  const localTranscript = (supportsTranscriptReplyDelivery(cliId) && !isStructuredBridgeSpawnOnlyCli(cliId))
     || supportsZeroPromptStructuredBridge(cliId);
   if (!localTranscript) return 'cli_unsupported';
   if (opts?.backendType
@@ -144,13 +148,15 @@ export function supportsTranscriptReplyDeliveryForBot(
 }
 
 /** CLIs whose oncall sandbox exposes the CLI's state directory to the host-side
- * transcript bridge. Every listed non-claude adapter declares `authPaths`;
- * claude-code instead uses its dedicated data-dir remap. Hermes deliberately has
- * no entry: its adapter declares no mount, so `~/.hermes/state.db` would be
- * written only into the sandbox's private tmpfs. An allowlist makes a newly added
- * transcript CLI without host-state mounts fall back to `send` by default. */
+ * transcript bridge (or, for atomcode/qodercli, delivers finals directly over
+ * its runner OSC 777 `final` control channel without relying on host-side file
+ * polling). Every listed non-claude adapter declares `authPaths`; claude-code
+ * instead uses its dedicated data-dir remap. Hermes deliberately has no entry:
+ * its adapter declares no mount, so `~/.hermes/state.db` would be written only
+ * into the sandbox's private tmpfs. An allowlist makes a newly added transcript
+ * CLI without host-state mounts fall back to `send` by default. */
 export const ONCALL_HOST_VIEW_TRANSCRIPT_CLI_IDS: ReadonlySet<string> = new Set([
-  'claude-code', 'atomcode', 'codex', 'traex', 'coco', 'mtr', 'pi', 'oh-my-pi', 'ebsd', 'grok', 'cursor', 'doubao', 'nca', 'codebuddy',
+  'claude-code', 'atomcode', 'codex', 'traex', 'coco', 'mtr', 'pi', 'oh-my-pi', 'ebsd', 'grok', 'cursor', 'doubao', 'nca', 'codebuddy', 'qodercli', 'opencode2',
 ]);
 
 /** Zero-injection has one extra transcript-capable CLI: antigravity only
@@ -162,15 +168,18 @@ const ZERO_PROMPT_ONCALL_HOST_VIEW_TRANSCRIPT_CLI_IDS: ReadonlySet<string> = new
 
 /** CLIs whose final reply the host worker can still capture under the full-root
  *  COW scratch sandbox: the worker points CODEX_HOME / TRAE_HOME at the merged
- *  host view, the claude bridge receives the remapped data dir, and AtomCode
- *  delivers its authoritative per-turn final over the runner PTY OSC stream
- *  rather than host-side file tailing. Every other transcript CLI (cursor,
- *  doubao, grok, pi, oh-my-pi, ebsd, coco, hermes, mtr) locates its files from
- *  the real host home, which never sees the overlay's writes — a transcript
- *  prompt there would tell the model not to send while nothing is harvested.
- *  An allowlist, so a newly added transcript CLI starts out falling back to
- *  `send` under scratch instead of silently. */
-const SCRATCH_HOST_VIEW_TRANSCRIPT_CLI_IDS: ReadonlySet<string> = new Set(['claude-code', 'atomcode', 'codex', 'traex']);
+ *  host view, the claude bridge receives the remapped data dir, and AtomCode /
+ *  Qoder CLI deliver their authoritative per-turn final over the runner PTY
+ *  OSC stream rather than host-side file tailing (independent of host
+ *  filesystem COW overlays). Every other transcript CLI (cursor, doubao, grok,
+ *  pi, oh-my-pi, ebsd, coco, hermes, mtr) locates its files from the real host
+ *  home, which never sees the overlay's writes — a transcript prompt there
+ *  would tell the model not to send while nothing is harvested. An allowlist,
+ *  so a newly added transcript CLI starts out falling back to `send` under
+ *  scratch instead of silently. */
+export const SCRATCH_HOST_VIEW_TRANSCRIPT_CLI_IDS: ReadonlySet<string> = new Set([
+  'claude-code', 'atomcode', 'codex', 'traex', 'qodercli',
+]);
 
 /** Config-write gate (bot-config-invariants): explicit `transcript` + scratch is
  *  refused for these two only. They were refused since #2828; the other CLIs

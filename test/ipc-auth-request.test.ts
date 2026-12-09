@@ -12,6 +12,7 @@ import * as identities from '../src/im/lark/identity-cache.js';
 import * as tokens from '../src/utils/user-token.js';
 import * as cliIdentity from '../src/core/cli-identity.js';
 import * as larkClient from '../src/im/lark/client.js';
+import * as escalation from '../src/core/auth-link-escalation.js';
 import { config } from '../src/config.js';
 import { rememberLarkToolDelegation, clearLarkToolDelegations } from '../src/core/lark-tool-delegation.js';
 import * as meegoAuth from '../src/services/meego-auth.js';
@@ -85,8 +86,45 @@ function post(action = 'auth-request', overrides: Record<string, unknown> = {}, 
   });
 }
 
+function promoteBotOwnerAuth(policy: TriggerUserAuthConfig): void {
+  session.managedTurnOrigin = {
+    capability: CAP, turnId: 'om_turn', callerOpenId: 'ou_sourcebot',
+    trustedCaller: {
+      requestUserOpenId: 'ou_sourcebot', requestUserUnionId: 'on_sourcebot',
+      requestLarkAppId: 'cli_test', senderType: 'bot',
+      botOwner: {
+        openId: 'ou_boundowner', unionId: 'on_boundowner',
+        email: 'bound@example.com', source: 'bot_config',
+      },
+    },
+  };
+  vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+    larkAppId: 'cli_test', larkAppSecret: 'test-secret', triggerUserAuth: policy,
+  }, resolvedBlockedUsers: [] } as any);
+}
+
 describe('agent authorization in a group chat', () => {
   beforeEach(() => { session.chatType = 'group'; });
+
+  it('retains the platform delivery receipt through request reuse and authorization completion', async () => {
+    vi.spyOn(larkClient, 'sendUserMessage').mockRejectedValue(Object.assign(new Error('out of range'), { code: 230013 }));
+    const relay = vi.fn(async () => 'sent' as const);
+    const notifyAdmins = vi.fn(async () => true);
+    vi.spyOn(escalation, 'outOfRangeEscalation').mockReturnValue({ botName: 'Test bot', relayViaPlatform: relay, notifyAdmins });
+    const ephemeral = vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_private');
+    const response = await post();
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: true, delivery: 'platform_dm' });
+    expect(JSON.stringify(body)).not.toContain(AUTH_URL);
+    expect(relay).toHaveBeenCalledWith(expect.stringContaining(AUTH_URL));
+    expect(ephemeral).not.toHaveBeenCalled();
+    expect(notifyAdmins).not.toHaveBeenCalled();
+    expect(await (await post()).json()).toMatchObject({ requestId: body.requestId, delivery: 'platform_dm' });
+    expect(relay).toHaveBeenCalledTimes(1);
+    poll.mockResolvedValue({ status: 'ready', token: 'authorized-after-platform-dm' });
+    expect(await (await post('auth-status', { requestId: body.requestId })).json()).toEqual({ ok: true, status: 'ready' });
+  });
 
   it('DMs the link to the requester and never returns it to the agent', async () => {
     const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
@@ -307,6 +345,25 @@ describe('agent authorization', () => {
     session.managedTurnOrigin.callerOpenId = 'ou_dispatch_bot';
     expect((await post()).status).toBe(403);
     expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+  });
+
+  it('delivers a promoted bot owner OAuth link privately on first request and pending reuse', async () => {
+    promoteBotOwnerAuth({
+      enabled: true, tools: ['lark-cli'], credentialSource: 'local', allowBotActorOwner: true,
+    });
+    vi.mocked(identities.getIdentity).mockReturnValue({
+      openId: 'ou_boundowner', type: 'user', source: 'contact_api', updatedAt: 0,
+    });
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const firstResponse = await post();
+    const first = await firstResponse.json();
+    expect(first).not.toHaveProperty('authUrl');
+    expect(first).toMatchObject({ ok: true, requestId: expect.any(String), delivery: 'dm' });
+    expect(dm).toHaveBeenCalledExactlyOnceWith('cli_test', 'ou_boundowner', expect.stringContaining(AUTH_URL));
+    const reused = await (await post()).json();
+    expect(reused).toMatchObject({ ok: true, requestId: first.requestId, delivery: 'dm' });
+    expect(reused).not.toHaveProperty('authUrl');
+    expect(dm).toHaveBeenCalledTimes(1);
   });
 
   it('refuses a delegated grant when target policy is withdrawn', async () => {
@@ -852,6 +909,56 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
   });
 
   const ask = (overrides: Record<string, unknown> = {}) => post('auth-request', { scopes: undefined, provider: 'meego', ...overrides });
+
+  it('revokes a promoted owner Meego request while its login lookup is in flight', async () => {
+    const policy: TriggerUserAuthConfig = {
+      enabled: true, tools: ['bytedcli'], credentialSource: 'local', allowBotActorOwner: true,
+    };
+    promoteBotOwnerAuth(policy);
+    let entered!: () => void;
+    let release!: (value: { state: 'link'; authUrl: string }) => void;
+    const reading = new Promise<void>(resolve => { entered = resolve; });
+    vi.mocked(meegoAuth.requestMeegoLogin).mockImplementationOnce(() => {
+      entered();
+      return new Promise(resolve => { release = resolve; });
+    });
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const pending = ask();
+    await reading;
+    policy.allowBotActorOwner = false;
+    release({ state: 'link', authUrl: MEEGO_URL });
+    const response = await pending;
+    expect(dm).not.toHaveBeenCalled();
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, error: 'auth_policy_changed' });
+  });
+
+  it('revokes a promoted owner local ByteCloud request while its status lookup is in flight', async () => {
+    const policy: TriggerUserAuthConfig = {
+      enabled: true, tools: ['bytedcli'], credentialSource: 'local', allowBotActorOwner: true,
+    };
+    promoteBotOwnerAuth(policy);
+    vi.spyOn(bytedcliAuth, 'pendingBytedcliChallenge').mockReturnValue(null);
+    let entered!: () => void;
+    let release!: (value: { state: 'needs-login' }) => void;
+    const reading = new Promise<void>(resolve => { entered = resolve; });
+    vi.spyOn(bytedcliAuth, 'describeBytedcliAuth').mockImplementationOnce(() => {
+      entered();
+      return new Promise(resolve => { release = resolve; });
+    });
+    vi.mocked(bytedcliAuth.startBytedcliLogin).mockResolvedValue({
+      state: 'challenge', challenge: { authUrl: 'https://cloud.example/device?code=B1', completeToken: 'tok-b' },
+    });
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const pending = ask({ provider: 'bytedcli' });
+    await reading;
+    policy.allowBotActorOwner = false;
+    release({ state: 'needs-login' });
+    const response = await pending;
+    expect(dm).not.toHaveBeenCalled();
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, error: 'auth_policy_changed' });
+  });
 
   it('group: DMs the link to this turn\'s sender; the agent and the group never see it', async () => {
     const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
@@ -1496,6 +1603,37 @@ esac
       .toContain("BYTEDCLI_USER_CLOUD_JWT='recovered-cloud-jwt'");
     expect(dm).not.toHaveBeenCalled();
     expect(replies).toEqual([]);
+  });
+
+  it('does not adopt a promoted owner ByteCloud login revoked during the asynchronous mint', async () => {
+    const policy: TriggerUserAuthConfig = {
+      enabled: true, tools: ['bytedcli'], credentialSource: 'local', allowBotActorOwner: true,
+    };
+    promoteBotOwnerAuth(policy);
+    session.reportedIdentityModel.model = 'proven';
+    cliIdentity.writeSessionIdentity(config.session.dataDir, 'auth-session', {
+      tool: 'bytedcli', mode: 'denied', turnId: 'om_turn', openId: 'ou_boundowner',
+      message: 'botmux: bytedcli 授权服务暂时不可用。\n[reason=provider_unavailable]',
+    }, 'proven');
+    onTestFinished(() => cliIdentity.forgetProvenIdentityContent(config.session.dataDir, 'auth-session'));
+    vi.spyOn(bytedcliAuth, 'describeBytedcliAuth').mockResolvedValue({ state: 'authorized' });
+    let entered!: () => void;
+    let release!: (value: { cloudJwt: string }) => void;
+    const minting = new Promise<void>(resolve => { entered = resolve; });
+    vi.spyOn(bytedcliAuth, 'mintBytedcliJwts').mockImplementationOnce(() => {
+      entered();
+      return new Promise(resolve => { release = resolve; });
+    });
+    const pending = ask({ provider: 'bytedcli' });
+    await minting;
+    policy.allowBotActorOwner = false;
+    release({ cloudJwt: 'revoked-owner-jwt' });
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, error: 'auth_policy_changed' });
+    const material = cliIdentity.recallProvenIdentityContent(config.session.dataDir, 'auth-session', 'om_turn', 'bytedcli');
+    expect(material).toContain('[reason=provider_unavailable]');
+    expect(material).not.toContain('revoked-owner-jwt');
   });
 
   it('returns status unavailable (HTTP 200) instead of 500 or ready when adopting local ByteCloud hits a second transient failure', async () => {

@@ -46,6 +46,7 @@ import { createDoubaoAdapter, doubaoBridgeSpec } from './doubao.js';
 import { codebuddyBridgeSpec, createCodebuddyAdapter } from './codebuddy.js';
 import { createNcaAdapter, ncaBridgeSpec } from './nca.js';
 import { createAtomcodeAdapter } from './atomcode.js';
+import { createQodercliAdapter } from './qodercli.js';
 import { retiredCli, retiredCliNotice } from './retired-cli.js';
 
 /**
@@ -111,6 +112,8 @@ const RAW_CLI_EXECUTABLES: Readonly<Record<CliId, string | undefined>> = {
   atomcode: 'atomcode',
   // npm `@tencent-ai/codebuddy-code`; `cbc` is the same binary's short name.
   codebuddy: 'codebuddy',
+  // Qoder CLI — native ACP over stdio, wrapped by qoder-runner.
+  qodercli: 'qodercli',
 };
 
 /**
@@ -183,6 +186,7 @@ const CLI_SHORT_ALIASES: Readonly<Record<CliId, readonly string[]>> = {
   nca: [],
   atomcode: [],
   codebuddy: ['cbc'],
+  qodercli: ['qoder'],
 };
 
 /** Every non-id name of each CLI: its program name, then its short aliases. */
@@ -396,10 +400,11 @@ export interface CliAdapterOptions {
   /** Opt-in ACP transport; absent retains the native Antigravity terminal. */
   readonly antigravityTransport?: 'terminal' | 'acp';
   /**
-   * CLI config profile dir (`cliConfigDir`). Claude Code only: launched with
+   * CLI config profile dir (`cliConfigDir`). Claude Code is launched with
    * `CLAUDE_CONFIG_DIR=<dir>`, and the adapter's data root, hook target,
    * `.claude.json` and MCP gateway entry all follow it. Ignored for CLIs that do
-   * not support it (see `cliSupportsConfigDir`).
+   * not support it (see `cliSupportsConfigDir`). Codex uses CODEX_HOME for
+   * config, history, skills and transcripts, with the worker pinned to the same root.
    */
   readonly configDir?: string;
 }
@@ -416,7 +421,7 @@ export async function createCliAdapter(id: CliId, pathOverride?: string, opts?: 
   return adapter;
 }
 
-export { createClaudeCodeAdapter, createSeedAdapter, createRelayAdapter, createAidenAdapter, createCocoAdapter, createCodexAdapter, createCodexAppAdapter, createCursorAdapter, createGeniusAdapter, createOpenCodeAdapter, createOpenCode2Adapter, createMiMoCodeAdapter, createAntigravityAdapter, createMtrAdapter, createHermesAdapter, createMiraAdapter, createMirAdapter, createTraexAdapter, createPiAdapter, createCopilotAdapter, createOhMyPiAdapter, createEbsdAdapter, createKimiAdapter, createCodemAdapter, createGrokAdapter, createKiroCliAdapter, createRiffAdapter, createReasonixAdapter, createDshAdapter, createDshTuiAdapter, createMojoAdapter, createMinimaxAdapter, createRemoteRunnerAdapter, createZcodeAdapter, createDoubaoAdapter, createNcaAdapter, createCodebuddyAdapter };
+export { createClaudeCodeAdapter, createSeedAdapter, createRelayAdapter, createAidenAdapter, createCocoAdapter, createCodexAdapter, createCodexAppAdapter, createCursorAdapter, createGeniusAdapter, createOpenCodeAdapter, createOpenCode2Adapter, createMiMoCodeAdapter, createAntigravityAdapter, createMtrAdapter, createHermesAdapter, createMiraAdapter, createMirAdapter, createTraexAdapter, createPiAdapter, createCopilotAdapter, createOhMyPiAdapter, createEbsdAdapter, createKimiAdapter, createCodemAdapter, createGrokAdapter, createKiroCliAdapter, createRiffAdapter, createReasonixAdapter, createDshAdapter, createDshTuiAdapter, createMojoAdapter, createMinimaxAdapter, createRemoteRunnerAdapter, createZcodeAdapter, createDoubaoAdapter, createNcaAdapter, createAtomcodeAdapter, createCodebuddyAdapter, createQodercliAdapter };
 
 /** The CLI id a session actually runs with.
  *
@@ -441,7 +446,7 @@ export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: Cl
     case 'relay': return createRelayAdapter(pathOverride);
     case 'aiden': return createAidenAdapter(pathOverride);
     case 'coco': return createCocoAdapter(pathOverride);
-    case 'codex': return createCodexAdapter(pathOverride);
+    case 'codex': return createCodexAdapter(pathOverride, opts?.configDir || undefined);
     case 'codex-app': return createCodexAppAdapter(pathOverride);
     case 'cursor': return createCursorAdapter(pathOverride);
     case 'genius': return createGeniusAdapter(pathOverride);
@@ -475,6 +480,7 @@ export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: Cl
     case 'nca': return createNcaAdapter(pathOverride);
     case 'atomcode': return createAtomcodeAdapter(pathOverride);
     case 'codebuddy': return createCodebuddyAdapter(pathOverride);
+    case 'qodercli': return createQodercliAdapter(pathOverride);
     default:
       // A session persisted on a removed CLI (e.g. switched with `/cli gemini`)
       // fails with the migration notice, not a bare "unknown adapter".

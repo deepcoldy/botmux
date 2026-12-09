@@ -52,7 +52,7 @@ function stubAgentAuxiliaryReads(): void {
 }
 
 describe('bot defaults task tabs', () => {
-  it('renders five accessible categories and supports pointer selection', () => {
+  it('renders six accessible categories and supports pointer selection', () => {
     const onChange = vi.fn();
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => {
@@ -63,11 +63,11 @@ describe('bot defaults task tabs', () => {
     });
 
     const tabs = renderer.root.findAllByProps({ role: 'tab' });
-    expect(tabs).toHaveLength(5);
+    expect(tabs).toHaveLength(6);
     expect(tabs[0]!.props['aria-selected']).toBe(true);
     expect(tabs[1]!.props.tabIndex).toBe(-1);
 
-    act(() => tabs[2]!.props.onClick());
+    act(() => tabs[3]!.props.onClick());
     expect(onChange).toHaveBeenCalledWith('security');
   });
 
@@ -85,7 +85,7 @@ describe('bot defaults task tabs', () => {
 
     act(() => tabs[0]!.props.onKeyDown(event('ArrowLeft')));
     expect(onChange).toHaveBeenLastCalledWith('advanced');
-    act(() => tabs[4]!.props.onKeyDown(event('ArrowRight')));
+    act(() => tabs.at(-1)!.props.onKeyDown(event('ArrowRight')));
     expect(onChange).toHaveBeenLastCalledWith('common');
     act(() => tabs[2]!.props.onKeyDown(event('Home')));
     expect(onChange).toHaveBeenLastCalledWith('common');

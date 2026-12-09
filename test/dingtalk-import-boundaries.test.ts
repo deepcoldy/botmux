@@ -62,7 +62,8 @@ describe('DingTalk import boundaries', () => {
       for (const { specifier: spec, runtime } of imports(source)) {
         if (!spec.startsWith('.')) continue;
         const target = posix.normalize(posix.join(posix.dirname(file), spec)).replace(/\.js$/, '.ts');
-        expect(target.includes('/lark/') || target.includes('/wecom/')).toBe(false);
+        const policy = file === 'gateway/bridge.ts' && target === '../lark/local-address-policy.ts';
+        expect(!policy && (target.includes('/lark/') || target.includes('/wecom/'))).toBe(false);
         if (file.startsWith('protocol/')) expect(target.startsWith('protocol/')).toBe(true);
         if (runtime) destinations.push(target);
       }
@@ -74,6 +75,23 @@ describe('DingTalk import boundaries', () => {
     };
     for (const file of files) visit(file, []);
     expect(files.length).toBeGreaterThan(0); // The scanner must see the actual modules.
+  });
+  it('limits the entire shared address policy value closure to offline text processing', () => {
+    const src = new URL('../src/', import.meta.url);
+    const pending = ['im/lark/local-address-policy.ts'], seen = new Set<string>();
+    const safe = ['im/lark/local-address-policy.ts', 'im/lark/card-markdown-image-references.ts',
+      'services/link-ref-extractor.ts', 'services/output-delivery-coordinator.ts'];
+    while (pending.length) {
+      const file = pending.pop()!;
+      if (seen.has(file)) continue;
+      expect(safe).toContain(file);
+      seen.add(file);
+      for (const { specifier, runtime } of imports(readFileSync(new URL(file, src), 'utf8'))) {
+        if (!runtime) continue;
+        if (specifier.startsWith('.')) pending.push(posix.join(posix.dirname(file), specifier).replace(/\.js$/, '.ts'));
+        else expect(specifier).toMatch(/^(?:node:(?:net|os|path)|markdown-it(?:\/.*)?)$/);
+      }
+    }
   });
   it('allows only the two fleet composers to import configuration/contract leaves', () => {
     const root = new URL('../src/core/', import.meta.url);

@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
 import { commandSpec } from '../../../core/command-schema.js';
+import { sanitizeLocalAddressText } from '../../lark/local-address-policy.js';
 import { parseDingtalkConfig, type DingtalkConfig } from '../config/config.js';
 import { DingtalkConfigurationConflictError } from '../config/store.js';
 import type { DingtalkTask } from '../contract/state.js';
 import { dingtalkCommandText, normalizeDingtalkMessage } from '../protocol/messages.js';
-import { dingtalkTextParts } from '../protocol/outbound.js';
+import { dingtalkTextParts, sanitizeDingtalkText } from '../protocol/outbound.js';
 import {
   DingtalkHaltedError, DingtalkRequestRejectedError, DingtalkRetryableError, type DingtalkInboundMessage,
-  type DingtalkReplyTarget,
+  type DingtalkReplyTarget, type DingtalkChannel, type DingtalkFailureReason,
 } from '../protocol/types.js';
 import { DingtalkCoreRejectedError, type DingtalkCore } from './core-client.js';
 import { DingtalkStateStore, type DingtalkStateStoreOptions } from './state-store.js';
@@ -32,6 +33,7 @@ export interface DingtalkBridgeOptions {
   stateFile: string;
   core: DingtalkCore;
   reply: (target: DingtalkReplyTarget, part: string) => Promise<void>;
+  onDeliveryFailure?: (event: { channel?: DingtalkChannel; status: number; reasonCode: DingtalkFailureReason; chatType: DingtalkReplyTarget['chatType'] }) => void | Promise<void>;
   now?: () => number;
   write?: DingtalkStateStoreOptions['write'];
   management?: DingtalkManagementOptions;
@@ -47,6 +49,7 @@ export class DingtalkBridge {
   private readonly store: DingtalkStateStore;
   private readonly initial: DingtalkConfig;
   private readonly now: () => number;
+  private readonly protectedParts = new WeakSet<string[]>();
   private readonly management?: DingtalkManagement;
   private ticking?: Promise<void>;
   private rerun = false;
@@ -87,6 +90,16 @@ export class DingtalkBridge {
       : ['group', target.corpId, target.conversationId,
         config.groupSessionMode === 'shared' ? 'shared' : ['user', message.userId]]);
   }
+  private sanitize(text: string, task?: DingtalkTask): string {
+    const workspace = task?.request?.options.connectorWorkingDirectory
+      ?? (task?.workspace && this.management?.directory(task.workspace)) ?? this.options.management?.workingRoot;
+    return sanitizeDingtalkText(sanitizeLocalAddressText(text, { workspaceRoots: workspace ? [workspace] : [] }));
+  }
+  private parts(text: string, task?: DingtalkTask, protect = this.policy().hideLocalAddresses !== false): string[] {
+    const parts = dingtalkTextParts(text, 3000, { sanitize: value => protect ? this.sanitize(value, task) : value });
+    if (protect) this.protectedParts.add(parts);
+    return parts;
+  }
   private authorized(task: DingtalkTask): boolean {
     this.store.assertHealthy();
     if (task.revoked) return false;
@@ -109,7 +122,7 @@ export class DingtalkBridge {
   }
   private replyTask(message: DingtalkInboundMessage, route: string, text: string): DingtalkTask {
     return {
-      message, route, kind: 'reply', phase: 'ready', parts: dingtalkTextParts(text),
+      message, route, kind: 'reply', phase: 'ready', parts: this.parts(text),
       nextPart: 0, dispatchAttempted: false, stopRequested: false,
       revoked: false, detached: false, createdAt: this.now(),
     };
@@ -270,7 +283,7 @@ export class DingtalkBridge {
     if (task.revoked || task.detached) {
       task.phase = 'revoked'; task.completedAt = this.now();
     } else {
-      task.phase = 'ready'; task.parts = dingtalkTextParts('任务已停止。'); task.nextPart = 0;
+      task.phase = 'ready'; task.parts = this.parts('任务已停止。', task); task.nextPart = 0;
     }
     this.store.save();
   }
@@ -280,7 +293,7 @@ export class DingtalkBridge {
     if (task.detached || !this.authorized(task)) {
       task.phase = 'revoked'; task.revoked = true; task.completedAt = this.now();
     } else {
-      task.phase = 'ready'; task.parts = dingtalkTextParts('执行器拒绝了请求。请 /restart 后重试。');
+      task.phase = 'ready'; task.parts = this.parts('执行器拒绝了请求。请 /restart 后重试。', task);
     }
     this.store.save();
   }
@@ -318,7 +331,7 @@ export class DingtalkBridge {
       task.managementOutcome = 'refused';
       text = '管理请求未执行：权限、配置或目录已变化，请核对后重新发起。';
     }
-    task.parts = dingtalkTextParts(text); task.nextPart = 0; task.phase = 'ready'; this.store.save();
+    task.parts = this.parts(text, task); task.nextPart = 0; task.phase = 'ready'; this.store.save();
     // A config mutation must detach revoked work before another dispatch, even
     // when the revoked task was earlier than this intent in the current tick.
     this.cleanupRevoked();
@@ -405,7 +418,7 @@ export class DingtalkBridge {
         this.store.assertHealthy();
         if (!result.ok || !['completed', 'failed', 'interrupted'].includes(result.state ?? '')) return;
         const text = result.state === 'completed' ? result.output?.content ?? '' : '任务未完成或已中断。';
-        task.parts = dingtalkTextParts(text); task.phase = 'ready'; this.store.save();
+        task.parts = this.parts(text, task); task.phase = 'ready'; this.store.save();
       }
     }
     if (this.stopping) return;
@@ -413,10 +426,15 @@ export class DingtalkBridge {
       this.revoke(task); await this.cancel(task); return;
     }
     if (task.stopRequested && task.phase === 'ready') {
-      task.parts = dingtalkTextParts('任务已停止。'); task.nextPart = 0;
+      task.parts = this.parts('任务已停止。', task); task.nextPart = 0;
       task.stopRequested = false; this.store.save();
     }
     if (task.phase === 'ready') {
+      if (!this.protectedParts.has(task.parts) && this.policy().hideLocalAddresses !== false) {
+        const remaining = task.parts.slice(task.nextPart).join('');
+        task.parts = [...task.parts.slice(0, task.nextPart), ...this.parts(remaining, task, true)];
+        this.protectedParts.add(task.parts);
+      }
       if (task.nextPart >= task.parts.length) {
         task.phase = 'done'; task.completedAt = this.now(); this.store.save(); return;
       }
@@ -432,7 +450,16 @@ export class DingtalkBridge {
         if (error instanceof DingtalkHaltedError) throw error;
         task.phase = error instanceof DingtalkRetryableError ? 'ready'
           : error instanceof DingtalkRequestRejectedError ? 'failed' : 'uncertain';
+        if (error instanceof DingtalkRequestRejectedError) task.failureReason = error.reasonCode;
         this.store.save();
+        if (error instanceof DingtalkRequestRejectedError) {
+          try {
+            const observed = this.options.onDeliveryFailure?.({
+              channel: error.channel, status: error.status, reasonCode: error.reasonCode, chatType: task.message.target.chatType,
+            });
+            if (observed) void observed.catch(() => {});
+          } catch {}
+        }
       }
     }
   }

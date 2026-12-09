@@ -8,6 +8,7 @@ import {
   readdirSync,
   readSync,
   realpathSync,
+  type BigIntStats,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -41,9 +42,149 @@ const MAX_SYNC_PROJECT_DIRS_SCAN = 2_000;
 /** Bounded parallel concurrency for async directory/file operations. */
 const DIR_SCAN_CONCURRENCY = 16;
 const FILE_INSPECT_CONCURRENCY = 16;
+/** Bounded LRU cache ceilings for parsed Qoder JSONL metadata and resume preflight. */
+const DISCOVER_META_CACHE_MAX_ENTRIES = 1024;
+const RESUME_INSPECT_CACHE_MAX_ENTRIES = 512;
 
-const OPEN_NOFOLLOW_FLAGS =
-  constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+// Compute open(2) flags lazily rather than at module evaluation time so test
+// suites that partially mock `node:fs` without `constants` can safely import
+// this module (matching `atomcode-sessions.ts`).
+function openNoFollowFlags(): number {
+  return constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+}
+
+interface FileStatSignature {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+}
+
+type CachedDiscoverSummary =
+  | {
+    readonly kind: 'valid';
+    readonly cwd: string;
+    readonly recordedDirs: readonly string[];
+    readonly title: string;
+    readonly lastActivityAt: number;
+    readonly model?: string;
+  }
+  | { readonly kind: 'skip' };
+
+interface DiscoverMetaCacheEntry {
+  readonly sig: FileStatSignature;
+  readonly summary: CachedDiscoverSummary;
+}
+
+interface CachedSyncResumeSummary {
+  readonly hasValidRecords: boolean;
+  readonly truncated: boolean;
+  readonly recordedDirs: readonly string[];
+  readonly size: number;
+  readonly mtimeMs: number;
+}
+
+interface ResumeInspectCacheEntry {
+  readonly sig: FileStatSignature;
+  readonly summary: CachedSyncResumeSummary;
+}
+
+export type QoderSessionsReadHookKind = 'discover' | 'resume';
+export type QoderSessionsReadHook = (
+  kind: QoderSessionsReadHookKind,
+  filePath: string,
+) => void | Promise<void>;
+
+const discoverMetaCache = new Map<string, DiscoverMetaCacheEntry>();
+const resumeInspectCache = new Map<string, ResumeInspectCacheEntry>();
+let discoverCacheHits = 0;
+let discoverCacheMisses = 0;
+let resumeCacheHits = 0;
+let resumeCacheMisses = 0;
+let qoderSessionsReadHookForTest: QoderSessionsReadHook | undefined;
+
+function fileStatSignature(st: BigIntStats): FileStatSignature {
+  return {
+    dev: st.dev,
+    ino: st.ino,
+    size: st.size,
+    mtimeNs: st.mtimeNs,
+    ctimeNs: st.ctimeNs,
+  };
+}
+
+function sameFileStatSignature(a: FileStatSignature, b: FileStatSignature): boolean {
+  return (
+    a.dev === b.dev
+    && a.ino === b.ino
+    && a.size === b.size
+    && a.mtimeNs === b.mtimeNs
+    && a.ctimeNs === b.ctimeNs
+  );
+}
+
+function bigintMtimeMs(mtimeNs: bigint): number {
+  return Number(mtimeNs / 1_000_000n) + Number(mtimeNs % 1_000_000n) / 1e6;
+}
+
+function setBoundedCacheEntry<K, V>(map: Map<K, V>, maxEntries: number, key: K, entry: V): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else {
+    while (map.size >= maxEntries) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+  map.set(key, entry);
+}
+
+function touchCacheEntry<K, V>(map: Map<K, V>, key: K, entry: V): void {
+  map.delete(key);
+  map.set(key, entry);
+}
+
+/** Clear all in-memory Qoder session metadata and resume-preflight stat caches. */
+export function clearQoderSessionsCache(): void {
+  discoverMetaCache.clear();
+  resumeInspectCache.clear();
+  discoverCacheHits = 0;
+  discoverCacheMisses = 0;
+  resumeCacheHits = 0;
+  resumeCacheMisses = 0;
+}
+
+/** Register or clear a test-only hook invoked between pre-read and post-read fstat checks. */
+export function __setQoderSessionsReadHookForTest(
+  hook: QoderSessionsReadHook | undefined,
+): void {
+  qoderSessionsReadHookForTest = hook;
+}
+
+/** Inspect bounded stat-cache sizes and hit/miss counters (intended for tests). */
+export function __getQoderSessionsCacheStatsForTest(): {
+  discoverSize: number;
+  discoverHits: number;
+  discoverMisses: number;
+  resumeSize: number;
+  resumeHits: number;
+  resumeMisses: number;
+  maxDiscoverEntries: number;
+  maxResumeEntries: number;
+} {
+  return {
+    discoverSize: discoverMetaCache.size,
+    discoverHits: discoverCacheHits,
+    discoverMisses: discoverCacheMisses,
+    resumeSize: resumeInspectCache.size,
+    resumeHits: resumeCacheHits,
+    resumeMisses: resumeCacheMisses,
+    maxDiscoverEntries: DISCOVER_META_CACHE_MAX_ENTRIES,
+    maxResumeEntries: RESUME_INSPECT_CACHE_MAX_ENTRIES,
+  };
+}
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -53,16 +194,17 @@ function isMissingFsError(err: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
+/** Errors that deterministically prove the path cannot be a readable session
+ *  file (missing path component or symlink loop). Other open/stat failures —
+ *  e.g. EMLINK/ENXIO/EOPNOTSUPP on FUSE/network/special filesystems — are
+ *  environment uncertainty and must stay `inconclusive` so the Tier-1
+ *  preflight returns undefined and the worker's Tier-2 real resume attempt runs;
+ *  treating them as definitive `invalid` can make a valid session bypass resume.
+ *  Symlink/FIFO/non-regular rejections are handled earlier by lstat/fstat type
+ *  checks, not by this error classification. */
 function isNonRegularOrMissingFsError(err: unknown): boolean {
   const code = (err as NodeJS.ErrnoException | undefined)?.code;
-  return (
-    code === 'ENOENT'
-    || code === 'ENOTDIR'
-    || code === 'ELOOP'
-    || code === 'EMLINK'
-    || code === 'ENXIO'
-    || code === 'EOPNOTSUPP'
-  );
+  return code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP';
 }
 
 function resolveHome(env?: NodeJS.ProcessEnv): string {
@@ -218,7 +360,7 @@ function probeRegularFileSync(filePath: string): RegularFileProbeSync {
   try {
     const lst = lstatSync(filePath);
     if (lst.isSymbolicLink() || !lst.isFile()) return { kind: 'absent_or_invalid' };
-    fd = openSync(filePath, OPEN_NOFOLLOW_FLAGS);
+    fd = openSync(filePath, openNoFollowFlags());
     const st = fstatSync(fd);
     if (!st.isFile()) return { kind: 'absent_or_invalid' };
     return { kind: 'ok', size: st.size, mtimeMs: st.mtimeMs };
@@ -355,26 +497,95 @@ type SyncJsonlResumeInspection =
   | { kind: 'invalid' }
   | { kind: 'inconclusive' };
 
+function evaluateSyncResumeSummary(
+  summary: CachedSyncResumeSummary,
+  workingDir?: string,
+  env?: NodeJS.ProcessEnv,
+): SyncJsonlResumeInspection {
+  if (!summary.hasValidRecords) {
+    // A truncated huge file whose head/tail landed inside oversized lines stays conservative.
+    return summary.truncated ? { kind: 'inconclusive' } : { kind: 'invalid' };
+  }
+
+  if (!workingDir) {
+    return { kind: 'match', size: summary.size, mtimeMs: summary.mtimeMs };
+  }
+
+  if (summary.recordedDirs.length > 0) {
+    for (const dir of summary.recordedDirs) {
+      if (workingDirsMatch(dir, workingDir, env)) {
+        return { kind: 'match', size: summary.size, mtimeMs: summary.mtimeMs };
+      }
+    }
+    // For a truncated file the head/tail reads are samples only: the matching
+    // cwd may sit in the unread middle. A sampled non-match is not proof of
+    // mismatch — report inconclusive so the tri-state preflight yields undefined
+    // and the caller keeps the resume target instead of dropping the id as false.
+    if (summary.truncated) {
+      return { kind: 'inconclusive' };
+    }
+    return { kind: 'mismatch', size: summary.size, mtimeMs: summary.mtimeMs };
+  }
+
+  return summary.truncated
+    ? { kind: 'inconclusive' }
+    : { kind: 'valid_no_dirs', size: summary.size, mtimeMs: summary.mtimeMs };
+}
+
 function inspectJsonlForResumeSync(
   filePath: string,
   workingDir?: string,
   env?: NodeJS.ProcessEnv,
 ): SyncJsonlResumeInspection {
+  const cacheKey = resolve(filePath);
   const projectDir = dirname(filePath);
   const projectsRoot = dirname(projectDir);
   const rootKind = isRealDirectorySync(projectsRoot);
   const dirKind = isRealDirectorySync(projectDir);
   if (rootKind === 'error' || dirKind === 'error') return { kind: 'inconclusive' };
-  if (rootKind !== 'dir' || dirKind !== 'dir') return { kind: 'invalid' };
+  if (rootKind !== 'dir' || dirKind !== 'dir') {
+    resumeInspectCache.delete(cacheKey);
+    return { kind: 'invalid' };
+  }
 
+  let lst: BigIntStats;
+  try {
+    lst = lstatSync(filePath, { bigint: true });
+  } catch (err) {
+    if (isNonRegularOrMissingFsError(err)) {
+      resumeInspectCache.delete(cacheKey);
+      return { kind: 'invalid' };
+    }
+    return { kind: 'inconclusive' };
+  }
+
+  if (lst.isSymbolicLink() || !lst.isFile() || lst.size <= 0n) {
+    resumeInspectCache.delete(cacheKey);
+    return { kind: 'invalid' };
+  }
+
+  const lstatSig = fileStatSignature(lst);
+  const cached = resumeInspectCache.get(cacheKey);
+  if (cached && sameFileStatSignature(cached.sig, lstatSig)) {
+    touchCacheEntry(resumeInspectCache, cacheKey, cached);
+    resumeCacheHits += 1;
+    return evaluateSyncResumeSummary(cached.summary, workingDir, env);
+  }
+
+  resumeCacheMisses += 1;
   let fd: number | undefined;
   try {
-    const lst = lstatSync(filePath);
-    if (lst.isSymbolicLink() || !lst.isFile()) return { kind: 'invalid' };
-
-    fd = openSync(filePath, OPEN_NOFOLLOW_FLAGS);
-    const st = fstatSync(fd);
-    if (!st.isFile() || st.size <= 0) return { kind: 'invalid' };
+    fd = openSync(filePath, openNoFollowFlags());
+    const stBefore = fstatSync(fd, { bigint: true });
+    if (!stBefore.isFile() || stBefore.size <= 0n) {
+      resumeInspectCache.delete(cacheKey);
+      return { kind: 'invalid' };
+    }
+    const fileSize = Number(stBefore.size);
+    if (!Number.isSafeInteger(fileSize) || fileSize <= 0) {
+      resumeInspectCache.delete(cacheKey);
+      return { kind: 'invalid' };
+    }
 
     let validRecordCount = 0;
     const recordedDirs = new Set<string>();
@@ -387,14 +598,14 @@ function inspectJsonlForResumeSync(
       }
     };
 
-    const truncated = st.size > SYNC_CWD_FULL_READ_BYTES;
+    const truncated = fileSize > SYNC_CWD_FULL_READ_BYTES;
     if (!truncated) {
       const fullBuf = readRangeSync(fd, 0, SYNC_CWD_FULL_READ_BYTES);
       collectLines(splitHeadSliceLines(fullBuf, false));
     } else {
       const headBuf = readRangeSync(fd, 0, SYNC_CWD_HEAD_BYTES);
       collectLines(splitHeadSliceLines(headBuf, true));
-      const tailStart = Math.max(0, st.size - SYNC_CWD_TAIL_BYTES);
+      const tailStart = Math.max(0, fileSize - SYNC_CWD_TAIL_BYTES);
       const hasLead = tailStart > 0;
       const tailBuf = readRangeSync(
         fd,
@@ -404,35 +615,32 @@ function inspectJsonlForResumeSync(
       collectLines(splitTailSliceLines(tailBuf, hasLead));
     }
 
-    if (validRecordCount === 0) {
-      // A truncated huge file whose head/tail landed inside oversized lines stays conservative.
-      return truncated ? { kind: 'inconclusive' } : { kind: 'invalid' };
+    if (qoderSessionsReadHookForTest) {
+      qoderSessionsReadHookForTest('resume', filePath);
     }
 
-    if (!workingDir) {
-      return { kind: 'match', size: st.size, mtimeMs: st.mtimeMs };
+    const stAfter = fstatSync(fd, { bigint: true });
+    const sigBefore = fileStatSignature(stBefore);
+    const sigAfter = fileStatSignature(stAfter);
+    const summary: CachedSyncResumeSummary = {
+      hasValidRecords: validRecordCount > 0,
+      truncated,
+      recordedDirs: Object.freeze([...recordedDirs]),
+      size: fileSize,
+      mtimeMs: bigintMtimeMs(stBefore.mtimeNs),
+    };
+    if (stAfter.isFile() && sameFileStatSignature(sigBefore, sigAfter)) {
+      setBoundedCacheEntry(resumeInspectCache, RESUME_INSPECT_CACHE_MAX_ENTRIES, cacheKey, {
+        sig: sigAfter,
+        summary,
+      });
+    } else {
+      resumeInspectCache.delete(cacheKey);
     }
 
-    if (recordedDirs.size > 0) {
-      for (const dir of recordedDirs) {
-        if (workingDirsMatch(dir, workingDir, env)) {
-          return { kind: 'match', size: st.size, mtimeMs: st.mtimeMs };
-        }
-      }
-      // For a truncated file the head/tail reads are samples only: the matching
-      // cwd may sit in the unread middle. A sampled non-match is not proof of
-      // mismatch — report inconclusive so the tri-state preflight yields undefined
-      // and the caller keeps the resume target instead of dropping the id as false.
-      if (truncated) {
-        return { kind: 'inconclusive' };
-      }
-      return { kind: 'mismatch', size: st.size, mtimeMs: st.mtimeMs };
-    }
-
-    return truncated
-      ? { kind: 'inconclusive' }
-      : { kind: 'valid_no_dirs', size: st.size, mtimeMs: st.mtimeMs };
+    return evaluateSyncResumeSummary(summary, workingDir, env);
   } catch (err) {
+    resumeInspectCache.delete(cacheKey);
     if (isNonRegularOrMissingFsError(err)) return { kind: 'invalid' };
     return { kind: 'inconclusive' };
   } finally {
@@ -735,22 +943,94 @@ function cleanUserPromptForTitle(raw: string): string | null {
   return cleaned || null;
 }
 
+function materializeDiscoverCandidate(
+  summary: CachedDiscoverSummary,
+  candidate: RawJsonlCandidate,
+  requestedCwd?: string,
+  env?: NodeJS.ProcessEnv,
+): ParsedQoderTranscript | null {
+  if (summary.kind !== 'valid') return null;
+
+  // Always verify recordedDirs when workingDir is specified: qoderProjectSlug is lossy
+  // (e.g. /tmp/foo_bar and /tmp/foo/bar collide), so directSlugMatch is never proof of cwd match.
+  if (requestedCwd) {
+    let matched = false;
+    for (const dir of summary.recordedDirs) {
+      if (workingDirsMatch(dir, requestedCwd, env)) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return null;
+  }
+
+  // Always return a fresh session object so callers mutating the result cannot
+  // corrupt the cached summary.
+  const session: QoderResumableSession = {
+    cliSessionId: candidate.sessionId,
+    cwd: summary.cwd,
+    title: summary.title,
+    lastActivityAt: summary.lastActivityAt,
+    ...(summary.model ? { model: summary.model } : {}),
+  };
+
+  return {
+    session,
+    directSlugMatch: candidate.directSlugMatch,
+    filePath: candidate.filePath,
+  };
+}
+
 async function inspectQoderJsonlCandidate(
   candidate: RawJsonlCandidate,
   requestedCwd?: string,
   env?: NodeJS.ProcessEnv,
 ): Promise<ParsedQoderTranscript | null> {
+  const cacheKey = resolve(candidate.filePath);
   const projectDir = dirname(candidate.filePath);
   const projectsRoot = dirname(projectDir);
   if (!(await isRealDirectoryAsync(projectsRoot)) || !(await isRealDirectoryAsync(projectDir))) {
+    discoverMetaCache.delete(cacheKey);
     return null;
   }
 
+  // Symlink-safe lstat pre-check BEFORE ever consulting the cache: replacing a
+  // previously cached regular file with a symlink, FIFO, dir, empty file, or
+  // deleting it immediately evicts the stale entry and fails closed.
+  let lst: BigIntStats;
+  try {
+    lst = await fs.lstat(candidate.filePath, { bigint: true });
+  } catch {
+    discoverMetaCache.delete(cacheKey);
+    return null;
+  }
+  if (lst.isSymbolicLink() || !lst.isFile() || lst.size <= 0n) {
+    discoverMetaCache.delete(cacheKey);
+    return null;
+  }
+
+  const lstatSig = fileStatSignature(lst);
+  const cached = discoverMetaCache.get(cacheKey);
+  if (cached && sameFileStatSignature(cached.sig, lstatSig)) {
+    touchCacheEntry(discoverMetaCache, cacheKey, cached);
+    discoverCacheHits += 1;
+    return materializeDiscoverCandidate(cached.summary, candidate, requestedCwd, env);
+  }
+
+  discoverCacheMisses += 1;
   let handle: fs.FileHandle | undefined;
   try {
-    handle = await fs.open(candidate.filePath, OPEN_NOFOLLOW_FLAGS);
-    const st = await handle.stat();
-    if (!st.isFile() || st.size <= 0) return null;
+    handle = await fs.open(candidate.filePath, openNoFollowFlags());
+    const stBefore = await handle.stat({ bigint: true });
+    if (!stBefore.isFile() || stBefore.size <= 0n) {
+      discoverMetaCache.delete(cacheKey);
+      return null;
+    }
+    const fileSize = Number(stBefore.size);
+    if (!Number.isSafeInteger(fileSize) || fileSize <= 0) {
+      discoverMetaCache.delete(cacheKey);
+      return null;
+    }
 
     let validRecordCount = 0;
     let userCwd: string | null = null;
@@ -845,10 +1125,9 @@ async function inspectQoderJsonlCandidate(
       return validRecordCount - before;
     };
 
-    if (st.size <= MAX_FULL_READ_BYTES) {
-      const fullBuf = await readRangeAsync(handle, 0, st.size);
+    if (fileSize <= MAX_FULL_READ_BYTES) {
+      const fullBuf = await readRangeAsync(handle, 0, fileSize);
       processLines(splitHeadSliceLines(fullBuf, false));
-      if (botmuxOrigin) return null;
     } else {
       // Bounded head read with adaptive expansion up to MAX_ADAPTIVE_HEAD_BYTES when a huge
       // initial record (e.g. pasted screenshot or large BotMux prompt) exceeds HEAD_SLICE_BYTES.
@@ -868,19 +1147,19 @@ async function inspectQoderJsonlCandidate(
         };
       };
 
-      const headBuf = await readRangeAsync(handle, 0, Math.min(st.size, HEAD_SLICE_BYTES));
-      let headReachedEof = headBuf.length >= st.size;
+      const headBuf = await readRangeAsync(handle, 0, Math.min(fileSize, HEAD_SLICE_BYTES));
+      let headReachedEof = headBuf.length >= fileSize;
       const initialHead = extractCompleteHead(headBuf, headReachedEof);
       let headConsumedBytes = initialHead.consumedBytes;
       processLines(initialHead.lines);
-      if (botmuxOrigin) return null;
 
       if (
-        !headReachedEof
+        !botmuxOrigin
+        && !headReachedEof
         && (!firstUserPrompt || (!userCwd && !firstWorkspaceDir))
         && MAX_ADAPTIVE_HEAD_BYTES > headBuf.length
       ) {
-        const targetHeadBytes = Math.min(st.size, MAX_ADAPTIVE_HEAD_BYTES);
+        const targetHeadBytes = Math.min(fileSize, MAX_ADAPTIVE_HEAD_BYTES);
         const deltaBuf = await readRangeAsync(
           handle,
           headBuf.length,
@@ -890,11 +1169,10 @@ async function inspectQoderJsonlCandidate(
           headBuf.subarray(headConsumedBytes),
           deltaBuf,
         ]);
-        headReachedEof = headBuf.length + deltaBuf.length >= st.size;
+        headReachedEof = headBuf.length + deltaBuf.length >= fileSize;
         const expandedHead = extractCompleteHead(combinedRemainder, headReachedEof);
         headConsumedBytes += expandedHead.consumedBytes;
         processLines(expandedHead.lines);
-        if (botmuxOrigin) return null;
       }
 
       // Bounded tail read strictly after headConsumedBytes (no overlap with the
@@ -905,17 +1183,17 @@ async function inspectQoderJsonlCandidate(
       // assistant line) — expand to the bounded 2 MiB window. The default slice
       // is used only for the trigger decision; the chosen slice's lines are
       // processed exactly once (no overlap double-processing).
-      if (!headReachedEof && headConsumedBytes < st.size) {
+      if (!botmuxOrigin && !headReachedEof && headConsumedBytes < fileSize) {
         const readTailWindow = async (
           windowBytes: number,
         ): Promise<{ lines: string[]; reachedHead: boolean; frontCutSpan: number }> => {
-          const tailStart = Math.max(headConsumedBytes, st.size - windowBytes);
+          const tailStart = Math.max(headConsumedBytes, fileSize - windowBytes);
           const reachedHead = tailStart <= headConsumedBytes;
           // When tailStart === headConsumedBytes, headConsumedBytes is guaranteed to sit at
           // byte 0 or immediately after a '\n' boundary, so no leading-byte probe is needed.
           const hasLead = !reachedHead && tailStart > 0;
           const readPos = hasLead ? tailStart - 1 : tailStart;
-          const tailBuf = await readRangeAsync(handle!, readPos, st.size - readPos);
+          const tailBuf = await readRangeAsync(handle!, readPos, fileSize - readPos);
           const split = splitTailWindow(tailBuf, hasLead);
           return { ...split, reachedHead };
         };
@@ -936,45 +1214,42 @@ async function inspectQoderJsonlCandidate(
           ? (await readTailWindow(MAX_ADAPTIVE_TAIL_BYTES)).lines
           : initialTail.lines;
         processLines(tailLines);
-        if (botmuxOrigin) return null;
       }
     }
-
-    if (validRecordCount === 0) return null;
 
     const cwd = userCwd ?? firstWorkspaceDir;
-    if (!cwd) return null;
+    const title = customTitle || aiTitle || firstUserPrompt;
+    const summary: CachedDiscoverSummary =
+      botmuxOrigin || validRecordCount === 0 || !cwd || !title
+        ? { kind: 'skip' }
+        : {
+          kind: 'valid',
+          cwd,
+          recordedDirs: Object.freeze([...recordedDirs]),
+          title,
+          lastActivityAt: maxTimestampMs ?? Math.round(bigintMtimeMs(stBefore.mtimeNs)),
+          ...(model ? { model } : {}),
+        };
 
-    // Always verify recordedDirs when workingDir is specified: qoderProjectSlug is lossy
-    // (e.g. /tmp/foo_bar and /tmp/foo/bar collide), so directSlugMatch is never proof of cwd match.
-    if (requestedCwd) {
-      let matched = false;
-      for (const dir of recordedDirs) {
-        if (workingDirsMatch(dir, requestedCwd, env)) {
-          matched = true;
-          break;
-        }
-      }
-      if (!matched) return null;
+    if (qoderSessionsReadHookForTest) {
+      await qoderSessionsReadHookForTest('discover', candidate.filePath);
     }
 
-    const title = customTitle || aiTitle || firstUserPrompt;
-    if (!title) return null;
+    const stAfter = await handle.stat({ bigint: true });
+    const sigBefore = fileStatSignature(stBefore);
+    const sigAfter = fileStatSignature(stAfter);
+    if (stAfter.isFile() && sameFileStatSignature(sigBefore, sigAfter)) {
+      setBoundedCacheEntry(discoverMetaCache, DISCOVER_META_CACHE_MAX_ENTRIES, cacheKey, {
+        sig: sigAfter,
+        summary,
+      });
+    } else {
+      discoverMetaCache.delete(cacheKey);
+    }
 
-    const session: QoderResumableSession = {
-      cliSessionId: candidate.sessionId,
-      cwd,
-      title,
-      lastActivityAt: maxTimestampMs ?? Math.round(st.mtimeMs),
-      ...(model ? { model } : {}),
-    };
-
-    return {
-      session,
-      directSlugMatch: candidate.directSlugMatch,
-      filePath: candidate.filePath,
-    };
+    return materializeDiscoverCandidate(summary, candidate, requestedCwd, env);
   } catch {
+    discoverMetaCache.delete(cacheKey);
     return null;
   } finally {
     await handle?.close().catch(() => {});
@@ -988,20 +1263,28 @@ async function statCandidateFileAsync(
   directSlugMatch: boolean,
 ): Promise<RawJsonlCandidate | null> {
   const projectDir = join(projectsRoot, projectSlug);
-  if (!(await isRealDirectoryAsync(projectDir))) return null;
-
   const filePath = join(projectDir, `${sessionId}.jsonl`);
+  const cacheKey = resolve(filePath);
+  if (!(await isRealDirectoryAsync(projectDir))) {
+    discoverMetaCache.delete(cacheKey);
+    return null;
+  }
+
   try {
-    const st = await fs.lstat(filePath);
-    if (st.isSymbolicLink() || !st.isFile() || st.size <= 0) return null;
+    const st = await fs.lstat(filePath, { bigint: true });
+    if (st.isSymbolicLink() || !st.isFile() || st.size <= 0n) {
+      discoverMetaCache.delete(cacheKey);
+      return null;
+    }
     return {
       sessionId,
       projectSlug,
       filePath,
-      mtimeMs: st.mtimeMs,
+      mtimeMs: bigintMtimeMs(st.mtimeNs),
       directSlugMatch,
     };
   } catch {
+    discoverMetaCache.delete(cacheKey);
     return null;
   }
 }
@@ -1101,8 +1384,14 @@ export async function discoverQoderSessions(
         }
 
         const jsonlFiles = fileDirents.filter((f) => {
-          // Dirent.isFile() returns false for symlinks and directories.
-          if (!f.isFile() || !f.name.endsWith('.jsonl')) return false;
+          if (!f.name.endsWith('.jsonl')) return false;
+          // Dirent.isFile() returns false for symlinks and directories. Eagerly
+          // evict any stale cache entry if a previously regular file was swapped
+          // to a symlink, FIFO, or directory.
+          if (!f.isFile()) {
+            discoverMetaCache.delete(resolve(join(projectDir, f.name)));
+            return false;
+          }
           const sid = f.name.slice(0, -'.jsonl'.length);
           if (!isValidQoderSessionId(sid)) return false;
           if (options.exclude?.has(sid)) return false;
@@ -1116,17 +1405,22 @@ export async function discoverQoderSessions(
           async (f): Promise<RawJsonlCandidate | null> => {
             const sid = f.name.slice(0, -'.jsonl'.length);
             const filePath = join(projectDir, f.name);
+            const cacheKey = resolve(filePath);
             try {
-              const st = await fs.lstat(filePath);
-              if (st.isSymbolicLink() || !st.isFile() || st.size <= 0) return null;
+              const st = await fs.lstat(filePath, { bigint: true });
+              if (st.isSymbolicLink() || !st.isFile() || st.size <= 0n) {
+                discoverMetaCache.delete(cacheKey);
+                return null;
+              }
               return {
                 sessionId: sid,
                 projectSlug: project.name,
                 filePath,
-                mtimeMs: st.mtimeMs,
+                mtimeMs: bigintMtimeMs(st.mtimeNs),
                 directSlugMatch: isDirect,
               };
             } catch {
+              discoverMetaCache.delete(cacheKey);
               return null;
             }
           },

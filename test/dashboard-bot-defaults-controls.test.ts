@@ -39,7 +39,7 @@ describe('QuotaFallbackChainSection', () => {
     ttadkModelSuggestions: [],
   };
 
-  function renderSection(bot: Record<string, unknown>) {
+  function renderSection(bot: Record<string, unknown>, startCli = 'claude-code') {
     const calls: Array<{ url: string; body?: any }> = [];
     vi.stubGlobal('fetch', vi.fn(async (url: any, init?: RequestInit) => {
       const body = init?.body ? JSON.parse(init.body as string) : undefined;
@@ -57,7 +57,7 @@ describe('QuotaFallbackChainSection', () => {
       renderer = TestRenderer.create(createElement(QuotaFallbackChainSection, {
         bot: { larkAppId: 'cli_chain', cliId: 'claude-code', model: 'opus', ...bot } as any,
         cliState: CLI_STATE as any,
-        startCli: 'claude-code',
+        startCli,
         patchBot,
       }));
     });
@@ -106,6 +106,32 @@ describe('QuotaFallbackChainSection', () => {
     await act(async () => { notice().props.onChange('thread'); });
     await act(async () => { await h.root.findByProps({ 'data-action': 'save-quota-fallback-chain' }).props.onClick(); });
     expect(h.saves().at(-1)!.body).not.toHaveProperty('notice');
+  });
+
+  it('leaves the safety-refusal kind off by default and saves it once ticked', async () => {
+    const h = renderSection({
+      quotaFallbackChain: { enabled: true, kinds: ['usage', 'rate'], steps: [{ cliId: 'claude-code', model: 'gateway-model-a' }] },
+    });
+    const box = () => h.root.findByProps({ 'data-quota-fallback-chain-kind': 'refusal' });
+    expect(box().props.checked).toBe(false);
+    await act(async () => { box().props.onChange({ currentTarget: { checked: true }, target: { checked: true } }); });
+    expect(box().props.checked).toBe(true);
+    await act(async () => { await h.root.findByProps({ 'data-action': 'save-quota-fallback-chain' }).props.onClick(); });
+    expect(h.saves()).toEqual([{
+      url: '/api/bots/cli_chain/quota-fallback-chain',
+      body: { enabled: true, kinds: ['usage', 'rate', 'refusal'], steps: [{ cliId: 'claude-code', model: 'gateway-model-a' }] },
+    }]);
+  });
+
+  it('greys out the safety-refusal kind when neither the bot nor a step runs Claude Code', async () => {
+    const h = renderSection({
+      cliId: 'traex', model: 'GPT-6.1-Sol',
+      quotaFallbackChain: { enabled: true, kinds: ['usage', 'rate'], steps: [{ cliId: 'traex', model: 'DeepSeek-V4.1-Flash' }] },
+    }, 'traex');
+    expect(h.root.findByProps({ 'data-quota-fallback-chain-kind': 'refusal' }).props.disabled).toBe(true);
+    expect(h.root.findByProps({ 'data-quota-fallback-chain-kind': 'rate' }).props.disabled).toBe(false);
+    await act(async () => { h.root.findAll(node => node.props.dataInput === 'quotaFallbackChainCli0')[0]!.props.onChange('claude-code'); });
+    expect(h.root.findByProps({ 'data-quota-fallback-chain-kind': 'refusal' }).props.disabled).toBe(false);
   });
 
   it('refuses to save an enabled chain with a step that has no CLI', async () => {
@@ -317,6 +343,38 @@ describe('PromptInjectionSection & ReplyDeliverySection', () => {
       method: 'PUT', body: JSON.stringify({ replyDelivery: 'transcript' }),
     }));
     expect(patchBot).toHaveBeenCalledWith('app_a', { replyDelivery: 'transcript' });
+  });
+
+  it('ReplyDeliverySection: WeCom stays configurable under zero injection and shows the effective default checked state', () => {
+    const renderReply = (bot: Partial<BotDefaultsRow>) => {
+      let view!: TestRenderer.ReactTestRenderer;
+      act(() => {
+        view = TestRenderer.create(createElement(ReplyDeliverySection, {
+          bot: { larkAppId: '', ...bot } as BotDefaultsRow,
+          patchBot: vi.fn(),
+        }));
+      });
+      activeRenderers.push(view);
+      return view.root.findByProps({ 'data-action': 'toggle-reply-delivery' });
+    };
+    // WeCom + promptInjection=none: the Feishu zero-injection lock must not apply;
+    // the WeCom note (save-next-message copy) replaces the auto-forward lock copy.
+    const wecomZero = renderReply({
+      provider: 'wecom', providerBotId: 'wc1', cliId: 'codex', promptInjection: 'none',
+      replyDelivery: 'send', replyDeliveryDefault: 'send', replyDeliverySupported: true,
+    });
+    expect(wecomZero.props.disabled).toBe(false);
+
+    // Effective default rows (the WeCom card now passes the resolved value):
+    // doubao unset -> transcript -> checked; normal CLI unset -> send -> unchecked;
+    // explicit send on doubao -> unchecked.
+    expect(renderReply({ provider: 'wecom', cliId: 'doubao', replyDelivery: 'transcript', replyDeliveryDefault: 'transcript', replyDeliverySupported: true }).props.checked).toBe(true);
+    expect(renderReply({ provider: 'wecom', cliId: 'codex', replyDelivery: 'send', replyDeliveryDefault: 'send', replyDeliverySupported: true }).props.checked).toBe(false);
+    expect(renderReply({ provider: 'wecom', cliId: 'doubao', replyDelivery: 'send', replyDeliveryDefault: 'transcript', replyDeliverySupported: true }).props.checked).toBe(false);
+
+    // Feishu zero-injection still locks the toggle (existing semantics unchanged).
+    const feishuZero = renderReply({ larkAppId: 'app_a', cliId: 'claude-code', promptInjection: 'none', replyDelivery: 'transcript', replyDeliveryDefault: 'send', replyDeliverySupported: true });
+    expect(feishuZero.props.disabled).toBe(true);
   });
 });
 

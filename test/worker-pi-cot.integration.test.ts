@@ -101,6 +101,8 @@ describe('Pi worker activity bubble', () => {
       writeFileSync(fakePi, `#!/usr/bin/env node
 const fs = require('node:fs');
 process.stdout.write('Working...\\n');
+const submitReady = process.env.BOTMUX_PI_SUBMIT_READY_NONCE;
+if (submitReady) process.stdout.write('\\x1b]7501;state=idle:kind=botmux-submit-ready:id=' + submitReady + '\\x07');
 let completed = false;
 setInterval(() => {
   if (!completed && fs.existsSync(${JSON.stringify(completeFlag)})) {
@@ -233,6 +235,8 @@ setInterval(() => {
       writeFileSync(transcript, '');
       const fakePi = join(root, 'fake-pi');
       writeFileSync(fakePi, `#!/usr/bin/env node
+const submitReady = process.env.BOTMUX_PI_SUBMIT_READY_NONCE;
+if (submitReady) process.stdout.write('\\x1b]7501;state=idle:kind=botmux-submit-ready:id=' + submitReady + '\\x07');
 process.stdout.write('Done\\n');
 process.stdin.resume();
 setInterval(() => {}, 1000);

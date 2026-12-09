@@ -122,7 +122,7 @@ export const SLASH_COMMAND_SHAPE = /^\/[a-z0-9][a-z0-9:_-]*$/;
  * left 11 PTY quick-action buttons that silently did nothing. Any gate deciding
  * "can this CLI receive typed input" must call the predicate below, never
  * hand-write a member of this set. */
-const NO_RAW_PASSTHROUGH_CLI_IDS: ReadonlySet<string> = new Set(['codex-app', 'mira', 'mir', 'dsh', 'ebsd', 'minimax', 'atomcode', 'riff']);
+const NO_RAW_PASSTHROUGH_CLI_IDS: ReadonlySet<string> = new Set(['codex-app', 'mira', 'mir', 'dsh', 'ebsd', 'minimax', 'atomcode', 'qodercli', 'riff']);
 
 /**
  * True for a CLI with no raw-passthrough surface (see
@@ -154,13 +154,44 @@ export function cliHasNoRawPassthroughSurface(
   return NO_RAW_PASSTHROUGH_CLI_IDS.has(cliId);
 }
 
-/** Card compaction can also use MiniMax/AtomCode's framed ACP input. This narrow
+/** Card compaction can also use MiniMax/AtomCode/Qoder CLI's framed ACP input. This narrow
  * capability does not enable arbitrary raw TUI commands for their runners. */
 export function cliSupportsCompactAction(
   cliId: string | undefined,
   opts?: { dshRuntime?: 'official' | 'tui' },
 ): boolean {
-  return cliId === 'minimax' || cliId === 'atomcode' || !cliHasNoRawPassthroughSurface(cliId, opts);
+  return cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || !cliHasNoRawPassthroughSurface(cliId, opts);
+}
+
+/** Framed runner CLIs with no general raw-passthrough TUI surface that still
+ * accept a narrow fixed set of slash commands via their framed stdin protocol
+ * (bypassing BotMux's `<sender><user_message>` XML envelope). Kept alongside
+ * {@link NO_RAW_PASSTHROUGH_CLI_IDS} so `resolvePassthroughCommands` and
+ * `/list-slash-command` stay in lockstep while preserving
+ * `cliHasNoRawPassthroughSurface(cliId) === true` for TUI-only surfaces. */
+const NARROW_FRAMED_PASSTHROUGH_COMMANDS: Readonly<Record<string, readonly string[]>> = {
+  qodercli: ['/compact'],
+};
+
+export function narrowFramedPassthroughCommands(cliId: string | undefined): readonly string[] {
+  if (!cliId) return [];
+  return NARROW_FRAMED_PASSTHROUGH_COMMANDS[cliId] ?? [];
+}
+
+/**
+ * True when raw CLI input is a `/compact` command-family invocation: the first
+ * whitespace-delimited token is `/compact` (case-insensitive), so the argument
+ * form `/compact focus on auth` is recognized as the same command as the bare
+ * `/compact` maintenance line. The worker's compact-specific safety gates
+ * (busy queue hold, prompt-ready suppression, untouched-write recovery) keyed
+ * on an exact bare-string comparison and otherwise let the argument form —
+ * which the qoder narrow chat route permits — bypass those gates. Matching by
+ * first token also avoids prefix false positives such as `/compactness`.
+ */
+export function isCompactCommandContent(content: string | undefined | null): boolean {
+  if (!content) return false;
+  const firstToken = content.trim().split(/\s+/, 1)[0] ?? '';
+  return firstToken.toLowerCase() === '/compact';
 }
 
 /**

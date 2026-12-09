@@ -472,83 +472,6 @@ export class SessionController {
     const active = this.store.read(this.ref)?.activeRuntime;
     return active && !sameRuntime(runtime, active) && this.store.runtimeContinues(this.ref, runtime, active, channel) ? active : runtime;
   }
-  /** Re-run the wait-episode fence after worker-pool's asynchronous primary
-   * flush. The first admission deliberately strips binding/operation/runtime;
-   * the original worker metadata supplies those immutable episode references. */
-  revalidateTraexRuntimeDeferred(
-    message: ControlledWorkerMessage,
-    context: SessionEventContext,
-    channel: WorkerRef,
-    original: WorkerContractContext | undefined,
-  ): SessionEventAdmission {
-    return this.store.atomic(() => {
-      const next: WorkerContractContext = structuredClone(context);
-      if (original?.bindingId) next.bindingId = original.bindingId;
-      if (original?.scope.operationId) next.scope.operationId = original.scope.operationId;
-      const rejected = this.validateTraexRuntimeDeferred(message, next, channel);
-      if (rejected) return rejected;
-      return this.gateway.admit(message.type, next, channel);
-    });
-  }
-  private validateTraexRuntimeDeferred(
-    message: ControlledWorkerMessage,
-    context: WorkerContractContext,
-    channel: WorkerRef,
-  ): SessionEventAdmission | undefined {
-    const state = this.store.read(this.ref);
-    const attempt = context.scope.execution
-      ? this.store.execution(this.ref, context.scope.execution.executionId) : undefined;
-    const operationId = context.scope.operationId;
-    // An operation-scoped wait is valid only while THAT operation is active.
-    // An unscoped wait must not borrow a different lifecycle operation.
-    const operationObsolete = operationId
-      ? state?.activeOperationId !== operationId
-      : !!state?.activeOperationId;
-    // This is a wait, not an acceptance receipt. Once input has started,
-    // ended or been cancelled, a delayed wait must not describe it as queued.
-    if (!state || !sameWorker(state.worker, channel) || state.lifecycle !== 'active'
-      || operationObsolete || (message.turnId && !attempt)
-      || (attempt && (attempt.phase !== 'queued' || attempt.cancelRequested))) {
-      return { kind: 'reject', reason: 'runtime_wait_no_longer_pending' };
-    }
-    if (context.bindingId) {
-      const pending = this.store.binding(this.ref, context.bindingId);
-      // Respect an abort even if its durable write failed, and a successor
-      // whose reservation/bind arrived before the old abort receipt. Use
-      // real pending/active bindings, not the allocator's orphan epoch floor.
-      if (!pending || pending.identity || !this.bindingMayStart(context.bindingId)
-        || this.store.hasPendingRuntimeReplacement(this.ref, pending.ref)
-        || (state.activeRuntime && state.activeRuntime.epoch > pending.ref.epoch)
-        || !this.store.bindingProducer(this.ref, context.bindingId, channel)) {
-        return { kind: 'reject', reason: 'runtime_wait_binding_obsolete' };
-      }
-    } else {
-      const operation = operationId ? this.store.operation(this.ref, operationId) : undefined;
-      const origin = context.runtimeWaitOrigin?.runtime ?? operation?.targetRuntime;
-      const active = state.activeRuntime ? this.store.runtime(this.ref, state.activeRuntime.runtimeId) : undefined;
-      // A pre-binding wait may carry a queued turn or an active restart. Those
-      // facts do not prove it is still the current launch: compare the runtime
-      // it started from, and fence BOTH reserved and bound successors.
-      const superseded = origin
-        ? (!!active && !sameRuntime(active.ref, origin))
-          || this.store.hasPendingRuntimeStart(this.ref, origin.epoch)
-        : (!!active && active.phase !== 'stopped' && sameWorker(active.worker, channel))
-          || this.store.hasPendingRuntimeStart(this.ref);
-      if (superseded) return { kind: 'reject', reason: 'runtime_wait_binding_obsolete' };
-      if (!attempt && !operationId) {
-        // Empty-prompt RPC has no execution or operation either. It is a cold
-        // start only while no current-worker runtime or starting successor exists.
-        const coldStart = !active || active.phase === 'stopped' || !sameWorker(active.worker, channel);
-        if (!coldStart) return { kind: 'reject', reason: 'runtime_wait_origin_missing' };
-      }
-    }
-    // The still-pending binding/operation proves WHICH wait this is. Do not
-    // enqueue the explanation behind the runtime it explains cannot start.
-    delete context.bindingId;
-    delete context.scope.runtime;
-    delete context.scope.operationId;
-    return undefined;
-  }
   ingest(message: ControlledWorkerMessage, channel: WorkerRef, recoveredOrigin?: SessionEventContext,
     options?: { suppressOutputProjection?: boolean }): SessionEventAdmission {
     return this.store.atomic(() => this.ingestInside(message, channel, recoveredOrigin, options?.suppressOutputProjection === true));
@@ -589,10 +512,6 @@ export class SessionController {
       || !Number.isSafeInteger(context.sequence) || context.sequence < 1 || context.eventId !== `${channel.workerId}:${context.sequence}`
       || (message.turnId && context.scope.execution && (message.turnId !== context.scope.execution.turnId || ('dispatchAttempt' in message && message.dispatchAttempt !== context.scope.execution.dispatchAttempt)))) return { kind: 'reject', reason: 'session_event_reference_mismatch' };
     if (context.scope.execution && !sameExecution(this.store.execution(this.ref, context.scope.execution.executionId)?.ref, context.scope.execution)) return { kind: 'reject', reason: 'execution_scope_unproven' };
-    if (message.type === 'traex_runtime_deferred') {
-      const rejected = this.validateTraexRuntimeDeferred(message, context, channel);
-      if (rejected) return rejected;
-    }
     if (context.bindingId) {
       const runtime = this.store.binding(this.ref, context.bindingId);
       if (runtime && this.store.bindingProducer(this.ref, context.bindingId, channel)) {
@@ -631,10 +550,10 @@ export class SessionController {
       if (!proven || (context.scope.runtime && !sameRuntime(context.scope.runtime, proven.scope.runtime))
         || (context.scope.execution && proven.scope.execution && context.scope.execution.executionId !== proven.scope.execution.executionId)) return { kind: 'reject', reason: 'output_origin_conflict' };
     }
-    // A native conversation ID observes the runtime even when its opening
-    // input is still queued. Do not reconstruct execution authority from the
-    // notification's display-only turnId (or create an input admission for it).
-    if (message.type !== 'cli_session_id' && !context.scope.execution && typeof message.turnId === 'string' && context.scope.runtime && this.store.authorizedProducer(this.ref, context.scope.runtime, channel)) {
+    // Native conversation IDs and frozen-CLI observations describe the runtime,
+    // not execution acceptance. Never reconstruct/mint execution authority from
+    // their display-only turnIds.
+    if (message.type !== 'cli_session_id' && message.type !== 'cli_frozen' && !context.scope.execution && typeof message.turnId === 'string' && context.scope.runtime && this.store.authorizedProducer(this.ref, context.scope.runtime, channel)) {
       // Scenario 3B late-recovery final_output carries a synthetic `late-recovery-*`
       // turnId anchored to `replyTurnId`. Attach `execution_output` to the
       // originating execution instead of minting an unclosed synthetic contract.
@@ -699,9 +618,9 @@ export class SessionController {
     // describe this CLI now, so they land on the runtime it continued into.
     // Without this, every `working` frame of that turn is refused as a stale
     // runtime's, and the daemon keeps the turn looking idle until it ends.
-    const liveRuntime = runtime && (message.type === 'prompt_ready' || message.type === 'screen_update')
+    const liveRuntime = runtime && ['prompt_ready', 'screen_update', 'active_runtime', 'native_reasoning', 'claude_effort', 'model_fallback', 'codex_service_tier'].includes(message.type)
       ? this.continuedInto(runtime, channel) : runtime;
-    if (liveRuntime && ['prompt_ready', 'screen_update', 'active_runtime', 'claude_effort', 'native_reasoning', 'remote_backend_state', 'remote_usage', 'usage_update', 'cli_session_id'].includes(message.type)
+    if (liveRuntime && ['prompt_ready', 'screen_update', 'active_runtime', 'claude_effort', 'native_reasoning', 'model_fallback', 'codex_service_tier', 'remote_backend_state', 'remote_usage', 'usage_update', 'cli_session_id'].includes(message.type)
       && !this.store.acceptObservation(this.ref, channel, liveRuntime, context.sequence)) return { kind: 'reject', reason: 'stale_observation_sequence' };
     let event: ContractEvent | undefined;
     if (message.type === 'ready') event = { type: 'worker_online', worker: channel };

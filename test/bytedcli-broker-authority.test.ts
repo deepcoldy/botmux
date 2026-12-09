@@ -27,6 +27,16 @@ const read=parseBytedcliOperation(['codebase','repo','list']);
 const write=parseBytedcliOperation(['codebase','mr','create','--repo','ns/repo','--head','feature','--base','master','--title','demo']);
 const resolve=(f:ReturnType<typeof setup>,op=read)=>resolveBytedcliAuthority(f.deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},op);
 describe('frozen peer business authority',()=>{
+  it('rejects a person-wide machine revocation even when its open_id epoch is unchanged', async () => {
+    const f = setup();
+    f.ds.managedTurnOrigin.trustedCaller = { senderType: 'bot' };
+    rememberLarkToolDelegation(dataDir, 's-authority', 'executing-A', { targetOpenId: 'ou_target', credentialOpenId: 'ou_source', unionId: 'on_broker_person', tools: ['bytedcli'], dispatchRoot: 'root' });
+    let personEpoch = 0;
+    const result = await resolveBytedcliAuthority({ ...f.deps, authEpoch: key => key === 'on_broker_person' ? personEpoch : 0 }, 's-authority', { pid: process.pid, procStart: readProcessStartIdentity(process.pid)! }, write);
+    expect(result.ok).toBe(true);
+    personEpoch++;
+    if (result.ok) expect(await result.authority.recheck()).toBe('authorization_revoked');
+  });
   it('refuses machine reads and stored actor writes for a request-scoped webhook before any credential lookup', async () => {
     const f = setup();
     const procRoot = mkdtempSync(join(tmpdir(), 'broker-webhook-proc-'));

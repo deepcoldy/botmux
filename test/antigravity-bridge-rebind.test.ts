@@ -15,6 +15,7 @@ import {
 import {
   drainAntigravityTranscript,
   hasAntigravityPendingTasks,
+  isSameAntigravityConversation,
   mapAntigravityCompactOffsetToFull,
   resolveAntigravityTranscriptPath,
   type AntigravityTranscriptState,
@@ -23,6 +24,7 @@ import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { busyProbeRegion } from '../src/utils/busy-probe.js';
 import { stripAnsiScreenText } from '../src/utils/idle-detector.js';
 import { StructuredMissingFinalWatchdog } from '../src/services/structured-missing-final.js';
+import { isAuthoritativeStructuredTranscriptTurn } from '../src/services/submit-confirmation.js';
 import { stripAnsiForLog, tailChars } from '../src/utils/crash-log.js';
 
 const SIBLING_ID = '61fc8ef7-1886-40af-9bac-c6ee8f8d172e';
@@ -192,6 +194,7 @@ describe('Antigravity startup session discovery & zero-prompt bridge rebind', ()
       rpcTurnsAwaitingActivation: new Map(),
       rpcTranscriptIngestBlockedByAwaitingActivation: () => false,
       structuredBridgeIs: (id: string) => id === 'antigravity',
+      isSameAntigravityConversation,
       bridgeSpecFor: (id?: string) => (id === 'antigravity' ? { stateCommit: 'ingest' } : undefined),
       codexBridgeFallbackActive: () => true,
       nativeSessionForkPending: () => false,
@@ -309,6 +312,7 @@ describe('Antigravity startup session discovery & zero-prompt bridge rebind', ()
       rpcTurnsAwaitingActivation: new Map(),
       rpcTranscriptIngestBlockedByAwaitingActivation: () => false,
       structuredBridgeIs: (id: string) => id === 'antigravity',
+      isSameAntigravityConversation,
       bridgeSpecFor: (id?: string) => (id === 'antigravity' ? { stateCommit: 'ingest' } : undefined),
       codexBridgeFallbackActive: () => true,
       nativeSessionForkPending: () => false,
@@ -517,12 +521,21 @@ describe('Antigravity bridge ticker and spawn observer honor the adapter session
       lastInitConfig: { cliId: 'antigravity', workingDir: root },
       cliAdapter,
       isPromptReady: true,
+      startupNativeInputSeen: false,
+      sessionId: 'botmux-session',
+      cliSpawnGeneration: 1,
+      inflightInputs: { onTurnStarted: vi.fn() },
+      queuedActivationReceipts: {},
+      isAuthoritativeStructuredTranscriptTurn,
+      inputDeliveryEvidence: { observeAuthoritativeReceipt: vi.fn() },
+      acknowledgeNativeInputConsumed: vi.fn(),
       codexBridgeQueue: queue,
       codexSubagentLimitTracker: { clear: () => {}, observe: () => {}, poll: () => [] },
       codexServiceTierTracker: { bind: () => {}, observe: () => {} },
       rpcTurnsAwaitingActivation: new Map(),
       rpcTranscriptIngestBlockedByAwaitingActivation: () => false,
       structuredBridgeIs: (id: string) => id === 'antigravity',
+      isSameAntigravityConversation,
       bridgeSpecFor: (id?: string) => (id === 'antigravity' ? { stateCommit: 'ingest' } : undefined),
       codexBridgeFallbackActive: () => true,
       nativeSessionForkPending: () => false,
@@ -600,6 +613,125 @@ describe('Antigravity bridge ticker and spawn observer honor the adapter session
     };
     return { scope, queue, emittedFinals, pidLookups, makeTranscript, notify, tick, flushQuietFinal };
   }
+
+  it.each(['notify', 'ticker', 'same-path', 'weak-arm'] as const)('defers consumption until authoritative binding and emits exactly one receipt (%s)', via => {
+    const h = bridgeHarness({ id: 'antigravity', postTerminalPromptFence: false });
+    const siblingPath = h.makeTranscript(SIBLING_ID);
+    const realPath = via === 'ticker'
+      ? join(root, '.gemini', 'antigravity-cli', 'brain', REAL_ID, '.system_generated', 'logs', 'transcript_full.jsonl')
+      : h.makeTranscript(REAL_ID);
+    Object.assign(h.scope, {
+      startupNativeInputSeen: false,
+      sessionId: 'botmux-session',
+      cliSpawnGeneration: 1,
+      antigravityAuthoritativeSession: undefined,
+      inputDeliveryObservedCliSessionId: SIBLING_ID,
+      inflightInputs: { onTurnStarted: vi.fn() },
+      queuedActivationReceipts: { hasTurn: vi.fn(() => false), confirmByTurn: vi.fn() },
+      isAuthoritativeStructuredTranscriptTurn,
+      isSameAntigravityConversation,
+      inputDeliveryEvidence: { observeAuthoritativeReceipt: vi.fn() },
+      acknowledgedAntigravityConsumption: new Set<string>(),
+      markReplyInputConsumed: vi.fn(),
+      updateSessionTurnNativeAnchor: vi.fn(),
+      lastWrittenCliInput: undefined,
+      isUnsentInputReplayable: () => false,
+      send: vi.fn(),
+      ensureAntigravityCotReader: vi.fn(),
+      codexBridgeNotifyCliSessionId: h.notify,
+    });
+    h.scope.persistCliSessionId = vi.fn((cid: string) => {
+      h.scope.inputDeliveryObservedCliSessionId = cid;
+    });
+    h.scope.noteAntigravityAuthoritativeSession = loadWorkerFunction('noteAntigravityAuthoritativeSession', h.scope);
+    h.scope.antigravityBridgeReceiptBindingIsAuthoritative = loadWorkerFunction(
+      'antigravityBridgeReceiptBindingIsAuthoritative', h.scope,
+    );
+    h.scope.acknowledgeNativeInputConsumed = loadWorkerFunction('acknowledgeNativeInputConsumed', h.scope);
+    const observe = loadWorkerFunction('observeAuthoritativeStructuredTurnStart', h.scope);
+    h.scope.observeAuthoritativeStructuredTurnStart = observe;
+    h.queue.setTurnStartObserver(observe);
+    h.scope.acknowledgeAuthoritativeAntigravityInputConsumed = loadWorkerFunction(
+      'acknowledgeAuthoritativeAntigravityInputConsumed', h.scope,
+    );
+    const applyAuthoritative = loadWorkerFunction<(
+      cid: string,
+      options?: { preserveLiveTurn?: boolean },
+    ) => void>('applyAuthoritativeAntigravitySessionId', h.scope);
+    const nativeReceipts = () => h.scope.send.mock.calls.map(([msg]: any[]) => msg)
+      .filter((msg: any) => msg.type === 'native_input_consumed');
+
+    // An early PID/compact candidate can ingest a full matching user record,
+    // but path attachment alone must not prove native consumption.
+    h.notify(SIBLING_ID);
+    h.queue.mark('om_turn_real', '继续', Date.now(), 2);
+    writeAntigravityUserStep(siblingPath, 1, '继续');
+    h.scope.codexBridgeIngest();
+    expect(h.queue.peek()[0]).toMatchObject({ turnId: 'om_turn_real', started: true, exactUserInputMatch: true });
+    expect(nativeReceipts()).toEqual([]);
+
+    if (via === 'weak-arm') {
+      h.scope.cliAdapter.resolveActiveSessionIdObservation = () => ({
+        sessionId: SIBLING_ID,
+        source: 'process-discovery',
+      });
+      h.scope.resolveAcceptedCurrentAntigravitySessionId = () => SIBLING_ID;
+      h.scope.applyAuthoritativeAntigravitySessionId = applyAuthoritative;
+      loadWorkerFunction('armAntigravityCotForTurn', h.scope)();
+      expect(h.scope.antigravityAuthoritativeSession).toBeUndefined();
+      expect(nativeReceipts()).toEqual([]);
+
+      // The spawn observer is an independent entry to the same resolver and
+      // must not re-promote the weak candidate on its first scheduled tick.
+      h.scope.backend = { getChildPid: () => AGY_PID };
+      const timers: Array<() => void> = [];
+      h.scope.setTimeout = (callback: () => void) => { timers.push(callback); return timers.length; };
+      loadWorkerFunction('observeAntigravityCliSessionId', h.scope)(AGY_PID);
+      expect(timers).toHaveLength(1);
+      timers.shift()!();
+      expect(h.scope.antigravityAuthoritativeSession).toBeUndefined();
+      expect(nativeReceipts()).toEqual([]);
+    }
+
+    const expectedSessionId = via === 'same-path' ? SIBLING_ID : REAL_ID;
+    const expectedPath = via === 'same-path' ? siblingPath : realPath;
+    const expectedFinal = via === 'same-path' ? 'CONFIRMED_CURRENT_FINAL' : 'CORRECT_REAL_FINAL';
+    if (via === 'same-path') {
+      // A candidate later confirmed as the current conversation needs an
+      // explicit rescan: its already-ingested user event will not fire again.
+      writeAntigravityFinalStep(siblingPath, 2, expectedFinal);
+      applyAuthoritative(SIBLING_ID);
+    } else {
+      if (via === 'notify' || via === 'weak-arm') {
+        h.makeTranscript(REAL_ID);
+        writeAntigravityUserStep(realPath, 1, '继续');
+        writeAntigravityFinalStep(realPath, 2, expectedFinal);
+        applyAuthoritative(REAL_ID, { preserveLiveTurn: true });
+      } else {
+        // The authoritative REAL id arrives while its brain file is still
+        // absent. Only the ticker rebind after file creation may supply proof.
+        applyAuthoritative(REAL_ID, { preserveLiveTurn: true });
+        expect(nativeReceipts()).toEqual([]);
+        expect(h.scope.antigravityPendingRebind).toBe(true);
+        expect(h.makeTranscript(REAL_ID)).toBe(realPath);
+        writeAntigravityUserStep(realPath, 1, '继续');
+        writeAntigravityFinalStep(realPath, 2, expectedFinal);
+        h.tick();
+      }
+    }
+    expect(h.scope.codexBridgeRolloutPath).toBe(expectedPath);
+    expect(h.queue.peek()[0]?.userUuid?.startsWith(`${expectedPath}:`)).toBe(true);
+    expect(nativeReceipts()).toEqual([expect.objectContaining({
+      turnId: 'om_turn_real', dispatchAttempt: 2,
+      proofKind: 'antigravity_transcript_user_input',
+      nativeSessionId: expectedSessionId,
+      nativeTurnId: `${expectedPath}:0`,
+    })]);
+    h.scope.acknowledgeAuthoritativeAntigravityInputConsumed();
+    expect(nativeReceipts()).toHaveLength(1);
+    h.flushQuietFinal();
+    expect(h.emittedFinals).toEqual([{ turnId: 'om_turn_real', text: expectedFinal }]);
+  });
 
   it.each([
     { via: 'notify', adoptMode: true },
@@ -910,7 +1042,7 @@ describe('Antigravity bridge ticker and spawn observer honor the adapter session
     expect(h.queue.peek()).toEqual([]);
   });
 
-  it('discards waiting narration through the real ingest path when managed input supersedes a pending turn', () => {
+  it('retains waiting text as progress through real ingest before a new input supersedes its pending turn', () => {
     const path = join(root, 'managed-retirement.jsonl');
     writeFileSync(path, '');
     writeAntigravityUserStep(path, 1, 'Old request');
@@ -935,9 +1067,10 @@ describe('Antigravity bridge ticker and spawn observer honor the adapter session
       offset: number,
     ) => ReturnType<typeof drainAntigravityTranscript>>('structuredBridgeIngestPath', scope);
     const retired = ingest(path, first.newOffset);
-    expect(retired.events.map(event => event.kind)).toEqual(['turn_aborted', 'user']);
-    expect(retired.events[0]).toMatchObject({ text: '', terminalErrorCode: 'antigravity_turn_superseded' });
-    expect(retired.events[1]).toMatchObject({ text: 'Intermediate request' });
+    expect(retired.events.map(event => event.kind)).toEqual(['cot', 'turn_aborted', 'user']);
+    expect(retired.events[0]).toMatchObject({ assistantMessage: 'Waiting for subagent', antigravityBackgroundProgress: true });
+    expect(retired.events[1]).toMatchObject({ text: '', terminalErrorCode: 'antigravity_turn_superseded' });
+    expect(retired.events[2]).toMatchObject({ text: 'Intermediate request' });
   });
 
   it.each(['held answer', 'running tool'])('retires an interrupted %s without publishing a reply', phase => {
@@ -2360,7 +2493,7 @@ describe('Antigravity session ID observation after a launch-layer PID rebind', (
   it.each([true, false])('uses the rebound payload with getChildPid aliasing it: %s', childAliasesPayload => {
     const { apply, timers } = observe(childAliasesPayload);
     timers.shift()!();
-    expect(apply).toHaveBeenCalledWith(REAL_ID, { preserveLiveTurn: true });
+    expect(apply).toHaveBeenCalledWith(REAL_ID, { preserveLiveTurn: true, receiptAuthority: false });
     expect(timers).toHaveLength(0);
   });
 

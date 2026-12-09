@@ -1,3 +1,5 @@
+import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
+import { detectSandboxContext } from './cli/sandbox-host-hint.js';
 import { parseBytedcliMachineProfile } from './core/bytedcli-broker-credentials.js';
 import { parseDeploymentValidationConfig, type DeploymentValidationConfig } from './core/deployment-validation-config.js';
 import { parseHostReadOnlyMcpTools } from './core/plugins/mcp/read-only-policy.js';
@@ -12,8 +14,9 @@ export type { LarkOpenApiBaseUrls } from './im/lark/open-api-base-url.js';
  * defaults, etc.) can extend the same file without proliferating env vars or
  * sidecar files.
  *
- * Read path is forgiving: missing file → empty config (callers fall back to
- * code defaults). Malformed JSON → empty config + a single stderr warning.
+ * Read path: missing file → empty defaults. First malformed capacity/JSON or
+ * unmasked read error is refused; hot failures retain that file's last-valid
+ * complete snapshot. Daemon startup always performs a fresh strict read.
  * Write path is conservative: only the keys the caller actually passes get
  * touched; unknown keys in the on-disk file are preserved across writes so
  * a future client that adds a setting we don't know about doesn't lose it.
@@ -36,6 +39,7 @@ import type { LinkRefConfig } from './services/link-ref-types.js';
 import { applyEnvOps, envLayerWithinBudget, globalEnvLayer, isEmptyEnvLayer, type EnvLayer, type EnvOp } from './core/session-env.js';
 import { readPromptCacheConfig, type PromptCacheConfig } from './services/prompt-cache-policy.js';
 import { readProviderRecoveryConfig, type ProviderRecoveryConfig } from './services/provider-recovery-policy.js';
+import { readIdleAutoCompactConfig, type IdleAutoCompactConfig } from './services/idle-auto-compact-policy.js';
 import { normalizeMcpGatewayMaxToolTimeoutMs } from './core/plugins/mcp/runtime-options.js';
 import { canonicalScheduleBotGrant, isScheduleBotGrant } from './core/schedule-bot-grant.js';
 import {
@@ -344,6 +348,8 @@ export interface GlobalConfig {
   /** Host only. Credential/runtime selection freezes per daemon; MCP grants freeze per cold worker. */
   bytedcliBroker?: BytedcliBrokerConfig;
   lang?: Locale;
+  /** Defaults applied independently by each Bot's execution-capacity authority. */
+  executionConcurrency?: import('./core/execution-capacity-policy.js').ExecutionConcurrencyConfig;
   /** User-owned, brand-scoped OpenAPI origins. Missing values preserve the
    *  official public endpoints; per-Bot and environment layers take precedence. */
   larkOpenApiBaseUrls?: LarkOpenApiBaseUrls;
@@ -402,6 +408,11 @@ export interface GlobalConfig {
    *  `providerRecovery` in bots.json overrides it field by field
    *  (services/provider-recovery-policy.ts). */
   providerRecovery?: ProviderRecoveryConfig;
+  /** Default `/idlecompact` for sessions that set none themselves, and which
+   *  idle-compact notices reach the topic. Machine-level, default OFF (and
+   *  every notice sent); a bot's own `idleAutoCompact` in bots.json overrides
+   *  it field by field (services/idle-auto-compact-policy.ts). */
+  idleAutoCompact?: IdleAutoCompactConfig;
   /** Machine-wide meeting listener kill-switch. Missing / enabled !== false
    *  preserves legacy behavior; set false to stop accepting new VC meetings
    *  and skip restore/readiness for this host. */
@@ -457,6 +468,19 @@ export interface GlobalConfig {
    *  inherited baseline and before each bot's own layer (core/session-env.ts).
    *  Managed from Dashboard「设置 → 会话环境变量」. Values may be credentials. */
   sessionEnv?: EnvLayer;
+  /** Machine-wide default for serializing messages from OTHER bots behind the
+   *  active CLI turn (#4583 bot-to-bot Queue). Missing / `true` keeps the
+   *  legacy behaviour: ordinary peer-bot messages wait for the current turn
+   *  (only a first-line `@steer` cuts in). An explicit `false` lets foreign-bot
+   *  messages enter the normal busy-input/steer path exactly like human
+   *  messages on steer-capable CLIs (Claude Code, Codex, Codex App, Remote
+   *  Runner). Each bot's `bots.json` `botToBotSerialInput` tri-state
+   *  (`true`/`false`/absent=inherit) overrides this; the unified resolver is
+   *  `resolveBotToBotSerialInput(botCfg, globalCfg)` in
+   *  core/bot-to-bot-serial-input.ts. Read live on every ingress decision (2s
+   *  config cache), so a Dashboard flip needs no restart. The Dashboard write
+   *  follows the default-on convention and stores only an explicit `false`. */
+  botToBotSerialInput?: boolean;
 }
 
 export interface GlobalSkillConfig {
@@ -520,6 +544,21 @@ export interface DashboardGlobalConfig {
   /** When true, dashboard GET/HEAD pages and JSON APIs are public read-only;
    *  mutations still require the active dashboard token. */
   publicReadOnly?: boolean;
+  /**
+   * Default-OFF trust expansion for local direct access. When true, Dashboard
+   * requests whose TCP peer is this host itself (the whole 127/8 loopback
+   * range, `::1`, or one of the host's own interface addresses) are resolved
+   * as the legacy owner without the management cookie/token — including the
+   * host-terminal WebSocket upgrade, which shares the identity seam. Read live
+   * per request by dashboard.ts; flipped from the Dashboard Settings access
+   * section. The static default is `BOTMUX_DASHBOARD_TRUST_LOCAL_PEER=false`.
+   * Caveat: admission requires BOTH a local TCP peer and a raw Host authority
+   * containing an explicit local literal (loopback, localhost, or a current
+   * interface address). Public/forwarded hostnames and BOTMUX_PUBLIC_URL do
+   * not qualify. A local reverse proxy/tunnel is admitted only if it also
+   * rewrites Host to such a local literal; otherwise cookie/token auth applies.
+   */
+  trustLocalPeer?: boolean;
   /** When true, terminal buttons on Feishu cards use Feishu's sidebar web_url
    *  wrapper. Default false opens the terminal URL directly. */
   openTerminalInFeishu?: boolean;
@@ -812,6 +851,7 @@ function readDashboard(raw: unknown): DashboardGlobalConfig | undefined {
   const d = raw as Record<string, unknown>;
   const out: DashboardGlobalConfig = {};
   if (typeof d.publicReadOnly === 'boolean') out.publicReadOnly = d.publicReadOnly;
+  if (typeof d.trustLocalPeer === 'boolean') out.trustLocalPeer = d.trustLocalPeer;
   if (typeof d.openTerminalInFeishu === 'boolean') out.openTerminalInFeishu = d.openTerminalInFeishu;
   if (typeof d.taskProgressInCard === 'boolean') out.taskProgressInCard = d.taskProgressInCard;
   if (typeof d.taskProgressMinSteps === 'number'
@@ -1164,13 +1204,17 @@ let warnedOnce = false;
 /** Load `~/.botmux/config.json`. Returns `{}` when the file is missing or
  *  unreadable. The raw JSON is also returned (untyped) so writers can
  *  preserve unknown keys round-trip — see `mergeGlobalConfig`. */
-function readRawConfig(): Record<string, unknown> {
+function readRawConfig(strict = false): Record<string, unknown> {
   const path = globalConfigPath();
-  if (!existsSync(path)) return {};
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf-8'));
     return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : {};
   } catch (err: any) {
+    // Only an actual ENOENT denotes a missing first-run config. existsSync can
+    // also be false when an existing path cannot be traversed; strict callers
+    // must not mistake that EACCES/EPERM failure for an empty document.
+    if (err?.code === 'ENOENT') return {};
+    if (strict) throw Object.assign(new Error(`[botmux] Failed to read ${path}: ${err?.message ?? err}`, { cause: err }), { code: err?.code });
     // Under the file sandbox config.json is intentionally NOT exposed (it can
     // hold voice TTS credentials); EPERM/EACCES here is EXPECTED, not a parse
     // failure — return defaults silently. Only warn on a genuine corrupt-JSON.
@@ -1183,6 +1227,40 @@ function readRawConfig(): Record<string, unknown> {
   }
 }
 
+type DisplayGlobalConfig = Pick<GlobalConfig, 'lang' | 'dashboard' | 'multiTopic' | 'repoPickerMode' | 'worktreeRoot'>;
+let displayReadCache: { path: string; value: DisplayGlobalConfig; at: number } | null = null;
+
+/** Per-call display/convenience projection only. Never use for admission,
+ * startup, actions or config writes; those retain the R5 strict reader below.
+ * Its independent short TTL also bounds reads/warnings for a malformed file;
+ * it cannot publish capacity or seed/replace either strict cache. */
+export function readGlobalConfigBestEffort(): DisplayGlobalConfig {
+  let path: string | undefined;
+  try {
+    path = globalConfigPath();
+    if (displayReadCache?.path === path && Date.now() - displayReadCache.at < READ_CACHE_TTL_MS) {
+      return structuredClone(displayReadCache.value);
+    }
+    const raw = readRawConfig(true);
+    const out: DisplayGlobalConfig = {};
+    if (isLocale(raw.lang)) out.lang = raw.lang;
+    const dashboard = readDashboard(raw.dashboard); if (dashboard) out.dashboard = dashboard;
+    const multiTopic = readMultiTopic(raw.multiTopic); if (multiTopic) out.multiTopic = multiTopic;
+    const repoPickerMode = readRepoPickerMode(raw.repoPickerMode); if (repoPickerMode) out.repoPickerMode = repoPickerMode;
+    const worktreeRoot = normalizeWorktreeRoot(raw.worktreeRoot); if (worktreeRoot) out.worktreeRoot = worktreeRoot;
+    displayReadCache = { path, value: structuredClone(out), at: Date.now() };
+    return out;
+  } catch (error) {
+    const failure = error as { cause?: unknown; code?: unknown };
+    const kind = failure.cause instanceof SyntaxError ? 'invalid JSON' : String(failure.code ?? 'read error');
+    console.warn(`[botmux] Convenience config read failed (${kind}); UI locale unavailable, using defaults for this call.`);
+    // Cache the local failure projection too, otherwise a corrupt hot config
+    // causes synchronous disk IO and the same warning on every rendered card.
+    if (path !== undefined) displayReadCache = { path, value: {}, at: Date.now() };
+    return {};
+  }
+}
+
 // Short TTL cache: readGlobalConfig sits on hot paths (card-builder rebuilds
 // the streaming card on every screen_update, i.e. ~per second per active
 // session), and reading + parsing the file each time is wasted IO. 2s keeps
@@ -1191,6 +1269,8 @@ function readRawConfig(): Record<string, unknown> {
 // Keyed by path so tests that re-point HOME don't read a stale entry.
 const READ_CACHE_TTL_MS = 2_000;
 let readCache: { path: string; value: GlobalConfig; at: number } | null = null;
+// Survives TTL eviction and explicit invalidation, independently per file.
+const lastValidGlobalConfig = new Map<string, GlobalConfig>();
 let openApiBaseUrlsLiveCache: { path: string; identity: string; value: LarkOpenApiBaseUrls } | null = null;
 let vcMeetingAgentLiveCache: { path: string; mtimeMs: number; config: VcMeetingAgentGlobalConfig } | null = null;
 let lastConfiguredProtectedMcpEnvKeys: string[] = [];
@@ -1227,6 +1307,7 @@ export function configuredProtectedMcpEnvKeys(): string[] {
 
 /**
  * 将原始配置文档纯函数地投影为类型化配置，使异步快照读取复用与同步路径一致的校验和默认值规则。
+ * executionConcurrency 的合法性在投影内校验：非法显式容量字段直接抛错，不静默回退成不限额。
  */
 export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   const raw = rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
@@ -1244,6 +1325,8 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   if (larkOpenApiBaseUrls) out.larkOpenApiBaseUrls = larkOpenApiBaseUrls;
   const codexAppTitlePrefix = normalizeCodexAppTitlePrefix(raw.codexAppTitlePrefix);
   if (codexAppTitlePrefix) out.codexAppTitlePrefix = codexAppTitlePrefix;
+  const executionConcurrency = normalizeExecutionConcurrencyConfig(raw.executionConcurrency);
+  if (executionConcurrency) out.executionConcurrency = executionConcurrency;
   const linkRefs = normalizeLinkRefConfig(raw.linkRefs);
   if (linkRefs) out.linkRefs = linkRefs;
   const groupNamePrefix = normalizeGroupNamePrefix(raw.groupNamePrefix);
@@ -1273,6 +1356,8 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   if (promptCache) out.promptCache = promptCache;
   const providerRecovery = readProviderRecoveryConfig(raw.providerRecovery);
   if (providerRecovery) out.providerRecovery = providerRecovery;
+  const idleAutoCompact = readIdleAutoCompactConfig(raw.idleAutoCompact);
+  if (idleAutoCompact) out.idleAutoCompact = idleAutoCompact;
   const vcMeetingAgent = readVcMeetingAgent(raw.vcMeetingAgent);
   if (vcMeetingAgent) out.vcMeetingAgent = vcMeetingAgent;
   const workflow = readWorkflowFeature(raw.workflow);
@@ -1305,6 +1390,12 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   if (scheduleDelegation) out.scheduleDelegation = scheduleDelegation;
   const sessionEnv = globalEnvLayer(raw.sessionEnv);
   if (!isEmptyEnvLayer(sessionEnv)) out.sessionEnv = sessionEnv;
+  // Top-level bot-to-bot serial queue switch (default ON when absent). Keep an
+  // explicit boolean either way so a stored `false` round-trips and the
+  // resolver's `?? true` default only applies to missing/garbage values.
+  if (typeof raw.botToBotSerialInput === 'boolean') {
+    out.botToBotSerialInput = raw.botToBotSerialInput;
+  }
   return out;
 }
 
@@ -1338,17 +1429,52 @@ export async function readGlobalConfigDocument(path: string = globalConfigPath()
   return parseGlobalConfigFromText(text);
 }
 
-/** Typed view of the global config. Validates `lang` so a malformed file
- *  can't propagate a bad value into the i18n module. */
-export function readGlobalConfig(opts: { fresh?: boolean } = {}): GlobalConfig {
-  if (processReadSnapshot) return processReadSnapshot.read();
+/** Typed view of the global config. Validates `lang` and executionConcurrency.
+ *  `strict` is the daemon startup guard: an unreadable/invalid document throws
+ *  instead of falling back to a last-valid snapshot. Ordinary hot reads keep the
+ *  last complete valid snapshot for this file when a refresh fails; the file
+ *  sandbox's masked EPERM/EACCES with no snapshot yields empty defaults. */
+export function readGlobalConfig(opts: { fresh?: boolean; strict?: boolean } = {}): GlobalConfig {
+  if (processReadSnapshot && !opts.strict) return processReadSnapshot.read();
   const path = globalConfigPath();
-  if (!opts.fresh && readCache && readCache.path === path && Date.now() - readCache.at < READ_CACHE_TTL_MS) {
+  if (!opts.fresh && !opts.strict && readCache && readCache.path === path && Date.now() - readCache.at < READ_CACHE_TTL_MS) {
     return readCache.value;
   }
-  const raw = readRawConfig();
+  let raw: Record<string, unknown>;
+  try {
+    raw = readRawConfig(true);
+  } catch (error) {
+    const masked = ['EPERM', 'EACCES'].includes(String((error as { code?: string }).code)) && detectSandboxContext().inSandbox;
+    // A CLI's masked secret file is still unavailable, not permission to read it.
+    if (!opts.strict && masked && !lastValidGlobalConfig.has(path)) return {};
+    console.warn(`[botmux] Invalid global config ${path}; read refused: ${String(error)}`);
+    const lastValid = lastValidGlobalConfig.get(path);
+    if (!opts.strict && lastValid) {
+      const value = structuredClone(lastValid);
+      readCache = { path, value, at: Date.now() };
+      return value;
+    }
+    throw error;
+  }
+  let out: GlobalConfig;
+  try {
+    out = normalizeGlobalConfig(raw);
+  } catch (error) {
+    // Invalid explicit capacity (or any projection validation) keeps the last
+    // complete valid snapshot on ordinary hot reads; strict startup rethrows.
+    console.warn(`[botmux] Invalid global config ${path}; executionConcurrency candidate refused: ${String(error)}`);
+    const lastValid = lastValidGlobalConfig.get(path);
+    if (!opts.strict && lastValid) {
+      const value = structuredClone(lastValid);
+      readCache = { path, value, at: Date.now() };
+      return value;
+    }
+    throw error;
+  }
+  // Commit this side channel with the accepted candidate, never with a raw
+  // revision whose capacity (or any later projection field) was rejected.
   lastConfiguredProtectedMcpEnvKeys = protectedMcpConfiguredEnvKeys(raw.protectedMcpCapabilities);
-  const out = normalizeGlobalConfig(raw);
+  lastValidGlobalConfig.set(path, structuredClone(out));
   readCache = { path, value: out, at: Date.now() };
   return out;
 }
@@ -1383,6 +1509,7 @@ export function readGlobalOpenApiBaseUrls(): LarkOpenApiBaseUrls {
  *  dashboard URL reflects the new value without waiting out the TTL. */
 export function invalidateGlobalConfigCache(): void {
   readCache = null;
+  displayReadCache = null;
   openApiBaseUrlsLiveCache = null;
   vcMeetingAgentLiveCache = null;
   terminalEffortLiveCache = null;
@@ -1680,15 +1807,17 @@ export function repoPickerScanOptions(): ProjectScanOptions {
  *  a known key from the file. */
 export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, GlobalConfig[keyof GlobalConfig] | null>>): void {
   assertDurableConfigMutationAllowed('global');
+  if (Object.hasOwn(patch, 'executionConcurrency')) normalizeExecutionConcurrencyConfig(patch.executionConcurrency);
   if (patch.bytedcliBroker != null) parseBytedcliBrokerConfig(patch.bytedcliBroker);
   const path = globalConfigPath();
   const dir = dirname(path);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-  const current = readRawConfig();
+  const current = readRawConfig(true);
   for (const [k, v] of Object.entries(patch)) {
     if (v === null || v === undefined) delete current[k];
     else current[k] = v;
   }
+  normalizeExecutionConcurrencyConfig(current.executionConcurrency);
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   // Atomic write (tmp + rename): readers in other processes poll this file on
   // hot paths; a plain writeFileSync window could serve a torn/partial JSON,
   // which readRawConfig would silently treat as {} (settings flap to defaults
@@ -1702,6 +1831,7 @@ export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, Glob
   // Same-process read-after-write must see the new value immediately
   // (e.g. dashboard PUT /api/settings responds with the resolved config).
   readCache = null;
+  displayReadCache = null;
   openApiBaseUrlsLiveCache = null;
   vcMeetingAgentLiveCache = null;
   terminalEffortLiveCache = null;

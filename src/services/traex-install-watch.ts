@@ -225,12 +225,13 @@ export async function verifyReattachedTraexSnapshotFresh(
  * attested yet, an adopted/launcher process, an install entry that no longer
  * resolves, or an entry that did not name the running image at spawn.
  *
- * A managed launch now execs a frozen snapshot, so `cliExe` (the snapshot) and
- * the configured entry are different objects even when nothing changed. The
- * launch is proven by `cliLaunchTargetIdentity`, and the upgrade comparison is
- * made between the configured entry's resolution at spawn and its current
- * resolution. Attestations produced before that split (the entry itself is a
- * snapshot path) are resolved through the snapshot's manifest provenance.
+ * Current launches execute the configured install directly. Legacy launches
+ * may instead carry a frozen-snapshot attestation: `cliExe` (the snapshot) and
+ * the configured entry are different objects even when nothing changed. Keep
+ * accepting that older shape so upgrade reattach can still reclaim it: the
+ * launch is proven by `cliLaunchTargetIdentity`, while the upgrade comparison
+ * uses the configured entry's resolution at spawn and its current resolution.
+ * Attestations whose entry itself is a snapshot path use manifest provenance.
  */
 export function observeTraexInstall(
   ds: DaemonSession,
@@ -240,9 +241,12 @@ export function observeTraexInstall(
   if (cliId !== 'traex') return { state: 'not-traex' };
   const attestation = ds.localProcessAttestation;
   if (!attestation) return { state: 'unknown', reason: 'no-attestation' };
-  const running = attestation.cliExe;
+  // In RPC mode the app-server executes model and tool work; the remote viewer
+  // is only a UI. Never let a newer viewer image hide an older engine install.
+  const rpcEngine = attestation.enginePid !== undefined;
+  const running = rpcEngine ? attestation.engineExe : attestation.cliExe;
   if (!running) return { state: 'unknown', reason: 'running-identity-unknown' };
-  const entry = attestation.cliInstallEntry;
+  const entry = rpcEngine ? attestation.engineInstallEntry : attestation.cliInstallEntry;
   if (!entry) return { state: 'unknown', reason: 'install-entry-unknown' };
 
   // Legacy attestation: the entry may already point at the snapshot the
@@ -252,7 +256,7 @@ export function observeTraexInstall(
   // identity and the exact object it exec'd. The configured entry is this
   // session's own install path (including any `current` symlink), so resolving
   // it fresh follows the correct install even when snapshots are shared.
-  const installAtSpawn = attestation.cliInstallAtSpawn;
+  const installAtSpawn = rpcEngine ? attestation.engineInstallAtSpawn : attestation.cliInstallAtSpawn;
   const launchTargetIdentity = attestation.cliLaunchTargetIdentity;
   if (installAtSpawn && launchTargetIdentity) {
     if (!sameExecutableObject(running, launchTargetIdentity)) {

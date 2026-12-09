@@ -5,10 +5,11 @@ import { expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
+import { preferredManagedTmuxSocket, tmuxSocketArgs } from '../src/adapters/backend/tmux-socket.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import type { DaemonToWorker } from '../src/types.js';
 
-for (const [backendType, mode] of [['pty', 'valid'], ['tmux', 'valid'], ['pty', 'missing'], ['tmux', 'rpc'], ['pty', 'isolated'], ['pty', 'adopt']] as const) {
+for (const [backendType, mode] of [['pty', 'valid'], ['tmux', 'valid'], ['pty', 'config-dir'], ['tmux', 'config-dir'], ['tmux', 'config-rpc'], ['pty', 'config-profile'], ['tmux', 'config-profile'], ['pty', 'missing'], ['tmux', 'rpc'], ['pty', 'isolated'], ['pty', 'adopt'], ['pty', 'config-adopt']] as const) {
 it.skipIf(backendType === 'tmux' && !probeTmuxFunctional().ok)(`validates real ${backendType} worker profile launch: ${mode}`, async () => {
   const dir = mkdtempSync(join('/tmp', 'worker-profile-'));
   const data = join(dir, 'data'); const home = join(dir, 'codex');
@@ -22,10 +23,16 @@ if (process.argv.includes('--help')) { console.log('--profile PROFILE'); process
 // tmp + rename: the test polls for existence, so publish only a complete report.
 fs.writeFileSync(${JSON.stringify(`${report}.tmp`)}, JSON.stringify({pid:process.pid, args:process.argv.slice(2), home:process.env.CODEX_HOME}));
 fs.renameSync(${JSON.stringify(`${report}.tmp`)}, ${JSON.stringify(report)});
+if (process.argv.includes('app-server')) {
+  import(${JSON.stringify(new URL('./fixtures/fake-codex-rpc-server.mjs', import.meta.url).href)});
+} else {
+
 process.stdout.write('› Ask Codex to do anything\\n  explicit-model · /tmp\\n');
 setInterval(() => {}, 1000);
+}
 `, { mode: 0o700 });
-  if (backendType === 'tmux') execFileSync('tmux', ['new-session', '-d', '-s', 'fixture', 'sleep 60'], { env: privateTmuxEnv(dir) });
+  const socketArgs = tmuxSocketArgs(preferredManagedTmuxSocket(privateTmuxEnv(dir)));
+  if (backendType === 'tmux') execFileSync('tmux', [...socketArgs, 'new-session', '-d', '-s', 'fixture', 'sleep 60'], { env: privateTmuxEnv(dir) });
   if (mode === 'missing') rmSync(join(home, 'selected.config.toml'));
   const sessionId = randomUUID();
   const child = spawnTsScript(resolve('src/worker.ts'), [], {
@@ -38,31 +45,38 @@ setInterval(() => {}, 1000);
   try {
     child.send!({ type: 'init', sessionId, chatId: 'oc_profile', rootMessageId: 'om_profile', workingDir: data,
       cliId: 'codex', cliRuntime: { id: 'fixture', displayName: 'Fixture', source: 'configured', executable: binary, update: { provider: 'none' } }, cliPathOverride: binary,
-      codexProfile: 'selected', codexProfileHome: home, backendType, launchShell: '/bin/bash', codexRpcInput: mode === 'rpc',
+      ...((mode === 'config-dir' || mode === 'config-rpc' || mode === 'config-adopt') ? { cliConfigDir: home } : { codexProfile: 'selected', codexProfileHome: home }), backendType, launchShell: '/bin/bash', codexRpcInput: mode === 'rpc' || mode === 'config-rpc',
+      ...(mode === 'config-profile' ? { cliConfigDir: home } : {}),
       ...(mode === 'isolated' ? { codexAuthSync: 'isolated' as const } : {}),
-      ...(mode === 'adopt' ? { adoptMode: true } : {}),
-      model: 'explicit-model', prompt: '', larkAppId: 'profile_test', larkAppSecret: 'test', apiOnly: true,
+      ...((mode === 'adopt' || mode === 'config-adopt') ? { adoptMode: true } : {}),
+      model: 'explicit-model', prompt: mode === 'config-rpc' ? 'test the configured home' : '', larkAppId: 'profile_test', larkAppSecret: 'test', apiOnly: true,
     } satisfies DaemonToWorker);
     const deadline = Date.now() + 20000;
     while (!existsSync(report) && child.exitCode === null && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
-    if (mode !== 'valid') {
+    if (mode !== 'valid' && mode !== 'config-dir' && mode !== 'config-profile' && mode !== 'config-rpc') {
       expect(existsSync(report)).toBe(false);
-      expect(logs).toMatch(/not_found|unsupported_launch|not supported by the RPC|unsupported for adopted/);
+      if (mode === 'config-adopt') expect(logs).toContain('Codex cliConfigDir requires managed local');
+      else expect(logs).toMatch(/not_found|unsupported_launch|not supported by the RPC|unsupported for adopted/);
       return;
     }
     if (backendType === 'tmux' && !existsSync(report)) {
-      try { logs += execFileSync('tmux', ['capture-pane', '-p', '-t', `bmx-${sessionId.slice(0, 8)}`], { env: privateTmuxEnv(dir), encoding: 'utf8' }); } catch { /* logs still explain failure */ }
+      try { logs += execFileSync('tmux', [...socketArgs, 'capture-pane', '-p', '-t', `bmx-${sessionId.slice(0, 8)}`], { env: privateTmuxEnv(dir), encoding: 'utf8' }); } catch { /* logs still explain failure */ }
     }
     expect(existsSync(report), logs).toBe(true);
     const launch = JSON.parse(readFileSync(report, 'utf8'));
     expect(launch.home).toBe(home);
-    expect(launch.args.slice(0, 2)).toEqual(['--profile', 'selected']);
+    if (mode === 'config-rpc') {
+      expect(launch.args).toContain('app-server');
+      return;
+    }
+    if (mode !== 'config-dir') expect(launch.args.slice(0, 2)).toEqual(['--profile', 'selected']);
+    else expect(launch.args).not.toContain('--profile');
     expect(launch.args).toContain('explicit-model');
   } finally {
     if (child.connected) child.send!({ type: 'close' }, () => {});
     await new Promise<void>(r => { if (child.exitCode !== null) return r(); const timer = setTimeout(() => { child.kill('SIGKILL'); r(); }, 3000); child.once('exit', () => { clearTimeout(timer); r(); }); });
     if (backendType === 'tmux') {
-      try { execFileSync('tmux', ['kill-server'], { env: privateTmuxEnv(dir), stdio: 'ignore' }); } catch { /* stopped already */ }
+      try { execFileSync('tmux', [...socketArgs, 'kill-server'], { env: privateTmuxEnv(dir), stdio: 'ignore' }); } catch { /* stopped already */ }
     }
     if (existsSync(report)) {
       try { process.kill(JSON.parse(readFileSync(report, 'utf8')).pid, 'SIGKILL'); } catch { /* already exited */ }

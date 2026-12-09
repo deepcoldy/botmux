@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { parse } from 'smol-toml';
+import { validateCodexConfigHome } from './codex-config-home.js';
 import type { BotConfig } from '../bot-registry.js';
 import { botInjectedEnv, buildSessionChildEnv } from '../core/env-policy.js';
 import { envSandboxMode } from '../adapters/cli/sandbox-mode.js';
@@ -28,7 +29,7 @@ export function normalizeCodexProfile(raw: unknown): string | undefined {
   if (typeof raw !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(raw)) fail('invalid_name');
   return raw as string;
 }
-export type ProfileLaunch = Pick<Partial<BotConfig>, 'cliId' | 'wrapperCli' | 'cliLaunchMode' | 'cliPathOverride' | 'env' | 'envPolicy' | 'sandbox' | 'readIsolation' | 'codexAuthSync' | 'codexInstancePool' | 'existingAppServer' | 'startupCommands' | 'backendType' | 'serviceTier' | 'codexRpcInput' | 'groupDefaultModels'> & { cliRuntime?: { executable: string }; probeBaseEnv?: NodeJS.ProcessEnv };
+export type ProfileLaunch = Pick<Partial<BotConfig>, 'cliId' | 'cliConfigDir' | 'wrapperCli' | 'cliLaunchMode' | 'cliPathOverride' | 'env' | 'envPolicy' | 'sandbox' | 'readIsolation' | 'codexAuthSync' | 'codexInstancePool' | 'existingAppServer' | 'startupCommands' | 'backendType' | 'serviceTier' | 'codexRpcInput' | 'groupDefaultModels'> & { cliRuntime?: { executable: string }; probeBaseEnv?: NodeJS.ProcessEnv };
 export type CodexProfileCapability = { version: string; format: 'files' | 'legacy' };
 /**
  * 配置层门控：结论只由 bots.json 条目自身的字段决定，不读任何 process.env、
@@ -96,7 +97,7 @@ export function resolveCodexProfileHome(cfg: ProfileLaunch): string {
   const pool = cfg.codexInstancePool;
   const instanceHome = pool?.instances.find(i => i.id === pool.defaultInstanceId)?.codexHome;
   if (pool && !instanceHome) fail('instance_unavailable');
-  const raw = instanceHome || env.CODEX_HOME?.trim() || join(env.HOME || homedir(), '.codex');
+  const raw = validateCodexConfigHome(cfg) || instanceHome || env.CODEX_HOME?.trim() || join(env.HOME || homedir(), '.codex');
   if (!isAbsolute(raw)) fail('home_must_be_absolute');
   return resolve(raw);
 }

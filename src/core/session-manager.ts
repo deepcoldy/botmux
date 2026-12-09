@@ -11,6 +11,7 @@ import { deploymentContinuationCandidate, claimDeploymentContinuation, deploymen
 import { canTalk } from '../im/lark/event-dispatcher.js';
 import { isSessionGroup, touchSessionGroup } from '../services/session-groups-store.js';
 import { renderStewardHintBlock } from './decision-board/model.js';
+import { resolveStewardChat } from './decision-board/steward-chat.js';
 import { buildZeroPromptInput, zeroPromptInjectionForBot, sessionPromptInjection, type PromptInjection } from './prompt-injection.js';
 /**
  * Session manager — session helper functions extracted from daemon.ts.
@@ -21,6 +22,8 @@ import { existsSync, statSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { normalizeImageAttachment, imageSequenceHint } from './attachment-image-format.js';
 import { randomUUID } from 'node:crypto';
+import { recordReceiverServiceBirthEvent } from '../services/run-birth-authorization.js';
+import { creatorFactsFromTrustedCaller } from '../services/creator-birth.js';
 import { recordScheduledSessionRun } from './scheduled-send.js';
 import { basename, dirname, join } from 'node:path';
 import { expandHome, validateWorkingDir } from './working-dir.js';
@@ -39,14 +42,11 @@ import {
 import * as messageQueue from '../services/message-queue.js';
 import { downloadMessageResource, listChatBotMembers, UserTokenMissingError } from '../im/lark/client.js';
 import { logger } from '../utils/logger.js';
+import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
 import { forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices } from './worker-pool.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
-import { createCliAdapterSync, resolveCommandReal, resolveEffectiveCliId } from '../adapters/cli/registry.js';
+import { createCliAdapterSync, resolveEffectiveCliId } from '../adapters/cli/registry.js';
 import { hasRecoverableActivationHead } from './deferred-schedule-settlement.js';
-import { precheckTraexRuntime, traexLaunchUsesSharedRuntimeGate } from '../services/traex-runtime-gate.js';
-import { releaseDirForExecutable } from '../services/traex-runtime-snapshot.js';
-import { resolveTraexChildHome } from '../services/traex-paths.js';
-import { botInjectedEnv } from './env-policy.js';
 import { isCodexAppCliId, type CliAdapter } from '../adapters/cli/types.js';
 import { readPersistedExecutionContract } from './session-controller.js';
 import { isDurableArgvCliId, isExecutionPhaseConfirmedBeyondSubmitting, resolveQueuedActivationEffectiveTurn } from '../services/queued-activation-reconcile.js';
@@ -84,7 +84,6 @@ import {
   probePersistentBackendTargets,
   persistentBackendTargetKey,
   killOwnedPersistentBackendTarget,
-  isRemoteBackendType,
   type PersistentBackendType,
 } from './persistent-backend.js';
 import type { PersistentBackendTarget } from '../adapters/backend/types.js';
@@ -97,7 +96,7 @@ import { sameRuntimeIdentity, type CliRuntimeConfig, type CliRuntimeSnapshot } f
 import type { CliLaunchMode } from './cli-launch-mode.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { clearSessionPreviewTarget } from './session-preview-registry.js';
-import { composeRowFromActive, composeRowFromPersistedActive, setDashboardRestoreFailure } from './dashboard-rows.js';
+import { bulkDashboardRowOptions, composeRowFromActive, composeRowFromPersistedActive, setDashboardRestoreFailure } from './dashboard-rows.js';
 import {
   composeSpawnCodexAppContext,
   composeSpawnUserContent,
@@ -136,7 +135,7 @@ import { evaluateVcMeetingManagedSend } from '../services/vc-meeting-send-policy
 import { findVcMeetingDeliveryByKey } from '../services/vc-meeting-delivery-store.js';
 import { stagePendingRepoSetup, persistPendingRepoCardMessageId, restorePendingRepoRuntime, restoreQueuedActivationRawInput } from './pending-repo-journal.js';
 import { announceSessionRow, clearAgentAttention, markSessionActivity, stampHumanActivity, announcePendingRepoSession } from './session-activity.js';
-import { noteTurnDispatched, noteTurnStarted } from './turn-outcome.js';
+import { noteTurnDispatched, noteTurnStarted, recoverTurnDeliveryBlocksFromMarkers } from './turn-outcome.js';
 import { applyFollowActive, followActiveOpenedFreshTopic, recordFollowActiveFreshTopic } from './schedule-follow-active.js';
 import { resolveScheduleModelOverride } from './schedule-model-override.js';
 import { scanMultipleProjects } from '../services/project-scanner.js';
@@ -397,7 +396,7 @@ function quarantineUnregisteredRestoreSession(session: Session, reason: string):
   try {
     dashboardEventBus.publish({
       type: 'session.spawned',
-      body: { session: composeRowFromPersistedActive(session) },
+      body: { session: composeRowFromPersistedActive(session, bulkDashboardRowOptions) },
     });
   } catch (err) {
     // Visibility projection is best-effort; it must never turn one isolated
@@ -1133,7 +1132,7 @@ export function renderProjectGroupModeBlock(
 export function renderStewardContextBlock(larkAppId: string | undefined, chatId: string | undefined): string {
   if (!larkAppId || !chatId) return '';
   try {
-    const steward = getBot(larkAppId).config.steward;
+    const steward = resolveStewardChat(larkAppId, getBot(larkAppId).config.steward);
     if (steward?.enabled !== true || steward.chatId !== chatId) return '';
     return renderStewardHintBlock(chatId);
   } catch {
@@ -3452,8 +3451,12 @@ export function shouldAutoForkOnRestore(backendType: BackendType): boolean {
   return backendType !== 'pty';
 }
 
-const RECOVERY_FORK_BATCH_SIZE = config.daemon.recoveryForkBatchSize ?? 5;
-const RECOVERY_FORK_DELAY_MS = config.daemon.recoveryForkDelayMs ?? 250;
+// Optional chaining: some unit tests mock ../config.js with a minimal config
+// (e.g. test/assistant-spawn.test.ts only provides session.dataDir), and this
+// module-level constant is evaluated at import time. Production config always
+// provides the daemon section; the ?? defaults below are the real fallback.
+const RECOVERY_FORK_BATCH_SIZE = config.daemon?.recoveryForkBatchSize ?? 5;
+const RECOVERY_FORK_DELAY_MS = config.daemon?.recoveryForkDelayMs ?? 250;
 
 /**
  * Re-fork the given restored sessions to re-attach their surviving panes, but
@@ -3503,12 +3506,25 @@ export async function restoreActiveSessions(
 ): Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice> | undefined> {
   const sessions = sessionStore.listSessions();
   for (const session of sessions) setDashboardRestoreFailure(session.sessionId, false);
+  for (const session of sessions) {
+    if (session.status !== 'active') continue;
+    try {
+      if (recoverTurnDeliveryBlocksFromMarkers(session, config.session.dataDir)) {
+        sessionStore.updateSession(session);
+      }
+    } catch (error) {
+      logger.warn(`Failed to recover task blocker markers for ${session.sessionId}: ${String(error)}`);
+    }
+  }
   try {
     reconcileClosedSessionTurns(config.session.dataDir,
       new Set(sessions.filter(session => session.status === 'closed').map(session => session.sessionId)));
   } catch {
     logger.warn('Failed to reconcile closed structured session turns');
   }
+  // Capacity crash recovery classifies every persisted session by its dispatch
+  // prefix and settles/seals ambiguous launches before workers are restored.
+  reconcileExecutionCapacityBeforeRestore(sessions);
   const restorePriority = (session: Session): number => {
     if (session.headless) return 2;
     if (session.adoptedFrom || session.cliId || session.cliLaunchSnapshot || session.lastCliInput || session.backendType) return 2;
@@ -4088,7 +4104,7 @@ export async function restoreActiveSessions(
           continue;
         }
         restoredByThisInvocation.push(ds);
-        announceSessionRow(ds);
+        announceSessionRow(ds, bulkDashboardRowOptions);
         forkAdoptWorker(ds, { restoredFromMetadata: true });
         logger.info(`[${session.sessionId.substring(0, 8)}] Restored adopt session (target: ${adoptTargetLabel(adopted)}, scope: ${scope})`);
         continue;
@@ -4148,8 +4164,9 @@ export async function restoreActiveSessions(
     // Queued（待办池）会话：CLI 从没起过，restore 必须保持 parked（hasHistory:false +
     // queued），绝不能走下面 hasHistory:true 的通用分支——否则下一条消息会 --resume 一个
     // 不存在的 CLI 会话。pendingPrompt 从持久化的 queuedPrompt 恢复，供激活时发首轮。
-    if (session.queued) {
-      if (hasUnsettledCodexAppDispatch(session.codexAppDispatchLedger)) {
+    if (session.queued || session.executionCapacity?.phase === 'waiting_for_capacity'
+      || session.executionCapacity?.phase === 'reconciliation_required') {
+      if (session.queued && hasUnsettledCodexAppDispatch(session.codexAppDispatchLedger)) {
         throw new Error(`queued session ${session.sessionId} carries an unsettled Codex App dispatch`);
       }
       const larkAppId = session.larkAppId ?? getAllBots()[0]?.config.larkAppId ?? '';
@@ -4166,7 +4183,8 @@ export async function restoreActiveSessions(
         spawnedAt: sessionCreatedAtMs(session),
         cliVersion: getCurrentCliVersion(),
         lastMessageAt: sessionLastMessageAtMs(session),
-        hasHistory: false,
+        hasHistory: session.queued ? false : session.cliLaunchSnapshot?.state !== 'pending'
+          && (session.cliLaunchSnapshot?.state === 'resolved' || !!session.lastCliInput || !!session.cliSessionId),
         workingDir: session.workingDir,
         ownerOpenId: session.ownerOpenId,
         pendingPrompt: session.queuedPrompt,
@@ -4200,8 +4218,8 @@ export async function restoreActiveSessions(
       restoredByThisInvocation.push(ds);
       // 重启后把待办池卡片重新广播给 dashboard，否则会从看板消失（#277 同款修复，
       // 我这条 queued 分支提前 continue 绕过了下面的 announceSessionRow，要自己补）。
-      announceSessionRow(ds);
-      if (restoredPendingRepo) {
+      announceSessionRow(ds, bulkDashboardRowOptions);
+      if (restoredPendingRepo && !session.executionCapacity) {
         try {
           await resumeRestoredPendingRepoSetup(ds, activeSessions, options.prepareTurn);
         } catch (err) {
@@ -4519,7 +4537,7 @@ export async function restoreActiveSessions(
       continue;
     }
     restoredByThisInvocation.push(ds);
-    announceSessionRow(ds);
+    announceSessionRow(ds, bulkDashboardRowOptions);
 
     if (session.initialUserTurnPending) {
       // `hasHistory: true` above means "there may be a CLI process/transcript to
@@ -4545,7 +4563,7 @@ export async function restoreActiveSessions(
           const current = sessionStore.getSessionFresh(session.sessionId);
           if (current?.status === 'active') {
             setDashboardRestoreFailure(current.sessionId, true);
-            dashboardEventBus.publish({ type: 'session.spawned', body: { session: composeRowFromPersistedActive(current) } });
+            dashboardEventBus.publish({ type: 'session.spawned', body: { session: composeRowFromPersistedActive(current, bulkDashboardRowOptions) } });
           }
         } catch (readError) {
           logger.warn(`Could not display restore failure for ${session.sessionId.substring(0, 8)}: ${String(readError)}`);
@@ -4812,6 +4830,7 @@ export async function restoreActiveSessions(
   const hasPersistentBackend = [...activeSessions.values()].some(ds => !!getSessionPersistentBackendType(ds));
   logger.info(`Restored ${active.length} session(s)${hasPersistentBackend ? '' : ', waiting for messages to resume'}`);
   const startupNotices = [...principalLaneStartupNotices, ...xpiQuarantineNotices];
+  resumeExecutionCapacityQueue();
   return startupNotices.length > 0 ? startupNotices : undefined;
 }
 
@@ -5827,23 +5846,14 @@ export async function executeScheduledTask(
   };
   await assertScheduledTargetCurrent(true);
 
-  // Managed TRAE runtime handoff: do not create an anchor, banner or session
-  // for a run that cannot start yet. The worker gate stays the authority
-  // immediately before exec; this read-only pre-check only parks the run early
-  // with its exact turn identity intact so the retry can deliver it exactly
-  // once. `unknown` proceeds — the worker holds the input itself. Runs on the
-  // FINAL landing point so it inspects the same session the dispatch selects.
-  const runtimeBlocker = scheduledTraexRuntimeBlocker(bot, task, larkAppId, activeSessions);
-  if (runtimeBlocker) {
-    logger.info(`[scheduler] Task "${task.name}" (${task.id}) deferred: ${runtimeBlocker}`);
-    return 'deferred';
-  }
-
   // Every fire gets a stable identity before it enters a worker queue. Besides
   // silent-output suppression, this identifies the exact shared-topic reply target.
   const scheduledTurnId = runtime?.turnId ?? `schedule:${task.id}:${randomUUID()}`;
   // 成员/路由查询之后、任何可见通知之前的轻量暂停/撤销 fence；完整身份检查仍在实际投递前执行。
   await runtime?.assertExecutionCurrent?.(task, scheduledTurnId);
+  // 接收端服务出生事件：每个 fire 用稳定 turn id 记录 scheduler 服务身份，
+  // 供容量出生授权与 creatorBirth 归因；runtime 提供确定性 turnId 时跨重试保持同一身份。
+  recordReceiverServiceBirthEvent({ receiverBot: larkAppId, chatId: task.chatId, eventId: scheduledTurnId, serviceId: 'botmux:scheduler' });
 
   // Prefer the explicit three-state position, with scope/deliver fallbacks for
   // schedules persisted by older versions.
@@ -6491,7 +6501,7 @@ export async function executeScheduledTask(
     if (assistantSpawn.kind === 'unclaimed') {
       throw new Error(`assistant mode: chat ${task.chatId} has no assistant owner; scheduled run refused`);
     }
-    const session = sessionStore.createSession(task.chatId, anchor, `${t('schedule.title_prefix', undefined, localeForBot(larkAppId))} ${task.name}`, task.chatType === 'p2p' ? 'p2p' : 'group', undefined, { source: 'schedule' });
+    const session = sessionStore.createSession(task.chatId, anchor, `${t('schedule.title_prefix', undefined, localeForBot(larkAppId))} ${task.name}`, task.chatType === 'p2p' ? 'p2p' : 'group', undefined, { source: 'schedule', creatorFacts: { receiverBot: larkAppId, kind: 'connector/service', stableId: 'botmux:scheduler', source: 'service', evidenceId: `schedule:${task.id}:${runtime?.runId ?? scheduledTurnId}` } });
     if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
     const now = Date.now();
     session.larkAppId = larkAppId;
@@ -6619,90 +6629,6 @@ export async function executeScheduledTask(
     settleFollowActiveSession();
     return 'dispatched';
   });
-}
-
-/**
- * Daemon-side cheap pre-check for the managed TRAE runtime handoff.
- *
- * The worker gate immediately before exec remains the authority; this only
- * avoids creating a session/anchor/banner for a run that is certain to wait.
- * `unknown` (registry unreadable/corrupt) ALSO defers: a run whose admission
- * cannot be proven must not be settled as dispatched. The caller keeps the
- * original run/turn/prompt and retries once the domain is readable.
- */
-function scheduledTraexRuntimeBlocker(
-  bot: {
-    config: Pick<
-      BotConfig,
-      'cliId' | 'cliPathOverride' | 'wrapperCli' | 'cliLaunchMode' | 'sandbox' | 'backendType' | 'env' | 'envUnset' | 'envPolicy'
-    >;
-  },
-  task: ScheduledTask,
-  larkAppId: string,
-  activeSessions: Map<string, DaemonSession>,
-): string | undefined {
-  // Only a RETAINED topic has a provable target before routing: its exact
-  // anchor is task.rootMessageId. New-topic / rootless task / chat top-level
-  // choose their session later; their target proof comes from the actual
-  // dispatch (onBeforeDispatch selectedSession), never from a guessed anchor.
-  if (resolveScheduledTaskExecutionPosition(task) !== 'topic' || !task.rootMessageId) {
-    return undefined;
-  }
-  const selected = activeSessions.get(sessionKey(task.rootMessageId, larkAppId));
-  const targetCliId = selected?.session.cliLaunchSnapshot?.cliId
-    ?? selected?.session.cliId
-    ?? bot.config.cliId;
-  if (targetCliId !== 'traex') return undefined;
-  // Injecting into a live worker does not start another runtime. If that worker
-  // later has to re-exec, its own final gate remains authoritative.
-  if (selected?.worker && !selected.worker.killed && selected.workerReady === true) return undefined;
-  const launchSnapshot = selected?.session.cliLaunchSnapshot;
-  const wrapperCli = launchSnapshot
-    ? launchSnapshot.wrapperCli
-    : selected?.session.wrapperCli ?? bot.config.wrapperCli;
-  const cliLaunchMode = launchSnapshot
-    ? launchSnapshot.cliLaunchMode
-    : selected?.session.cliLaunchMode ?? bot.config.cliLaunchMode;
-  // The worker does not acquire a shared-domain lease for these launch modes;
-  // the scheduler must not invent a blocker the actual dispatch will ignore.
-  if (!traexLaunchUsesSharedRuntimeGate({ wrapperCli, cliLaunchMode })) return undefined;
-  const sandbox = selected?.initConfig?.sandbox ?? selected?.session.sandbox ?? bot.config.sandbox;
-  const backendType = selected?.initConfig?.backendType ?? selected?.session.backendType
-    ?? bot.config.backendType ?? config.daemon.backendType;
-  // Scratch owns a session-private cache and remote backends do not exec in
-  // this daemon's local registry domain, exactly as in the worker gate.
-  if (sandbox === 'scratch' || isRemoteBackendType(backendType)) return undefined;
-  try {
-    const configuredPath = launchSnapshot
-      ? launchSnapshot.cliPathOverride
-      : selected?.session.cliPathOverride ?? bot.config.cliPathOverride;
-    const executablePath = resolveCommandReal(configuredPath?.trim() || 'traex');
-    // A script path is an opaque launcher just like wrapperCli. Do not hold a
-    // scheduled input on a gate its actual worker intentionally does not use.
-    if (!traexLaunchUsesSharedRuntimeGate({ wrapperCli, cliLaunchMode }, executablePath)) return undefined;
-    // Pre-check the SAME cache domain the CLI child will write. Using the
-    // daemon's ambient TRAE_HOME here would read a different domain whenever
-    // the bot has its own env.TRAE_HOME / envUnset, and could report
-    // `dispatched` while the worker actually waits in the target domain.
-    const traeHome = resolveTraexChildHome({
-      baseEnv: process.env,
-      envPolicy: bot.config.envPolicy,
-      envUnset: bot.config.envUnset,
-      perBotEnv: botInjectedEnv(bot.config.env, bot.config.envPolicy),
-    });
-    const check = precheckTraexRuntime({
-      traeHome,
-      releaseDir: releaseDirForExecutable(executablePath),
-      executablePath,
-    });
-    if (check.state === 'blocked') return check.detail;
-    if (check.state === 'unknown') return `runtime registry unavailable: ${check.detail}`;
-    return undefined;
-  } catch {
-    // A missing/unresolvable binary is the worker's error to report; it must
-    // not turn into an endless deferral here.
-    return undefined;
-  }
 }
 
 // ─── 决策看板：owner 提交的一批决定 → 管家群会话的一个回合 ─────────────────────
@@ -6968,7 +6894,9 @@ export async function deliverOwnerBatchTurn(
     const runtimeScope: 'thread' | 'chat' = anchor === chatId ? 'chat' : 'thread';
     // 确定要新建会话了（chat/shared/p2p 路径的横幅拖到这里才发）。
     const sharedTopicRootId = sharedRootFor(await postBanner());
-    const session = sessionStore.createSession(chatId, anchor, input.sessionTitle, chatType, undefined, { source: 'ordinary-feishu' });
+    const session = sessionStore.createSession(chatId, anchor, input.sessionTitle, chatType, undefined, {
+      source: 'ordinary-feishu', creatorFacts: creatorFactsFromTrustedCaller(larkAppId, trustedCaller, turnId),
+    });
     const now = Date.now();
     session.larkAppId = larkAppId;
     session.scope = runtimeScope;
@@ -7551,13 +7479,15 @@ export async function spawnDashboardSession(
     }
 
     const resolvedTitle = args.title || deriveSessionTitleFromContent(content);
-    const session = sessionStore.createSession(chatId, bannerMessageId ?? chatId, resolvedTitle, 'group');
+    const session = sessionStore.createSession(chatId, bannerMessageId ?? chatId, resolvedTitle, 'group', undefined, { freezeCreator: true });
     const now = Date.now();
     session.larkAppId = larkAppId;
     session.scope = 'chat';
     session.ownerOpenId = args.ownerOpenId === null
       ? undefined
       : (args.ownerOpenId ?? getOwnerOpenId(larkAppId));
+    // creatorOpenId 是遗留的展示/配额字段；容量归属由独立认证的 creatorBirth 负责，
+    // 分配到的 owner 永远不作为出生证明。
     session.creatorOpenId = args.creatorOpenId ?? session.ownerOpenId;
     if (session.ownerOpenId && args.ownerUnionId) session.ownerUnionId = args.ownerUnionId;
     session.lastMessageAt = new Date(now).toISOString();
@@ -7720,7 +7650,7 @@ export async function createHeadlessSession(
   const key = sessionKey(chatId, larkAppId);
   const registered = await withActiveSessionKeyLock(activeSessions, key, () => {
     if (activeSessions.has(key)) return undefined;
-    const session = sessionStore.createSession(chatId, chatId, title, 'group');
+    const session = sessionStore.createSession(chatId, chatId, title, 'group', undefined, { freezeCreator: true });
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
     session.larkAppId = larkAppId;

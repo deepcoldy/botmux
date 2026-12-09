@@ -12,10 +12,32 @@ export const PLUGIN_IM_USER_BRIDGE_CAPABILITIES = ['status', 'send', 'react'] as
 export const PLUGIN_IM_USER_BRIDGE_MAX_PLATFORMS = 16;
 export const PLUGIN_IM_USER_BRIDGE_STATUS_TIMEOUT_MS = 3_000;
 export const PLUGIN_IM_USER_BRIDGE_SEND_TIMEOUT_MS = 15_000;
+export const PLUGIN_IM_USER_BRIDGE_SEND_WITH_ATTACHMENTS_TIMEOUT_MS = 40_000;
 export const PLUGIN_IM_USER_BRIDGE_REACT_TIMEOUT_MS = 10_000;
 export const PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES = 128 * 1024;
+export const PLUGIN_IM_USER_BRIDGE_ATTACHMENT_REQUEST_MAX_BYTES = 38 * 1024 * 1024;
 export const PLUGIN_IM_USER_BRIDGE_RESPONSE_MAX_BYTES = 64 * 1024;
 export const PLUGIN_IM_USER_BRIDGE_MAX_TEXT_LENGTH = 8_000;
+export const PLUGIN_IM_USER_BRIDGE_MAX_IMAGE_BYTES = 7 * 1024 * 1024;
+export const PLUGIN_IM_USER_BRIDGE_MAX_FILE_BYTES = 20 * 1024 * 1024;
+export const PLUGIN_IM_USER_BRIDGE_MAX_ATTACHMENTS = 5;
+export const PLUGIN_IM_USER_BRIDGE_MAX_ATTACHMENT_TOTAL_BYTES = 25 * 1024 * 1024;
+export const PLUGIN_IM_USER_BRIDGE_MAX_TITLE_LENGTH = 256;
+export const PLUGIN_IM_USER_BRIDGE_MAX_MENTIONS = 50;
+export const PLUGIN_IM_USER_BRIDGE_MAX_EMOJIS = 100;
+export const PLUGIN_IM_USER_BRIDGE_MAX_MEMBERS = 500;
+export const PLUGIN_IM_USER_BRIDGE_MAX_MEMBER_QUERY_LENGTH = 128;
+export const PLUGIN_IM_USER_BRIDGE_MAX_MEMBER_LIMIT = 100;
+export const PLUGIN_IM_USER_BRIDGE_EMOJI_MEDIA_MAX_BYTES = 512 * 1024;
+export const PLUGIN_IM_USER_BRIDGE_OPERATION_TIMEOUT_MS = 10_000;
+export const PLUGIN_IM_USER_BRIDGE_RUNTIME_ENDPOINT_PREFIX = '/botmux/im-user-bridge/';
+export const PLUGIN_IM_USER_BRIDGE_EMOJI_MEDIA_KEY_RE = /^emoji_[A-Za-z0-9._-]{1,120}\.(?:png|webp|gif|jpg|jpeg)$/i;
+// Inline image ids are RFC-4122 UUIDs end-to-end: the Dashboard composer
+// generates UUIDv4 and the upstream Open Lark ComposedImageSchema.id plus the
+// placeholder grammar (U+FFFC + 36 hex/hyphen chars + U+FFFC) enforce the
+// same shape. Case-insensitive to match Zod's z.string().uuid(); the composer
+// emits lowercase.
+export const PLUGIN_IM_USER_BRIDGE_INLINE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const CAPABILITY_SET: ReadonlySet<string> = new Set(PLUGIN_IM_USER_BRIDGE_CAPABILITIES);
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/g;
@@ -34,6 +56,10 @@ const SECRET_PATTERNS: ReadonlyArray<{ re: RegExp; replacement: string }> = [
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function isValidImUserBridgeEmojiMediaKey(value: unknown): value is string {
+  return typeof value === 'string' && PLUGIN_IM_USER_BRIDGE_EMOJI_MEDIA_KEY_RE.test(value);
 }
 
 export function isValidImUserBridgePlatform(value: unknown): value is string {
@@ -293,10 +319,114 @@ export function parsePluginImUserBridgeContribution(raw: unknown): PluginImUserB
 }
 
 export interface ImUserBridgeUserInfo {
+  /**
+   * Identifier of the authenticated user in the bridge plugin's own identity
+   * namespace. For the generic Open Lark user-side bridge this is the numeric
+   * Lark userId returned by `/agent/v1/me`, not an `ou_` open_id. History
+   * reaction operators are `ou_` open_ids scoped to the Dashboard's Lark Bot
+   * App, so the two namespaces are not guaranteed to match. The Dashboard
+   * only treats an `ou_`-shaped bridge id as directly comparable to history
+   * operators; otherwise add/remove toggles are reconciled with component-local
+   * round tracking rather than guessing ownership.
+   */
   id: string;
   name: string;
   avatarUrl?: string;
 }
+
+export interface ImUserBridgeRuntimeEndpoints {
+  members?: string;
+  emojis?: string;
+  media?: string;
+}
+
+export interface ImUserBridgeFeatures {
+  image?: boolean;
+  file?: boolean;
+  quote?: boolean;
+  react?: boolean;
+  mentions?: boolean;
+  emojis?: boolean;
+  richText?: boolean;
+  postTitle?: boolean;
+  inlineImages?: boolean;
+  endpoints?: ImUserBridgeRuntimeEndpoints;
+  maxImageBytes?: number;
+  maxFileBytes?: number;
+  maxAttachments?: number;
+}
+
+export type ImUserBridgeEditorType = 'simple' | 'rich' | 'markdown' | 'post';
+
+export interface ImUserBridgeMention {
+  id: string;
+  name: string;
+  isAll?: boolean;
+}
+
+export interface ImUserBridgeEmoji {
+  key: string;
+  label: string;
+}
+
+export interface ImUserBridgeMember {
+  id: string;
+  name: string;
+  enName?: string;
+  pinyin?: string;
+  kind: 'bot' | 'user';
+}
+
+export interface ImUserBridgeMembersRequest {
+  platform: string;
+  sessionId: string;
+  chatId: string;
+  scope: 'thread' | 'chat';
+  chatType: 'group' | 'p2p';
+  q?: string;
+  limit?: number;
+}
+
+export interface ImUserBridgeMembersResponse {
+  ok: true;
+  members: ImUserBridgeMember[];
+  supportsMentionAll: boolean;
+}
+
+export interface ImUserBridgeEmojiDescriptor extends ImUserBridgeEmoji {
+  iconKey?: string;
+  skinKeys?: string[];
+}
+
+export interface ImUserBridgeEmojiGroup {
+  id: string;
+  keys: string[];
+}
+
+export type ImUserBridgeEmojiMediaContentType = 'image/png' | 'image/webp' | 'image/gif' | 'image/jpeg';
+
+export interface ImUserBridgeEmojisResponse {
+  ok: true;
+  emojis: ImUserBridgeEmojiDescriptor[];
+  groups: ImUserBridgeEmojiGroup[];
+}
+
+export interface ImUserBridgeAttachment {
+  kind: 'image' | 'file';
+  name: string;
+  mimeType: string;
+  /** Standard base64 without a data-URL prefix. */
+  dataBase64: string;
+  size?: number;
+  width?: number;
+  height?: number;
+  /** Composer-local identifier used to place an image inline in rich content. */
+  inlineId?: string;
+}
+
+export type ImUserBridgeAttachmentParseResult =
+  | { ok: true; value?: ImUserBridgeAttachment[] }
+  | { ok: false; code: string };
 
 export interface ImUserBridgePluginStatusResponse {
   ok: true;
@@ -306,6 +436,7 @@ export interface ImUserBridgePluginStatusResponse {
   reason?: string | null;
   user?: ImUserBridgeUserInfo;
   capabilities?: PluginImUserBridgeCapability[];
+  features?: ImUserBridgeFeatures;
   detail?: string;
 }
 
@@ -332,6 +463,11 @@ export interface ImUserBridgeSendRequest {
   replyToMessageId?: string;
   replyToAnchor?: ImUserBridgeMessageAnchor;
   text: string;
+  editorType?: ImUserBridgeEditorType;
+  title?: string;
+  mentions?: ImUserBridgeMention[];
+  emojis?: ImUserBridgeEmoji[];
+  attachments?: ImUserBridgeAttachment[];
   mentionBot?: ImUserBridgeMentionBot;
   clientRequestId?: string;
 }
@@ -351,6 +487,7 @@ export interface ImUserBridgeReactRequest {
   messageId: string;
   messageAnchor?: ImUserBridgeMessageAnchor;
   emojiType: string;
+  action?: 'add' | 'remove';
 }
 
 export interface ImUserBridgeReactSuccessResponse {
@@ -361,6 +498,189 @@ export interface ImUserBridgePluginErrorBody {
   ok: false;
   code: string;
   message: string;
+}
+
+const ATTACHMENT_NAME_UNSAFE_RE = /[\u0000-\u001f\u007f/\\:]/;
+const MIME_TYPE_RE = /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}$/;
+
+function parseRuntimeEndpoint(raw: unknown): string | undefined {
+  try {
+    const endpoint = validateStrictPluginHttpPath(raw, {
+      allowRoot: false,
+      allowTrailingSlash: false,
+      errorCode: 'invalid_plugin_im_user_bridge_runtime_endpoint',
+    });
+    return endpoint.startsWith(PLUGIN_IM_USER_BRIDGE_RUNTIME_ENDPOINT_PREFIX) ? endpoint : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseFeatures(raw: unknown): ImUserBridgeFeatures | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const features: ImUserBridgeFeatures = {};
+  for (const key of [
+    'image',
+    'file',
+    'quote',
+    'react',
+    'mentions',
+    'emojis',
+    'richText',
+    'postTitle',
+    'inlineImages',
+  ] as const) {
+    if (typeof raw[key] === 'boolean') features[key] = raw[key];
+  }
+  if (isPlainObject(raw.endpoints)) {
+    const endpoints: ImUserBridgeRuntimeEndpoints = {};
+    for (const key of ['members', 'emojis', 'media'] as const) {
+      const endpoint = parseRuntimeEndpoint(raw.endpoints[key]);
+      if (endpoint) endpoints[key] = endpoint;
+    }
+    if (Object.keys(endpoints).length > 0) features.endpoints = endpoints;
+  }
+  const limits = [
+    ['maxImageBytes', PLUGIN_IM_USER_BRIDGE_MAX_IMAGE_BYTES],
+    ['maxFileBytes', PLUGIN_IM_USER_BRIDGE_MAX_FILE_BYTES],
+    ['maxAttachments', PLUGIN_IM_USER_BRIDGE_MAX_ATTACHMENTS],
+  ] as const;
+  for (const [key, upperBound] of limits) {
+    const value = raw[key];
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      features[key] = Math.min(upperBound, Math.max(1, Math.floor(value)));
+    }
+  }
+  return Object.keys(features).length > 0 ? features : undefined;
+}
+
+function isStandardBase64(value: string): boolean {
+  if (value.length === 0 || value.length % 4 !== 0) return false;
+  const padding = value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0;
+  const dataLength = value.length - padding;
+  for (let index = 0; index < dataLength; index += 1) {
+    const code = value.charCodeAt(index);
+    const valid = (code >= 65 && code <= 90)
+      || (code >= 97 && code <= 122)
+      || (code >= 48 && code <= 57)
+      || code === 43
+      || code === 47;
+    if (!valid) return false;
+  }
+  for (let index = dataLength; index < value.length; index += 1) {
+    if (value.charCodeAt(index) !== 61) return false;
+  }
+  return true;
+}
+
+/**
+ * Validate attachment metadata and standard base64 without decoding the payload.
+ * Passing a features object additionally enforces the selected plugin's runtime
+ * capability advertisement; omitting it applies only the protocol-wide bounds.
+ */
+export function parseImUserBridgeAttachments(
+  raw: unknown,
+  features?: ImUserBridgeFeatures,
+): ImUserBridgeAttachmentParseResult {
+  if (raw === undefined) return { ok: true };
+  if (!Array.isArray(raw)) return { ok: false, code: 'invalid_attachments' };
+  const maxAttachments = features?.maxAttachments ?? PLUGIN_IM_USER_BRIDGE_MAX_ATTACHMENTS;
+  if (raw.length > maxAttachments) return { ok: false, code: 'too_many_attachments' };
+
+  const attachments: ImUserBridgeAttachment[] = [];
+  let totalBytes = 0;
+  for (const entry of raw) {
+    if (!isPlainObject(entry) || (entry.kind !== 'image' && entry.kind !== 'file')) {
+      return { ok: false, code: 'invalid_attachment' };
+    }
+    const kind = entry.kind;
+    if (features && kind === 'image' && features.image !== true) {
+      return { ok: false, code: 'attachment_image_unsupported' };
+    }
+    if (features && kind === 'file' && features.file !== true) {
+      return { ok: false, code: 'attachment_file_unsupported' };
+    }
+    if (entry.inlineId !== undefined) {
+      if (
+        kind !== 'image'
+        || typeof entry.inlineId !== 'string'
+        || !PLUGIN_IM_USER_BRIDGE_INLINE_ID_RE.test(entry.inlineId)
+      ) {
+        return { ok: false, code: 'invalid_attachment_inline_id' };
+      }
+      if (features && features.inlineImages !== true) {
+        return { ok: false, code: 'attachment_inline_image_unsupported' };
+      }
+    }
+    if (typeof entry.name !== 'string' || ATTACHMENT_NAME_UNSAFE_RE.test(entry.name)) {
+      return { ok: false, code: 'invalid_attachment_name' };
+    }
+    const name = entry.name.trim();
+    if (!name || name === '.' || name === '..' || Array.from(name).length > 255) {
+      return { ok: false, code: 'invalid_attachment_name' };
+    }
+    if (typeof entry.mimeType !== 'string') {
+      return { ok: false, code: 'invalid_attachment_mime_type' };
+    }
+    const mimeType = entry.mimeType.trim().toLowerCase();
+    if (!MIME_TYPE_RE.test(mimeType) || (kind === 'image' && !mimeType.startsWith('image/'))) {
+      return { ok: false, code: 'invalid_attachment_mime_type' };
+    }
+    if (typeof entry.dataBase64 !== 'string' || !entry.dataBase64) {
+      return { ok: false, code: 'invalid_attachment_base64' };
+    }
+
+    const kindLimit = kind === 'image'
+      ? features?.maxImageBytes ?? PLUGIN_IM_USER_BRIDGE_MAX_IMAGE_BYTES
+      : features?.maxFileBytes ?? PLUGIN_IM_USER_BRIDGE_MAX_FILE_BYTES;
+    if (entry.dataBase64.length > 4 * Math.ceil(kindLimit / 3)) {
+      return { ok: false, code: 'attachment_too_large' };
+    }
+    if (!isStandardBase64(entry.dataBase64)) {
+      return { ok: false, code: 'invalid_attachment_base64' };
+    }
+    const padding = entry.dataBase64.endsWith('==') ? 2 : entry.dataBase64.endsWith('=') ? 1 : 0;
+    const decodedBytes = entry.dataBase64.length / 4 * 3 - padding;
+    if (!Number.isSafeInteger(decodedBytes) || decodedBytes <= 0) {
+      return { ok: false, code: 'invalid_attachment_base64' };
+    }
+    if (decodedBytes > kindLimit) return { ok: false, code: 'attachment_too_large' };
+    totalBytes += decodedBytes;
+    if (totalBytes > PLUGIN_IM_USER_BRIDGE_MAX_ATTACHMENT_TOTAL_BYTES) {
+      return { ok: false, code: 'attachments_total_too_large' };
+    }
+    if (entry.size !== undefined && (
+      typeof entry.size !== 'number'
+      || !Number.isSafeInteger(entry.size)
+      || entry.size !== decodedBytes
+    )) {
+      return { ok: false, code: 'invalid_attachment_size' };
+    }
+    for (const dimension of ['width', 'height'] as const) {
+      const value = entry[dimension];
+      if (value !== undefined && (
+        kind !== 'image'
+        || typeof value !== 'number'
+        || !Number.isSafeInteger(value)
+        || value < 1
+        || value > 100_000
+      )) {
+        return { ok: false, code: 'invalid_attachment_dimensions' };
+      }
+    }
+
+    attachments.push({
+      kind,
+      name,
+      mimeType,
+      dataBase64: entry.dataBase64,
+      ...(entry.size !== undefined ? { size: decodedBytes } : {}),
+      ...(entry.width !== undefined ? { width: entry.width as number } : {}),
+      ...(entry.height !== undefined ? { height: entry.height as number } : {}),
+      ...(entry.inlineId !== undefined ? { inlineId: entry.inlineId as string } : {}),
+    });
+  }
+  return { ok: true, value: attachments };
 }
 
 export function parseImUserBridgeStatusResponse(
@@ -411,6 +731,7 @@ export function parseImUserBridgeStatusResponse(
   }
 
   const detail = sanitizeBridgeText(raw.detail, 512, secretsToRedact);
+  const features = parseFeatures(raw.features);
 
   return {
     ok: true,
@@ -420,8 +741,97 @@ export function parseImUserBridgeStatusResponse(
     ...(reason !== undefined ? { reason } : {}),
     ...(user ? { user } : {}),
     ...(capabilities ? { capabilities } : {}),
+    ...(features ? { features } : {}),
     ...(detail ? { detail } : {}),
   };
+}
+
+export function parseImUserBridgeMembersResponse(
+  raw: unknown,
+  expectedPlatform: string,
+  chatType: 'group' | 'p2p',
+  secretsToRedact: readonly string[] = [],
+): ImUserBridgeMembersResponse {
+  if (!isPlainObject(raw) || raw.ok !== true || !Array.isArray(raw.members)) {
+    throw new Error('invalid_plugin_im_user_bridge_members_response');
+  }
+  if (raw.platform !== undefined && raw.platform !== expectedPlatform) {
+    throw new Error('plugin_im_user_bridge_platform_mismatch');
+  }
+  const members: ImUserBridgeMember[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw.members.slice(0, PLUGIN_IM_USER_BRIDGE_MAX_MEMBERS)) {
+    if (!isPlainObject(entry) || (entry.kind !== 'bot' && entry.kind !== 'user')) continue;
+    const id = sanitizeBridgeText(entry.id, 128, secretsToRedact);
+    const name = sanitizeBridgeText(entry.name, 128, secretsToRedact);
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    const enName = sanitizeBridgeText(entry.enName, 128, secretsToRedact);
+    const pinyin = sanitizeBridgeText(entry.pinyin, 128, secretsToRedact);
+    members.push({
+      id,
+      name,
+      ...(enName ? { enName } : {}),
+      ...(pinyin ? { pinyin } : {}),
+      kind: entry.kind,
+    });
+  }
+  return {
+    ok: true,
+    members,
+    supportsMentionAll: chatType !== 'p2p' && raw.supportsMentionAll === true,
+  };
+}
+
+export function parseImUserBridgeEmojisResponse(
+  raw: unknown,
+  expectedPlatform: string,
+  secretsToRedact: readonly string[] = [],
+): ImUserBridgeEmojisResponse {
+  if (!isPlainObject(raw) || raw.ok !== true || !Array.isArray(raw.emojis)) {
+    throw new Error('invalid_plugin_im_user_bridge_emojis_response');
+  }
+  if (raw.platform !== undefined && raw.platform !== expectedPlatform) {
+    throw new Error('plugin_im_user_bridge_platform_mismatch');
+  }
+  const emojis: ImUserBridgeEmojiDescriptor[] = [];
+  const seenKeys = new Set<string>();
+  for (const entry of raw.emojis.slice(0, 500)) {
+    if (!isPlainObject(entry)) continue;
+    const key = sanitizeBridgeText(entry.key, 128, secretsToRedact);
+    const label = sanitizeBridgeText(entry.label, 128, secretsToRedact);
+    if (!key || !label || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    const iconKey = sanitizeBridgeText(entry.iconKey, 128, secretsToRedact);
+    const skinKeys = Array.isArray(entry.skinKeys)
+      ? [...new Set(entry.skinKeys
+          .slice(0, 16)
+          .map(value => sanitizeBridgeText(value, 128, secretsToRedact))
+          .filter((value): value is string => Boolean(value)))]
+      : undefined;
+    emojis.push({
+      key,
+      label,
+      ...(iconKey ? { iconKey } : {}),
+      ...(skinKeys && skinKeys.length > 0 ? { skinKeys } : {}),
+    });
+  }
+  const groups: ImUserBridgeEmojiGroup[] = [];
+  const seenGroups = new Set<string>();
+  if (Array.isArray(raw.groups)) {
+    for (const entry of raw.groups.slice(0, 50)) {
+      if (!isPlainObject(entry) || !Array.isArray(entry.keys)) continue;
+      const id = sanitizeBridgeText(entry.id, 128, secretsToRedact);
+      if (!id || seenGroups.has(id)) continue;
+      const keys = [...new Set(entry.keys
+        .slice(0, 1_000)
+        .map(value => sanitizeBridgeText(value, 128, secretsToRedact))
+        .filter((value): value is string => Boolean(value) && seenKeys.has(value as string)))];
+      seenGroups.add(id);
+      groups.push({ id, keys });
+    }
+  }
+  return { ok: true, emojis, groups };
 }
 
 export function parseImUserBridgeSendResponse(

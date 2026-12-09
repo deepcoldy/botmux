@@ -18,7 +18,7 @@ vi.mock('../src/platform/secure-host-file.js', () => ({
   UnsafeHostAuthorityFileError: class extends Error {},
 }));
 
-import { writePlatformBinding, PLATFORM_BINDING_PATH } from '../src/platform/binding.js';
+import { writePlatformBinding, PLATFORM_BINDING_PATH, PLATFORM_BINDING_MAX_BYTES } from '../src/platform/binding.js';
 import { platformClientDefaultsPath } from '../src/platform/client-defaults.js';
 
 const bindingA = {
@@ -44,11 +44,19 @@ describe('writePlatformBinding rebind crash safety', () => {
     expect(writeSecureHostFileSync).toHaveBeenCalledWith(
       PLATFORM_BINDING_PATH,
       expect.stringContaining('https://platform-b.example.com'),
+      PLATFORM_BINDING_MAX_BYTES,
     );
     // 顺序硬约束：清理先于绑定提交（中断窗口不存在「B 已写、A 缓存未清」）。
     const clearOrder = unlinkSecureHostFileSync.mock.invocationCallOrder[0]!;
-    const bindWriteOrder = writeSecureHostFileSync.mock.invocationCallOrder[0]!;
+    const bindCallIndex = writeSecureHostFileSync.mock.calls.findIndex(call => call[0] === PLATFORM_BINDING_PATH);
+    const bindWriteOrder = writeSecureHostFileSync.mock.invocationCallOrder[bindCallIndex]!;
     expect(clearOrder).toBeLessThan(bindWriteOrder);
+    // 墓碑代际先于叶子提交（revision 写是第一次 writeSecureHostFileSync 调用）。
+    const revisionCallIndex = writeSecureHostFileSync.mock.calls.findIndex(
+      call => String(call[0]).endsWith('platform-binding-revision'),
+    );
+    expect(revisionCallIndex).toBeGreaterThanOrEqual(0);
+    expect(revisionCallIndex).toBeLessThan(bindCallIndex);
   });
 
   it('aborts the new binding write when the old cache cannot be removed', () => {
@@ -73,6 +81,7 @@ describe('writePlatformBinding rebind crash safety', () => {
     expect(writeSecureHostFileSync).toHaveBeenCalledWith(
       PLATFORM_BINDING_PATH,
       expect.stringContaining('renamed-machine'),
+      PLATFORM_BINDING_MAX_BYTES,
     );
   });
 
@@ -83,6 +92,7 @@ describe('writePlatformBinding rebind crash safety', () => {
     expect(writeSecureHostFileSync).toHaveBeenCalledWith(
       PLATFORM_BINDING_PATH,
       expect.stringContaining('machine-b'),
+      PLATFORM_BINDING_MAX_BYTES,
     );
   });
 });

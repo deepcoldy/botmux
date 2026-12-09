@@ -26,7 +26,8 @@ import {
 import { t, type Locale } from '../../i18n/index.js';
 import { formatClockTime } from '../../utils/clock-time.js';
 import { cardModelFallbackNotice, cardUsageFooterSegment, cardUsageRuntimeSegment, contextOverCompactThreshold, type CardUsageSnapshot } from './md-card.js';
-import { readGlobalConfig } from '../../global-config.js';
+import { resolveReplyFooterPolicy, type ReplyFooterPreferences } from '../../services/reply-footer.js';
+import { readGlobalConfigBestEffort } from '../../global-config.js';
 import type { ConfigCardData } from '../../services/bot-config-store.js';
 import { isLocalCliOpenEnabled } from '../../services/local-cli-opener.js';
 import { coordinationModeIsPrimary } from '../../services/durable-coordination-runtime.js';
@@ -61,7 +62,7 @@ export const CONFIG_UNSET = '__unset__';
  *  缺省或非法时使用）。readGlobalConfig 自带 2s TTL 缓存，每次卡片构建调用成本极低。 */
 export const DEFAULT_CONTEXT_COMPACT_THRESHOLD = 80;
 
-export type TurnTerminalReceiptKind = 'completed' | 'silent';
+export type TurnTerminalReceiptKind = 'completed' | 'silent' | 'awaiting_authorization' | 'authorized';
 
 /** Independent, low-visual-weight terminal marker used when auto mode cannot
  * patch the last visible carrier (for example a file, voice, or custom card).
@@ -111,6 +112,8 @@ function withoutKnownTurnTerminalReceipt(content: string): string {
     'worker.turn_terminal_receipt.silent',
     'worker.turn_terminal_receipt.completed_superseded',
     'worker.turn_terminal_receipt.silent_superseded',
+    'worker.turn_terminal_receipt.awaiting_authorization',
+    'worker.turn_terminal_receipt.authorized',
   ].map(key => t(key, undefined, locale)));
   let result = content;
   for (const label of known) {
@@ -135,6 +138,12 @@ function carriesTurnTerminalReceipt(content: string): boolean {
   return withoutKnownTurnTerminalReceipt(body) !== body.trimEnd();
 }
 
+function carriesAwaitingAuthorizationReceipt(content: string): boolean {
+  const body = /^<font color=['"]grey['"]>([\s\S]*)<\/font>$/.exec(content)?.[1] ?? content;
+  return (['zh', 'en'] as const).some(locale =>
+    body.includes(t('worker.turn_terminal_receipt.awaiting_authorization', undefined, locale)));
+}
+
 /** Build a footer-only CardKit update. Message reads may normalize Markdown;
  * never submit their body as the source of a full-card update. */
 export function buildTurnTerminalFooterPatch(
@@ -152,9 +161,13 @@ export function buildTurnTerminalFooterPatch(
   if (footer?.tag !== 'markdown' || typeof footer.content !== 'string' || !footer.content.trim()) {
     return undefined;
   }
-  // The receipt is the card's one fixed-sequence CardKit write: once any
-  // variant is on the footer, a replay must not try to write another.
-  if (carriesTurnTerminalReceipt(footer.content)) return { content: footer.content, alreadyApplied: true };
+  // A waiting authorization receipt is deliberately replaceable by its final
+  // authorized/ordinary completion. Every other terminal receipt remains the
+  // card's one fixed-sequence write.
+  if (carriesTurnTerminalReceipt(footer.content)
+    && !(kind !== 'awaiting_authorization' && carriesAwaitingAuthorizationReceipt(footer.content))) {
+    return { content: footer.content, alreadyApplied: true };
+  }
   const content = appendTurnTerminalReceiptToFooter(
     footer.content, t(`worker.turn_terminal_receipt.${kind}${opts.superseded ? '_superseded' : ''}`, undefined, locale),
   );
@@ -167,7 +180,7 @@ export function buildTurnTerminalFooterPatch(
 /** 上下文占用百分比阈值：读 global-config 的 dashboard.contextCompactThreshold，
  *  校验 finite 且 1..100，否则回退默认 80（与 readDashboard 的 lenient 读法一致）。 */
 export function contextCompactThreshold(): number {
-  const v = readGlobalConfig().dashboard?.contextCompactThreshold;
+  const v = readGlobalConfigBestEffort().dashboard?.contextCompactThreshold;
   if (typeof v === 'number' && Number.isFinite(v) && v >= 1 && v <= 100) return Math.round(v);
   return DEFAULT_CONTEXT_COMPACT_THRESHOLD;
 }
@@ -510,7 +523,7 @@ function directMultiUrl(url: string): Record<string, string> {
 
 /** Shared terminal multi-url behavior for streaming and dashboard cards. */
 export function terminalMultiUrl(url: string): Record<string, string> {
-  return readGlobalConfig().dashboard?.openTerminalInFeishu === true
+  return readGlobalConfigBestEffort().dashboard?.openTerminalInFeishu === true
     ? sidebarMultiUrl(url)
     : directMultiUrl(url);
 }
@@ -649,6 +662,11 @@ export interface ClosedCardWorktreeCleanup {
   button: boolean;
 }
 
+export interface ClosedCardDisplayOptions {
+  hideWorkingDir?: boolean;
+  hideResumeCommand?: boolean;
+}
+
 export function buildSessionClosedCard(
   sessionId: string,
   rootId: string,
@@ -661,15 +679,18 @@ export function buildSessionClosedCard(
   resumeStartsFresh?: boolean,
   worktreeCleanup?: ClosedCardWorktreeCleanup,
   remoteReopen?: RemoteReopenPlace & { retentionSeconds?: number },
+  display: ClosedCardDisplayOptions = {},
 ): string {
   const cliName = runtimeDisplayName?.trim() || getCliDisplayName(cliId ?? 'claude-code');
   const actionBase = { root_id: rootId, session_id: sessionId, cli_id: cliId ?? 'claude-code' };
   const body = remoteReopen
     ? `**${escapeMd(title || cliName)}**\n${remoteReopenHint(remoteReopen, remoteReopen.retentionSeconds, locale)}`
     : (() => {
-        const dirLine = workingDir ? `\n${t('card.body.working_dir', undefined, locale)}\`${escapeMd(workingDir)}\`` : '';
+        const dirLine = workingDir && !display.hideWorkingDir ? `\n${t('card.body.working_dir', undefined, locale)}\`${escapeMd(workingDir)}\`` : '';
         const cmdBlock = cliResumeCommand
-          ? `${t('card.body.click_resume_or_run', undefined, locale)}\n\`\`\`\n${cliResumeCommand}\n\`\`\``
+          ? display.hideResumeCommand
+            ? t('card.body.click_resume_only', undefined, locale)
+            : `${t('card.body.click_resume_or_run', undefined, locale)}\n\`\`\`\n${cliResumeCommand}\n\`\`\``
           : resumeStartsFresh
             // The CLI can only resume a precise session id and none was persisted:
             // resuming reactivates the topic's message route, but the next spawn
@@ -1282,7 +1303,7 @@ const MODEL_FALLBACK_NOTICE_TEXT_SIZE = 'x-small';
 
 function pushStreamBody(
   elements: any[],
-  opts: { status: StreamStatus; usageLimit?: CliUsageLimitState; displayMode: DisplayMode; imageKey?: string; cliName: string; locale?: Locale; usage?: CardUsageSnapshot; screenshotUnavailable?: boolean; activity?: boolean | StreamCardLabel },
+  opts: { status: StreamStatus; usageLimit?: CliUsageLimitState; displayMode: DisplayMode; imageKey?: string; cliName: string; locale?: Locale; usage?: CardUsageSnapshot; screenshotUnavailable?: boolean; activity?: boolean | StreamCardLabel; footerPreferences?: ReplyFooterPreferences },
 ): void {
   const { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable } = opts;
   const activity = opts.activity;
@@ -1356,7 +1377,7 @@ function pushStreamBody(
   const usageSeg = usage
     ? cardUsageFooterSegment(usage, locale, 'streaming', { compactHintThreshold: contextCompactThreshold() })
     : null;
-  const runtimeSeg = usage ? cardUsageRuntimeSegment(usage, locale) : null;
+  const runtimeSeg = usage ? cardUsageRuntimeSegment(usage, locale, { showEffortSource: resolveReplyFooterPolicy(opts.footerPreferences).effortSource }) : null;
   if (usageSeg || runtimeSeg) {
     // Usage metrics + runtime identity render as ONE single-line text run in a
     // single markdown element, joined by ` · ` — not a two-column split. This
@@ -1440,6 +1461,10 @@ export function buildStreamingCard(
   foldedLayout = true,
   /** Safe daemon-owned startup diagnosis (never raw terminal output). */
   startupFailureReason?: string,
+  /** Omitted for static/frozen cards that have no live owner to accept a pin. */
+  moreActionsPinned?: boolean,
+  /** Display policy is kept separate from native usage facts. */
+  footerPreferences?: ReplyFooterPreferences,
 ): string {
   const effectiveCliId = cliId ?? 'claude-code';
   const cliName = runtimeDisplayName?.trim() || getCliDisplayName(effectiveCliId);
@@ -1459,7 +1484,7 @@ export function buildStreamingCard(
   if (startupFailureReason) elements.push({ tag: 'markdown', content: startupFailureReason });
 
   // ── Output body (shared with the private snapshot card) ──────────────────
-  pushStreamBody(elements, { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable, activity: silentIdle });
+  pushStreamBody(elements, { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable, activity: silentIdle, footerPreferences });
 
   // ── 上下文余量：**不再单独渲染一行** ────────────────────────────────────
   // 曾经这里 push 过一行 `📊 上下文 N%`，但卡片下方本来就有 usage footer
@@ -1546,8 +1571,8 @@ export function buildStreamingCard(
   // card PATCHes). The low-frequency controls live in a native Feishu
   // collapsible_panel with a titled header — an unlabelled overflow "⋯" icon
   // was not discoverable on mobile. The panel expands locally in the client
-  // (no callback/state needed); its items are one-shot actions, so collapsing
-  // back on the next streaming PATCH is harmless.
+  // even for a read-only viewer. A separate operator action can pin this
+  // session's initial expanded state across streaming PATCHes.
   const keysAvailable = displayMode === 'screenshot' && !isRemoteCliId(cliId);
   const primaryMode = coordinationModeIsPrimary();
   if (foldedLayout && keysAvailable && !primaryMode) {
@@ -1671,10 +1696,32 @@ export function buildStreamingCard(
         })),
       });
     }
+    const canPin = moreActionsPinned !== undefined && !!cardNonce && !primaryMode;
     foldedMorePanelElements = [...panelRows];
+    if (canPin) {
+      // Same weighted single-column row as the other panel actions: a bare
+      // button is not guaranteed the fill width / spacing on the native client.
+      const pinButton = callbackButton(
+        t(moreActionsPinned ? 'card.btn.unpin_more_actions' : 'card.btn.pin_more_actions', undefined, locale),
+        'default', { action: 'pin_more_actions', desired: moreActionsPinned ? 'closed' : 'open', ...actionBase },
+      );
+      foldedMorePanelElements.unshift({
+        tag: 'column_set',
+        flex_mode: 'none',
+        horizontal_spacing: 'small',
+        margin: '0px 0px 6px 0px',
+        columns: [{
+          tag: 'column',
+          width: 'weighted',
+          weight: 1,
+          vertical_align: 'top',
+          elements: [{ ...pinButton, width: 'fill' }],
+        }],
+      });
+    }
     elements.push({
       tag: 'collapsible_panel',
-      expanded: false,
+      expanded: canPin && moreActionsPinned === true,
       margin: '6px 0px 0px 0px',
       header: {
         title: { tag: 'plain_text', content: t('card.btn.more_actions', undefined, locale) },

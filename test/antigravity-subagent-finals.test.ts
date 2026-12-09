@@ -55,6 +55,13 @@ function launch(...agents: string[]) {
   ]);
 }
 
+function expectTurnStateCleared() {
+  expect(hasAntigravityPendingTasks(state)).toBe(false);
+  expect(state.provisionalFinal).toBeUndefined();
+  expect(state.sourceTurnId).toBeUndefined();
+  expect(state.currentUserInputStep).toBeUndefined();
+}
+
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'agy-subagent-finals-'));
   path = join(dir, 'transcript.jsonl');
@@ -161,9 +168,16 @@ describe('Antigravity subagent final delivery', () => {
     expect(drain([{ type: 'USER_INPUT', source: 'SYSTEM', content: 'not a user turn' }])).toEqual([]);
     expect(hasAntigravityPendingTasks(state)).toBe(true);
     const superseded = drain([{ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Next question' }]);
-    expect(superseded.map(e => `${e.kind}:${e.text}`)).toEqual(['turn_aborted:', 'user:Next question']);
-    expect(superseded[0]).toMatchObject({ kind: 'turn_aborted', terminalErrorCode: 'antigravity_turn_superseded' });
-    expect(state).toEqual({});
+    expect(superseded.map(e => `${e.kind}:${e.text}`)).toEqual(['cot:', 'turn_aborted:', 'user:Next question']);
+    expect(superseded[0]).toMatchObject({ assistantMessage: 'Waiting for reviews', antigravityBackgroundProgress: true });
+    expect(superseded[1]).toMatchObject({ kind: 'turn_aborted', terminalErrorCode: 'antigravity_turn_superseded' });
+    // The superseding explicit input opens a new turn whose logical step floor
+    // is recorded (the drain helper injects step_index; this record is step 6
+    // after launch's five records and the ignored SYSTEM user input). All old
+    // pending-subagent/wait state is reset; only the new input floor remains.
+    expect(state.currentUserInputStep).toBe(6);
+    expect(hasAntigravityPendingTasks(state)).toBe(false);
+    expect(state.provisionalFinal).toBeUndefined();
   });
 
   it.each([true, false])('supersedes a managed pending-task turn cleanly without failure notice (hasProvisionalFinal=%s)', hasProvisionalFinal => {
@@ -184,7 +198,7 @@ describe('Antigravity subagent final delivery', () => {
       { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Next follow-up' },
       planner('Follow-up done'),
     ]);
-    expect(nextEvents[0]).toMatchObject({ kind: 'turn_aborted', terminalErrorCode: 'antigravity_turn_superseded' });
+    expect(nextEvents.find(e => e.kind === 'turn_aborted')).toMatchObject({ kind: 'turn_aborted', terminalErrorCode: 'antigravity_turn_superseded' });
     queue.ingest(nextEvents);
     const delivered = queue.drainEmittable();
     expect(delivered).toMatchObject([
@@ -454,7 +468,7 @@ describe('Antigravity subagent final delivery', () => {
     expect(state.hasPendingTask).toBeUndefined();
     expect(drain([reply('agent-1'), planner('Combined final report')]).map(e => e.text))
       .toEqual(['Combined final report']);
-    expect(state).toEqual({});
+    expectTurnStateCleared();
   });
 
   it('does not treat manage_subagents polling as proof that an independent command ended', () => {
@@ -480,7 +494,7 @@ describe('Antigravity subagent final delivery', () => {
     expect(state.pendingSubagentIds).toBeUndefined();
     expect(drain([reply('parent/task-1'), planner('Combined final report')]).map(e => e.text))
       .toEqual(['Combined final report']);
-    expect(state).toEqual({});
+    expectTurnStateCleared();
   });
 
   it('keeps a merely RUNNING command across launches and their creation results', () => {
@@ -507,7 +521,7 @@ describe('Antigravity subagent final delivery', () => {
 
     expect(drain([reply('parent/task-1'), planner('Combined build and review report')]).map(e => e.text))
       .toEqual(['Combined build and review report']);
-    expect(state).toEqual({});
+    expectTurnStateCleared();
   });
 
   it.each(['manage_task', 'manage_subagents'])('does not use a %s poll result as launch recovery evidence', name => {
@@ -527,7 +541,7 @@ describe('Antigravity subagent final delivery', () => {
     expect(drain([reply('agent-1'), planner('Review returned; command still running')])).toEqual([]);
     expect(drain([reply('parent/task-1'), planner('Combined build and review report')]).map(e => e.text))
       .toEqual(['Combined build and review report']);
-    expect(state).toEqual({});
+    expectTurnStateCleared();
   });
 
   it.each(['manage_task', 'schedule', 'manage_subagents'])('ignores a reversed %s DONE/tool_call write without weakening the command wait', name => {
@@ -546,7 +560,7 @@ describe('Antigravity subagent final delivery', () => {
     expect(state.hasPendingTask).toBe(true);
     expect(drain([reply('parent/task-1'), planner('Combined build and review report')]).map(e => e.text))
       .toEqual(['Combined build and review report']);
-    expect(state).toEqual({});
+    expectTurnStateCleared();
   });
 
   it('keeps the logical command DONE adjacent to RUNNING across an intervening poll ERROR', () => {
@@ -565,7 +579,7 @@ describe('Antigravity subagent final delivery', () => {
     expect(drain([created('agent-1'), planner('Waiting for the reviewer')])).toEqual([]);
     expect(drain([reply('agent-1'), planner('Combined final report')]).map(e => e.text))
       .toEqual(['Combined final report']);
-    expect(state).toEqual({});
+    expectTurnStateCleared();
   });
 
   it('a second background RUNNING resets the prior command-result evidence before any invoke recovery', () => {

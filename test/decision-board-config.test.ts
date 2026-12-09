@@ -18,6 +18,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 import * as registry from '../src/bot-registry.js';
 import * as store from '../src/services/bot-config-store.js';
 import * as sessionManager from '../src/core/session-manager.js';
+import * as sessionStore from '../src/services/session-store.js';
 
 let dir: string;
 let configPath: string;
@@ -80,6 +81,37 @@ describe('bots.json steward', () => {
     expect('steward' in JSON.parse(readFileSync(configPath, 'utf8'))[0]).toBe(false);
   });
 
+  it('/config steward persists variables and the opt-in, and rejects invalid changes without altering the file', async () => {
+    const { store } = await loaded([{ larkAppId: 'app_a' }]);
+    const spec = store.findConfigField('steward')!;
+    const set = async (raw: unknown) => {
+      const coerced = store.coerceConfigValue(spec, JSON.stringify(raw));
+      return coerced.ok ? store.applyConfigField('app_a', spec, coerced.value) : coerced;
+    };
+    const expected = { enabled: true, taskBoardCard: true, vars: { 群: 'oc_1', owner: 'owner' } };
+    expect(await set(expected)).toMatchObject({ ok: true });
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].steward).toEqual(expected);
+    expect(await set({ ...expected, vars: { 'bad-key': 'x' } })).toMatchObject({ ok: false });
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].steward).toEqual(expected);
+    expect(await set({ enabled: true, taskBoardCard: false, vars: {} })).toMatchObject({ ok: true });
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].steward).toEqual({ enabled: true });
+  });
+
+  it('persists dispatch and worker fields and removes them when cleared', async () => {
+    const { registry, store } = await loaded([{ larkAppId: 'app_a' }]);
+    const spec = store.findConfigField('steward')!;
+    const set = async (raw: unknown) => {
+      const coerced = store.coerceConfigValue(spec, JSON.stringify(raw));
+      return coerced.ok ? store.applyConfigField('app_a', spec, coerced.value) : coerced;
+    };
+    const cfg = { enabled: true, dispatchChatId: 'oc_dispatch', workerBot: 'cli_external' };
+    expect(await set(cfg)).toMatchObject({ ok: true });
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].steward).toEqual(cfg);
+    expect(registry.getBot('app_a').config.steward).toEqual(cfg);
+    expect(await set({ enabled: true })).toMatchObject({ ok: true });
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].steward).toEqual({ enabled: true });
+  });
+
   it('/config steward：拉新群时带上管家默认开不写盘，关掉写 false 并立即生效', async () => {
     const { registry, store } = await loaded([{ larkAppId: 'app_a' }]);
     const spec = store.findConfigField('steward')!;
@@ -101,6 +133,70 @@ describe('bots.json steward', () => {
 });
 
 describe('管家群常驻提示', () => {
+  it('Codex follow-up reads current steward configuration even for an existing session', async () => {
+    const { sessionManager, store } = await loaded([{ larkAppId: 'app_s' }]);
+    const follow = () => sessionManager.buildFollowUpCliInput('继续', 'existing-session', {
+      cliId: 'codex', larkAppId: 'app_s', chatId: 'oc_dm', promptInjection: 'default',
+    }).content;
+    expect(follow()).not.toContain('<botmux_steward');
+    const spec = store.findConfigField('steward')!;
+    const value = store.coerceConfigValue(spec, JSON.stringify({ enabled: true, chatId: 'oc_dm' }));
+    expect(value.ok).toBe(true);
+    if (!value.ok) throw new Error(value.error);
+    expect(await store.applyConfigField('app_s', spec, value.value)).toMatchObject({ ok: true });
+    expect(follow()).toContain('<botmux_steward chat_id="oc_dm">');
+    expect(await store.applyConfigField('app_s', spec, null)).toMatchObject({ ok: true });
+    expect(follow()).not.toContain('<botmux_steward');
+  });
+
+  it('first owner DM gets the one-line hint in the same turn, while other DMs and zero-injection stay unchanged', async () => {
+    await loaded([{ larkAppId: 'app_s', steward: { enabled: true, taskBoardCard: true } }]);
+    vi.stubEnv('SESSION_DATA_DIR', join(dir, 'sessions'));
+    sessionStore.init('app_s');
+    const follow = (chatId: string, promptInjection: 'default' | 'none' = 'default') => sessionManager.buildFollowUpCliInput('hello', 'new-session', {
+      cliId: 'codex', larkAppId: 'app_s', chatId, promptInjection,
+    }).content;
+    expect(follow('oc_owner_dm')).not.toContain('<botmux_steward');
+    const session = sessionStore.createSession('oc_owner_dm', 'om_first', 'first', 'p2p', 'chat');
+    Object.assign(session, { larkAppId: 'app_s', ownerOpenId: 'ou_owner', creatorOpenId: 'ou_owner' });
+    sessionStore.updateSession(session);
+    const opening = (chatId: string, promptInjection: 'default' | 'none' = 'default') => sessionManager.buildNewTopicCliInput(
+      'hello', session.sessionId, 'codex', undefined, undefined, undefined, undefined, undefined, undefined, 'zh', undefined,
+      { larkAppId: 'app_s', chatId, promptInjection },
+    ).content;
+    expect(opening('oc_owner_dm')).toContain('<botmux_steward chat_id="oc_owner_dm">');
+    expect(opening('oc_other_dm')).not.toContain('<botmux_steward');
+    expect(opening('oc_owner_dm', 'none')).not.toContain('<botmux_steward');
+    expect(follow('oc_owner_dm')).toContain('<botmux_steward chat_id="oc_owner_dm">');
+    expect(follow('oc_owner_dm')).toContain('botmux board guide');
+    expect(follow('oc_other_dm')).not.toContain('<botmux_steward');
+    expect(follow('oc_owner_dm', 'none')).not.toContain('<botmux_steward');
+    sessionStore.init('test-reset');
+  });
+
+  it('prebuilt command first DM (e.g. /status) writes ownerOpenId only and still activates the hint on the next ordinary turn', async () => {
+    await loaded([{ larkAppId: 'app_s', steward: { enabled: true, taskBoardCard: true } }]);
+    vi.stubEnv('SESSION_DATA_DIR', join(dir, 'sessions-precreate'));
+    sessionStore.init('app_s');
+    // 复刻 src/daemon.ts 预建命令路径：createSession 后只补 larkAppId/ownerOpenId，
+    // 不写遗留字段 creatorOpenId（与普通建会话路径不同）。
+    const session = sessionStore.createSession('oc_owner_dm', 'om_status', '/status', 'p2p', 'chat');
+    Object.assign(session, { larkAppId: 'app_s', ownerOpenId: 'ou_owner' });
+    sessionStore.updateSession(session);
+    // 下一条普通消息复用该会话构造 follow-up 输入：解析器必须接受缺 creator 的 owner 私聊。
+    const follow = sessionManager.buildFollowUpCliInput('继续', session.sessionId, {
+      cliId: 'codex', larkAppId: 'app_s', chatId: 'oc_owner_dm', promptInjection: 'default',
+    }).content;
+    expect(follow).toContain('<botmux_steward chat_id="oc_owner_dm">');
+    expect(follow).toContain('botmux board guide');
+    // 别的私聊不受影响。
+    const other = sessionManager.buildFollowUpCliInput('继续', 'other-session', {
+      cliId: 'codex', larkAppId: 'app_s', chatId: 'oc_other_dm', promptInjection: 'default',
+    }).content;
+    expect(other).not.toContain('<botmux_steward');
+    sessionStore.init('test-reset');
+  });
+
   it('只在开了管家的 bot 的管家群里出现', async () => {
     const { sessionManager } = await loaded([
       { larkAppId: 'app_s', steward: { enabled: true, chatId: 'oc_steward' } },

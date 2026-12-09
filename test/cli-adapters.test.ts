@@ -115,7 +115,7 @@ describe('createCliAdapterSync factory', () => {
     if (isRemoteCliId(id) && id !== 'remote-runner') expect(adapter.resolvedBin).toBe('');
     // dsh joins the bundled-Node-runner group (upstream #858): its resolvedBin is
     // the node binary, not the pinned path.
-    else if (id === 'codex-app' || id === 'mira' || id === 'mir' || id === 'dsh' || id === 'minimax' || id === 'atomcode') expect(adapter.resolvedBin).toBe(process.execPath);
+    else if (id === 'codex-app' || id === 'mira' || id === 'mir' || id === 'dsh' || id === 'minimax' || id === 'atomcode' || id === 'qodercli') expect(adapter.resolvedBin).toBe(process.execPath);
     else expect(adapter.resolvedBin).toBe(`/opt/${id}`);
   });
 });
@@ -1388,6 +1388,13 @@ describe('codex buildArgs', () => {
 
 describe('codex-app buildArgs', () => {
   const adapter = createCodexAppAdapter('/usr/bin/codex');
+
+  it('forwards the no-bypass policy to the runner without changing the default', () => {
+    expect(adapter.buildArgs({ sessionId: 'sid', resume: false, disableCliBypass: true }))
+      .toContain('--disable-cli-bypass');
+    expect(adapter.buildArgs({ sessionId: 'sid', resume: false }))
+      .not.toContain('--disable-cli-bypass');
+  });
 
   it('spawns the node runner and passes the Codex binary', () => {
     const args = adapter.buildArgs({ sessionId: 'sess-app', resume: false, workingDir: '/repo/root' });

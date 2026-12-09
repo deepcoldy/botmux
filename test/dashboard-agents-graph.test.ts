@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import { edgePath, layoutAgentGraph, type AgentGraphMetrics } from '../src/dashboard/web/agents-graph-layout.js';
 import { syncAgentToBot, syncAgentToBots } from '../src/dashboard/web/agents-api.js';
+import { summarizeSync } from '../src/dashboard/web/agents-page.js';
 import { hashQueryParam } from '../src/dashboard/web/dashboard-routes.js';
+import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 import type { AgentBotSnapshot, AgentSectionsConfig } from '../src/dashboard/agent-profiles-model.js';
 
 const metrics: AgentGraphMetrics = { agentHeight: 100, botHeight: 40, rowGap: 10, groupGap: 20, unlinkedHeaderHeight: 30 };
@@ -50,6 +52,41 @@ describe('layoutAgentGraph', () => {
 });
 
 describe('syncAgentToBot', () => {
+  it.each([undefined, true])('does not report a worktree notice change as synced without confirmation (%s)', async confirmed => {
+    const send = vi.fn(async (_method: string, _url: string) => ({ ok: true, status: 200, body: {
+      ok: true, ...(confirmed !== undefined ? { defaultWorkingDirAutoWorktreeNotify: confirmed } : {}),
+    } }));
+    const result = await syncAgentToBot({
+      workspace: { mode: 'default', workingDir: '/repo', autoWorktree: true, autoWorktreeNotify: false },
+      startup: { commands: ['/new'] },
+    }, { larkAppId: 'cli_notice', online: true, defaultWorkingDir: '/repo', defaultWorkingDirAutoWorktree: true }, send as any);
+    expect(result.pushed).toEqual(['startup']);
+    expect(result.failures).toEqual([{ section: 'workspace', error: 'auto_worktree_notify_unconfirmed' }]);
+    const tr = createDashboardTranslator('zh');
+    const summary = summarizeSync(tr, [result], []);
+    expect(summary.ok).toBe(false);
+    expect(summary.text).toContain(tr('botDefaults.autoWorktreeNotifyUnconfirmed'));
+  });
+
+  it('keeps legacy workspace templates compatible with older daemon responses', async () => {
+    const send = vi.fn(async () => ({ ok: true, status: 200, body: { ok: true } }));
+    const result = await syncAgentToBot({
+      workspace: { mode: 'default', workingDir: '/repo', autoWorktree: true },
+    }, { larkAppId: 'cli_legacy', online: true, defaultWorkingDir: '/other' }, send as any);
+    expect(result.pushed).toEqual(['workspace']);
+    expect(result.failures).toEqual([]);
+  });
+
+  it.each([true, false])('accepts a confirmed notice change to %s', async enabled => {
+    const send = vi.fn(async () => ({ ok: true, status: 200, body: { ok: true, defaultWorkingDirAutoWorktreeNotify: enabled } }));
+    const result = await syncAgentToBot({
+      workspace: { mode: 'default', workingDir: '/repo', autoWorktree: true, autoWorktreeNotify: enabled },
+    }, { larkAppId: 'cli_notice', online: true, defaultWorkingDir: '/repo', defaultWorkingDirAutoWorktree: true,
+      defaultWorkingDirAutoWorktreeNotify: !enabled }, send as any);
+    expect(result.pushed).toEqual(['workspace']);
+    expect(result.failures).toEqual([]);
+  });
+
   const agent: AgentSectionsConfig = {
     exec: { cliId: 'codex', model: '', reasoningEffort: '', configDir: '' },
     sandbox: { mode: 'off' },
@@ -119,6 +156,19 @@ describe('syncAgentToBot', () => {
     expect(send.mock.calls.map(call => call[1])).toEqual(['/api/bots/cli_a/backend-type', '/api/bots/cli_a/agent']);
     expect(result.failures).toEqual([]);
     expect(result.pushed).toEqual(['backend', 'exec']);
+  });
+
+  it.each(['zh', 'en'] as const)('summarizes a daemon reply_delivery_unsupported rejection with translated copy (%s)', async (locale) => {
+    const tr = createDashboardTranslator(locale);
+    const send = vi.fn(async (_method: string, _url: string) => ({ ok: false, status: 400, body: { ok: false, error: 'reply_delivery_unsupported' } }));
+    const result = await syncAgentToBot({ sandbox: { mode: 'scratch' } }, { ...bot, cliId: 'cursor', agentSelectionKey: 'cursor' }, send as any);
+    expect(send.mock.calls.map(call => call[1])).toEqual(['/api/bots/cli_a/sandbox']);
+    expect(summarizeSync(tr, [result], [])).toEqual({
+      text: tr('agents.syncSomeFailed', {
+        failed: 1, total: 1, name: 'cli_a', reason: tr('botDefaults.replyDeliverySaveUnsupported'),
+      }),
+      ok: false,
+    });
   });
 
   it('pushes zero injection after the other drifted sections', async () => {

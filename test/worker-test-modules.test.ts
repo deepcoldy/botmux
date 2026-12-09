@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { workerTestModules, useWorkerTestModulesCleanup } from './helpers/worker-test-modules.js';
+import { workerTestModules, useWorkerTestModulesCleanup, WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
 useWorkerTestModulesCleanup();
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0))
@@ -34,6 +34,9 @@ async function execute(modules: ReturnType<typeof workerTestModules>) {
 }
 const expected = (compiled: boolean, value = 'original') => ({ compiled, value, bun: false, node: true });
 describe('isolated compiled worker source snapshots', () => {
+  it('leaves runner cleanup headroom beyond the compiler kill budget', () => {
+    expect(WORKER_TEST_MODULES_SETUP_TIMEOUT_MS).toBeGreaterThan(WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS);
+  });
   it('does not repeat a failed compilation for unchanged inputs in one test file', () => {
     const root = fixture();
     let attempts = 0;

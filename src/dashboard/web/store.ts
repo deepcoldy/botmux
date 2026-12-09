@@ -78,6 +78,31 @@ export function contentSearchForQuery(
   return normalized && snapshot?.query === normalized ? snapshot : undefined;
 }
 
+/** Merge a `session.update` patch onto a cached row, removing optional live
+ *  fields (`credits`, `contextUsage`, `runtimeMode`, `qoderAvailableCommands`)
+ *  cleanly when a patch sends explicit clear markers (`null`/`undefined`) so
+ *  stale values never linger across a session switch/reset. */
+export function mergeSessionUpdatePatch(
+  cur: Session,
+  patch: Record<string, unknown> | null | undefined,
+): Session {
+  if (!patch || typeof patch !== 'object') return cur;
+  const next: Session = { ...cur, ...patch };
+  if (Object.prototype.hasOwnProperty.call(patch, 'credits') && (patch.credits === null || patch.credits === undefined)) {
+    delete next.credits;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'contextUsage') && (patch.contextUsage === null || patch.contextUsage === undefined)) {
+    delete next.contextUsage;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'runtimeMode') && (patch.runtimeMode === null || patch.runtimeMode === undefined)) {
+    delete next.runtimeMode;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'qoderAvailableCommands') && (patch.qoderAvailableCommands === null || patch.qoderAvailableCommands === undefined)) {
+    delete next.qoderAvailableCommands;
+  }
+  return next;
+}
+
 export class Store {
   constructor(private readonly request: (path: string) => Promise<Response> = path => fetch(path)) {}
   sessions = new Map<string, Session>();
@@ -95,6 +120,12 @@ export class Store {
   private sessionReads = new Map<string, Promise<number | typeof STALE_PAGE>>();
   private historyLoad: Promise<void> | null = null;
   private sessionReadEvents = new Set<Array<{ type: string; body: Record<string, unknown> }>>();
+  /** Monotonic sequence of page reads (pagination/search/deep-link) in start order. */
+  private pageReadSeq = 0;
+  /** Per-session sequence of the page response that last arbitrated its
+   *  request-scoped `snapshotStale` flag, so an older concurrent response
+   *  resolving late cannot overwrite a newer observation for the same row. */
+  private rowFreshnessSeq = new Map<string, number>();
   private contentRequest = 0;
   private contentRequests = new Map<string, number>();
   private contentSearch = new Map<string, ContentSearchSnapshot>();
@@ -179,6 +210,9 @@ export class Store {
       ? []
       : [...this.sessions.values()].filter(row => row.status === 'closed' && (!isWecomSource(row) || !Array.isArray(history?.wecomSessionIds) || history.wecomSessionIds.includes(row.sessionId)));
     this.sessions.clear();
+    // Snapshot replacement is generation-arbitrated and installs authoritative
+    // rows; freshness ordering bookkeeping for the old map no longer applies.
+    this.rowFreshnessSeq.clear();
     for (const row of rows) this.sessions.set(row.sessionId, row);
     for (const row of keptClosed) {
       if (!this.sessions.has(row.sessionId)) this.sessions.set(row.sessionId, row);
@@ -296,6 +330,10 @@ export class Store {
     if (existing) return existing;
     const events: Array<{ type: string; body: Record<string, unknown> }> = [];
     this.sessionReadEvents.add(events);
+    // Sequence at request START (not application time): concurrent page reads
+    // may resolve out of order, and the earlier-started response is the older
+    // freshness observation even if it lands last.
+    const pageSeq = ++this.pageReadSeq;
     const request = (async (): Promise<number | typeof STALE_PAGE> => {
       const response = await this.request(path);
       if (!response.ok) throw new Error('session_page_unavailable');
@@ -306,14 +344,35 @@ export class Store {
       // older in-flight page override a newer provider deletion snapshot.
       if (providerGeneration === this.providerAvailabilityGeneration && Array.isArray(page.wecomSessionIds)) {
         this.providerSessionIds = new Set(page.wecomSessionIds); this.providerAvailabilityGeneration++;
-        for (const [id,row] of this.sessions) if(isWecomSource(row) && !this.providerSessionIds.has(id)) this.sessions.delete(id);
+        for (const [id,row] of this.sessions) {
+          if (isWecomSource(row) && !this.providerSessionIds.has(id)) {
+            this.sessions.delete(id);
+            this.rowFreshnessSeq.delete(id);
+          }
+        }
       }
       const added = new Set<string>();
       for (const row of page.sessions) {
         if (isWecomSource(row) && this.providerSessionIds && !this.providerSessionIds.has(row.sessionId)) continue;
-        if (!this.sessions.has(row.sessionId)) {
+        const current = this.sessions.get(row.sessionId);
+        if (!current) {
           this.sessions.set(row.sessionId, row);
           added.add(row.sessionId);
+          this.rowFreshnessSeq.set(row.sessionId, pageSeq);
+        } else {
+          // Arbitrate the request-scoped snapshotStale flag per row by request
+          // start sequence: an older concurrent response may still add rows and
+          // its merge keeps SSE-updated fields, but it must not overwrite a
+          // newer response's marker for a row the newer response covered.
+          const appliedSeq = this.rowFreshnessSeq.get(row.sessionId) ?? 0;
+          if (pageSeq >= appliedSeq) {
+            if (current.snapshotStale !== row.snapshotStale) {
+              // A page can revisit a row already advanced by SSE. Only the
+              // request-scoped freshness belongs to this snapshot.
+              this.sessions.set(row.sessionId, { ...current, snapshotStale: row.snapshotStale });
+            }
+            this.rowFreshnessSeq.set(row.sessionId, pageSeq);
+          }
         }
       }
       this.sessionReadEvents.delete(events);
@@ -344,16 +403,17 @@ export class Store {
       this.sessions.set(body.session.sessionId, body.session);
     } else if (type === 'session.update') {
       const cur = this.sessions.get(body.sessionId);
-      if (cur) this.sessions.set(body.sessionId, { ...cur, ...body.patch });
+      if (cur) this.sessions.set(body.sessionId, mergeSessionUpdatePatch(cur, body.patch));
     } else if (type === 'session.exited') {
       const cur = this.sessions.get(body.sessionId);
       if (cur) {
-        this.sessions.set(body.sessionId, {
-          ...cur,
+        this.sessions.set(body.sessionId, mergeSessionUpdatePatch(cur, {
           status: 'closed',
           queuedActivationPending: null,
           queuedActivationTailCount: null,
-        });
+          runtimeMode: null,
+          qoderAvailableCommands: null,
+        }));
       }
     } else if (type === 'schedule.created') {
       this.schedules.set(body.schedule.id, body.schedule);

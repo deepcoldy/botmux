@@ -77,12 +77,38 @@ const control = {
 let sessionId;
 let promptId;
 let promptText;
+let sessionMemory = '';
+let ignoreCancel = false;
+// Defensive wire-shape toggle for the Ask-cancel settlement. AtomCode v5.2.9
+// source shows Ask cancels degrade to declined/deny tool results and the turn
+// continues (end_turn); a whole-turn `cancelled` only comes from the Cancel
+// path. Forcing `cancelled` here exercises the defensive compatibility branch
+// (the same shape qoder's success path handles), not a claimed AtomCode behavior.
+const ucCancelStopReason = process.env.ATOMCODE_UC_CANCEL_STOP_REASON === 'cancelled' ? 'cancelled' : 'end_turn';
 const update = u => send({ method: 'session/update', params: { sessionId, update: u } });
 const complete = (text, stopReason = 'end_turn', messageId = 'm-final') => {
   const id = promptId;
   promptId = undefined;
   update({ sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } });
   if (id !== undefined) send({ id, result: { stopReason } });
+};
+const replyPromptCancelled = (delayMs = 0) => {
+  const idToCancel = promptId;
+  if (idToCancel === undefined) return;
+  promptId = undefined;
+  // Deterministic signal that the prompt was settled cooperatively with
+  // stopReason:'cancelled' (as opposed to the parent's 1500ms grace teardown).
+  // The caller (session/cancel handler) has already appended cancel_received,
+  // so the log ordering is cancel_received -> prompt_cancel_reply -> reply sent.
+  const emitReply = () => {
+    log({ event: 'prompt_cancel_reply', promptId: idToCancel });
+    send({ id: idToCancel, result: { stopReason: 'cancelled' } });
+  };
+  if (delayMs > 0) {
+    setTimeout(emitReply, delayMs);
+  } else {
+    emitReply();
+  }
 };
 
 for await (const line of createInterface({ input: process.stdin })) {
@@ -221,20 +247,50 @@ for await (const line of createInterface({ input: process.stdin })) {
     send({ id, result: {} });
   } else if (method === 'session/cancel') {
     log({ event: 'cancel_received', pid: process.pid });
+    if (ignoreCancel) continue;
     const cancelDelay = Number(process.env.ATOMCODE_ACP_CANCEL_DELAY_MS ?? '0');
-    const idToCancel = promptId;
-    promptId = undefined;
-    if (idToCancel !== undefined) {
-      if (cancelDelay > 0) {
-        setTimeout(() => send({ id: idToCancel, result: { stopReason: 'cancelled' } }), cancelDelay);
-      } else {
-        send({ id: idToCancel, result: { stopReason: 'cancelled' } });
-      }
-    }
+    replyPromptCancelled(cancelDelay);
   } else if (method === 'session/prompt') {
     promptId = id;
     promptText = params.prompt[0].text;
+    ignoreCancel = false;
     if (promptText === 'hang') continue;
+    if (promptText === 'hang-unresponsive') {
+      ignoreCancel = true;
+      continue;
+    }
+    if (promptText.startsWith('remember:')) {
+      sessionMemory = promptText.slice('remember:'.length);
+      complete(`remembered:${sessionMemory}`);
+      continue;
+    }
+    if (promptText === 'recall') {
+      complete(`recalled:${sessionMemory}`);
+      continue;
+    }
+    if (promptText === 'crash-with-stderr') {
+      process.stderr.write('Error: authentication failed (401 invalid token)\n');
+      process.exit(4);
+    }
+    if (promptText === 'crash-with-telemetry-and-stderr') {
+      process.stderr.write('Telemetry is disabled via --no-telemetry\nNotice: telemetry opt-out active\nError: EPERM opening config.toml\n');
+      process.exit(5);
+    }
+    if (promptText === 'crash-with-huge-stderr') {
+      process.stderr.write('A'.repeat(24 * 1024) + '\nTAIL_DIAGNOSTIC_MARKER_999\n');
+      process.exit(6);
+    }
+    if (promptText === 'stdout-noise') {
+      process.stdout.write('WARN: stray non-JSON stdout banner\n');
+      process.stdout.write('not valid json {broken\n');
+      complete('survived-stdout-noise');
+      continue;
+    }
+    if (promptText === 'idle-stdout-noise-after-turn') {
+      complete('ok-before-idle-noise');
+      setTimeout(() => process.stdout.write('stray non-JSON idle warning\n'), 20);
+      continue;
+    }
     if (promptText.startsWith('wait-file:')) {
       const target = promptText.slice('wait-file:'.length);
       const timer = setInterval(() => {
@@ -272,7 +328,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (promptText === 'detached-grandchild-crash') process.exit(9);
       continue;
     }
-    if (promptText === 'invalid-json') { process.stdout.write('not-json\n'); continue; }
+    if (promptText === 'invalid-json') { process.stdout.write('{"jsonrpc":"1.0","corrupt":true}\n'); continue; }
     if (promptText === 'idle-exit-after-turn') {
       complete('ok-before-idle-exit');
       setTimeout(() => process.exit(7), 30);
@@ -280,7 +336,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     if (promptText === 'idle-garbage-after-turn') {
       complete('ok-before-idle-garbage');
-      setTimeout(() => process.stdout.write('corrupt-idle-frame\n'), 30);
+      setTimeout(() => process.stdout.write('{"jsonrpc":"1.0","corrupt":true}\n'), 30);
       continue;
     }
     if (promptText === 'idle-request-after-turn') {
@@ -372,6 +428,103 @@ for await (const line of createInterface({ input: process.stdin })) {
       });
       continue;
     }
+    if (promptText === 'cancel-stop-reason') {
+      // Settle the turn with stopReason:'cancelled' WITHOUT any session/cancel
+      // notification or local abort — the defensive wire shape of an Ask cancel
+      // whose interaction result made the agent end the turn as cancelled.
+      complete('cancel-stop-reason-body', 'cancelled');
+      continue;
+    }
+    if (promptText === 'malformed-prompt-json') {
+      // Return a truncated, unparseable JSON object as the ONLY prompt response.
+      // The session must fail closed (protocol error) instead of leaving the
+      // no-timeout prompt RPC pending forever.
+      process.stdout.write(`{"jsonrpc":"2.0","id":${JSON.stringify(promptId)},"result":{"stopReason":"end_turn"` + '\n');
+      promptId = undefined;
+      continue;
+    }
+    if (promptText === 'ask-form-user-cancel') {
+      send({
+        id: 'form-uc-1',
+        method: 'elicitation/create',
+        params: {
+          sessionId,
+          mode: 'form',
+          message: 'Confirm action?',
+          requestedSchema: {
+            type: 'object',
+            properties: { answer: { type: 'string', title: 'Only choice', enum: ['Proceed'] } },
+            required: ['answer'],
+          },
+        },
+      });
+      continue;
+    }
+    if (promptText === 'ask-permission-user-cancel') {
+      send({
+        id: 'perm-uc-1',
+        method: 'session/request_permission',
+        params: {
+          sessionId,
+          toolCall: { toolCallId: 'tc-perm-uc', title: 'edit', kind: 'edit', rawInput: { path: 'a.ts' } },
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+          ],
+        },
+      });
+      continue;
+    }
+    if (promptText === 'ask-both') {
+      send({
+        id: 'form-1',
+        method: 'elicitation/create',
+        params: {
+          sessionId,
+          mode: 'form',
+          message: 'Which option?',
+          requestedSchema: {
+            type: 'object',
+            properties: { answer: { type: 'string', title: 'Pick', enum: ['A', 'B'] } },
+            required: ['answer'],
+          },
+        },
+      });
+      send({
+        id: 'perm-1',
+        method: 'session/request_permission',
+        params: {
+          sessionId,
+          toolCall: { toolCallId: 'tc-perm', title: 'bash', rawInput: { command: 'ls' } },
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Reject once', kind: 'reject_once' },
+          ],
+        },
+      });
+      continue;
+    }
+    if (promptText === 'ask-form-close-stdin') {
+      send({
+        id: 'form-1',
+        method: 'elicitation/create',
+        params: {
+          sessionId,
+          mode: 'form',
+          message: 'Which option?',
+          requestedSchema: {
+            type: 'object',
+            properties: { answer: { type: 'string', title: 'Pick', enum: ['A', 'B'] } },
+            required: ['answer'],
+          },
+        },
+      });
+      // Keep the process alive after closing stdin so the parent's abort exercises
+      // writing into a broken/closed stdin pipe without crashing or stalling.
+      setTimeout(() => {}, 15_000);
+      process.stdin.destroy();
+      log({ event: 'stdin_closed', pid: process.pid });
+      continue;
+    }
     if (promptText === 'unknown-client-method') {
       send({ id: 'unk-1', method: 'client/unsupported', params: { sessionId } });
       continue;
@@ -445,22 +598,25 @@ for await (const line of createInterface({ input: process.stdin })) {
     complete(`echo:${promptText}|mode=${mode}|model=${model}|effort=${effort}`);
   } else if (id === 'form-1') {
     if (message.result?.action === 'cancel') {
+      // Record the unparked interaction cancellation but keep the prompt pending:
+      // the cancelled prompt reply is released only by the session/cancel handler
+      // below, establishing a deterministic cancel_received -> reply ordering
+      // instead of racing a fixed-yield timer against frame delivery.
       log({ event: 'interaction_cancelled', id, result: message.result });
-      const idToCancel = promptId;
-      promptId = undefined;
-      if (idToCancel !== undefined) setTimeout(() => send({ id: idToCancel, result: { stopReason: 'cancelled' } }), 0);
     } else {
       complete(`form:${JSON.stringify(message.result)}`);
     }
   } else if (id === 'perm-1') {
     if (message.result?.outcome?.outcome === 'cancelled') {
+      // Same deterministic ordering as form-1: wait for session/cancel.
       log({ event: 'interaction_cancelled', id, result: message.result });
-      const idToCancel = promptId;
-      promptId = undefined;
-      if (idToCancel !== undefined) setTimeout(() => send({ id: idToCancel, result: { stopReason: 'cancelled' } }), 0);
     } else {
       complete(`perm:${JSON.stringify(message.result)}`);
     }
+  } else if (id === 'form-uc-1') {
+    complete(`form-uc:${JSON.stringify(message.result)}`, ucCancelStopReason);
+  } else if (id === 'perm-uc-1') {
+    complete(`perm-uc:${JSON.stringify(message.result)}`, ucCancelStopReason);
   } else if (id === 'unk-1') {
     complete(`unsupported:${message.error?.code}`);
   }

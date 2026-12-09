@@ -1,0 +1,44 @@
+[
+  {
+    "name": "batch-epoch",
+    "failed": true,
+    "exitCode": 1,
+    "evidence": "AssertionError: expected 'authorized' to be 'unknown' // Object.is equality"
+  },
+  {
+    "name": "final-app-association",
+    "failed": true,
+    "exitCode": 1,
+    "evidence": "AssertionError: expected [ 'ou_inventory_alice', …(2) ] to deeply equal [ 'ou_inventory_alice', …(1) ]"
+  },
+  {
+    "name": "cross-request-budget",
+    "failed": true,
+    "exitCode": 1,
+    "evidence": "AssertionError: expected 9 to be less than or equal to 4"
+  },
+  {
+    "name": "manager-gate",
+    "failed": true,
+    "exitCode": 1,
+    "evidence": "AssertionError: expected 200 to be 403 // Object.is equality"
+  },
+  {
+    "name": "csrf-gate",
+    "failed": true,
+    "exitCode": 1,
+    "evidence": "AssertionError: expected 200 to be 403 // Object.is equality"
+  },
+  {
+    "name": "confirmation-scope",
+    "failed": true,
+    "exitCode": 1,
+    "evidence": "AssertionError: expected [ Array(1) ] to deeply equal []"
+  },
+  {
+    "name": "provider-cancel",
+    "failed": true,
+    "exitCode": 1,
+    "evidence": "AssertionError: expected false to be true // Object.is equality"
+  }
+]

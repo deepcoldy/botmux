@@ -20,10 +20,12 @@ import {
   atomcodeWorkingDirsMatch,
   discoverAtomcodeSessions,
   parseAtomcodeWireSessionId,
-  shouldSkipAtomcodeScratchResumeProbe,
+  shouldSkipScratchResumeProbe,
 } from '../src/services/atomcode-sessions.js';
 import { collectAdoptCandidates } from '../src/services/adopt-picker.js';
 import { resolveAtomcodeAdoptEnv } from '../src/core/session-env-resolve.js';
+import { assistantUserHome, assistantWorkDir } from '../src/core/assistant-mode.js';
+import { isIsolatedResumeImportTargetUnavailable } from '../src/core/command-handler.js';
 import { GOAL_COMMAND_OBJECTIVE } from '../src/workflows/v3/contract.js';
 
 const NATIVE_ID = '768dcd96-0438-470a-a4f8-557d90bf450b';
@@ -176,11 +178,13 @@ describe('AtomCode wire ID, workingDir, scratch gate, & env helpers', () => {
     expect(atomcodeWorkingDirsMatch(workDir, '   ')).toBe(false);
   });
 
-  it('skips Tier-1 host probe only for AtomCode scratch sessions', () => {
-    expect(shouldSkipAtomcodeScratchResumeProbe('atomcode', true)).toBe(true);
-    expect(shouldSkipAtomcodeScratchResumeProbe('atomcode', false)).toBe(false);
-    expect(shouldSkipAtomcodeScratchResumeProbe('claude-code', true)).toBe(false);
-    expect(shouldSkipAtomcodeScratchResumeProbe(undefined, true)).toBe(false);
+  it('skips the Tier-1 host probe for AtomCode and Qoder scratch sessions only', () => {
+    expect(shouldSkipScratchResumeProbe('atomcode', true)).toBe(true);
+    expect(shouldSkipScratchResumeProbe('qodercli', true)).toBe(true);
+    expect(shouldSkipScratchResumeProbe('atomcode', false)).toBe(false);
+    expect(shouldSkipScratchResumeProbe('qodercli', false)).toBe(false);
+    expect(shouldSkipScratchResumeProbe('claude-code', true)).toBe(false);
+    expect(shouldSkipScratchResumeProbe(undefined, true)).toBe(false);
   });
 
   it('resolves AtomCode adopt env with envUnset, strict envPolicy, and skipBotSet for /cli snapshots', () => {
@@ -1106,4 +1110,183 @@ describe('AtomCode listResumableSessions (/adopt discovery)', () => {
       statSpy.mockRestore();
     }
   });
+});
+
+describe('AtomCode /adopt preflight symlink-root chain parity with Qoder', () => {
+  const APP = 'cli_atom_sym_guard';
+  const OWNER_OPEN_ID = 'ou_0123456789abcdef0123456789abcdef';
+
+  function guardInput(
+    targetCwd: string,
+    wireId: string,
+    overrides: {
+      assistantOwnerOpenId?: string;
+      botAssistantMode?: boolean;
+    } = {},
+  ) {
+    return {
+      larkAppId: APP,
+      session: {
+        sessionId: 'sess-atom-sym',
+        chatId: 'oc_atom',
+        rootMessageId: 'om_atom',
+        title: 'Atom sym',
+        status: 'active',
+        createdAt: new Date().toISOString(),
+        scope: 'thread',
+        chatType: 'group',
+        larkAppId: APP,
+        workingDir: targetCwd,
+        cliId: 'atomcode',
+        ...(overrides.assistantOwnerOpenId ? { assistantOwnerOpenId: overrides.assistantOwnerOpenId } : {}),
+      } as unknown as Parameters<typeof isIsolatedResumeImportTargetUnavailable>[0]['session'],
+      initConfig: {
+        cliId: 'atomcode',
+        readIsolation: true,
+        backendType: 'pty',
+        ...(overrides.assistantOwnerOpenId ? { assistantOwnerOpenId: overrides.assistantOwnerOpenId } : {}),
+      } as Parameters<typeof isIsolatedResumeImportTargetUnavailable>[0]['initConfig'],
+      cliId: 'atomcode',
+      botReadIsolation: true,
+      ...(overrides.botAssistantMode ? { botAssistantMode: true } : {}),
+      sessionDataDir: join(root, 'data'),
+      envSandbox: '',
+      target: { cliSessionId: wireId, cwd: targetCwd },
+    };
+  }
+
+  it.skipIf(process.platform === 'win32')(
+    'fails closed when <BOT_HOME>/atomcode is a symlink to a real AtomCode home',
+    () => {
+      const botHome = join(root, 'bots', APP);
+      const atomRoot = join(botHome, 'atomcode');
+      const targetCwd = workDir;
+
+      // Positive control A: a real (non-symlink) isolated root with a valid
+      // fixture passes the preflight.
+      mkdirSync(atomRoot, { recursive: true });
+      const realFixture = writeAtomcodeSession({ home: atomRoot, workingDir: targetCwd });
+      expect(isIsolatedResumeImportTargetUnavailable(guardInput(targetCwd, realFixture.wireId))).toBe(false);
+
+      // Replace the real root with a symlink to a separate valid AtomCode home.
+      rmSync(atomRoot, { recursive: true, force: true });
+      const linkedHome = join(root, 'real-atom-home');
+      const linkFixture = writeAtomcodeSession({ home: linkedHome, workingDir: targetCwd });
+      mkdirSync(botHome, { recursive: true });
+      symlinkSync(linkedHome, atomRoot);
+
+      // The raw target probe follows the link and accepts the valid transcript...
+      expect(atomcodeResumeTargetExists({
+        cliSessionId: linkFixture.wireId,
+        workingDir: targetCwd,
+        dataDir: atomRoot,
+      })).toBe(true);
+      // ...but the preflight must apply the no-follow chain gate (parity with the
+      // Qoder branch and worker.secureAtomcodeHome) and refuse before mutation.
+      expect(isIsolatedResumeImportTargetUnavailable(guardInput(targetCwd, linkFixture.wireId))).toBe(true);
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'fails closed when <BOT_HOME> itself is a symlink to a real bot home',
+    () => {
+      const botsDir = join(root, 'bots');
+      const botHomeLink = join(botsDir, APP);
+      const realBotHome = join(root, 'real-bot-home');
+      const realAtomRoot = join(realBotHome, 'atomcode');
+      const targetCwd = workDir;
+
+      const fixture = writeAtomcodeSession({
+        home: realAtomRoot,
+        nativeId: 'bot-home-sym-target',
+        workingDir: targetCwd,
+      });
+      mkdirSync(botsDir, { recursive: true });
+      symlinkSync(realBotHome, botHomeLink);
+
+      expect(atomcodeResumeTargetExists({
+        cliSessionId: fixture.wireId,
+        workingDir: targetCwd,
+        dataDir: join(botHomeLink, 'atomcode'),
+      })).toBe(true);
+      expect(isIsolatedResumeImportTargetUnavailable(guardInput(targetCwd, fixture.wireId))).toBe(true);
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'fails closed when assistantMode <BOT_HOME>/users/<owner> is a symlink',
+    () => {
+      const botHome = join(root, 'bots', APP);
+      const usersDir = join(botHome, 'users');
+      const ownerHome = assistantUserHome(botHome, OWNER_OPEN_ID);
+      const targetCwd = assistantWorkDir(ownerHome);
+
+      // Positive control A: a real owner-scoped isolated tree passes preflight.
+      mkdirSync(targetCwd, { recursive: true });
+      const realFixture = writeAtomcodeSession({
+        home: join(ownerHome, 'atomcode'),
+        nativeId: 'owner-real-ok',
+        workingDir: targetCwd,
+      });
+      expect(isIsolatedResumeImportTargetUnavailable(guardInput(targetCwd, realFixture.wireId, {
+        assistantOwnerOpenId: OWNER_OPEN_ID,
+        botAssistantMode: true,
+      }))).toBe(false);
+
+      // Replace users/<owner> with a symlink to an external real owner home.
+      rmSync(ownerHome, { recursive: true, force: true });
+      const realOwnerHome = join(root, 'real-owner-home');
+      const linkFixture = writeAtomcodeSession({
+        home: join(realOwnerHome, 'atomcode'),
+        nativeId: 'owner-sym-target',
+        workingDir: targetCwd,
+      });
+      mkdirSync(usersDir, { recursive: true });
+      symlinkSync(realOwnerHome, ownerHome);
+
+      // Positive control B: raw probe follows the symlinked owner dir and returns true.
+      expect(atomcodeResumeTargetExists({
+        cliSessionId: linkFixture.wireId,
+        workingDir: targetCwd,
+        dataDir: join(ownerHome, 'atomcode'),
+      })).toBe(true);
+
+      expect(isIsolatedResumeImportTargetUnavailable(guardInput(targetCwd, linkFixture.wireId, {
+        assistantOwnerOpenId: OWNER_OPEN_ID,
+        botAssistantMode: true,
+      }))).toBe(true);
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'fails closed when assistantMode <BOT_HOME>/users is a symlink',
+    () => {
+      const botHome = join(root, 'bots', APP);
+      const usersLink = join(botHome, 'users');
+      const ownerHome = assistantUserHome(botHome, OWNER_OPEN_ID);
+      const targetCwd = assistantWorkDir(ownerHome);
+
+      const realUsersDir = join(root, 'real-users-dir');
+      const realOwnerAtomRoot = join(realUsersDir, OWNER_OPEN_ID, 'atomcode');
+      const fixture = writeAtomcodeSession({
+        home: realOwnerAtomRoot,
+        nativeId: 'users-dir-sym-target',
+        workingDir: targetCwd,
+      });
+      mkdirSync(botHome, { recursive: true });
+      symlinkSync(realUsersDir, usersLink);
+
+      // Positive control: raw probe follows the symlinked users/ component and returns true.
+      expect(atomcodeResumeTargetExists({
+        cliSessionId: fixture.wireId,
+        workingDir: targetCwd,
+        dataDir: join(ownerHome, 'atomcode'),
+      })).toBe(true);
+
+      expect(isIsolatedResumeImportTargetUnavailable(guardInput(targetCwd, fixture.wireId, {
+        assistantOwnerOpenId: OWNER_OPEN_ID,
+        botAssistantMode: true,
+      }))).toBe(true);
+    },
+  );
 });

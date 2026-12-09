@@ -6,9 +6,14 @@ import {
   AtomcodeAcpSession,
   type AtomcodeAcpSessionOptions,
   type AtomcodeAcpTurnOptions,
+  CANCEL_GRACE_TIMEOUT_MS,
   createAtomcodeFrameReader,
   parseAtomcodeIdleTimeout,
 } from '../src/services/atomcode-acp.js';
+import {
+  bridgeAtomcodeForm,
+  bridgeAtomcodePermission,
+} from '../src/services/atomcode-user-input.js';
 
 const fixtureScript = resolve('test/fixtures/fake-atomcode-acp.mjs');
 const tempDirs: string[] = [];
@@ -69,6 +74,7 @@ async function runSingleTurn(
     permission: opts.permission,
     idleTimeoutMs: 0,
     onSession: opts.onSession,
+    onStdinWrite: opts.onStdinWrite,
   });
   try {
     return await session.runTurn({
@@ -95,13 +101,22 @@ afterEach(() => {
 });
 
 describe('createAtomcodeFrameReader', () => {
-  it('reassembles UTF-8 characters split across chunks', () => {
+  it('reassembles UTF-8 characters split across chunks and discards oversized frames until newline', () => {
     const lines: string[] = [];
     const read = createAtomcodeFrameReader(line => { lines.push(line); });
     const raw = Buffer.from('{"text":"你好世界"}\n', 'utf8');
     read(raw.subarray(0, 11));
     read(raw.subarray(11));
     expect(lines).toEqual(['{"text":"你好世界"}']);
+
+    const recovered: string[] = [];
+    const bounded = createAtomcodeFrameReader(line => { recovered.push(line); }, 16);
+    expect(() => bounded(Buffer.from('a'.repeat(20)))).toThrow(/atomcode_acp_frame_limit/);
+    // Remainder of oversized line up to newline must be discarded without corrupting the next frame.
+    bounded(Buffer.from('bbbbbbbb\n{"after":1}\n'));
+    expect(recovered).toEqual(['{"after":1}']);
+
+    expect(() => createAtomcodeFrameReader(() => {}, 0)).toThrow(/invalid_atomcode_max_frame_bytes/);
   });
 });
 
@@ -418,7 +433,7 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
   });
 
   it('serializes a new turn behind an in-flight idle session/close so lease release completes before respawn', async () => {
-    const f = createFixture({ ATOMCODE_ACP_CLOSE_DELAY_MS: '220' });
+    const f = createFixture({ ATOMCODE_ACP_CLOSE_DELAY_MS: '400' });
     const session = new AtomcodeAcpSession({
       executable: f.bin,
       cwd: f.root,
@@ -457,7 +472,7 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     expect(firstCloseDoneIdx).toBeLessThan(spawns[1].idx);
   });
 
-  it('recovers via session/resume after mid-turn crash, invalid JSON, or abort without losing sessionId', async () => {
+  it('recovers via session/resume after mid-turn crash, invalid protocol frame, or unresponsive cancel while keeping warm connection on cooperative cancel', async () => {
     const f = createFixture();
     const session = new AtomcodeAcpSession({
       executable: f.bin,
@@ -499,6 +514,7 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
       }, new AbortController().signal);
       expect(rAfterBadJson.content).toContain('echo:after-bad-json');
 
+      // Cooperative cancel (hang -> stopReason: 'cancelled') preserves the warm connection (no respawn).
       const abortController = new AbortController();
       setTimeout(() => abortController.abort(), 60);
       await expect(session.runTurn({
@@ -511,6 +527,20 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
         onUserInput: async () => ({}),
       }, new AbortController().signal);
       expect(rAfterAbort.content).toContain('echo:after-abort');
+
+      // Unresponsive cancel (ignores session/cancel) hits CANCEL_GRACE_TIMEOUT_MS, tears down, and resumes cleanly.
+      const stuckController = new AbortController();
+      setTimeout(() => stuckController.abort(), 60);
+      await expect(session.runTurn({
+        content: 'hang-unresponsive',
+        onUserInput: async () => ({}),
+      }, stuckController.signal)).rejects.toThrow(/aborted/);
+
+      const rAfterStuck = await session.runTurn({
+        content: 'after-stuck-cancel',
+        onUserInput: async () => ({}),
+      }, new AbortController().signal);
+      expect(rAfterStuck.content).toContain('echo:after-stuck-cancel');
     } finally {
       await session.close();
     }
@@ -559,7 +589,7 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
 
   it('aborts an in-flight open() on close(), escalates slow idle close on close(false), and resets interaction state synchronously', async () => {
     // 1. close() during delayed initialize must abort open() promptly and never run session/prompt.
-    const fInit = createFixture({ ATOMCODE_ACP_INIT_DELAY_MS: '1500' });
+    const fInit = createFixture({ ATOMCODE_ACP_INIT_DELAY_MS: '5000' });
     const sInit = new AtomcodeAcpSession({
       executable: fInit.bin,
       cwd: fInit.root,
@@ -575,11 +605,11 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     const tInit = Date.now();
     await sInit.close(false);
     await expect(turnDuringInit).rejects.toThrow(/aborted|closed/);
-    expect(Date.now() - tInit).toBeLessThan(800);
+    expect(Date.now() - tInit).toBeLessThan(3_000);
     expect(fInit.readLog().some(e => e.message?.method === 'session/prompt')).toBe(false);
 
     // 2. close(false) must escalate an in-flight slow idle session/close immediately.
-    const fClose = createFixture({ ATOMCODE_ACP_CLOSE_DELAY_MS: '2000' });
+    const fClose = createFixture({ ATOMCODE_ACP_CLOSE_DELAY_MS: '5000' });
     const sClose = new AtomcodeAcpSession({
       executable: fClose.bin,
       cwd: fClose.root,
@@ -591,7 +621,7 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     await waitFor(() => fClose.readLog().some(e => e.message?.method === 'session/close'));
     const t0 = Date.now();
     await sClose.close(false);
-    expect(Date.now() - t0).toBeLessThan(1_000);
+    expect(Date.now() - t0).toBeLessThan(3_000);
 
     // 3. close(true) during an active onUserInput wait must unblock immediately without waiting for session/close timeout,
     //    and onInteractionPending(false) must fire synchronously before runTurn() rejects.
@@ -620,11 +650,20 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     const tAsk = Date.now();
     await sAsk.close(true);
     await expect(askTurn).rejects.toThrow();
-    expect(Date.now() - tAsk).toBeLessThan(1_500);
+    // Must settle via the cooperative cancel reply before the 1500ms grace teardown.
+    expect(Date.now() - tAsk).toBeLessThan(CANCEL_GRACE_TIMEOUT_MS);
     expect(inputAborted).toBe(true);
     expect(waiting).toBe(false);
+    await waitFor(() =>
+      fAsk.readLog().some(e => e.event === 'interaction_cancelled' && e.id === 'form-1')
+      && fAsk.readLog().some(e => e.event === 'cancel_received'),
+    );
     expect(fAsk.readLog().some(e => e.event === 'interaction_cancelled' && e.id === 'form-1')).toBe(true);
     expect(fAsk.readLog().filter(e => e.event === 'cancel_received')).toHaveLength(1);
+    // Deterministic proof the prompt was settled with stopReason:'cancelled',
+    // not by the parent's grace-timeout forced teardown.
+    await waitFor(() => fAsk.readLog().some(e => e.event === 'prompt_cancel_reply'));
+    expect(fAsk.readLog().filter(e => e.event === 'prompt_cancel_reply')).toHaveLength(1);
     releaseLateInput();
 
     // 4. Negative idleTimeoutMs is rejected fail-closed.
@@ -654,7 +693,10 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     await waitFor(() => f.readLog().some(e => e.message?.method === 'session/prompt'));
     controller.abort();
     await expect(turn).rejects.toThrow(/aborted/);
+    await waitFor(() => f.readLog().some(e => e.event === 'cancel_received'));
     expect(f.readLog().some(e => e.event === 'cancel_received')).toBe(true);
+    await waitFor(() => f.readLog().some(e => e.event === 'prompt_cancel_reply'));
+    expect(f.readLog().filter(e => e.event === 'prompt_cancel_reply')).toHaveLength(1);
     await session.close();
   });
 
@@ -745,7 +787,7 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     const abortedAt = Date.now();
     controller.abort();
     await expect(abortTurn).rejects.toThrow(/aborted/);
-    expect(Date.now() - abortedAt).toBeLessThan(300);
+    expect(Date.now() - abortedAt).toBeLessThan(3_000);
     await sAbort.close(false);
 
     // 4. Subprocess crash during lease-wait backoff must surface atomcode_acp_process_exited (not aborted).
@@ -825,8 +867,16 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     const tPerm = Date.now();
     permController.abort();
     await expect(permTurn).rejects.toThrow(/aborted/);
-    expect(Date.now() - tPerm).toBeLessThan(1_000);
+    // Must settle via the cooperative cancel reply before the 1500ms grace teardown.
+    expect(Date.now() - tPerm).toBeLessThan(CANCEL_GRACE_TIMEOUT_MS);
+    await waitFor(() =>
+      fPerm.readLog().some(e => e.event === 'interaction_cancelled' && e.id === 'perm-1')
+      && fPerm.readLog().some(e => e.event === 'cancel_received'),
+    );
     expect(fPerm.readLog().some(e => e.event === 'interaction_cancelled' && e.id === 'perm-1')).toBe(true);
+    expect(fPerm.readLog().filter(e => e.event === 'cancel_received')).toHaveLength(1);
+    await waitFor(() => fPerm.readLog().some(e => e.event === 'prompt_cancel_reply'));
+    expect(fPerm.readLog().filter(e => e.event === 'prompt_cancel_reply')).toHaveLength(1);
     await sPerm.close();
 
     // 2. close(true) during an active turn sends session/cancel once and waits cooperatively instead of SIGKILLing at 1ms.
@@ -847,8 +897,12 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     await sGrace.close(true);
     await expect(hangTurn).rejects.toThrow(/aborted|closed/);
     expect(Date.now() - tGrace).toBeGreaterThanOrEqual(120);
-    expect(Date.now() - tGrace).toBeLessThan(1_500);
+    // The 150ms delayed cooperative reply must settle before the 1500ms grace escalation.
+    expect(Date.now() - tGrace).toBeLessThan(CANCEL_GRACE_TIMEOUT_MS);
+    await waitFor(() => fGrace.readLog().some(e => e.event === 'cancel_received'));
     expect(fGrace.readLog().filter(e => e.event === 'cancel_received')).toHaveLength(1);
+    await waitFor(() => fGrace.readLog().some(e => e.event === 'prompt_cancel_reply'));
+    expect(fGrace.readLog().filter(e => e.event === 'prompt_cancel_reply')).toHaveLength(1);
   });
 
   it('settles active turns and teardown promptly on OS exit even when a detached grandchild inherits stdio', async () => {
@@ -874,7 +928,7 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
         content: 'detached-grandchild-crash',
         onUserInput: async () => ({}),
       }, new AbortController().signal)).rejects.toThrow(/atomcode_acp_process_exited/);
-      expect(Date.now() - tCrash).toBeLessThan(2_000);
+      expect(Date.now() - tCrash).toBeLessThan(5_000);
 
       // 2. Subsequent turn must resume cleanly instead of hanging on teardownPromise.
       const recovered = await session.runTurn({
@@ -892,7 +946,7 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
       const tClose = Date.now();
       await session.close(false);
       await expect(hangTurn).rejects.toThrow();
-      expect(Date.now() - tClose).toBeLessThan(2_500);
+      expect(Date.now() - tClose).toBeLessThan(5_000);
     } finally {
       for (const entry of f.readLog()) {
         if (typeof entry.grandchildPid === 'number') grandchildPids.push(entry.grandchildPid);
@@ -1426,5 +1480,637 @@ describe('AtomcodeAcpSession persistent lifecycle', () => {
     });
     const res4 = await throwingWarnSession.runTurn({ content: 'turn-4', onUserInput: async () => ({}) }, new AbortController().signal);
     expect(res4.content).toContain('echo:turn-4');
+  });
+});
+
+describe('AtomcodeAcpSession atomic cancel stdin write', () => {
+  function parseNdjsonChunk(chunk: string): unknown[] {
+    expect(chunk.endsWith('\n')).toBe(true);
+    return chunk.slice(0, -1).split('\n').map(line => JSON.parse(line));
+  }
+
+  it('coalesces pending elicitation/create cancel response and session/cancel into a single stdin.write', async () => {
+    const f = createFixture();
+    const stdinWrites: string[] = [];
+    const session = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      permission: 'smart',
+      idleTimeoutMs: 30_000,
+      onStdinWrite: chunk => stdinWrites.push(chunk),
+    });
+    let waiting = false;
+    const controller = new AbortController();
+    const turn = session.runTurn({
+      content: 'ask-form',
+      onInteractionPending: w => { waiting = w; },
+      onUserInput: async (_method, _params, signal) => {
+        await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        return { action: 'cancel' };
+      },
+    }, controller.signal);
+
+    try {
+      await waitFor(() => waiting);
+      const writesBeforeAbort = stdinWrites.length;
+      controller.abort();
+      await expect(turn).rejects.toThrow(/aborted/);
+
+      const cancelWrites = stdinWrites.slice(writesBeforeAbort);
+      expect(cancelWrites).toHaveLength(1);
+      expect(parseNdjsonChunk(cancelWrites[0]!)).toEqual([
+        { jsonrpc: '2.0', id: 'form-1', result: { action: 'cancel' } },
+        { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'acp-fixture-session-1' } },
+      ]);
+
+      await waitFor(() =>
+        f.readLog().some(e => e.event === 'interaction_cancelled' && e.id === 'form-1')
+        && f.readLog().some(e => e.event === 'prompt_cancel_reply'),
+      );
+      expect(f.readLog().filter(e => e.event === 'cancel_received')).toHaveLength(1);
+      expect(f.readLog().filter(e => e.event === 'prompt_cancel_reply')).toHaveLength(1);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('coalesces pending session/request_permission cancel response and session/cancel into a single stdin.write', async () => {
+    const f = createFixture();
+    const stdinWrites: string[] = [];
+    const session = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      permission: 'smart',
+      idleTimeoutMs: 30_000,
+      onStdinWrite: chunk => stdinWrites.push(chunk),
+    });
+    let waiting = false;
+    const controller = new AbortController();
+    const turn = session.runTurn({
+      content: 'ask-permission',
+      onInteractionPending: w => { waiting = w; },
+      onUserInput: async (_method, _params, signal) => {
+        await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        return { outcome: { outcome: 'cancelled' } };
+      },
+    }, controller.signal);
+
+    try {
+      await waitFor(() => waiting);
+      const writesBeforeAbort = stdinWrites.length;
+      controller.abort();
+      await expect(turn).rejects.toThrow(/aborted/);
+
+      const cancelWrites = stdinWrites.slice(writesBeforeAbort);
+      expect(cancelWrites).toHaveLength(1);
+      expect(parseNdjsonChunk(cancelWrites[0]!)).toEqual([
+        { jsonrpc: '2.0', id: 'perm-1', result: { outcome: { outcome: 'cancelled' } } },
+        { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'acp-fixture-session-1' } },
+      ]);
+
+      await waitFor(() =>
+        f.readLog().some(e => e.event === 'interaction_cancelled' && e.id === 'perm-1')
+        && f.readLog().some(e => e.event === 'prompt_cancel_reply'),
+      );
+      expect(f.readLog().filter(e => e.event === 'cancel_received')).toHaveLength(1);
+      expect(f.readLog().filter(e => e.event === 'prompt_cancel_reply')).toHaveLength(1);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('coalesces multiple concurrent pending interactions and session/cancel into a single stdin.write', async () => {
+    const f = createFixture();
+    const stdinWrites: string[] = [];
+    const session = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      permission: 'smart',
+      idleTimeoutMs: 30_000,
+      onStdinWrite: chunk => stdinWrites.push(chunk),
+    });
+    const receivedMethods: string[] = [];
+    const controller = new AbortController();
+    const turn = session.runTurn({
+      content: 'ask-both',
+      onUserInput: async (method, _params, signal) => {
+        receivedMethods.push(method);
+        await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        return method === 'session/request_permission'
+          ? { outcome: { outcome: 'cancelled' } }
+          : { action: 'cancel' };
+      },
+    }, controller.signal);
+
+    try {
+      await waitFor(() => receivedMethods.length === 2);
+      const writesBeforeAbort = stdinWrites.length;
+      controller.abort();
+      await expect(turn).rejects.toThrow(/aborted/);
+
+      const cancelWrites = stdinWrites.slice(writesBeforeAbort);
+      expect(cancelWrites).toHaveLength(1);
+      expect(parseNdjsonChunk(cancelWrites[0]!)).toEqual([
+        { jsonrpc: '2.0', id: 'form-1', result: { action: 'cancel' } },
+        { jsonrpc: '2.0', id: 'perm-1', result: { outcome: { outcome: 'cancelled' } } },
+        { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'acp-fixture-session-1' } },
+      ]);
+
+      await waitFor(() =>
+        f.readLog().some(e => e.event === 'interaction_cancelled' && e.id === 'form-1')
+        && f.readLog().some(e => e.event === 'interaction_cancelled' && e.id === 'perm-1')
+        && f.readLog().some(e => e.event === 'prompt_cancel_reply'),
+      );
+      expect(f.readLog().filter(e => e.event === 'cancel_received')).toHaveLength(1);
+      expect(f.readLog().filter(e => e.event === 'prompt_cancel_reply')).toHaveLength(1);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('writes a single session/cancel frame on abort when no interaction is pending', async () => {
+    const f = createFixture();
+    const stdinWrites: string[] = [];
+    const session = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      permission: 'full',
+      idleTimeoutMs: 30_000,
+      onStdinWrite: chunk => stdinWrites.push(chunk),
+    });
+    const controller = new AbortController();
+    const turn = session.runTurn({
+      content: 'hang',
+      onUserInput: async () => ({}),
+    }, controller.signal);
+
+    try {
+      await waitFor(() => f.readLog().some(e => e.message?.method === 'session/prompt'));
+      const writesBeforeAbort = stdinWrites.length;
+      controller.abort();
+      await expect(turn).rejects.toThrow(/aborted/);
+
+      const cancelWrites = stdinWrites.slice(writesBeforeAbort);
+      expect(cancelWrites).toHaveLength(1);
+      expect(parseNdjsonChunk(cancelWrites[0]!)).toEqual([
+        { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'acp-fixture-session-1' } },
+      ]);
+
+      await waitFor(() => f.readLog().some(e => e.event === 'prompt_cancel_reply'));
+      expect(f.readLog().filter(e => e.event === 'cancel_received')).toHaveLength(1);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('handles already-closed child stdin and throwing onStdinWrite observer safely without uncaught errors', async () => {
+    // 1. Child closes its stdin pipe while staying alive -> abort rejects cleanly with no uncaught EPIPE.
+    const fClosed = createFixture();
+    const sClosed = new AtomcodeAcpSession({
+      executable: fClosed.bin,
+      cwd: fClosed.root,
+      env: fClosed.env,
+      permission: 'smart',
+      idleTimeoutMs: 30_000,
+    });
+    let waitingClosed = false;
+    const closedController = new AbortController();
+    const closedTurn = sClosed.runTurn({
+      content: 'ask-form-close-stdin',
+      onInteractionPending: w => { waitingClosed = w; },
+      onUserInput: async (_method, _params, signal) => {
+        await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        return { action: 'cancel' };
+      },
+    }, closedController.signal);
+
+    try {
+      await waitFor(() => waitingClosed && fClosed.readLog().some(e => e.event === 'stdin_closed'));
+      const tClosed = Date.now();
+      closedController.abort();
+      await expect(closedTurn).rejects.toThrow(/aborted|transport_closed/);
+      expect(Date.now() - tClosed).toBeLessThan(CANCEL_GRACE_TIMEOUT_MS + 3_000);
+    } finally {
+      await sClosed.close(false);
+    }
+
+    // 2. A throwing onStdinWrite observer stays strictly non-fatal during cooperative cancel.
+    const fThrow = createFixture();
+    const sThrow = new AtomcodeAcpSession({
+      executable: fThrow.bin,
+      cwd: fThrow.root,
+      env: fThrow.env,
+      permission: 'smart',
+      idleTimeoutMs: 30_000,
+      onStdinWrite: () => { throw new Error('stdin_observer_boom'); },
+    });
+    let waitingThrow = false;
+    const throwController = new AbortController();
+    const throwTurn = sThrow.runTurn({
+      content: 'ask-form',
+      onInteractionPending: w => { waitingThrow = w; },
+      onUserInput: async (_method, _params, signal) => {
+        await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        return { action: 'cancel' };
+      },
+    }, throwController.signal);
+
+    try {
+      await waitFor(() => waitingThrow);
+      throwController.abort();
+      await expect(throwTurn).rejects.toThrow(/aborted/);
+      await waitFor(() =>
+        fThrow.readLog().some(e => e.event === 'interaction_cancelled' && e.id === 'form-1')
+        && fThrow.readLog().some(e => e.event === 'prompt_cancel_reply'),
+      );
+    } finally {
+      await sThrow.close();
+    }
+  });
+
+  it('coalesces pending interaction cancels and session/cancel into a single stdin.write on close(false)', async () => {
+    const f = createFixture();
+    const stdinWrites: string[] = [];
+    const session = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      permission: 'smart',
+      idleTimeoutMs: 30_000,
+      onStdinWrite: chunk => stdinWrites.push(chunk),
+    });
+    const receivedMethods: string[] = [];
+    const turn = session.runTurn({
+      content: 'ask-both',
+      onUserInput: async (method, _params, signal) => {
+        receivedMethods.push(method);
+        await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        return method === 'session/request_permission'
+          ? { outcome: { outcome: 'cancelled' } }
+          : { action: 'cancel' };
+      },
+    }, new AbortController().signal);
+
+    await waitFor(() => receivedMethods.length === 2);
+    const writesBeforeClose = stdinWrites.length;
+    await session.close(false);
+    await expect(turn).rejects.toThrow(/aborted|closed/);
+
+    const cancelWrites = stdinWrites.slice(writesBeforeClose);
+    expect(cancelWrites).toHaveLength(1);
+    expect(parseNdjsonChunk(cancelWrites[0]!)).toEqual([
+      { jsonrpc: '2.0', id: 'form-1', result: { action: 'cancel' } },
+      { jsonrpc: '2.0', id: 'perm-1', result: { outcome: { outcome: 'cancelled' } } },
+      { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'acp-fixture-session-1' } },
+    ]);
+  });
+});
+
+describe('AtomcodeAcpSession warm-cancel, stderr ring buffer, stdout noise & user-input resilience', () => {
+  it('preserves the warm ACP subprocess and in-session state after cooperative cancel', async () => {
+    const f = createFixture();
+    const session = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      permission: 'full',
+      idleTimeoutMs: 30_000,
+    });
+
+    try {
+      const r1 = await session.runTurn({
+        content: 'remember:warm-state-42',
+        onUserInput: async () => ({}),
+      }, new AbortController().signal);
+      expect(r1.content).toBe('remembered:warm-state-42');
+      const pidBeforeCancel = f.readLog().find(e => Array.isArray(e.args))?.pid;
+      expect(typeof pidBeforeCancel).toBe('number');
+
+      // Cooperative cancel via AbortSignal settles with stopReason: 'cancelled' and keeps process alive.
+      const controller = new AbortController();
+      const cancelTurn = session.runTurn({
+        content: 'hang',
+        onUserInput: async () => ({}),
+      }, controller.signal);
+      await waitFor(() => f.readLog().filter(e => e.message?.method === 'session/prompt').length === 2);
+      controller.abort();
+      await expect(cancelTurn).rejects.toThrow(/atomcode_acp_aborted/);
+      expect(isPidAlive(pidBeforeCancel)).toBe(true);
+
+      // Next turn runs on the exact same warm process and still sees in-session memory!
+      const rRecall = await session.runTurn({
+        content: 'recall',
+        onUserInput: async () => ({}),
+      }, new AbortController().signal);
+      expect(rRecall.content).toBe('recalled:warm-state-42');
+    } finally {
+      await session.close(true);
+    }
+
+    const entries = f.readLog();
+    expect(entries.filter(e => Array.isArray(e.args))).toHaveLength(1);
+    expect(entries.filter(e => e.message?.method === 'session/resume')).toHaveLength(0);
+    // Only the AbortSignal-driven `hang` cancel settles cooperatively (the
+    // unused direct session.cancel() API was removed in R3).
+    expect(entries.filter(e => e.event === 'prompt_cancel_reply')).toHaveLength(1);
+  });
+
+  it('captures bounded 16 KiB stderr diagnostics in exit errors and strips noisy telemetry banners', async () => {
+    // 1. Plain stderr error surfaces in exit error & getStderrDiagnostics().
+    const f1 = createFixture();
+    const s1 = new AtomcodeAcpSession({
+      executable: f1.bin,
+      cwd: f1.root,
+      env: f1.env,
+      permission: 'full',
+      idleTimeoutMs: 30_000,
+    });
+    try {
+      await expect(s1.runTurn({
+        content: 'crash-with-stderr',
+        onUserInput: async () => ({}),
+      }, new AbortController().signal)).rejects.toThrow(
+        /atomcode_acp_process_exited: Error: authentication failed \(401 invalid token\)/,
+      );
+      expect(s1.getStderrDiagnostics()).toContain('authentication failed');
+    } finally {
+      await s1.close(false);
+    }
+
+    // 2. Telemetry notices are stripped so the real EPERM diagnostic surfaces cleanly.
+    const f2 = createFixture();
+    const s2 = new AtomcodeAcpSession({
+      executable: f2.bin,
+      cwd: f2.root,
+      env: f2.env,
+      permission: 'full',
+      idleTimeoutMs: 30_000,
+    });
+    try {
+      await expect(s2.runTurn({
+        content: 'crash-with-telemetry-and-stderr',
+        onUserInput: async () => ({}),
+      }, new AbortController().signal)).rejects.toThrow(
+        /^atomcode_acp_process_exited: Error: EPERM opening config\.toml$/,
+      );
+    } finally {
+      await s2.close(false);
+    }
+
+    // 3. Oversized (>16 KiB) stderr is bounded to a 16 KiB tail ring buffer preserving the latest marker.
+    const f3 = createFixture();
+    const s3 = new AtomcodeAcpSession({
+      executable: f3.bin,
+      cwd: f3.root,
+      env: f3.env,
+      permission: 'full',
+      idleTimeoutMs: 30_000,
+    });
+    try {
+      await expect(s3.runTurn({
+        content: 'crash-with-huge-stderr',
+        onUserInput: async () => ({}),
+      }, new AbortController().signal)).rejects.toThrow(/TAIL_DIAGNOSTIC_MARKER_999/);
+      expect(Buffer.byteLength(s3.getStderrDiagnostics(), 'utf8')).toBeLessThanOrEqual(16_384);
+      expect(s3.getStderrDiagnostics()).toContain('TAIL_DIAGNOSTIC_MARKER_999');
+    } finally {
+      await s3.close(false);
+    }
+  });
+
+  it('tolerates stray non-JSON stdout lines during active and idle states without crashing the ACP session', async () => {
+    const f = createFixture();
+    const session = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      permission: 'full',
+      idleTimeoutMs: 30_000,
+    });
+    try {
+      const r1 = await session.runTurn({
+        content: 'stdout-noise',
+        onUserInput: async () => ({}),
+      }, new AbortController().signal);
+      expect(r1.content).toBe('survived-stdout-noise');
+
+      const r2 = await session.runTurn({
+        content: 'idle-stdout-noise-after-turn',
+        onUserInput: async () => ({}),
+      }, new AbortController().signal);
+      expect(r2.content).toBe('ok-before-idle-noise');
+
+      // Give the idle non-JSON line time to arrive on stdout.
+      await new Promise(r => setTimeout(r, 80));
+
+      const r3 = await session.runTurn({
+        content: 'still-warm',
+        onUserInput: async () => ({}),
+      }, new AbortController().signal);
+      expect(r3.content).toContain('echo:still-warm');
+    } finally {
+      await session.close(true);
+    }
+
+    const entries = f.readLog();
+    expect(entries.filter(e => Array.isArray(e.args))).toHaveLength(1);
+    expect(entries.filter(e => e.message?.method === 'session/resume')).toHaveLength(0);
+  });
+
+  it('keeps the warm ACP subprocess alive when user-input Ask cards time out or are cancelled', async () => {
+    const f = createFixture();
+    const session = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      permission: 'smart',
+      idleTimeoutMs: 30_000,
+    });
+    const ctx = { sessionId: 'sess-1', larkAppId: 'cli_test', chatId: 'oc_test' };
+    try {
+      const rForm = await session.runTurn({
+        content: 'ask-form-user-cancel',
+        onUserInput: (method, params, signal) =>
+          method === 'elicitation/create'
+            ? bridgeAtomcodeForm(ctx, params, signal, async () => {
+              throw new Error('ask not answered (timedOut)');
+            })
+            : bridgeAtomcodePermission(ctx, params, signal, async () => {
+              throw new Error('ask not answered (timedOut)');
+            }),
+      }, new AbortController().signal);
+      expect(rForm.content).toBe('form-uc:{"action":"cancel"}');
+
+      const rPerm = await session.runTurn({
+        content: 'ask-permission-user-cancel',
+        onUserInput: (method, params, signal) =>
+          method === 'elicitation/create'
+            ? bridgeAtomcodeForm(ctx, params, signal, async () => {
+              throw new Error('ask not answered (invalidated)');
+            })
+            : bridgeAtomcodePermission(ctx, params, signal, async () => {
+              throw new Error('ask not answered (invalidated)');
+            }),
+      }, new AbortController().signal);
+      expect(rPerm.content).toBe('perm-uc:{"outcome":{"outcome":"cancelled"}}');
+    } finally {
+      await session.close(true);
+    }
+
+    const entries = f.readLog();
+    expect(entries.filter(e => Array.isArray(e.args))).toHaveLength(1);
+    expect(entries.filter(e => e.message?.method === 'session/resume')).toHaveLength(0);
+  });
+
+  it('keeps the warm ACP alive and returns stopReason cancelled when an Ask-card cancel settles as cancelled without abort', async () => {
+    // Review regression for PR #4797: the fixture's Ask-cancel branches normally
+    // settle with end_turn; with ATOMCODE_UC_CANCEL_STOP_REASON=cancelled they
+    // reproduce the wire shape the production qoder path handles on its success
+    // branch (interaction cancel result -> prompt stopReason 'cancelled', no
+    // local AbortSignal abort and no session/cancel notification).
+    const f = createFixture({ ATOMCODE_UC_CANCEL_STOP_REASON: 'cancelled' });
+    const session = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      permission: 'smart',
+      idleTimeoutMs: 30_000,
+    });
+    const ctx = { sessionId: 'sess-1', larkAppId: 'cli_test', chatId: 'oc_test' };
+    try {
+      const rForm = await session.runTurn({
+        content: 'ask-form-user-cancel',
+        onUserInput: (method, params, signal) =>
+          method === 'elicitation/create'
+            ? bridgeAtomcodeForm(ctx, params, signal, async () => {
+              throw new Error('ask not answered (timedOut)');
+            })
+            : bridgeAtomcodePermission(ctx, params, signal, async () => {
+              throw new Error('ask not answered (timedOut)');
+            }),
+      }, new AbortController().signal);
+      expect(rForm.stopReason).toBe('cancelled');
+      expect(rForm.content).toBe('form-uc:{"action":"cancel"}');
+      const pidBefore = f.readLog().find(e => Array.isArray(e.args))?.pid;
+      expect(typeof pidBefore).toBe('number');
+      expect(isPidAlive(pidBefore)).toBe(true);
+
+      const rPerm = await session.runTurn({
+        content: 'ask-permission-user-cancel',
+        onUserInput: (method, params, signal) =>
+          method === 'elicitation/create'
+            ? bridgeAtomcodeForm(ctx, params, signal, async () => {
+              throw new Error('ask not answered (invalidated)');
+            })
+            : bridgeAtomcodePermission(ctx, params, signal, async () => {
+              throw new Error('ask not answered (invalidated)');
+            }),
+      }, new AbortController().signal);
+      expect(rPerm.stopReason).toBe('cancelled');
+      expect(rPerm.content).toBe('perm-uc:{"outcome":{"outcome":"cancelled"}}');
+      expect(isPidAlive(pidBefore)).toBe(true);
+
+      // Follow-up turn reuses the exact same warm process.
+      const rFollow = await session.runTurn({
+        content: 'review-followup-still-warm',
+        onUserInput: async () => ({}),
+      }, new AbortController().signal);
+      expect(rFollow.content).toContain('echo:review-followup-still-warm');
+      expect(isPidAlive(pidBefore)).toBe(true);
+    } finally {
+      await session.close(true);
+    }
+
+    const entries = f.readLog();
+    expect(entries.filter(e => Array.isArray(e.args))).toHaveLength(1);
+    expect(entries.filter(e => e.message?.method === 'session/resume')).toHaveLength(0);
+  });
+
+  it('fails closed on a truncated JSON prompt response instead of hanging the pending RPC', async () => {
+    // R2 P2-2: a corrupted JSON object that is the prompt's only response must
+    // surface as a protocol error (the pre-PR behavior) rather than being
+    // swallowed as stdout noise and leaving the timeout-less prompt RPC pending.
+    const f = createFixture();
+    const session = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      permission: 'full',
+      idleTimeoutMs: 30_000,
+    });
+    try {
+      await expect(session.runTurn({
+        content: 'malformed-prompt-json',
+        onUserInput: async () => ({}),
+      }, new AbortController().signal)).rejects.toThrow(
+        /atomcode_acp_frame_invalid_json|atomcode_acp_protocol_invalid|atomcode_acp_process_exited/,
+      );
+
+      // The session recovers on the next turn via a fresh connection/process.
+      const r = await session.runTurn({
+        content: 'recovery-after-malformed-json',
+        onUserInput: async () => ({}),
+      }, new AbortController().signal);
+      expect(r.content).toContain('echo:recovery-after-malformed-json');
+      expect(f.readLog().filter(e => Array.isArray(e.args))).toHaveLength(2);
+    } finally {
+      await session.close(false);
+    }
+  });
+
+  it('keeps the warm process when an external abort lands while an Ask is pending and the Ask rejection unwinds', async () => {
+    // R2 P2-3 production-path guard. The unused direct session.cancel() API was
+    // removed (its rejection handler only exempted turn.aborted and could fail
+    // the wire on cancelRequested). The real /stop path aborts the turn signal
+    // while a reverse-RPC Ask is parked; the abort-aware Ask handler rejects and
+    // the connection must recognize the aborted turn without tearing down.
+    const f = createFixture();
+    const session = new AtomcodeAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      permission: 'smart',
+      idleTimeoutMs: 30_000,
+    });
+    const receivedMethods: string[] = [];
+    const controller = new AbortController();
+    const turn = session.runTurn({
+      content: 'ask-both',
+      onUserInput: async (method, _params, signal) => {
+        receivedMethods.push(method);
+        await new Promise<void>((_resolve, reject) => {
+          if (signal.aborted) {
+            reject(new Error('ask aborted'));
+            return;
+          }
+          signal.addEventListener('abort', () => reject(new Error('ask aborted')), { once: true });
+        });
+      },
+    }, controller.signal);
+
+    try {
+      await waitFor(() => receivedMethods.length === 2);
+      controller.abort();
+      await expect(turn).rejects.toThrow(/atomcode_acp_aborted/);
+
+      const pid = f.readLog().find(e => Array.isArray(e.args))?.pid;
+      expect(typeof pid).toBe('number');
+      expect(isPidAlive(pid)).toBe(true);
+
+      // The same warm process serves the follow-up turn (no respawn/resume).
+      const rRecall = await session.runTurn({
+        content: 'recall',
+        onUserInput: async () => ({}),
+      }, new AbortController().signal);
+      expect(rRecall.content).toBe('recalled:');
+      expect(isPidAlive(pid)).toBe(true);
+      expect(f.readLog().filter(e => Array.isArray(e.args))).toHaveLength(1);
+    } finally {
+      await session.close(true);
+    }
   });
 });

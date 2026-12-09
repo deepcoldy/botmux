@@ -1,3 +1,5 @@
+import { findQoderBuiltinModel, resolveQoderModelId } from './qoder-model-catalog.js';
+
 export const CODEX_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
 /** Common verified effort levels honored by both Antigravity terminal and ACP. */
 export const ANTIGRAVITY_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high'];
@@ -37,6 +39,8 @@ export const ATOMCODE_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['hig
 /** CodeBuddy Code `--effort` levels shared with botmux's vocabulary (its own
  *  `minimal` has no botmux name; botmux's `ultra` has no CodeBuddy level). */
 export const CODEBUDDY_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+/** Qoder CLI's ACP reasoning_effort config option supports standard effort levels per model. */
+export const QODERCLI_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 /** Only Haiku is withheld: it takes no effort parameter at all, yet the adapter
  *  lists it in `modelChoices` (both `haiku` and the pinned `claude-haiku-4-5-…`),
@@ -75,6 +79,12 @@ const SIX_LEVEL_MODELS = new Set([
   'gpt-5.6-sol', 'gpt-5.6-terra',
 ]);
 const FIVE_LEVEL_MODELS = new Set(['gpt-6-luna', 'gpt-5.6-luna']);
+// Seed Ultra is a verified Codex orchestration mode. It does not imply that the
+// fixed Seed High inference supports a separate Max reasoning budget, so these
+// rows add `ultra` without adding `max`.
+const SEED_ULTRA_MODELS = new Set(['seed-evolving', 'seed-2.1-pro', 'seed-2.1-turbo']);
+/** The common four plus `ultra`; Seed's `max` inference tier is unverified. */
+const SEED_ULTRA_EFFORTS: readonly CodexReasoningEffort[] = [...CODEX_COMMON_REASONING_EFFORTS, 'ultra'];
 // Grok's model catalog advertises xhigh for both 4.7 variants too.
 const GROK_XHIGH_MODELS = new Set(['grok-4.6', 'grok-4.7', 'grok-4.7-build-fast']);
 const TRAEX_REASONING_EFFORTS_BY_MODEL = new Map<string, readonly CodexReasoningEffort[]>([
@@ -127,7 +137,7 @@ export function isBackendVariantCliId(cliId: string | undefined): boolean {
 
 export function isConfigurableReasoningCliId(cliId: string | undefined): boolean {
   return isCodexReasoningCliId(cliId) || cliId === 'grok' || isBackendVariantCliId(cliId)
-    || cliId === 'claude-code' || cliId === 'kimi' || cliId === 'minimax' || cliId === 'atomcode' || cliId === 'doubao' || cliId === 'codebuddy'
+    || cliId === 'claude-code' || cliId === 'kimi' || cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'doubao' || cliId === 'codebuddy'
     // ZCode's per-model levels are declared in its own provider catalog and can
     // differ per model (grok-4.6 tops out at xhigh, GLM/Opus go to max, MiMo is
     // a switch). The launch path resolves the closest supported level, so the
@@ -139,12 +149,44 @@ export function isCodexReasoningEffort(value: unknown): value is CodexReasoningE
   return typeof value === 'string' && CODEX_REASONING_EFFORTS.includes(value as CodexReasoningEffort);
 }
 
-/** Levels the static table has verified for exactly this model; undefined when
- *  the table has no row for it. */
-function verifiedCodexReasoningEfforts(model: string | undefined): readonly CodexReasoningEffort[] | undefined {
+/** The capability tables key on the bare model name, while bot config carries
+ *  the transport it goes through (`gateway/gpt-6-luna`, `custom.<id>/…`). Strip
+ *  that routing prefix so a prefixed id is not mistaken for an unknown model
+ *  and silently capped at the common four. Catalogue slugs stay untouched:
+ *  those are the runtime's own names and must match verbatim. */
+function modelCatalogKey(model: string | undefined): string {
   const normalized = model?.trim().toLowerCase() ?? '';
-  if (SIX_LEVEL_MODELS.has(normalized)) return CODEX_REASONING_EFFORTS;
-  if (FIVE_LEVEL_MODELS.has(normalized)) return CODEX_REASONING_EFFORTS.slice(0, 5);
+  const withoutCustom = normalized.replace(/^custom\./, '');
+  const slash = withoutCustom.lastIndexOf('/');
+  return slash === -1 ? withoutCustom : withoutCustom.slice(slash + 1);
+}
+
+/** The static-table verdict for a configured model name.
+ *
+ * `direct` is true when the trimmed/lowercased config value is itself a table
+ * key: the row is verified for that exact model and stays the upper bound
+ * against a catalogue. When the raw name misses but {@link modelCatalogKey}
+ * strips a transport prefix and hits a row, the match is a fallback inference
+ * about the bare suffix. It supplies the no-catalogue default for prefixed
+ * configs, but it must not cap an exact catalogue answer for the FULL slug —
+ * that slug is the runtime's own name for what it launches, and a gateway
+ * catalogue may verify a wider set for it than the bare model's bundled row. */
+interface CodexStaticTableVerdict {
+  readonly levels: readonly CodexReasoningEffort[];
+  readonly direct: boolean;
+}
+
+function codexStaticTableVerdict(model: string | undefined): CodexStaticTableVerdict | undefined {
+  const raw = model?.trim().toLowerCase() ?? '';
+  if (SIX_LEVEL_MODELS.has(raw)) return { levels: CODEX_REASONING_EFFORTS, direct: true };
+  if (FIVE_LEVEL_MODELS.has(raw)) return { levels: CODEX_REASONING_EFFORTS.slice(0, 5), direct: true };
+  if (SEED_ULTRA_MODELS.has(raw)) return { levels: SEED_ULTRA_EFFORTS, direct: true };
+  const key = modelCatalogKey(model);
+  if (key !== raw) {
+    if (SIX_LEVEL_MODELS.has(key)) return { levels: CODEX_REASONING_EFFORTS, direct: false };
+    if (FIVE_LEVEL_MODELS.has(key)) return { levels: CODEX_REASONING_EFFORTS.slice(0, 5), direct: false };
+    if (SEED_ULTRA_MODELS.has(key)) return { levels: SEED_ULTRA_EFFORTS, direct: false };
+  }
   return undefined;
 }
 
@@ -175,21 +217,28 @@ export function catalogReasoningEffortsForModel(
  *    it, the catalogue decides: a model the table has never seen gets exactly
  *    what the catalogue advertises, and a catalogue advertising fewer levels
  *    than the table (a gateway provider) narrows the choice.
- *  - A table row is the upper bound for its model; a catalogue never widens a
- *    verified row. Config load and the daemon's launch resolution cannot run
- *    the catalogue and enforce the rows ({@link cliModelMayKeepReasoningEffort}),
- *    so a wider catalogue would let the Dashboard save a level those paths drop.
- *  - Without a catalogue, or when it does not list the model: the table row,
- *    else the common four every Codex model takes.
+ *  - A table row for the exact configured name is the upper bound for that
+ *    model; a catalogue never widens a directly verified row. A row reached
+ *    only after stripping a transport prefix is a fallback inference: when the
+ *    catalogue answers for the full prefixed slug, that answer stays
+ *    catalog-first (the pre-prefix behavior, so catalogue-verified saved levels
+ *    survive an upgrade).
+ *  - Without a catalogue, or when it does not list the model: the direct row,
+ *    else the prefix-fallback row, else the common four every Codex model takes.
  */
 export function codexReasoningEffortsForModel(
   model: string | undefined,
   catalog?: ReasoningCatalog | null,
 ): readonly CodexReasoningEffort[] {
-  const verified = verifiedCodexReasoningEfforts(model);
+  const verdict = codexStaticTableVerdict(model);
   const advertised = catalogReasoningEffortsForModel(model, catalog);
-  if (advertised) return verified ? verified.filter(effort => advertised.includes(effort)) : advertised;
-  return verified ?? CODEX_COMMON_REASONING_EFFORTS;
+  if (advertised) {
+    if (verdict?.direct) return verdict.levels.filter(effort => advertised.includes(effort));
+    // Unknown model, or a prefix-mapped fallback whose full slug the catalogue
+    // speaks for: the catalogue answer is the runtime's own verdict.
+    return advertised;
+  }
+  return verdict?.levels ?? CODEX_COMMON_REASONING_EFFORTS;
 }
 
 export function codexModelSupportsReasoningEffort(
@@ -204,13 +253,17 @@ export function codexModelSupportsReasoningEffort(
  * Whether a path that cannot run the catalogue — config load, the daemon's
  * launch resolution, pin-effort resolution — may keep a saved level.
  *
- * Codex table rows are enforced exactly as {@link codexReasoningEffortsForModel}
- * enforces them. A level on a model the table has no row for cannot be refuted
- * there: it may have been verified against the live catalogue when it was
- * saved, and dropping it would undo a choice the Dashboard offered. It is kept,
- * and the worker's launch-time check ({@link resolveCodexLaunchReasoningEffort})
- * makes the final call with the catalogue. An empty model ("whatever the CLI
- * defaults to") keeps only the common four: no catalogue row can vouch for it.
+ * Codex rows verified for the exact configured name are enforced as
+ * {@link codexReasoningEffortsForModel} enforces them. A level on a model the
+ * table has no direct row for cannot be refuted there: it may have been
+ * verified against the live catalogue when it was saved, and dropping it would
+ * undo a choice the Dashboard offered. This includes a name that only matches a
+ * row after stripping a transport prefix — that stripped row is an inference
+ * about the bare suffix, not a verdict on the full slug the runtime launches.
+ * Such a level is kept, and the worker's launch-time check
+ * ({@link resolveCodexLaunchReasoningEffort}) makes the final call with the
+ * catalogue. An empty model ("whatever the CLI defaults to") keeps only the
+ * common four: no catalogue row can vouch for it.
  *
  * Every other CLI keeps its existing contract.
  */
@@ -220,8 +273,8 @@ export function cliModelMayKeepReasoningEffort(
   effort: CodexReasoningEffort,
 ): boolean {
   if (!isCodexReasoningCliId(cliId)) return cliModelSupportsReasoningEffort(cliId, model, effort);
-  const verified = verifiedCodexReasoningEfforts(model);
-  if (verified) return verified.includes(effort);
+  const verdict = codexStaticTableVerdict(model);
+  if (verdict?.direct) return verdict.levels.includes(effort);
   return model?.trim()
     ? isCodexReasoningEffort(effort)
     : CODEX_COMMON_REASONING_EFFORTS.includes(effort);
@@ -326,9 +379,31 @@ export function traexReasoningEffortsForModel(model: string | undefined): readon
   return TRAEX_REASONING_EFFORTS_BY_MODEL.get(normalized) ?? TRAEX_COMMON_REASONING_EFFORTS;
 }
 
+/** Qoder CLI reasoning choices for a model: consults live catalog first, then
+ *  verified built-in capabilities (so non-reasoning models like `fast` return
+ *  `[]` and `gmodel_latest`/`GLM-5.4` returns `['low', 'high', 'max']`), and
+ *  falls back to `QODERCLI_REASONING_EFFORTS` for dynamic/BYOK models. */
+export function qodercliReasoningEffortsForModel(
+  model: string | undefined,
+  catalog?: ReasoningCatalog | null,
+): readonly CodexReasoningEffort[] {
+  const resolvedModel = model ? (resolveQoderModelId(model) || model) : undefined;
+  const advertised = catalogReasoningEffortsForModel(resolvedModel, catalog)
+    ?? (resolvedModel !== model ? catalogReasoningEffortsForModel(model, catalog) : undefined);
+  if (advertised) {
+    return advertised.filter(effort => QODERCLI_REASONING_EFFORTS.includes(effort));
+  }
+  const builtin = model ? findQoderBuiltinModel(model) : undefined;
+  if (builtin?.verifiedReasoningEfforts !== undefined) {
+    const supported = new Set<string>(builtin.verifiedReasoningEfforts);
+    return QODERCLI_REASONING_EFFORTS.filter(effort => supported.has(effort));
+  }
+  return QODERCLI_REASONING_EFFORTS;
+}
+
 /** Reasoning choices exposed by a CLI's Botmux control plane. `catalog` is the
  *  live catalogue of the runtime that will launch the model, when the caller
- *  has one; only Codex consults it (see codexReasoningEffortsForModel). */
+ *  has one; Codex and Qoder CLI consult it when provided. */
 export function reasoningEffortsForCliModel(
   cliId: string | undefined,
   model: string | undefined,
@@ -337,6 +412,7 @@ export function reasoningEffortsForCliModel(
   if (cliId === 'antigravity') return ANTIGRAVITY_REASONING_EFFORTS;
   if (cliId === 'atomcode') return ATOMCODE_REASONING_EFFORTS;
   if (cliId === 'codebuddy') return CODEBUDDY_REASONING_EFFORTS;
+  if (cliId === 'qodercli') return qodercliReasoningEffortsForModel(model, catalog);
   if (cliId === 'doubao') return DOUBAO_REASONING_EFFORTS;
   if (cliId === 'pi') return PI_REASONING_EFFORTS;
   if (cliId === 'grok') return grokReasoningEffortsForModel(model);

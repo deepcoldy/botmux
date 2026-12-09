@@ -229,6 +229,12 @@ export interface DaemonSession {
     cliSpawnGeneration?: number;
     enginePid?: number;
     engineProcStart?: string;
+    /** Actual app-server image, distinct from the RPC viewer's `cliExe`. */
+    engineExe?: import('../services/cli-install-identity.js').ExecutableIdentity;
+    /** Mutable install entry selected for this app-server spawn. */
+    engineInstallEntry?: string;
+    /** `engineInstallEntry` resolved immediately before app-server start. */
+    engineInstallAtSpawn?: import('../services/cli-install-identity.js').ExecutableIdentity;
     workerGeneration?: number;
     /** Last applied private IPC observation; deferred startup frames may replay later. */
     ipcSequence?: number;
@@ -596,6 +602,21 @@ export interface DaemonSession {
   /** Until when a durable primary message is waiting on this Session; idle
    * retirement leaves it alone meanwhile. In-memory only. */
   durableIngressWaitingUntil?: number;
+  /** Maximum deadline of live external-authorization continuations. Restored
+   * from durable waits; automatic reclaim and hidden-run settlement must not
+   * discard the session before this deadline. In-memory only. */
+  authorizationContinuationUntil?: number;
+  /** Maximum per-actor ingress hold deadline for this session. Kept separate
+   * from Runner waits so either path can clear its own contribution safely. */
+  authorizationIngressContinuationUntil?: number;
+  authorizationIngressHolds?: Map<string, number>;
+  /** The continuation turn and the original admitted turn whose reply target,
+   * caller, and scheduled/document context it inherits. In-memory only. */
+  authorizationContinuation?: { turnId: string; admittedTurnId: string };
+  /** Reply-card bookkeeping for turns waiting on external authorization. */
+  authorizationWaitTurns?: Set<string>;
+  authorizationWaitSettled?: Map<string, 'authorized' | 'completed'>;
+  authorizationWaitCards?: Map<string, string>;
   /** Set by an `orphan-reconcile` provider that proved this Session is not an
    * orphan. In-memory only: lets the durable orphan control settle. */
   remoteOrphanVerdict?: RemoteRunnerOrphanVerdict;
@@ -744,6 +765,8 @@ export interface DaemonSession {
    *  streamCardLabel) and a suspend guard (idle-worker-sweeper: the tasks die
    *  with the CLI). In-memory only. */
   backgroundTaskCount?: number;
+  /** 主回合已结束且无新托管回合或终端直连/自唤醒续跑，仅剩后台任务维持忙碌态（内存态，随 SSE 补丁同步）。 */
+  backgroundOnly?: boolean;
   /** A completed turn whose CoT message is left open while background tasks
    *  run; closing it renders 「任务已完成」. See finalizeOrHoldCotMessage. */
   cotHeldForBackground?: { turnId: string; dispatchAttempt?: number };
@@ -904,6 +927,10 @@ export interface DaemonSession {
    *  the live card. Left undefined for sessions driven only by HTTP/async
    *  triggers, where an unknown-lineage turn stays trusted. In-memory only. */
   currentTurnId?: string;
+  /** Exact user-typed terminal turn reported by this worker generation. Unlike
+   *  currentTurnId, local-* turns advance this identity; permission cards use
+   *  it to prevent a previous terminal turn's approval reaching the next one. */
+  activeTerminalLocalTurn?: { turnId: string; workerGeneration: number };
   /** Successful listener terminal evidence; idle alone never authorizes closing. */
   messageListenerCompletedTurnId?: string;
   /** A raw command has no replay payload. Its listener receipt supersedes only
@@ -1031,6 +1058,12 @@ export interface DaemonSession {
   };
   /** Latest reasoning effort reported by the live executor. */
   activeReasoningEffort?: string;
+  /** Latest runtime permission/execution mode reported by the live executor (e.g. Qoder ACP `currentModeId`). */
+  activeRuntimeMode?: string;
+  /** Latest live usage observation pushed by Qoder ACP `usage_update` notifications. */
+  qoderLiveUsage?: import('../services/qoder-live-notifications.js').QoderLiveUsageState;
+  /** Latest live native ACP slash-command list pushed by Qoder ACP `available_commands_update`. */
+  qoderAvailableCommands?: import('../services/qoder-live-notifications.js').QoderAvailableCommandSummary[];
   /** Native current selection, separate from the last executed turn_context. */
   nativeReasoningObservation?: import('../services/native-reasoning-observation.js').NativeReasoningObservation & { workerGeneration: number };
   /** A confirmed native-menu preference awaiting its first new turn. */
@@ -1047,6 +1080,8 @@ export interface DaemonSession {
   modelFallback?: ModelFallbackState;
   /** Runtime change arrived while a streaming-card POST was in flight. */
   pendingActiveRuntimeCardRefresh?: boolean;
+  /** Latest live usage observation pushed by AtomCode ACP `usage_update` notifications. */
+  atomcodeLiveUsage?: import('../services/atomcode-live-notifications.js').AtomcodeLiveUsageState;
   /** Queued suspend: the request arrived while the session was producing
    *  (working/analyzing), where killing the worker would drop that turn's reply.
    *  Record the reason instead and cash it in once screen_update settles into
@@ -1509,8 +1544,10 @@ export interface DaemonSession {
    *  closes. Distinct from tuiPromptCardId (which is a
    *  rendered TUI menu detected by screen-analyzer) — this is deliberate,
    *  agent-initiated, and carries no rendered options. `source: 'agent'` marks
-   *  the agent's own raise; daemon-raised failure notices leave it unset. */
-  agentAttention?: { kind: string; reason: string; at: number; source?: 'agent' };
+   *  the agent's own raise; daemon-raised failure notices leave it unset.
+   *  `turnId`: the turn that raised it; a later auxiliary result of that turn
+   *  also clears it. */
+  agentAttention?: { kind: string; reason: string; at: number; source?: 'agent'; turnId?: string; dispatchAttempt?: number };
   /** Start of the current busy stretch (edge into starting/working/analyzing/
    *  active). A prompt-cache keep-alive's own busy period is not stamped. */
   busySinceAt?: number;

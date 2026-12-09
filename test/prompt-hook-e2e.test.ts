@@ -11,7 +11,7 @@
  *    real sidecar on disk.
  *  - Post-build `<botmux_skills>` (`prepareCliPluginGeneration`) and LinkRef
  *    (`prepareLinkRefTurnPayload`) appends rekey short (<30 char) sidecars.
- *  - Real `src/cli.ts user-prompt-hook` subprocess claims via real loopback
+ *  - Source and standalone `user-prompt-hook` subprocesses claim via real loopback
  *    Daemon IPC `POST /api/sessions/:sid/prompt-ctx/claim` (both host HMAC and
  *    sandbox rotating capability auth), forwards `prompt_submitted` to worker,
  *    and prints valid `hookSpecificOutput.additionalContext` JSON with exit 0.
@@ -63,9 +63,14 @@ import type { DaemonSession } from '../src/core/types.js';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
 const CLI_ENTRY = join(REPO_ROOT, 'src', 'cli.ts');
+const STANDALONE_ENTRY = join(REPO_ROOT, 'src', 'standalone-entry.ts');
 const HOST_SECRET = 'e2e-prompt-hook-host-secret-0123456789abcdef';
 const CAPABILITY = 'abcdef01'.repeat(8);
 const APP_ID = 'cli_e2e_hook_default_on';
+const PROMPT_HOOK_ENTRIES = [
+  { name: 'CLI', entry: CLI_ENTRY },
+  { name: 'standalone', entry: STANDALONE_ENTRY },
+];
 
 async function runUserPromptHook(opts: {
   homeDir: string;
@@ -74,6 +79,7 @@ async function runUserPromptHook(opts: {
   ipcPort: number;
   prompt: string;
   relayDir?: string;
+  entry?: string;
   promptId?: string;
   nativeWakePromptId?: string;
 }): Promise<{ status: number | null; stdout: string; stderr: string }> {
@@ -86,6 +92,7 @@ async function runUserPromptHook(opts: {
     BOTMUX_LARK_APP_ID: APP_ID,
     BOTMUX_DAEMON_IPC_PORT: String(opts.ipcPort),
   };
+  delete env.BOTMUX_RIFF_HOST_TOOLS;
   if (opts.relayDir) env.BOTMUX_SEND_RELAY = opts.relayDir;
   else delete env.BOTMUX_SEND_RELAY;
   if (opts.nativeWakePromptId) {
@@ -93,7 +100,7 @@ async function runUserPromptHook(opts: {
   } else delete env[CLAUDE_NATIVE_WAKE_MARKER];
 
   return new Promise((resolveDone, rejectDone) => {
-    const child = spawn(command, [...prefixArgs, CLI_ENTRY, 'user-prompt-hook'], {
+    const child = spawn(command, [...prefixArgs, opts.entry ?? CLI_ENTRY, 'user-prompt-hook'], {
       cwd: REPO_ROOT,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -203,7 +210,7 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     rmSync(rootDir, { recursive: true, force: true });
   });
 
-  it('leaves native wakes to the transcript and keeps ordinary same-prefix claims working', async () => {
+  it.each(PROMPT_HOOK_ENTRIES)('keeps ordinary same-prefix claims working after a native wake via $name', async ({ entry }) => {
     const sessionId = 'e2e-native-wake';
     const turnId = 'om_existing';
     const worker = new EventEmitter();
@@ -224,7 +231,12 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     const nativeWakePromptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
     const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';
     expect(writePromptContext(sessionId, turnId, prompt, 'IM context')).toBe('written');
-    const hook = { homeDir, dataDir, sessionId, ipcPort: handle!.port, prompt, nativeWakePromptId };
+    const registry = join(dataDir, 'dashboard-daemons');
+    mkdirSync(registry, { recursive: true });
+    writeFileSync(join(registry, `${APP_ID}.json`), JSON.stringify({
+      larkAppId: APP_ID, ipcPort: handle!.port, lastHeartbeat: Date.now(),
+    }));
+    const hook = { homeDir, dataDir, sessionId, ipcPort: 1, prompt, nativeWakePromptId, entry };
 
     const native = await runUserPromptHook({ ...hook, promptId: nativeWakePromptId });
     expect(native.status).toBe(0);
@@ -253,11 +265,11 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     });
   });
 
-  it('blocks a recognized native wake on a dead IPC port while an ordinary prompt stays fail-open', async () => {
+  it.each(PROMPT_HOOK_ENTRIES)('blocks a native wake on a dead port and accepts ordinary prompts via $name', async ({ entry }) => {
     const sessionId = 'e2e-native-dead-port';
     const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>failed</status>\n</task-notification>';
     const promptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
-    const hook = { homeDir, dataDir, sessionId, ipcPort: 1 };
+    const hook = { homeDir, dataDir, sessionId, ipcPort: 1, entry };
     const native = await runUserPromptHook({ ...hook, prompt, promptId, nativeWakePromptId: promptId });
     expect(native.status).toBe(2);
     expect(native.stderr).toContain('Botmux could not check this background wake');
@@ -428,6 +440,8 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(sid => (sid === sessionId ? liveDs : undefined));
 
     const claudeTypedOpening = sanitizeClaudeInput(generation.prompt);
+    // Opening success claim stays on the source/dist CLI entry so the cli.ts
+    // dispatch wiring (not only the standalone leaf branch) is regression-covered.
     const openingHookRes = await runUserPromptHook({
       homeDir,
       dataDir,
@@ -446,7 +460,9 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     expect(workerMessages.some(m => (m as { type?: string }).type === 'prompt_submitted')).toBe(true);
 
     // Second claim for the same turn is a clean fail-open no-op (sidecar unlinked on first claim).
+    // Route the replay through the standalone entry to cover its empty-output miss path.
     const replayHookRes = await runUserPromptHook({
+      entry: STANDALONE_ENTRY,
       homeDir,
       dataDir,
       sessionId,
@@ -500,6 +516,7 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
       expect(preparedFollowUp.content).toContain('<botmux_link_refs>');
 
       const followUpHookRes = await runUserPromptHook({
+        entry: STANDALONE_ENTRY,
         homeDir,
         dataDir,
         sessionId,
@@ -567,5 +584,170 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     }
 
     expect(existsSync(join(dataDir, 'prompt-ctx', sessionId))).toBe(false);
+  });
+
+  it('claims a <pasted_content>-wrapped hook prompt via the real hook subprocess with raw+unwrapped candidates', async () => {
+    // PR #4818 R4：hook 单次请求携带 raw 主身份 + 一层 unwrapped 候选；宿主候选
+    // 消歧让带 outer 壳的普通多行 paste 命中写侧逻辑正文键，worker 收到同一组候选。
+    const sessionId = 'e2e-pasted-wrap';
+    const turnId = 'om_pasted_turn';
+    const logical = '<role context="team" chat_id="oc_e2e">\n团队规则正文\n</role>\n\n@Bot 验证 wrapped claim';
+    const wrapped = `\n\n<pasted_content id="b8b1">\n${logical}\n</pasted_content id="b8b1">\n`;
+    const envelope = '<mentions><mention name="bot" /></mentions>';
+
+    const worker = new EventEmitter();
+    const send = vi.fn((message: unknown, callback?: (error?: Error | null) => void) => {
+      callback?.(null);
+    });
+    const ds = {
+      session: { sessionId, status: 'active', cliId: 'claude-code' },
+      worker: Object.assign(worker, { connected: true, killed: false, send }),
+      managedTurnOrigin: { turnId, capability: CAPABILITY },
+      workerGeneration: 1,
+    } as unknown as DaemonSession;
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+
+    expect(writePromptContext(sessionId, turnId, logical, envelope)).toBe('written');
+
+    const daemonRegistry = join(dataDir, 'dashboard-daemons');
+    mkdirSync(daemonRegistry, { recursive: true });
+    writeFileSync(join(daemonRegistry, `${APP_ID}.json`), JSON.stringify({
+      larkAppId: APP_ID, ipcPort: handle!.port, lastHeartbeat: Date.now(),
+    }));
+
+    const res = await runUserPromptHook({
+      homeDir,
+      dataDir,
+      sessionId,
+      ipcPort: handle!.port,
+      prompt: wrapped,
+    });
+    expect(res.status).toBe(0);
+    const out = JSON.parse(res.stdout) as { hookSpecificOutput: { additionalContext: string } };
+    expect(out.hookSpecificOutput.hookEventName).toBe('UserPromptSubmit');
+    expect(out.hookSpecificOutput.additionalContext).toBe(envelope);
+    expect(send.mock.calls[0]?.[0]).toEqual({
+      type: 'prompt_submitted',
+      fingerprint: fingerprintPromptText(wrapped),
+      prefix: prefixOf(wrapped),
+      keyCandidates: [
+        { fingerprint: fingerprintPromptText(wrapped), prefix: prefixOf(wrapped) },
+        { fingerprint: fingerprintPromptText(logical), prefix: prefixOf(logical) },
+      ],
+    });
+
+    removePromptContextDir(sessionId);
+  });
+
+  it('claims a literal wrapper received without an outer shell to its own turn amid a plain turn (R3)', async () => {
+    // 真实 hook 子进程把字面包装原文作为 prompt 送入（无传输壳）；候选集 raw
+    // 优先，宿主在 [字面轮, 普通 foo 排队轮] 候选集里必须领取字面轮的 envelope，
+    // 而不是被 unwrapped 候选带到普通 foo 轮。
+    const sessionId = 'e2e-pasted-literal-raw';
+    const turnLiteral = 'om_literal_turn';
+    const turnPlain = 'om_plain_turn';
+    const literal = '<pasted_content id="literal">\nfoo\n</pasted_content id="literal">';
+
+    const worker = new EventEmitter();
+    const send = vi.fn((message: unknown, callback?: (error?: Error | null) => void) => {
+      callback?.(null);
+    });
+    const ds = {
+      session: { sessionId, status: 'active', cliId: 'claude-code' },
+      worker: Object.assign(worker, { connected: true, killed: false, send }),
+      managedTurnOrigin: { turnId: turnLiteral, capability: CAPABILITY },
+      typeAheadPromptTurnIds: [turnPlain],
+      workerGeneration: 1,
+    } as unknown as DaemonSession;
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+
+    expect(writePromptContext(sessionId, turnLiteral, literal, 'ENV-LITERAL')).toBe('written');
+    expect(writePromptContext(sessionId, turnPlain, 'foo', 'ENV-PLAIN')).toBe('written');
+
+    const daemonRegistry = join(dataDir, 'dashboard-daemons');
+    mkdirSync(daemonRegistry, { recursive: true });
+    writeFileSync(join(daemonRegistry, `${APP_ID}.json`), JSON.stringify({
+      larkAppId: APP_ID, ipcPort: handle!.port, lastHeartbeat: Date.now(),
+    }));
+
+    const res = await runUserPromptHook({
+      homeDir,
+      dataDir,
+      sessionId,
+      ipcPort: handle!.port,
+      prompt: literal,
+    });
+    expect(res.status).toBe(0);
+    const out = JSON.parse(res.stdout) as { hookSpecificOutput: { additionalContext: string } };
+    expect(out.hookSpecificOutput.additionalContext).toBe('ENV-LITERAL');
+
+    const forwarded = send.mock.calls[0]?.[0] as {
+      fingerprint?: string;
+      keyCandidates?: Array<{ fingerprint: string }>;
+    };
+    expect(forwarded.fingerprint).toBe(fingerprintPromptText(literal));
+    expect(forwarded.keyCandidates?.map(c => c.fingerprint)).toEqual([
+      fingerprintPromptText(literal),
+      fingerprintPromptText('foo'),
+    ]);
+
+    removePromptContextDir(sessionId);
+  });
+
+  it('keeps a replayed consumed literal wrapper from consuming the later plain turn through the real hook', async () => {
+    // R4 复审 P2 完整序列（真实 hook 子进程 + 真实 IPC + store 墓碑）：
+    // 旧字面轮首次提交成功 → 普通 foo 轮成为当前轮 → 重放旧字面正文必须 miss
+    // （墓碑拦截 unwrapped 降级，hook 空输出）且不消费普通轮 → 普通轮真实提交成功。
+    const sessionId = 'e2e-pasted-replay';
+    const turnOld = 'om_old_literal';
+    const turnNew = 'om_new_plain';
+    const literal = '<pasted_content id="literal">\nfoo\n</pasted_content id="literal">';
+
+    const worker = new EventEmitter();
+    const send = vi.fn((message: unknown, callback?: (error?: Error | null) => void) => {
+      callback?.(null);
+    });
+    const ds = {
+      session: { sessionId, status: 'active', cliId: 'claude-code' },
+      worker: Object.assign(worker, { connected: true, killed: false, send }),
+      managedTurnOrigin: { turnId: turnOld, capability: CAPABILITY },
+      typeAheadPromptTurnIds: [],
+      workerGeneration: 1,
+    } as unknown as DaemonSession;
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+
+    const daemonRegistry = join(dataDir, 'dashboard-daemons');
+    mkdirSync(daemonRegistry, { recursive: true });
+    writeFileSync(join(daemonRegistry, `${APP_ID}.json`), JSON.stringify({
+      larkAppId: APP_ID, ipcPort: handle!.port, lastHeartbeat: Date.now(),
+    }));
+
+    // 1. 旧字面轮首次提交：raw 候选命中并消费。
+    expect(writePromptContext(sessionId, turnOld, literal, 'ENV-OLD-LITERAL')).toBe('written');
+    const first = await runUserPromptHook({
+      homeDir, dataDir, sessionId, ipcPort: handle!.port, prompt: literal,
+    });
+    expect(first.status).toBe(0);
+    expect(JSON.parse(first.stdout).hookSpecificOutput.additionalContext).toBe('ENV-OLD-LITERAL');
+
+    // 2. 普通 foo 轮接管（成为 managedTurnOrigin），写入自己的 sidecar。
+    (ds as { managedTurnOrigin: unknown }).managedTurnOrigin = { turnId: turnNew, capability: CAPABILITY };
+    expect(writePromptContext(sessionId, turnNew, 'foo', 'ENV-NEW-PLAIN')).toBe('written');
+
+    // 3. Up-arrow 重放旧字面正文：raw 身份已 spent（墓碑），候选降级被拦截 → 空输出。
+    const replay = await runUserPromptHook({
+      homeDir, dataDir, sessionId, ipcPort: handle!.port, prompt: literal,
+    });
+    expect(replay.status).toBe(0);
+    expect(replay.stdout).toBe('');
+
+    // 4. 普通轮自己的真实提交仍领取到自己的 envelope（未被重放消费）。
+    const plain = await runUserPromptHook({
+      homeDir, dataDir, sessionId, ipcPort: handle!.port, prompt: 'foo',
+    });
+    expect(plain.status).toBe(0);
+    expect(JSON.parse(plain.stdout).hookSpecificOutput.additionalContext).toBe('ENV-NEW-PLAIN');
+
+    removePromptContextDir(sessionId);
   });
 });

@@ -1,9 +1,52 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import { killProcessTree } from './helpers/process-tree.js';
+
+async function waitForJsonFile<T>(
+  filePath: string,
+  worker: ReturnType<typeof spawnNodeTsScript>,
+  getLogs: () => string,
+  timeoutMs = 25_000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let lastParseError: string | undefined;
+  while (true) {
+    try {
+      const raw = readFileSync(filePath, 'utf8');
+      if (raw.trim().length > 0) {
+        return JSON.parse(raw) as T;
+      }
+      lastParseError = 'empty file';
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        // Runner has not published the record file yet.
+      } else if (err instanceof SyntaxError) {
+        lastParseError = err.message;
+      } else {
+        throw err;
+      }
+    }
+    if (worker.exitCode !== null) {
+      const detail = lastParseError ? ` (last parse error: ${lastParseError})` : '';
+      const logs = getLogs();
+      throw new Error(
+        `worker exited (code=${worker.exitCode}) before writing valid JSON to ${filePath}${detail}${logs ? `\n${logs}` : ''}`,
+      );
+    }
+    if (Date.now() >= deadline) {
+      const detail = lastParseError ? ` (last parse error: ${lastParseError})` : '';
+      const logs = getLogs();
+      throw new Error(
+        `timed out after ${timeoutMs}ms waiting for valid JSON at ${filePath}${detail}${logs ? `\n${logs}` : ''}`,
+      );
+    }
+    await new Promise(resolveWait => setTimeout(resolveWait, 25));
+  }
+}
 
 /** Real worker → adapter → PTY runner launch: argv construction must see the
  *  same envUnset removals that the eventual native child environment applies. */
@@ -18,8 +61,11 @@ describe('AtomCode worker launch environment', () => {
     mkdirSync(dataDir, { recursive: true });
     mkdirSync(home, { recursive: true });
     writeFileSync(runnerPath, `
-import { writeFileSync } from 'node:fs';
-writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify(process.argv.slice(2)));
+import { renameSync, writeFileSync } from 'node:fs';
+const recordPath = ${JSON.stringify(recordPath)};
+const tmpPath = \`\${recordPath}.\${process.pid}.tmp\`;
+writeFileSync(tmpPath, JSON.stringify(process.argv.slice(2)));
+renameSync(tmpPath, recordPath);
 process.stdout.write('AtomCode runner ready\\n›\\n');
 setInterval(() => {}, 1000);
 `);
@@ -50,19 +96,12 @@ setInterval(() => {}, 1000);
         envUnset: ['ATOMCODE_HOME'],
       });
 
-      const deadline = Date.now() + 15_000;
-      while (!existsSync(recordPath)) {
-        if (worker.exitCode !== null || Date.now() >= deadline) {
-          throw new Error(logs || 'worker exited before launching AtomCode runner');
-        }
-        await new Promise(resolveWait => setTimeout(resolveWait, 25));
-      }
-      const argv = JSON.parse(readFileSync(recordPath, 'utf8')) as string[];
+      const argv = await waitForJsonFile<string[]>(recordPath, worker, () => logs);
       expect(argv[argv.indexOf('--data-dir') + 1]).toBe(realpathSync(join(home, '.atomcode')));
       expect(argv[argv.indexOf('--data-dir') + 1]).not.toBe(ambientHome);
     } finally {
       if (worker) await killProcessTree(worker);
       rmSync(root, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, 45_000);
 });

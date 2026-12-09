@@ -1,7 +1,7 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { DropdownMenu } from './dashboard-components.js';
-import { cliSearchTerms, fetchDetectedModels, mergeModelCandidates, modelSuggestionsForOption } from './bot-defaults.js';
+import { catalogModelLabels, cliSearchTerms, fetchDetectedModels, mergeModelCandidates, modelSuggestionsForOption, type ModelCapabilities } from './bot-defaults.js';
 import { ModelPickerField } from './field-controls.js';
 import { confirm } from './confirm-modal.js';
 import { t } from './ui.js';
@@ -52,6 +52,8 @@ type OnboardingPermission = {
   /** 提交后回读仍是草稿或状态未知；有值时不能显示已发布/已可使用。 */
   versionWarning?: string;
   scopeWarning?: string;
+  /** 事件订阅未能确认（订阅/回读失败，或 Lark 应用信息接口不返回事件订阅）；CLI 同样会打印。 */
+  eventWarning?: string;
   /** 与 ok 独立：权限/发版全绿也可能没写上 redirect 白名单（见服务端同名字段注释）。 */
   redirectConfigured?: boolean;
   redirectWarning?: string;
@@ -566,6 +568,9 @@ export function PermissionSummary(props: { job: OnboardingJob }): React.JSX.Elem
           <p className="hint-warn" data-onboarding-version-warning="">{permission.versionWarning}</p>
         ) : null}
         {permission.scopeWarning ? <p className="hint-warn">{permission.scopeWarning}</p> : null}
+        {permission.eventWarning ? (
+          <p className="hint-warn" data-onboarding-event-warning="">{permission.eventWarning}</p>
+        ) : null}
         <ApprovalDeferredNotice permission={permission} />
         <RedirectWarning permission={permission} />
       </>
@@ -852,7 +857,12 @@ function OnboardingForm(props: {
   );
   const modelDisabled = selectedCli?.gateway === 'ttadk' && selectedCli.acceptsModel === false;
   // live 探测当前 CLI 的可用模型（ttadk 网关项保持现状，只用静态建议列表）。
-  const [detectedModels, setDetectedModels] = useState<{ models: string[]; source: 'live' | 'static'; claudePickerReplace?: boolean } | null>(null);
+  const [detectedModels, setDetectedModels] = useState<{
+    models: string[];
+    source: 'live' | 'static';
+    modelCapabilities?: ModelCapabilities[];
+    claudePickerReplace?: boolean;
+  } | null>(null);
   const cliId = props.form.cliId;
   useEffect(() => {
     if (selectedCli?.gateway === 'ttadk') {
@@ -1099,6 +1109,7 @@ function OnboardingForm(props: {
             value={props.form.model}
             onChange={model => props.onFormChange({ ...props.form, model })}
             options={modelCandidates}
+            modelLabels={catalogModelLabels(modelCandidates, detectedModels?.modelCapabilities, props.form.cliId)}
             dataInput="ob-model"
             ariaLabel={t('botOnboarding.modelLabel')}
             defaultLabel={t('botDefaults.modelPickerDefault')}

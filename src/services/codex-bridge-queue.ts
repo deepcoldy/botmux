@@ -179,6 +179,12 @@ export interface CodexPendingTurn {
   transcriptStartTimeMs?: number;
   /** Exact native user record corroborated at the actual attribution edge. */
   nativeUserProof?: { uuid: string; hash: string; timestampMs: number };
+  /** The exact native user record uuid that bound/started this turn, stamped at
+   *  every user-record bind point (same value as `nativeUserProof.uuid`).
+   *  Observer seams that need the native record identity without reaching into
+   *  `nativeUserProof` read this field — e.g. the Antigravity transcript
+   *  consumption receipt prefix-matches it against the bound rollout path. */
+  userUuid?: string;
   /** Local observation time for a task_started-only provisional claim. Cleared
    *  once the fingerprinted user record corroborates the claim. */
   provisionalTaskStartedAtMs?: number;
@@ -838,6 +844,7 @@ export class CodexBridgeQueue {
       hash: createHash('sha256').update(ev.text).digest('hex'),
       timestampMs: ev.timestampMs,
     };
+    turn.userUuid = ev.uuid;
     if (turn.exactUserInputMatch === true && (prevExact !== true || turn.sourceSessionId !== prevSid)) {
       try { this.turnStartObserver?.(turn, { exactUserInputMatch: true }); } catch { /* observer only */ }
     }
@@ -1680,6 +1687,7 @@ export class CodexBridgeQueue {
           provisional.taskStartedRollbackAtMs = undefined;
           provisional.exactUserInputMatch = exactUserInputMatch;
           provisional.nativeUserProof = { uuid: ev.uuid, hash: createHash('sha256').update(ev.text).digest('hex'), timestampMs: ev.timestampMs };
+          provisional.userUuid = ev.uuid;
           if (!provisional.sourceSessionId && ev.sourceSessionId) {
             provisional.sourceSessionId = ev.sourceSessionId;
           }
@@ -1804,6 +1812,7 @@ export class CodexBridgeQueue {
         next!.nativeUserProof = !ev.cursorInputMarker || exactUserInputMatch
           ? { uuid: ev.uuid, hash: createHash('sha256').update(ev.text).digest('hex'), timestampMs: ev.timestampMs }
           : undefined;
+        next!.userUuid = ev.uuid;
         // Anchor the bridge-fallback suppression window to when the turn
         // ACTUALLY started processing (the transcript user event's
         // timestamp), not when the worker marked it. With type-ahead the

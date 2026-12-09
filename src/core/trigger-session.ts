@@ -1,3 +1,4 @@
+import { matchesOpeningTemplate, type ConnectorAgent } from './agent-template-selector.js';
 import { parseBotSteerDirective } from './bot-steer-directive.js';
 import { isHistoryInput } from '../utils/duty-steering.js';
 import { isDutyTurn, privateHistoryDeliveryContext } from '../utils/duty-turn.js';
@@ -26,6 +27,7 @@ import * as idempotencyStore from '../services/idempotency-store.js';
 import * as groupsStore from '../services/groups-store.js';
 import * as oncallStore from '../services/oncall-store.js';
 import { randomUUID } from 'node:crypto';
+import { creatorFactsFromTrustedCaller } from '../services/creator-birth.js';
 import { getBot, getStrictOwnerOpenId, ownerUnionIdVerdict, effectiveDefaultWorkingDir, LarkTransportDisabledError } from '../bot-registry.js';
 import { isNativeGatewayCoreProcess } from './runtime-mode.js';
 import { resolveSender, type ResolvedSender } from '../im/lark/identity-cache.js';
@@ -66,7 +68,7 @@ import { stagePendingRepoSetup } from './pending-repo-journal.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
 import { cliLaunchAcceptsReasoningEffort } from '../services/codex-reasoning-effort.js';
 import { allowsTaskModelOverride } from './launch-model-capability.js';
-import { selectEntryAgent, type EntryAgent } from './entry-agent.js';
+import { selectEntryAgent } from './entry-agent.js';
 import { resolveEntryAgent } from './resolve-entry-agent.js';
 import { sessionCliPathOverride } from './cli-selection-snapshot.js';
 import { entryCreationKey } from './thread-delivery-key.js';
@@ -83,7 +85,7 @@ export interface TriggerSessionDeps {
   verifiedUserWebhook?: boolean;
   webhookCredentialProof?: string;
   /** Supplied by the host-only connector dispatch route; read only when opening a session. */
-  connectorAgent?: EntryAgent;
+  connectorAgent?: ConnectorAgent;
   /** Admission of a request's `runAs` person for a chat. Supplied by the trusted
    *  host IPC route only; a request carrying `runAs` is refused without it. */
   resolveRunAs?: (chatId: string, runAs: string) => Promise<RunAsResolution>;
@@ -93,6 +95,11 @@ export interface TriggerSessionDeps {
  * public TriggerRequest schema: an untrusted connector must not choose a turn
  * identity that participates in durable delivery reconciliation. */
 export interface TriggerSessionInternalOptions {
+  /** Receiver-app identity observed by a trusted ingress (e.g. Lark history),
+   * never read from TriggerRequest/envelope or borrowed from a session owner. */
+  authenticatedCreator?: { larkAppId: string; openId: string; senderType?: 'user' | 'bot'; evidenceId?: string };
+  /** Receiver-internal warning for an otherwise permitted unproved birth. */
+  creatorBirthAlarm?: string;
   /** Text entered by the authenticated operator, delivered as native user input. */
   operatorMessage?: string;
   operatorAttachments?: LarkAttachment[];
@@ -1272,6 +1279,10 @@ async function triggerSessionTurnAdmitted(
   deps: TriggerSessionDeps,
   internal?: TriggerSessionInternalOptions,
 ): Promise<TriggerResponse> {
+  if (internal?.authenticatedCreator && (internal.authenticatedCreator.larkAppId !== deps.larkAppId
+    || !/^ou_[A-Za-z0-9_-]+$/.test(internal.authenticatedCreator.openId))) {
+    return { ok: false, errorCode: 'bad_request', error: 'creator identity must belong to the receiving app' };
+  }
   const proof = deps.webhookCredentialProof;
   if (!proof || !deps.verifiedUserWebhook || !req.runAs || !capabilityOn(getBot(deps.larkAppId).config.triggerUserAuth, 'bytecloud')) {
     return dispatchSessionTurn(req, deps, internal);
@@ -1288,14 +1299,18 @@ async function triggerSessionTurnAdmitted(
 }
 
 function resolveTriggerOpeningAgent(
-  rule: EntryAgent | undefined, chatId: string | undefined,
+  rule: ConnectorAgent | undefined, chatId: string | undefined,
   bot: ReturnType<typeof getBot>['config'], options: TriggerRequest['options'],
 ) {
   let cliLaunchSnapshot;
   try {
-    const agent = rule && selectEntryAgent(rule, chatId);
+    if (rule?.kind === 'template-replay-only') throw new Error('Unknown Agent alias for this connector');
+    const agent = rule?.kind === 'explicit-template'
+      ? { kind: 'template' as const, agentId: rule.agentId }
+      : rule && selectEntryAgent(rule, chatId);
     if (agent) {
       cliLaunchSnapshot = resolveEntryAgent(agent);
+      if (rule?.kind === 'explicit-template') cliLaunchSnapshot.entryAlias = rule.alias;
       assertEntryAgentBackend(bot, cliLaunchSnapshot.cliId);
     }
   } catch (error) {
@@ -1620,6 +1635,9 @@ async function dispatchSessionTurn(
       idempotencyTakeover = hit;
     }
   }
+  if (deps.connectorAgent?.kind === 'template-replay-only') {
+    return { ok: false, errorCode: 'bad_request', error: 'Unknown Agent alias for this connector' };
+  }
 
   // ── Turn-level idempotency (follow-up async append; validator guarantees the
   // shape: target.sessionId set, asyncReturnSessionId, no wait/dryRun, and
@@ -1892,7 +1910,14 @@ async function dispatchSessionTurn(
     ds = deps.activeSessions.get(sessionKey(chatId, larkAppId));
   }
 
+  const templateConflict = (session: DaemonSession['session']): TriggerResponse | undefined => {
+    if (deps.connectorAgent?.kind === 'explicit-template' && !matchesOpeningTemplate(session, deps.connectorAgent)) {
+      return { ok: false, errorCode: 'agent_template_conflict', error: 'Session uses another Agent template. Start a new topic.' };
+    }
+  };
   if (dryRun) {
+    const conflict = ds && templateConflict(ds.session);
+    if (conflict) return conflict;
     return {
       ok: true,
       triggerId,
@@ -1930,6 +1955,8 @@ async function dispatchSessionTurn(
       : runAsPerson;
     if (ownerOpenId && getStrictOwnerOpenId(larkAppId) !== owner?.openId) return ownerUnresolved();
     const checkExistingRunnable = (): TriggerResponse | undefined => {
+      const conflict = templateConflict(target.session);
+      if (conflict) return conflict;
       const policyError = webhookPolicyError(target);
       if (policyError) return policyError;
       // Ownership guard (PR #597): the target must still be the live, registered
@@ -2617,6 +2644,12 @@ async function dispatchSessionTurn(
     const current = deps.activeSessions.get(key);
     if (current) return { kind: 'existing' as const, ds: current };
 
+    const creatorFacts = creatorFactsFromTrustedCaller(larkAppId, internal?.authenticatedCreator ? {
+      requestLarkAppId: internal.authenticatedCreator.larkAppId, requestUserOpenId: internal.authenticatedCreator.openId,
+      senderType: internal.authenticatedCreator.senderType,
+    } : undefined, internal?.authenticatedCreator?.evidenceId ?? triggerId, 'listener_history');
+    // source=http already freezes an unknown birth. Do not widen the legacy
+    // constructor wire with redundant flags or undefined internal fields.
     const opening = seededOpening ?? resolveTriggerOpeningAgent(deps.connectorAgent, routingChatId, bot.config, req.options);
     if (opening.kind === 'invalid') return opening;
     const { cliLaunchSnapshot, openingCliId, acceptsTaskOverride } = opening;
@@ -2631,11 +2664,15 @@ async function dispatchSessionTurn(
       webhookEntry: cliLaunchSnapshot && req.source.type === 'webhook' && req.source.connectorId
         ? { connectorId: req.source.connectorId, groupChatId: routingChatId }
         : undefined,
+      ...(creatorFacts ? { creatorFacts } : {}),
+      ...(internal?.creatorBirthAlarm ? { creatorBirthAlarm: internal.creatorBirthAlarm } : {}),
     });
     if (internal?.messageListenerAutoClose) session.messageListenerAutoClose = true;
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
     session.larkAppId = larkAppId;
+    // Birth only: subsequent callers never replace the original initiator.
+    session.creatorOpenId = internal?.authenticatedCreator?.openId;
     session.scope = scope;
     if (shouldOpenOwnTopic && topicMessage === null) session.externalTriggerTopicless = true;
     if (requestedHeadlessId) {
@@ -2739,7 +2776,7 @@ async function dispatchSessionTurn(
   // Human opening turns may be preparing their first session under this lock.
   // Release both locks before dispatch or wait-for-output on the same topic.
   const sharedWebhookAnchor = req.source.type === 'webhook' && !httpVirtual
-    && (deps.connectorAgent || bot.config.feishuMentionAgent);
+    && (deps.connectorAgent || bot.config.feishuMentionAgent || bot.config.agentAliases?.length);
   const claim = sharedWebhookAnchor
     ? await withActiveSessionKeyLock(deps.activeSessions, entryCreationKey(larkAppId, anchor), claimOwner)
     : await claimOwner();

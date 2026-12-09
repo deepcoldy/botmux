@@ -171,7 +171,10 @@ export function wecomProfilePatch(operation: string, body: any, current?: WecomB
   if (operation === 'working-dir-mode') {
     return {
       workingDirectory: b.workingDir,
-      botConfig: { defaultWorkingDir: b.workingDir, defaultWorkingDirAutoWorktree: b.autoWorktree },
+      botConfig: {
+        defaultWorkingDir: b.workingDir, defaultWorkingDirAutoWorktree: b.autoWorktree,
+        ...(b.autoWorktreeNotify !== undefined ? { defaultWorkingDirAutoWorktreeNotify: b.autoWorktreeNotify } : {}),
+      },
     };
   }
   if (operation === 'role') return { role: { content: b.role, injectMode: b.injectMode } };
@@ -196,6 +199,8 @@ export function wecomProfilePatch(operation: string, body: any, current?: WecomB
     'launch-shell': 'launchShell',
     'prompt-injection': 'promptInjection',
     'no-progress-notify': 'noProgressNotify',
+    // Lives in the connection's message settings; the server files it there (dashboard/wecom/config.ts).
+    'reply-delivery': 'replyDelivery',
   };
   const key = fields[operation];
   if (key) return { botConfig: { [key]: b[key] } };

@@ -2,6 +2,7 @@ import type { DaemonSession } from './types.js';
 import type { ScheduledTask } from '../types.js';
 import { logger } from '../utils/logger.js';
 import * as sessionStore from '../services/session-store.js';
+import { authorizationContinuationHolds } from './external-authorization-lifecycle.js';
 
 /** Worker → daemon terminal error code: a hidden schedule run's CLI never
  *  recorded the prompt it was started with, so the run never executed (#1607). */
@@ -34,11 +35,11 @@ export function noteDeferredScheduleRunFailure(
   }
 }
 
-/** A scheduled turn still held by the runtime gate cannot become accepted after
- * its worker has exited. Settle that exact parked run immediately rather than
- * leaving it until the handoff timeout. Accepted turns and unrelated waiting
- * sessions do not take this exit. The scheduler settlement is idempotent, so
- * duplicate session run indexes and repeated exit edges remain single-shot. */
+/** A scheduled turn still held before worker acceptance cannot become accepted
+ * after its worker has exited. Settle that exact parked run immediately rather
+ * than leaving it until the deferred-run timeout. Accepted turns and unrelated
+ * waiting sessions do not take this exit. The scheduler settlement is idempotent,
+ * so duplicate session run indexes and repeated exit edges remain single-shot. */
 export function settleHeldScheduleRunsOnWorkerExit(
   session: Pick<DaemonSession['session'], 'scheduledRun' | 'scheduledRuns' | 'queuedActivationTail'>,
   larkAppId: string,
@@ -72,7 +73,7 @@ export function settleHeldScheduleRunsOnWorkerExit(
     if (deps.settle(
       run.taskId,
       run.runId,
-      'scheduled turn worker exited while the TRAE runtime handoff was still waiting',
+      'scheduled turn worker exited before its queued input was accepted',
       larkAppId,
     )) settled += 1;
   }
@@ -388,6 +389,9 @@ export async function settleDeferredScheduleRun(
   }
   const rootMessageId = deps.reconcile(ds);
   if (rootMessageId) return { action: 'materialized', rootMessageId };
+  // Reconciliation/materialization wins. Only an otherwise unmaterialized run
+  // is retained while its authorized continuation still needs this session.
+  if (authorizationContinuationHolds(ds)) return { action: 'ignored' };
   const result = await deps.closeSession(ds.session.sessionId);
   if (!result.ok) {
     return { action: 'close_refused', ...(result.error ? { error: result.error } : {}) };

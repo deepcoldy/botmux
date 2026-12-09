@@ -14,12 +14,21 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 // ─── Mock external modules ──────────────────────────────────────────────────
 
-vi.mock('node:fs', () => ({
-  existsSync: vi.fn(() => true),
-  readFileSync: vi.fn(() => '{}'),
-  statSync: vi.fn(() => ({ isDirectory: () => true })),
-  writeFileSync: vi.fn(),
-}));
+// Spread the real module first: the import graph now reaches qoder-isolated-home
+// (via adapters/cli/read-isolation.js), which reads `node:fs` constants at
+// module eval. A factory returning only the four fakes would make Vitest throw
+// "No constants export is defined on the node:fs mock" at load. The four
+// methods this suite isolates keep their deterministic fakes.
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    existsSync: vi.fn(() => true),
+    readFileSync: vi.fn(() => '{}'),
+    statSync: vi.fn(() => ({ isDirectory: () => true })),
+    writeFileSync: vi.fn(),
+  };
+});
 
 vi.mock('../src/config.js', () => ({
   config: {

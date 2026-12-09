@@ -8,6 +8,7 @@ import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
 import { store } from './store.js';
 import {
   updateResponseNeedsRestart,
+  hasDashboardVersionData,
   pollUpdateStatus,
   classifyOtherUpdate,
   observedInstallCompleted,
@@ -24,6 +25,7 @@ import { SETTINGS_SECTIONS, type SettingsSection } from './settings-sections.js'
 import { PromptCacheEditor } from './prompt-cache-editor.js';
 import { readPromptCacheConfig, resolvePromptCachePolicy, type PromptCacheConfig } from '../../services/prompt-cache-policy.js';
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
+import { ExecutionConcurrencyEditor } from './execution-concurrency-editor.js';
 import { readProviderRecoveryConfig, type ProviderRecoveryConfig } from '../../services/provider-recovery-policy.js';
 import { confirm } from './confirm-modal.js';
 import { toast } from './toast.js';
@@ -45,9 +47,13 @@ interface MaintenanceCfg { autoUpdate?: MaintenanceTaskCfg; autoRestart?: Mainte
 interface DashboardSettings {
   groupNamePrefix: string;
   groupOwnerNotice: boolean;
+  /** Machine-wide default for the #4583 bot-to-bot serial queue (default ON). */
+  botToBotSerialInput: boolean;
   worktreeRoot: string;
   larkOpenApiBaseUrls: { feishu: string; lark: string };
   publicReadOnly: boolean;
+  /** Default-OFF: local TCP peers (loopback / host NIC addresses) auto-owner. */
+  trustLocalPeer: boolean;
   openTerminalInFeishu: boolean;
   taskProgressInCard?: boolean;
   taskProgressMinSteps?: number;
@@ -131,6 +137,7 @@ interface DashboardSettings {
   whiteboard: { enabled: boolean };
   workflow: { enabled: boolean; nodeExecutor: 'ephemeral' | 'bot'; handoffIdentity: boolean };
   sessionCleanup: { archiveCodex?: boolean; enabled: boolean; olderThanHours: IdleCleanupHours; intervalMinutes: number };
+  executionConcurrency: import('../../core/execution-capacity-policy.js').ExecutionConcurrencyConfig | null;
   promptCache: PromptCacheConfig | null;
   providerRecovery: ProviderRecoveryConfig | null;
   multiTopic: { enabled: boolean; taskTreeCard: boolean };
@@ -165,8 +172,8 @@ interface InstallEntry { binPath: string; root: string; kind: InstallKind }
 interface NodeCheck { version: string; major: number; required: number; ok: boolean }
 interface CliRuntimeUpdateStatus {
   cliId: 'codex';
-  runtimeId: string;
-  displayName: string;
+  runtimeId?: string;
+  displayName?: string;
   binPath: string;
   provider: 'internal' | 'auto' | 'self' | 'npm';
   managed: boolean;
@@ -242,12 +249,15 @@ export function parseSettings(s: any): DashboardSettings {
     groupNamePrefix: typeof s?.groupNamePrefix === 'string' ? s.groupNamePrefix : '',
     // default ON — only an explicit persisted false disables (server snapshot)
     groupOwnerNotice: s?.groupOwnerNotice !== false,
+    // default ON — only an explicit persisted false disables (server snapshot)
+    botToBotSerialInput: s?.botToBotSerialInput !== false,
     worktreeRoot: typeof s?.worktreeRoot === 'string' ? s.worktreeRoot : '',
     larkOpenApiBaseUrls: {
       feishu: typeof s?.larkOpenApiBaseUrls?.feishu === 'string' ? s.larkOpenApiBaseUrls.feishu : '',
       lark: typeof s?.larkOpenApiBaseUrls?.lark === 'string' ? s.larkOpenApiBaseUrls.lark : '',
     },
     publicReadOnly: s?.publicReadOnly === true,
+    trustLocalPeer: s?.trustLocalPeer === true,
     openTerminalInFeishu: s?.openTerminalInFeishu === true,
     taskProgressInCard: s?.taskProgressInCard === true,
     taskProgressMinSteps: typeof s?.taskProgressMinSteps === 'number'
@@ -350,6 +360,8 @@ export function parseSettings(s: any): DashboardSettings {
         ? Math.floor(s.sessionCleanup.intervalMinutes)
         : 60,
     },
+    executionConcurrency: s?.executionConcurrency && typeof s.executionConcurrency === 'object'
+      ? s.executionConcurrency as import('../../core/execution-capacity-policy.js').ExecutionConcurrencyConfig : null,
     promptCache: readPromptCacheConfig(s?.promptCache) ?? null,
     providerRecovery: readProviderRecoveryConfig(s?.providerRecovery) ?? null,
     multiTopic: { enabled: s?.multiTopic?.enabled !== false, taskTreeCard: s?.multiTopic?.taskTreeCard === true },
@@ -459,6 +471,11 @@ export function SettingsPage() {
         setUpStatusError(message ?? `HTTP ${r.status}`);
         return;
       }
+      if (!hasDashboardVersionData(body)) {
+        setUpStatus(null);
+        setUpStatusError(tr('update.invalidStatusResponse'));
+        return;
+      }
       setUpStatus(body as UpdateStatus);
       setUpStatusError(null);
     } catch (e) {
@@ -466,7 +483,7 @@ export function SettingsPage() {
       setUpStatus(null);
       setUpStatusError(e instanceof Error ? e.message : String(e));
     }
-  }, []);
+  }, [tr]);
 
   const fetchAutostart = useCallback(async () => {
     setAutostartLoading(true);
@@ -979,7 +996,7 @@ export function SettingsBody(props: {
   const autoUpdateDisabled = !canWrite || settings.localDevInstall || !settings.autoUpdateSupported;
   const autoRestartDisabled = !canWrite || settings.maintenance.autoUpdate?.enabled !== true;
 
-  const saveBoolean = (key: 'groupOwnerNotice' | 'publicReadOnly' | 'openTerminalInFeishu' | 'taskProgressInCard' | 'enableLocalCliOpen' | 'chatBotDiscovery' | 'codexRpcInput' | 'autoUpgradeCodexSessions' | 'terminalEffortWriteback' | 'reapOrphanTmuxServers' | 'tmuxOrphanSessionSweep' | 'tmuxOrphanSessionBareWrapperKill' | 'bypassCodexHookTrust' | 'hideCodexRateLimitModelNudge' | 'cardBrandLabel' | 'modelQueueNotify' | 'stuckCardInitiatorKeys' | 'noVisibleOutputHint' | 'crossPrincipalInterruption' | 'remoteAccess', value: boolean) => {
+  const saveBoolean = (key: 'groupOwnerNotice' | 'botToBotSerialInput' | 'publicReadOnly' | 'trustLocalPeer' | 'openTerminalInFeishu' | 'taskProgressInCard' | 'enableLocalCliOpen' | 'chatBotDiscovery' | 'codexRpcInput' | 'autoUpgradeCodexSessions' | 'terminalEffortWriteback' | 'reapOrphanTmuxServers' | 'tmuxOrphanSessionSweep' | 'tmuxOrphanSessionBareWrapperKill' | 'bypassCodexHookTrust' | 'hideCodexRateLimitModelNudge' | 'cardBrandLabel' | 'modelQueueNotify' | 'stuckCardInitiatorKeys' | 'noVisibleOutputHint' | 'crossPrincipalInterruption' | 'remoteAccess', value: boolean) => {
     void props.onSave(key, { [key]: value }, s => ({ ...s, [key]: value }));
   };
   const saveHerdrTraexPlugin = (patch: Partial<Pick<DashboardSettings['herdrTraexPlugin'], 'enabled' | 'source' | 'ref'>>) => {
@@ -1044,6 +1061,14 @@ export function SettingsBody(props: {
             checked={settings.publicReadOnly}
             disabled={dis || savingKey === 'publicReadOnly'}
             onChange={value => saveBoolean('publicReadOnly', value)}
+          />
+          <ToggleRow
+            title={tr('settings.trustLocalPeer')}
+            help={tr('settings.trustLocalPeerHelp')}
+            checked={settings.trustLocalPeer}
+            disabled={dis || savingKey === 'trustLocalPeer'}
+            dataAction="toggle-trust-local-peer"
+            onChange={value => saveBoolean('trustLocalPeer', value)}
           />
           {bound ? (
             <ToggleRow
@@ -1188,6 +1213,16 @@ export function SettingsBody(props: {
             disabled={dis || savingKey === 'groupOwnerNotice'}
             dataAction="toggle-group-owner-notice"
             onChange={value => saveBoolean('groupOwnerNotice', value)}
+          />
+        </SettingsBlock>
+        <SettingsBlock id="settings-bot-to-bot" title={tr('settings.sectionBotToBot')}>
+          <ToggleRow
+            title={tr('settings.botToBotSerialInput')}
+            help={tr('settings.botToBotSerialInputHelp')}
+            checked={settings.botToBotSerialInput}
+            disabled={dis || savingKey === 'botToBotSerialInput'}
+            dataAction="toggle-bot-to-bot-serial-input"
+            onChange={value => saveBoolean('botToBotSerialInput', value)}
           />
         </SettingsBlock>
         <SettingsBlock id="settings-experimental" title={tr('settings.sectionExperimental')}>
@@ -1474,8 +1509,16 @@ export function SettingsBody(props: {
             onSave={next => props.onSave('providerRecovery', { providerRecovery: next }, s => ({ ...s, providerRecovery: next }))}
           />
         </SettingsBlock>
+        <SettingsBlock id="settings-execution-concurrency" title={tr('settings.sectionExecutionConcurrency')}>
+          <p className="settings-help">{tr('settings.executionConcurrencyNote')}</p>
+          <ExecutionConcurrencyEditor
+            scope="global"
+            value={settings.executionConcurrency}
+            disabled={dis || savingKey === 'executionConcurrency'}
+            onSave={next => props.onSave('executionConcurrency', { executionConcurrency: next }, s => ({ ...s, executionConcurrency: next }))}
+          />
+        </SettingsBlock>
       </SettingsGroup>
-      {/* 表格型区块：不进上面的瀑布流窄栏，单独一组占满宽度。 */}
       <SettingsGroup className="settings-group-session-env">
         <SettingsBlock id="settings-session-env" title={tr('sessionEnv.sectionTitle')}>
           <SessionEnvEditor scope={GLOBAL_SESSION_ENV_SCOPE} />
@@ -2915,9 +2958,9 @@ export function CliRuntimeUpdates(props: { entries: CliRuntimeUpdateStatus[] }) 
       <strong>{tr('update.runtimeTitle')}</strong>
       <ul>
         {props.entries.map(entry => (
-          <li key={`${entry.runtimeId}:${entry.binPath}`} className={entry.updateAvailable ? 'is-behind' : ''}>
+          <li key={`${entry.runtimeId ?? entry.cliId}:${entry.binPath}`} className={entry.updateAvailable ? 'is-behind' : ''}>
             <div className="cli-runtime-update-head">
-              <span>{entry.displayName}</span>
+              <span>{entry.displayName ?? entry.cliId}</span>
               {entry.updateAvailable && entry.latest ? (
                 <span className="update-badge update-badge-new">
                   {tr('update.runtimeAvailable', { current: entry.current ?? '?', latest: entry.latest })}

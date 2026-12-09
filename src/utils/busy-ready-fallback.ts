@@ -97,3 +97,100 @@ export class BusyReadyFallbackGate {
 function vetoed(o: BusyProbeObservation): boolean {
   return o.sessionStateBusy || o.transcriptTurnOpen;
 }
+
+export interface FrozenCliEscalationThresholds {
+  cooldownMs: number;
+  /**
+   * Minimum wall-clock an accepted write must stay at the frozen revision
+   * before escalation is allowed. A healthy but temporarily quiet turn (long
+   * model/tool pause with a static TUI) can show zero PTY bytes for tens of
+   * seconds; any screen revision resets the episode immediately, and this bound
+   * keeps the escalation from firing inside that plausible quiet stretch.
+   * 0 disables the extra bound (unit fixtures with compressed clocks).
+   */
+  writeQuietMs?: number;
+}
+
+/** A repeated fallback after an unanswered write disproves the stale-glyph hypothesis. */
+export class FrozenCliEscalationTracker {
+  private lastForcedRevision: number | null = null;
+  private unconfirmedWritesAfterForce = 0;
+  private lastEscalatedAt: number | null = null;
+  private lastWriteAt: number | null = null;
+  private lastForcedAt: number | null = null;
+
+  constructor(private readonly thresholds: () => FrozenCliEscalationThresholds = () => ({ cooldownMs: 120_000 })) {}
+
+  observeScreenRevision(screenRevision: number): void {
+    if (this.lastForcedRevision !== null && screenRevision !== this.lastForcedRevision) this.reset();
+  }
+
+  recordForcedReady(screenRevision: number, now: number = Date.now()): void {
+    this.lastForcedRevision = screenRevision;
+    this.unconfirmedWritesAfterForce = 0;
+    this.lastWriteAt = null;
+    this.lastForcedAt = now;
+  }
+
+  recordInputWrite(screenRevision: number, now: number = Date.now()): void {
+    this.observeScreenRevision(screenRevision);
+    if (this.lastForcedRevision !== null && screenRevision === this.lastForcedRevision) {
+      this.unconfirmedWritesAfterForce += 1;
+      this.lastWriteAt = now;
+    }
+  }
+
+  /** True while a first forced-ready episode is armed and awaiting the repeated cycle. */
+  hasArmedEpisode(): boolean {
+    return this.lastForcedRevision !== null;
+  }
+
+  /**
+   * Decide the repeated-force escalation at one fallback tick.
+   *  - `escalate`: evidence is ripe and the cooldown allows; the episode is
+   *    consumed (cooldown armed).
+   *  - `wait`: the same frozen revision still has an unanswered write, but the
+   *    post-write quiet bound has not elapsed or a structured turn is active.
+   *    The caller keeps the probe chain alive and must NOT release prompt-ready
+   *    or re-arm the episode.
+   *  - `none`: escalation conditions are not met (no armed episode, revision
+   *    moved, no write, or cooldown active); the caller takes the normal
+   *    second-fallback path.
+   */
+  escalationDecision(screenRevision: number, now: number, activity: {
+    activeTurn?: boolean;
+    activityAtMs?: number;
+  } = {}): 'escalate' | 'wait' | 'none' {
+    this.observeScreenRevision(screenRevision);
+    const episodeStartedAt = this.lastWriteAt ?? this.lastForcedAt;
+    if (episodeStartedAt !== null && (activity.activityAtMs ?? 0) > episodeStartedAt) {
+      // Any structured transcript/bridge activity after the first release or
+      // accepted write proves the CLI advanced. It is not a frozen process.
+      this.reset();
+      return 'none';
+    }
+    if (this.lastForcedRevision === null || screenRevision !== this.lastForcedRevision
+      || this.unconfirmedWritesAfterForce < 1) return 'none';
+    if (activity.activeTurn) return 'wait';
+    if (this.lastEscalatedAt !== null && now - this.lastEscalatedAt < this.thresholds().cooldownMs) return 'none';
+    const writeQuietMs = this.thresholds().writeQuietMs ?? 0;
+    if (writeQuietMs > 0 && this.lastWriteAt !== null && now - this.lastWriteAt < writeQuietMs) return 'wait';
+    this.lastEscalatedAt = now;
+    this.reset();
+    return 'escalate';
+  }
+
+  /** Back-compat boolean wrapper for callers/tests that only need the fire decision. */
+  shouldEscalateOnRepeatedForce(screenRevision: number, now: number): boolean {
+    return this.escalationDecision(screenRevision, now) === 'escalate';
+  }
+
+  /** A screen recovery clears the episode, but only a new CLI lifetime clears the cooldown. */
+  reset(clearCooldown = false): void {
+    this.lastForcedRevision = null;
+    this.unconfirmedWritesAfterForce = 0;
+    this.lastWriteAt = null;
+    this.lastForcedAt = null;
+    if (clearCooldown) this.lastEscalatedAt = null;
+  }
+}

@@ -84,13 +84,19 @@ export const PERMISSION_DENY_KEY = 'deny';
 /** hook 发起的权限确认卡（兼容旧版 2 选项 `allow/deny` 与新版 3 选项 `allow/allow_always/deny`，
  *  区别于 AskUserQuestion 提问卡和显式 botmux ask）。
  *  提问卡的选项没有独立 key 时用 label 充当，可能恰好是 allow / deny；权限卡总是关掉自定义输入。 */
-export function isHookPermissionAsk(ask: { originKind?: string; questions: ReadonlyArray<AskQuestion> }): boolean {
-  if (ask.originKind !== 'hook' || ask.questions.length !== 1 || ask.questions[0]!.allowCustom !== false) {
+export function isHookPermissionAsk(ask: { originKind?: string; permissionRequest?: boolean; questions: ReadonlyArray<AskQuestion> }): boolean {
+  if (ask.permissionRequest === false || ask.originKind !== 'hook' || ask.questions.length !== 1 || ask.questions[0]!.allowCustom !== false) {
     return false;
   }
   const keys = ask.questions[0]!.options.map(o => o.key).join('\n');
   return keys === `${PERMISSION_ALLOW_KEY}\n${PERMISSION_DENY_KEY}`
     || keys === `${PERMISSION_ALLOW_KEY}\n${PERMISSION_ALLOW_ALWAYS_KEY}\n${PERMISSION_DENY_KEY}`;
+}
+
+/** Any card whose Allow answer authorizes a real operation. Delivery policy is
+ * shared by hook permission prompts and Codex App's native-permission cards. */
+export function isPermissionApprovalAsk(ask: { originKind?: string; questions: ReadonlyArray<AskQuestion> }): boolean {
+  return ask.originKind === 'native-permission' || isHookPermissionAsk(ask);
 }
 
 /** 带「允许，以后本 Bot 自动允许」选项的 hook 权限确认卡（需要独立卡片承接终态「关闭自动允许」按钮）。 */

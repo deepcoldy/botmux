@@ -253,10 +253,11 @@ describe('bot-config store', () => {
   });
 
   it('does not apply the cliConfigDir generation gate to CLIs that do not support config dir', async () => {
-    const { store } = await loaded({ cliId: 'codex', model: 'opus' });
+    // Codex now honors cliConfigDir (CODEX_HOME); relay remains an unsupported CLI.
+    const { store } = await loaded({ cliId: 'relay', model: 'opus' });
     const model = store.findConfigField('model')!;
     const r = await store.applyConfigField('app_default', model, 'gpt-5', {
-      selectionKey: 'codex',
+      selectionKey: 'relay',
       cliConfigDir: '/profiles/whatever',
       requirePickerModelChoice: true,
     });
@@ -1235,6 +1236,26 @@ describe('bot-config store', () => {
     expect(readConfig().noProgressNotify).toBeUndefined();
   });
 
+  it('stores a per-bot executionConcurrency override, cold-loads it and rejects invalid limits', async () => {
+    const { store, registry } = await loaded();
+    const spec = store.findConfigField('executionConcurrency')!;
+    expect(spec).toMatchObject({ kind: 'json', effect: 'immediate', clearable: true });
+    const value = { enabled: true, defaultPerInitiator: 2, totalPerBot: 3,
+      perInitiator: { ou_capacity: 1, ou_unlimited: 'unlimited' as const }, maxQueuedSessions: 10 };
+    const parsed = store.coerceConfigValue(spec, JSON.stringify(value));
+    expect(parsed).toEqual({ ok: true, value });
+    if (!parsed.ok) throw new Error(parsed.reason);
+    expect(await store.applyConfigField('app_default', spec, parsed.value)).toMatchObject({ ok: true });
+    expect(registry.getBot('app_default').config.executionConcurrency).toEqual(value);
+    expect(readConfig().executionConcurrency).toEqual(value);
+    const cold = await freshModules();
+    cold.registry.loadBotConfigs().forEach((config: any) => cold.registry.registerBot(config));
+    expect(cold.registry.getBot('app_default').config.executionConcurrency).toEqual(value);
+    expect(store.coerceConfigValue(spec, JSON.stringify({ enabled: true, totalPerBot: -1 })).ok).toBe(false);
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
+    expect(readConfig().executionConcurrency).toBeUndefined();
+  });
+
   it('stores a per-bot providerRecovery override, survives a reload, rejects bad values and unsets', async () => {
     const { store, registry } = await loaded();
     const spec = store.findConfigField('providerRecovery')!;
@@ -1254,6 +1275,29 @@ describe('bot-config store', () => {
     if (!bad.ok) expect(bad.reason).toMatch(/^invalid_provider_recovery: /);
     expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
     expect(readConfig().providerRecovery).toBeUndefined();
+  });
+
+  it('stores a per-bot idleAutoCompact default, survives a reload, rejects bad values and unsets', async () => {
+    const { store, registry } = await loaded();
+    const spec = store.findConfigField('idleAutoCompact')!;
+    expect(spec).toMatchObject({ kind: 'json', effect: 'immediate', clearable: true });
+    const value = { enabled: true, minutes: 50, notify: 'compacted' };
+    const parsed = store.coerceConfigValue(spec, JSON.stringify(value));
+    expect(parsed).toEqual({ ok: true, value });
+    if (!parsed.ok) throw new Error(parsed.reason);
+    expect(await store.applyConfigField('app_default', spec, parsed.value)).toMatchObject({ ok: true });
+    expect(registry.getBot('app_default').config.idleAutoCompact).toEqual(value);
+    expect(readConfig().idleAutoCompact).toEqual(value);
+    const cold = await freshModules();
+    cold.registry.loadBotConfigs().forEach((c: any) => cold.registry.registerBot(c));
+    expect(cold.registry.getBot('app_default').config.idleAutoCompact).toEqual(value);
+    for (const badValue of [{ minutes: 60 }, { notify: 'some' }, { enabled: 'yes' }, { minContextTokens: 1 }]) {
+      const bad = store.coerceConfigValue(spec, JSON.stringify(badValue));
+      expect(bad.ok).toBe(false);
+      if (!bad.ok) expect(bad.reason).toMatch(/^invalid_idle_auto_compact: /);
+    }
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
+    expect(readConfig().idleAutoCompact).toBeUndefined();
   });
 
   it('keeps CLI progress notices and prompt-cache configuration independent across reload and unset', async () => {
@@ -1479,6 +1523,32 @@ describe('bot-config store', () => {
     expect(snapshot.ok && snapshot.rows.find(field => field.key === 'archiveCodex')?.value).toBe('inherit');
     const [invalid] = registry.parseBotConfigsFromText(JSON.stringify([{ ...readConfig(), archiveCodex: 'false' }]));
     expect(invalid.archiveCodex).toBeUndefined();
+  });
+
+  it('botToBotSerialInput tri-state round-trips through /botconfig and unset restores inherit', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('botToBotSerialInput')!;
+    expect(spec.key).toBe('botToBotSerialInput');
+    expect(spec.effect).toBe('immediate');
+    // The field is a tri-state override of a default-ON global: both explicit
+    // booleans persist as-is (true pins serial even though the built-in default
+    // is on), unlike a default-OFF boolean where false would be dropped.
+    for (const enabled of [true, false]) {
+      expect((await store.applyConfigField('app_default', spec, enabled)).ok).toBe(true);
+      expect(readConfig().botToBotSerialInput).toBe(enabled);
+      expect(registry.getBot('app_default').config.botToBotSerialInput).toBe(enabled);
+      const [reloaded] = registry.parseBotConfigsFromText(readFileSync(configPath, 'utf8'));
+      expect(reloaded.botToBotSerialInput).toBe(enabled);
+    }
+    // Clearing the field removes the key and the live override; the config card
+    // renders the unset state as "inherit" (the global/default layer decides).
+    expect((await store.applyConfigField('app_default', spec, null)).ok).toBe(true);
+    expect(readConfig()).not.toHaveProperty('botToBotSerialInput');
+    expect(registry.getBot('app_default').config.botToBotSerialInput).toBeUndefined();
+    const snapshot = store.getConfigSnapshot('app_default');
+    expect(snapshot.ok && snapshot.rows.find(field => field.key === 'botToBotSerialInput')?.value).toBe('inherit');
+    const [invalid] = registry.parseBotConfigsFromText(JSON.stringify([{ ...readConfig(), botToBotSerialInput: 'false' }]));
+    expect(invalid.botToBotSerialInput).toBeUndefined();
   });
 
   it('displayName round-trips, fires the refresher hook, and clears on null', async () => {

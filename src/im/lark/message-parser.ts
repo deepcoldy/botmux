@@ -1831,6 +1831,8 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
     for (const tagText of extractCardHeaderTagTexts(card.header)) {
       parts.push(`[标签: ${tagText}]`);
     }
+    const linkUrl = cardLinkUrl(card.card_link);
+    if (linkUrl) parts.push(`[卡片链接: ${linkUrl}]`);
 
     // v2 cards nest elements under `body`; fall back to legacy top-level.
     const rootElements = Array.isArray(card.body?.elements)
@@ -2058,6 +2060,13 @@ function normalizeForDedup(s: string): string {
     .replace(/[，,：:。.\[\]()（）|/、]/g, '');
 }
 
+/** Extract the URL from a renderer-emitted card-link metadata line. The line
+ *  shape is deliberately narrow so arbitrary A body links are never mistaken
+ *  for card_link metadata. */
+function cardLinkFromLine(line: string): string | undefined {
+  return line.trim().match(/^\[卡片链接: (\S+)\]$/)?.[1];
+}
+
 /** Find the value Format A rendered for a `label:` field — the text after the
  *  first occurrence of the label up to the line end. Returns '' if not found. */
 function findLabelValue(strippedA: string, label: string): string {
@@ -2097,9 +2106,13 @@ export function mergeCardText(textA: string, textB: string): string {
   // representations. B remains authoritative for the single card title, while
   // tags are an exact-value union: if B renders one tag and A renders a second,
   // neither fact may disappear merely because both share the same metadata kind.
-  const metadataKind = (line: string): 'card' | 'tag' | undefined => {
+  // card_link is the same shape of fact: only Format A carries it, so preserve
+  // that exact field when B has no link for the same card — and never promote
+  // arbitrary URLs from A's body text into link metadata.
+  const metadataKind = (line: string): 'card' | 'tag' | 'link' | undefined => {
     if (/^\[卡片(?::[^\]]+)?\]$/.test(line.trim())) return 'card';
     if (/^\[标签:[^\]]+\]$/.test(line.trim())) return 'tag';
+    if (cardLinkFromLine(line) !== undefined) return 'link';
     return undefined;
   };
   const bHasCardMetadata = baseLines.some(line => metadataKind(line) === 'card');
@@ -2109,6 +2122,11 @@ export function mergeCardText(textA: string, textB: string): string {
       .map(normalizeForDedup)
       .filter(Boolean),
   );
+  const bLinkMetadata = new Set(
+    baseLines
+      .map(cardLinkFromLine)
+      .filter((url): url is string => url !== undefined),
+  );
   const seenMetadata = new Set<string>();
   const missingMetadata = a.split('\n').filter(line => {
     const kind = metadataKind(line);
@@ -2116,6 +2134,7 @@ export function mergeCardText(textA: string, textB: string): string {
     const key = normalizeForDedup(line);
     if (kind === 'card' && bHasCardMetadata) return false;
     if (kind === 'tag' && bTagMetadata.has(key)) return false;
+    if (kind === 'link' && bLinkMetadata.has(cardLinkFromLine(line)!)) return false;
     if (!key || seenMetadata.has(key)) return false;
     seenMetadata.add(key);
     return true;
@@ -2136,6 +2155,7 @@ export function mergeCardText(textA: string, textB: string): string {
   });
   const missingCards = missingMetadata.filter(line => metadataKind(line) === 'card');
   const missingTags = missingMetadata.filter(line => metadataKind(line) === 'tag');
+  const missingLinks = missingMetadata.filter(line => metadataKind(line) === 'link');
   if (missingCards.length > 0) filled.unshift(...missingCards);
   if (missingTags.length > 0) {
     let lastCardIndex = -1;
@@ -2143,6 +2163,13 @@ export function mergeCardText(textA: string, textB: string): string {
       if (metadataKind(filled[index]) === 'card') lastCardIndex = index;
     }
     filled.splice(lastCardIndex + 1, 0, ...missingTags);
+  }
+  if (missingLinks.length > 0) {
+    let lastMetadataIndex = -1;
+    for (let index = 0; index < filled.length; index++) {
+      if (metadataKind(filled[index])) lastMetadataIndex = index;
+    }
+    filled.splice(lastMetadataIndex + 1, 0, ...missingLinks);
   }
 
   // One honest marker if A carried sub-cards Lark only renders client-side.
@@ -2257,7 +2284,7 @@ const BOTMUX_INTERNAL_CARD_ACTIONS: ReadonlySet<string> = new Set([
   'close', 'disconnect', 'export_text', 'get_write_link', 'open_local_cli',
   'open_local_terminal', 'refresh_screenshot', 'restart', 'resume',
   'retry_last_task', 'takeover', 'term_action', 'toggle_display',
-  'toggle_stream', 'toggle_keys_panel',
+  'toggle_stream', 'toggle_keys_panel', 'pin_more_actions',
   'tui_keys', 'tui_text_input', 'voice_summary',
   'reply_card_menu', 'reply_model_pick', 'session_model_pick', 'session_effort_pick', 'session_effort_apply', 'models_default_pick', 'models_default_effort_pick', 'reply_menu_cancel',
   // pendingRepo gates
@@ -2381,6 +2408,18 @@ function extractCardHeaderTagTexts(header: unknown): string[] {
     }
   }
   return result;
+}
+
+/** Exact card_link URL (Lark's share/article card root field). Reads only the
+ *  documented four-endpoint object — never scans arbitrary element JSON — and
+ *  returns the first non-empty platform value, so a card whose default `url`
+ *  is empty still keeps a usable link with its original query string intact.
+ *  Exported so merge-forward's recovery pass uses the same four-endpoint rule
+ *  instead of duplicating it. */
+export function cardLinkUrl(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const link = value as Record<string, unknown>;
+  return firstNonEmptyString(link.url, link.pc_url, link.android_url, link.ios_url);
 }
 
 /** Newlines become `<br>` so a single value cannot split the reconstructed
