@@ -5245,7 +5245,7 @@ const server = createServer(async (req, res) => {
         // management-only endpoints such as /api/settings. Let the SPA tell
         // that narrow denial from an expired identity, otherwise its global
         // fetch wrapper covers a healthy Workbench with the login overlay.
-        ...(workbenchOnlyIdentity ? { 'x-botmux-auth-scope': 'workbench' } : {}),
+        'x-botmux-auth-scope': workbenchOnlyIdentity ? 'workbench' : 'dashboard',
         ...(loginUrl ? { 'x-botmux-login-url': loginUrl } : {}),
       });
       res.end('<h1>Token expired</h1><p>Run <code>botmux dashboard</code> to get a fresh URL.</p>');
@@ -9387,6 +9387,7 @@ const server = createServer(async (req, res) => {
           }
         }
       }
+      if (loginRequired) res.setHeader('x-botmux-auth-scope', 'feishu-user');
       return jsonRes(res, loginRequired ? 401 : 503, {
         ok: false,
         error: loginRequired ? 'user_login_required' : 'feed_group_api_unavailable',

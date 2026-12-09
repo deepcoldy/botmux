@@ -39,6 +39,7 @@ import { toast } from './toast.js';
 import { confirm } from './confirm-modal.js';
 import { FeedGroupPicker } from './feed-group-picker.js';
 import { FeedGroupAuthOverlay, FeedGroupAuthPrompt, useFeedGroups } from './feed-groups.js';
+import { dashboardManagementError } from './auth-login.js';
 import { BotMultiSelect } from './bot-multi-select.js';
 import {
   CreateActionButton,
@@ -498,7 +499,7 @@ export function CreateDialog(props: {
         }
         setSuccess({ ...respBody, roleCopy });
       } else {
-        setError({ title: '创建失败', reason: respBody.error ?? `HTTP ${r.status}` });
+        setError({ title: '创建失败', reason: dashboardManagementError(r) ?? respBody.error ?? `HTTP ${r.status}` });
         setSubmitting(false);
       }
     } catch (err) {
@@ -646,7 +647,7 @@ export function CreateDialog(props: {
             />
             <small>展开后可在第一行输入新标签名称，或选择下方已有标签。</small>
             {feed.loading ? <small>正在读取飞书标签…</small> : null}
-            <FeedGroupAuthPrompt feed={feed} className="hint-warn-inline" />
+            {error?.reason !== feed.error && <FeedGroupAuthPrompt feed={feed} className="hint-warn-inline" />}
             {!feed.loading && !feed.error && feed.groups.length === 0 ? <small>当前没有标签，可直接创建一个。</small> : null}
           </fieldset>
         </div>
