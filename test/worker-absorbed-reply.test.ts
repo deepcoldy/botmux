@@ -94,6 +94,7 @@ function harness(opts: {
     bridgeQueue: queue,
     bridgeFingerprintScanLastMs: new Map(),
     bridgeFingerprintLastFullScanMs: new Map(),
+    bridgeFingerprintLastAbstain: new Map(),
     journalBridgeTurnClear: () => {},
     rememberTurnLinkRefMode: (turnId: string) => {
       if (turnId === failLinkRefFor) { failLinkRefFor = undefined; throw new Error('journal write failed'); }

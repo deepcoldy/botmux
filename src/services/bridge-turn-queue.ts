@@ -1610,6 +1610,33 @@ export class BridgeTurnQueue {
     return dropped;
   }
 
+  /** Read-only preview of the unstarted turns the NEXT {@link pruneExpired}
+   *  call would drop via the base-TTL branch. Used by the worker to run one
+   *  last mtime-unbounded fingerprint rescue scan before expiry. The conflict
+   *  group branch is intentionally excluded: its cap is {@link CLI_QUEUE_HOLD_MAX_MS}
+   *  (30 min), so periodic full sweeps have plenty of chances there.
+   *  The busy branch's `heldWhileBusyAtMs` extension is not mutated here, so a
+   *  busy turn may be over-included; an extra rescue scan is harmless. */
+  peekExpired(maxAgeMs: number, now: number = Date.now()): BridgePendingTurn[] {
+    const busy = !!this.collecting && !this.collecting.terminalObserved;
+    const out: BridgePendingTurn[] = [];
+    for (const t of this.queue) {
+      if (t.started || t.markTimeMs === undefined) continue;
+      if (this.residueConflictGroupFor(t)) continue;
+      if (t.writeInFlight) continue;
+      if (isHeldInCliQueue(t) && now - t.cliQueuedAtMs! <= CLI_QUEUE_HOLD_MAX_MS) continue;
+      if (busy && now - t.markTimeMs <= CLI_QUEUE_HOLD_MAX_MS) continue;
+      const ttlStartMs = Math.max(
+        t.markTimeMs,
+        t.cliQueueReleasedAtMs ?? 0,
+        t.writeSettledAtMs ?? 0,
+        t.heldWhileBusyAtMs ?? 0,
+      );
+      if (now - ttlStartMs > maxAgeMs) out.push(t);
+    }
+    return out;
+  }
+
   private orderManagedHttpRead(
     events: TranscriptEvent[],
     path: string,

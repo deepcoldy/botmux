@@ -198,6 +198,7 @@ function exitPath(queue: BridgeTurnQueue) {
     bridgeBaselineDone: true,
     bridgeFingerprintScanLastMs: new Map(),
     bridgeFingerprintLastFullScanMs: new Map(),
+    bridgeFingerprintLastAbstain: new Map(),
     journalBridgeTurnClear: () => {},
     rememberTurnLinkRefMode: () => {},
     readSendMarkers: () => [],

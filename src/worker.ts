@@ -18506,6 +18506,11 @@ const bridgeFingerprintScanLastMs = new Map<string, number>();
  *  again as a new turn. Retained until the turn leaves pending (switch does
  *  not always remove it — a queue-only switch can leave it held/unstarted). */
 const bridgeFingerprintLastFullScanMs = new Map<string, number>();
+/** Recent full-scan ABSTAIN verdicts per turn, so persistent ambiguity does
+ *  not pay for a full directory re-scan on every 10s tick. Reused only within
+ *  {@link BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS}; the next periodic full
+ *  sweep re-evaluates from disk. */
+const bridgeFingerprintLastAbstain = new Map<string, { at: number; reason: string; candidates: string[] }>();
 
 /** Pending+unstarted bridge marks expire after this long. Defensive TTL:
  *  every known path that creates a mark also has an explicit
@@ -18530,21 +18535,25 @@ function bridgeForeignSessionIds(): Set<string> {
   }
 }
 
-function maybeSwitchBridgeJsonl(): boolean {
+function maybeSwitchBridgeJsonl(forcedCandidate?: BridgePendingTurn, forceFullScan = false): boolean {
   if (!bridgeJsonlDir) return false;
   const pending = bridgeQueue.peek();
-  const candidate = pending.find(t => !t.started && !!t.contentFingerprint);
+  const candidate = forcedCandidate ?? pending.find(t => !t.started && !!t.contentFingerprint);
   if (!candidate || !candidate.contentFingerprint) return false;
+  const now = Date.now();
   // Per-fingerprint rate limit — see BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS.
   // An input Claude's own transcript shows queued is not lost, but an in-pane
   // /clear while it waits moves it to a new file, so it is still scanned, rarely.
-  const lastScan = bridgeFingerprintScanLastMs.get(candidate.contentFingerprint);
-  const now = Date.now();
-  const minInterval = isHeldPendingMark(candidate)
-    ? BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS
-    : BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS;
-  if (lastScan !== undefined && now - lastScan < minInterval) {
-    return false;
+  // The expiry rescue calls with forceFullScan and bypasses the cadence gate:
+  // this is the turn's last chance before pruneExpired drops it.
+  if (!forceFullScan) {
+    const lastScan = bridgeFingerprintScanLastMs.get(candidate.contentFingerprint);
+    const minInterval = isHeldPendingMark(candidate)
+      ? BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS
+      : BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS;
+    if (lastScan !== undefined && now - lastScan < minInterval) {
+      return false;
+    }
   }
   bridgeFingerprintScanLastMs.set(candidate.contentFingerprint, now);
 
@@ -18567,9 +18576,18 @@ function maybeSwitchBridgeJsonl(): boolean {
   // the mark) is always retained.
   const ageMs = candidate.markTimeMs !== undefined ? now - candidate.markTimeMs : 0;
   const lastFullScan = bridgeFingerprintLastFullScanMs.get(candidate.turnId);
-  const dueForFullScan = lastFullScan === undefined
-    ? ageMs >= BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS
-    : now - lastFullScan >= BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS;
+  const dueForFullScan = forceFullScan
+    || (lastFullScan === undefined
+      ? ageMs >= BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS
+      : now - lastFullScan >= BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS);
+  // A recent complete scan already proved the candidate set is ambiguous.
+  // Reuse that verdict for the rest of the cadence window instead of running
+  // another full directory read on every rate tick.
+  const cachedAbstain = bridgeFingerprintLastAbstain.get(candidate.turnId);
+  const freshCachedAbstain = cachedAbstain
+    && now - cachedAbstain.at < BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS
+    ? cachedAbstain
+    : undefined;
 
   const evaluateDecision = (withoutMtimeFloor: boolean) => {
     const scanOptions = {
@@ -18609,19 +18627,45 @@ function maybeSwitchBridgeJsonl(): boolean {
     });
   };
 
-  let decision = evaluateDecision(dueForFullScan);
-  if (dueForFullScan) bridgeFingerprintLastFullScanMs.set(candidate.turnId, now);
-
-  // Safety verification for a switch decided from an mtime-bounded candidate
-  // set: the unknown-sid exact path must see EVERY matching file to abstain on
-  // ambiguity, and the mtime filter could otherwise hide a second exact match
-  // and bind the turn to the wrong sibling pane. Re-run the decision over the
-  // full directory and apply that result. This costs one full scan only when a
-  // switch is already imminent.
-  if (decision.action === 'switch' && !dueForFullScan) {
-    const verified = evaluateDecision(true);
+  let decision;
+  let decisionFromFullScan = false;
+  if (dueForFullScan) {
+    decision = evaluateDecision(true);
+    decisionFromFullScan = true;
     bridgeFingerprintLastFullScanMs.set(candidate.turnId, now);
-    decision = verified;
+  } else if (freshCachedAbstain) {
+    decision = {
+      action: 'abstain' as const,
+      reason: freshCachedAbstain.reason,
+      candidates: freshCachedAbstain.candidates,
+    };
+  } else {
+    const bounded = evaluateDecision(false);
+    // Safety verification for a switch decided from an mtime-bounded candidate
+    // set: the unknown-sid exact path must see EVERY matching file to abstain on
+    // ambiguity, and the mtime filter could otherwise hide a second exact match
+    // and bind the turn to the wrong sibling pane. Re-run over the full
+    // directory. This costs one full scan only when a switch is imminent and no
+    // recent complete abstain is cached.
+    if (bounded.action === 'switch') {
+      decision = evaluateDecision(true);
+      decisionFromFullScan = true;
+      bridgeFingerprintLastFullScanMs.set(candidate.turnId, now);
+    } else {
+      decision = bounded;
+    }
+  }
+
+  if (decision.action === 'abstain') {
+    // Only cache a verdict proven by a complete (unbounded) scan; a bounded
+    // abstain is based on an incomplete candidate set and must not be reused.
+    if (decisionFromFullScan) {
+      bridgeFingerprintLastAbstain.set(candidate.turnId, {
+        at: now, reason: decision.reason, candidates: decision.candidates,
+      });
+    }
+  } else if (decision.action === 'switch') {
+    bridgeFingerprintLastAbstain.delete(candidate.turnId);
   }
   if (decision.action === 'switch') {
     const reason = decision.reason === 'known-sid-substring'
@@ -20307,10 +20351,28 @@ function bridgeIngest(): void {
   // until daemon restart — the 99% CPU bug. The explicit dropPendingTurn
   // path in scheduleSubmitFailureNotify handles the known offender;
   // this catches everything else.
+  // Last-chance completeness scan: a turn that the TTL sweep is about to drop
+  // may hold its only valid transcript in a file whose mtime is skewed by a
+  // lagging network-filesystem clock (or an event written in the final window).
+  // Run one mtime-unbounded fingerprint switch for each such turn BEFORE the
+  // prune. A successful switch ingests the live event and starts the turn, so
+  // pruneExpired's `started` guard retains it; only turns with no match expire.
+  // This runs outside the queue's filter to avoid re-entrant queue mutation.
+  if (typeof bridgeQueue.peekExpired === 'function') {
+    for (const t of bridgeQueue.peekExpired(BRIDGE_PENDING_TURN_TTL_MS)) {
+      if (!t.contentFingerprint) continue;
+      try {
+        maybeSwitchBridgeJsonl(t, true);
+      } catch (err) {
+        log(`Bridge expiry rescue scan failed for turnId=${t.turnId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
   const expired = bridgeQueue.pruneExpired(BRIDGE_PENDING_TURN_TTL_MS);
   for (const t of expired) {
     if (t.contentFingerprint) bridgeFingerprintScanLastMs.delete(t.contentFingerprint);
     bridgeFingerprintLastFullScanMs.delete(t.turnId);
+    bridgeFingerprintLastAbstain.delete(t.turnId);
     journalBridgeTurnClear(t.turnId, t.dispatchAttempt);
     // Only settle ordinary (non-durable) turns here: durable attempts keep
     // their acceptedInputTurns guard until turn_terminal / durable_expiry_ready.
@@ -20748,6 +20810,7 @@ function stopBridgeWatcher(): void {
   orcaClaudeWebHistorySignature = undefined;
   bridgeFingerprintScanLastMs.clear();
   bridgeFingerprintLastFullScanMs.clear();
+  bridgeFingerprintLastAbstain.clear();
   settleUnreadClaudeTurnLookOnTeardown();
   bridgeBlindTurnWatch.reset();
   claudeCompactionInputSnapshot = undefined;
@@ -20906,6 +20969,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     journalBridgeTurnClear(dropped.turnId, dropped.dispatchAttempt);
     if (dropped.contentFingerprint) bridgeFingerprintScanLastMs.delete(dropped.contentFingerprint);
     bridgeFingerprintLastFullScanMs.delete(dropped.turnId);
+    bridgeFingerprintLastAbstain.delete(dropped.turnId);
     if (dropped.absorbedIntoTurnId && typeof dropQueuedTurnRecord === 'function'
       && dropQueuedTurnRecord(dropped.turnId, dropped.dispatchAttempt, { tombstone: dropped.dispatchAttempt === undefined })) {
       droppedAbsorbedFromQueue = true;
@@ -36283,6 +36347,7 @@ function dropFailedBridgeMark(bridgeTurnId?: string, dispatchAttempt?: number, d
   if (dropped) {
     if (dropped.contentFingerprint) bridgeFingerprintScanLastMs.delete(dropped.contentFingerprint);
     bridgeFingerprintLastFullScanMs.delete(dropped.turnId);
+    bridgeFingerprintLastAbstain.delete(dropped.turnId);
     journalBridgeTurnClear(bridgeTurnId, dispatchAttempt);
     log(`Bridge mark dropped after submit failure (turnId=${bridgeTurnId}) — rotation-fallback scan will stop spinning on this fingerprint.`);
   }
