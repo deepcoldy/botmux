@@ -102,6 +102,40 @@ describe('localCliCommandForSession', () => {
     }
   });
 
+  it('executes the instance-bound Codex Home for a resume command', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'resume-bound-codex-home-'));
+    try {
+      const bin = join(dir, 'codex fixture');
+      writeFileSync(bin, '#!/bin/sh\nprintf "%s|%s" "$CODEX_HOME" "$*"\n', { mode: 0o700 });
+      const home = join(dir, "bound home' with quote");
+      const ds = session();
+      ds.workingDir = dir;
+      Object.assign(ds.session, {
+        cliPathOverride: bin,
+        cliConfigDir: '/wrong-frozen-home',
+        cliInstanceBinding: {
+          version: 1,
+          source: 'pool',
+          instanceId: 'instance-a',
+          cliId: 'codex',
+          codexHome: home,
+          authMode: 'isolated',
+        },
+      });
+      const result = localCliCommandForSession(ds);
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error(result.error);
+      const child = spawnSync('/bin/sh', ['-c', result.command], {
+        encoding: 'utf8',
+        env: { ...process.env, CODEX_HOME: '/wrong-ambient-home' },
+      });
+      expect(child.status, child.stderr).toBe(0);
+      expect(child.stdout).toBe(`${home}|resume codex-native-session`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('builds a native CLI resume command instead of attaching botmux tmux', () => {
     const result = localCliCommandForSession(session());
 

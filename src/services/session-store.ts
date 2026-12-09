@@ -2230,6 +2230,7 @@ function persistRow(session: Session, options: {
     else delete session.entryAgentHit;
     if (durable.bytecloudBrokerStrict) session = { ...session, bytecloudBrokerStrict: true };
     if (durable.bytecloudBrokerColdStart) session = { ...session, bytecloudBrokerColdStart: true };
+    if (durable.triggerEnvDigest) session = { ...session, triggerEnvDigest: durable.triggerEnvDigest };
     // A worker may have allocated the trace after another writer read this row.
     if (durable.oncallTraceDir) {
       session = {
@@ -2397,6 +2398,7 @@ function initialEntryAgentHit(
 }
 
 export interface SessionBirthIntent extends SessionCreationIntent {
+  triggerEnvDigest?: string;
   /** Internal receiving component only; public ingress bodies never map these fields. */
   freezeCreator?: boolean; creatorFacts?: CreatorBirthFacts; creatorBirth?: CreatorBirth; creatorBirthAlarm?: string;
 }
@@ -2594,6 +2596,7 @@ function buildNewSession(
 ): Session {
   const bot = configuredCodexInstanceBot(currentAppId);
   const source = intent.source ?? 'other';
+  const triggerEnvDigest = intent.triggerEnvDigest ?? intent.inherit?.triggerEnvDigest;
   const selected = intent.cliLaunchSnapshot;
   const effectiveCliId = selected?.cliId ?? bot?.cliId;
   const useBotCodex = bot?.cliId === 'codex' && effectiveCliId === 'codex' && !selected?.wrapperCli;
@@ -2604,6 +2607,7 @@ function buildNewSession(
   } : bot && (!selected || useBotCodex) ? newSessionCodexInstanceState(bot, source) : {};
   const session: Session = {
     sessionId: randomUUID(),
+    ...(triggerEnvDigest ? { triggerEnvDigest } : {}),
     ...(intent.messageListenerRun ? { messageListenerRun: { ...intent.messageListenerRun } } : {}),
     chatId,
     chatType,

@@ -402,6 +402,7 @@ vi.mock('../src/im/lark/client.js', () => ({
     }
   },
   deleteMessage: vi.fn(async () => true),
+  addReaction: vi.fn(async () => 'reaction-id'),
   sendMessage: vi.fn(async () => 'card-msg-id'),
   sendUserMessage: vi.fn(async () => 'private-msg-id'),
   uploadImage: vi.fn(async () => 'img_uploaded'),
@@ -854,7 +855,7 @@ import * as sessionStore from '../src/services/session-store.js';
 import { resetSessionCodexModelSelection } from '../src/core/worker-pool.js';
 import * as scheduleStore from '../src/services/schedule-store.js';
 import * as scheduler from '../src/core/scheduler.js';
-import { deleteMessage, sendMessage, sendUserMessage, sendEphemeralCard, replyMessage, listChatBotMembers, getChatModeStrict, getMessageThreadId, getMessageDetail, UserTokenMissingError, forwardMessage, getChatName } from '../src/im/lark/client.js';
+import { addReaction, deleteMessage, sendMessage, sendUserMessage, sendEphemeralCard, replyMessage, listChatBotMembers, getChatModeStrict, getMessageThreadId, getMessageDetail, UserTokenMissingError, forwardMessage, getChatName } from '../src/im/lark/client.js';
 import { recordP2pForceTopicRoot, removeP2pForceTopicRoot } from '../src/services/p2p-force-topic-store.js';
 import { buildAdoptSelectCard, buildRepoSelectCard, buildSlashListCard, buildSessionClosedCard } from '../src/im/lark/card-builder.js';
 import { createGroupWithBots } from '../src/services/group-creator.js';
@@ -12681,6 +12682,7 @@ describe('handleCommand', () => {
     const deps = { ...makeDeps(ds), admitTaskPrompt };
     const question = '<ref> 是什么？\n/compact 也是问题的一部分。';
     const message = makeLarkMessage('/btw ' + question, { chatId: CHAT_ID, messageId: 'om_side_command' });
+    vi.mocked(addReaction).mockReturnValueOnce(new Promise(() => {}));
     await handleCommand('/btw', ROOT_ID, message, deps, LARK_APP_ID);
     expect(sendCodexAppBtw).toHaveBeenCalledExactlyOnceWith(ds, {
       type: 'codex_app_btw', question, messageId: message.messageId, nativeSessionId: 'native-parent',
@@ -12692,6 +12694,8 @@ describe('handleCommand', () => {
       deferredQuota: 'codex-app-btw',
     });
     expect(admitTaskPrompt.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(sendCodexAppBtw).mock.invocationCallOrder[0]!);
+    expect(addReaction).toHaveBeenCalledExactlyOnceWith(LARK_APP_ID, message.messageId, expect.any(String));
+    expect(vi.mocked(sendCodexAppBtw).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(addReaction).mock.invocationCallOrder[0]!);
     expect(deps.sessionReply).not.toHaveBeenCalled();
 
     const withoutSession = makeDeps();
@@ -12700,6 +12704,7 @@ describe('handleCommand', () => {
     expect(withoutSession.sessionReply).toHaveBeenCalledWith(ROOT_ID, expect.any(String), 'text', LARK_APP_ID,
       message.messageId, { replyTarget: { mode: 'thread', rootMessageId: message.messageId } });
     expect(sendCodexAppBtw).toHaveBeenCalledTimes(1);
+    expect(addReaction).toHaveBeenCalledTimes(1);
   });
 
   it('keeps /btw behind talk access in its source chat', async () => {
@@ -12739,7 +12744,39 @@ describe('handleCommand', () => {
     });
     await handleCommand('/btw', ROOT_ID, { ...message, messageId: 'om_side_during_restart' }, deps, LARK_APP_ID);
     expect(sendCodexAppBtw).not.toHaveBeenCalled();
+    expect(addReaction).not.toHaveBeenCalled();
     expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not react to a Codex App side question when worker dispatch is refused', async () => {
+    const { sendCodexAppBtw } = await import('../src/core/worker-pool.js');
+    const ds = makeLegacyLarkSession({ session: makeSession({ cliId: 'codex-app', cliSessionId: 'native-parent' }) });
+    const deps = { ...makeDeps(ds), admitTaskPrompt: vi.fn(async () => true) };
+    const message = makeLarkMessage('/btw Where is the report?', { chatId: CHAT_ID, messageId: 'om_side_undelivered' });
+    vi.mocked(sendCodexAppBtw).mockReturnValueOnce(false);
+
+    await handleCommand('/btw', ROOT_ID, message, deps, LARK_APP_ID);
+
+    expect(addReaction).not.toHaveBeenCalled();
+    expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not add the /btw receipt reaction when the bot disables status reactions', async () => {
+    const { sendCodexAppBtw } = await import('../src/core/worker-pool.js');
+    const previousGetBot = vi.mocked(getBot).getMockImplementation()!;
+    vi.mocked(getBot).mockImplementation(((id?: string) => {
+      const bot = previousGetBot(id as any) as any;
+      return { ...bot, config: { ...bot.config, silentTurnReactions: true } };
+    }) as any);
+    onTestFinished(() => { vi.mocked(getBot).mockImplementation(previousGetBot); });
+    const ds = makeLegacyLarkSession({ session: makeSession({ cliId: 'codex-app', cliSessionId: 'native-parent' }) });
+    const deps = { ...makeDeps(ds), admitTaskPrompt: vi.fn(async () => true) };
+    const message = makeLarkMessage('/btw Where is the report?', { chatId: CHAT_ID, messageId: 'om_side_silent_reactions' });
+
+    await handleCommand('/btw', ROOT_ID, message, deps, LARK_APP_ID);
+
+    expect(sendCodexAppBtw).toHaveBeenCalledTimes(1);
+    expect(addReaction).not.toHaveBeenCalled();
   });
 
   it('rejects a /btw post that includes an embedded image', async () => {

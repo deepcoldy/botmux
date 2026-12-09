@@ -22,6 +22,15 @@ if (scenario?.startsWith('canonical-models')) {
     { value: 'custom_provider:test/quiet', _meta: { 'minimax-code/model': { variant: '' } } },
   ];
 }
+if (scenario === 'none-thinking-current-bare-effort') {
+  const model = control.configOptions.find(option => option.id === 'model');
+  model.currentValue = 'custom_provider:test/model#none-thinking';
+  model.options = [
+    { value: 'custom_provider:test/model#none-thinking' },
+    { value: 'custom_provider:test/model#thinking' },
+  ];
+  control.configOptions = control.configOptions.filter(option => option.id !== 'thinkingEffort');
+}
 let sessionId;
 let promptId;
 let prompt;
@@ -61,7 +70,18 @@ for await (const line of createInterface({ input: process.stdin })) {
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OLD HISTORY MUST NOT BE REPLIED' } });
     send({ id, result: { ...(scenario === 'resume-mismatch' ? { sessionId: 'foreign' } : {}), ...control } });
   } else if (method === 'session/set_config_option') {
-    control.configOptions.find(o => o.id === params.configId).currentValue = params.value;
+    const option = control.configOptions.find(o => o.id === params.configId);
+    option.currentValue = params.value;
+    if (scenario === 'none-thinking-current-bare-effort'
+      && params.configId === 'model'
+      && params.value === 'custom_provider:test/model#thinking'
+      && !control.configOptions.some(o => o.id === 'thinkingEffort')) {
+      control.configOptions.push({
+        id: 'thinkingEffort',
+        currentValue: 'medium',
+        options: ['low', 'medium', 'high'].map(value => ({ value })),
+      });
+    }
     send({ id, result: control });
   } else if (method === 'session/prompt') {
     promptId = id; prompt = params.prompt[0].text;

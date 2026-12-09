@@ -95,6 +95,7 @@ import { dashboardShellAllowsWebTerminal } from './client-shell.js';
 import { FeishuHistoryView } from './session-history/FeishuHistoryView.js';
 import type { HistoryMessageItem, HistoryReaction, HistoryState } from './session-history/types.js';
 import { CreateActionButton, DropdownMenu, IconTip, LoadingState } from './dashboard-components.js';
+import { LoadFailureNotice, type LoadFailure } from './load-failure.js';
 import {
   filterMentionBots,
   findMentionTrigger,
@@ -432,6 +433,8 @@ type TerminalState = {
 type CreateSessionState = {
   bots: PickerBot[];
   loading?: boolean;
+  /** 机器人列表读取失败：画成失败 + 重试，不画成「没有在线的机器人」。 */
+  loadFailure?: LoadFailure;
   success?: any;
 };
 
@@ -1969,10 +1972,11 @@ export function SessionDetailsDrawer(props: {
   );
 }
 
-function CreateSessionDialog(props: {
+export function CreateSessionDialog(props: {
   dialog: HTMLDialogElement;
   state: CreateSessionState | null;
   onClose: () => void;
+  onRetry: () => void;
   onSuccess: (body: any) => void;
 }): React.JSX.Element | null {
   const state = props.state;
@@ -2031,7 +2035,7 @@ function CreateSessionDialog(props: {
   const [keepOpen, setKeepOpen] = useState(() => readStoredCreateKeepOpen(windowStorage()));
   const [keptSuccess, setKeptSuccess] = useState<any>(null);
   const feed = useFeedGroups({
-    enabled: !!state && !state.loading && !state.success,
+    enabled: !!state && !state.loading && !state.loadFailure && !state.success,
     reloadKey: state,
     onAuthError: (_kind, reason) => toast(reason, { kind: 'error' }),
   });
@@ -2106,6 +2110,20 @@ function CreateSessionDialog(props: {
           <h3>{t('sessions.create.title')}</h3>
         </header>
         <LoadingState label={t('common.loading')} className="cs-loading" compact />
+        <div className="actions cs-actions">
+          <button type="button" id="cs-cancel" onClick={props.onClose}>{t('sessions.create.cancel')}</button>
+        </div>
+      </article>
+    );
+  }
+
+  if (state.loadFailure) {
+    return (
+      <article className="cs-card">
+        <header className="cs-header">
+          <h3>{t('sessions.create.title')}</h3>
+        </header>
+        <LoadFailureNotice failure={state.loadFailure} className="cs-warn" onRetry={props.onRetry} />
         <div className="actions cs-actions">
           <button type="button" id="cs-cancel" onClick={props.onClose}>{t('sessions.create.cancel')}</button>
         </div>
@@ -3436,9 +3454,9 @@ export function SessionsPage(): React.JSX.Element {
     setCreateState({ bots: [], loading: true });
     setCreateLoading(true);
     try {
-      const bots = await fetchPickerBots();
+      const result = await fetchPickerBots();
       if (createRequestRef.current !== requestId) return;
-      setCreateState({ bots });
+      setCreateState(result.ok ? { bots: result.bots } : { bots: [], loadFailure: result.failure });
     } finally {
       if (createRequestRef.current === requestId) setCreateLoading(false);
     }
@@ -3719,6 +3737,7 @@ export function SessionsPage(): React.JSX.Element {
           dialog={createDialogEl}
           state={createState}
           onClose={closeCreateSession}
+          onRetry={() => void openCreateSession()}
           onSuccess={body => setCreateState(prev => prev ? { ...prev, success: body } : prev)}
         />,
         createDialogEl,

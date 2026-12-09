@@ -5,12 +5,16 @@ import {
   appendTraexSkillCatalog,
   prepareTraexNativeContext,
   settleTraexNativeContextReceipt,
+  type TraexNativeContextReceipt,
 } from '../src/core/traex-native-context.js';
 
 const role = '<role context="group">authorization boundary stays exact</role>';
 const skills = '<botmux_skills mode="priority"><skill name="review"><description>Use for review.</description><read>botmux skill show review</read></skill></botmux_skills>';
 const user = '<user_message>' + '用户正文'.repeat(3_000) + '</user_message>';
 const identity = '<sender type="user" open_id="ou_user" />';
+// A ~5KB operator response-style contract (within the 16KB store cap): fits the
+// 24KB initial budget but alone exceeds the 4KB steady budget.
+const responseStyle5k = `<botmux_response_style>${'x'.repeat(5_000)}</botmux_response_style>`;
 
 describe('TraeX native-thread context receipt', () => {
   it('sends queued A in full after accepted A -> queued B -> queued A -> accepted B', () => {
@@ -58,6 +62,7 @@ describe('TraeX native-thread context receipt', () => {
       nativeThreadId: 'native-thread-1',
       roleDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
       skillCatalogDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+      responseStyleDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
       turnId: 'om_first',
       status: 'accepted',
     });
@@ -262,5 +267,71 @@ describe('TraeX native-thread context receipt', () => {
     expect(content).toContain(user);
     expect(content).toContain(identity);
     expect(content).toContain('authorization boundary stays exact');
+  });
+
+  it('dedups the response-style contract against the receipt so the 4KB steady budget holds', () => {
+    // Regression for PR #4850: the operator contract is re-rendered every turn
+    // and counts as fixed context. Without receipt dedup a 5KB contract passes
+    // the 24KB opening budget but throws traex_fixed_context_budget_exceeded on
+    // every steady turn, breaking the TraeX RPC session after the first turn.
+    const original = [role, skills, responseStyle5k, user].join('\n\n');
+    const first = prepareTraexNativeContext(original, 'native-thread-1');
+    expect(first.budgetBytes).toBe(TRAEX_INITIAL_FIXED_CONTEXT_BUDGET_BYTES);
+    const receipt = settleTraexNativeContextReceipt(first, 'om_first', 'accepted')!;
+    expect(receipt.responseStyleDigest).toMatch(/^[a-f0-9]{64}$/);
+
+    const steady = prepareTraexNativeContext(original, 'native-thread-1', receipt);
+    expect(steady.content).not.toContain('botmux_response_style');
+    expect(steady.budgetBytes).toBe(TRAEX_STEADY_FIXED_CONTEXT_BUDGET_BYTES);
+    expect(steady.fixedContextBytes).toBeLessThanOrEqual(TRAEX_STEADY_FIXED_CONTEXT_BUDGET_BYTES);
+    expect(steady.contextVersion).toBeUndefined();
+  });
+
+  it('resends a changed response-style contract under the initial budget and rotates its digest', () => {
+    const styleA = `<botmux_response_style>${'a'.repeat(5_000)}</botmux_response_style>`;
+    const first = prepareTraexNativeContext([role, skills, styleA, user].join('\n\n'), 'native-thread-1');
+    const receipt = settleTraexNativeContextReceipt(first, 'om_a', 'accepted')!;
+    const styleB = `<botmux_response_style>${'b'.repeat(5_000)}</botmux_response_style>`;
+
+    const changed = prepareTraexNativeContext(
+      [role, skills, styleB, user].join('\n\n'),
+      'native-thread-1',
+      receipt,
+    );
+    expect(changed.content).toContain(styleB);
+    expect(changed.budgetBytes).toBe(TRAEX_INITIAL_FIXED_CONTEXT_BUDGET_BYTES);
+    expect(changed.responseStyleDigest).not.toBe(receipt.responseStyleDigest);
+
+    const newReceipt = settleTraexNativeContextReceipt(changed, 'om_b', 'accepted')!;
+    const steady = prepareTraexNativeContext(
+      [role, skills, styleB, user].join('\n\n'),
+      'native-thread-1',
+      newReceipt,
+    );
+    expect(steady.content).not.toContain('botmux_response_style');
+    expect(steady.budgetBytes).toBe(TRAEX_STEADY_FIXED_CONTEXT_BUDGET_BYTES);
+  });
+
+  it('converges when a persisted older receipt lacks the response-style digest', () => {
+    const original = [role, skills, responseStyle5k, user].join('\n\n');
+    const first = prepareTraexNativeContext(original, 'native-thread-1');
+    // Receipt shape from before response-style dedup existed.
+    const oldReceipt: TraexNativeContextReceipt = {
+      nativeThreadId: 'native-thread-1',
+      roleDigest: first.roleDigest,
+      skillCatalogDigest: first.skillCatalogDigest,
+      turnId: 'om_old',
+      status: 'accepted',
+    };
+
+    const upgraded = prepareTraexNativeContext(original, 'native-thread-1', oldReceipt);
+    expect(upgraded.content).toContain('botmux_response_style');
+    expect(upgraded.budgetBytes).toBe(TRAEX_INITIAL_FIXED_CONTEXT_BUDGET_BYTES);
+
+    const newReceipt = settleTraexNativeContextReceipt(upgraded, 'om_new', 'accepted')!;
+    expect(newReceipt.responseStyleDigest).toMatch(/^[a-f0-9]{64}$/);
+    const steady = prepareTraexNativeContext(original, 'native-thread-1', newReceipt);
+    expect(steady.content).not.toContain('botmux_response_style');
+    expect(steady.budgetBytes).toBe(TRAEX_STEADY_FIXED_CONTEXT_BUDGET_BYTES);
   });
 });

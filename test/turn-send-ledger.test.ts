@@ -1,8 +1,10 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { TurnSendLedger, turnSendLedgerSessionDir } from '../src/services/turn-send-ledger.js';
+import { buildTurnRequestIdentity, buildLegacyTurnRequestIdentity } from '../src/core/turn-request-identity.js';
 
 const key = {
   larkAppId: 'cli_test',
@@ -646,5 +648,263 @@ describe('TurnSendLedger per-session layout', () => {
         expect(() => ledger.read(key)).toThrow('Invalid turn-send final record');
       }
     });
+  });
+});
+
+describe('TurnSendLedger legacy identity fingerprint bridge', () => {
+  it('accepts a pre-plugin-dimension fingerprint for replay and flags matchedLegacy', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ledger-legacy-fp-'));
+    try {
+      const ledger = new TurnSendLedger(root);
+      const legacyIdentity = JSON.stringify({ version: 1, content: 'same card', plugin: undefined });
+      const newIdentityA = JSON.stringify({ version: 1, content: 'same card', pluginCardActionId: 'plugin-a' });
+      const newIdentityB = JSON.stringify({ version: 1, content: 'same card', pluginCardActionId: 'plugin-b' });
+
+      // A final written by the old build carries only the legacy fingerprint.
+      await ledger.execute(key, 'final', legacyIdentity, async () => 'om_upgrade');
+
+      // Without the legacy serialization the new identity is a different request.
+      await expect(ledger.replayOrThrow(key, 'final', newIdentityA)).rejects.toThrow(/与已投递请求不同/);
+      const mustNotDispatch = vi.fn(async () => 'om_dup');
+      await expect(
+        ledger.execute(key, 'final', newIdentityA, mustNotDispatch, {}),
+      ).rejects.toThrow(/与已投递请求不同/);
+      expect(mustNotDispatch).not.toHaveBeenCalled();
+
+      // With the legacy identity supplied, the same-plugin upgrade retry reuses
+      // the old message and is flagged as a legacy match.
+      const replay = await ledger.replayOrThrow(key, 'final', newIdentityA, legacyIdentity);
+      expect(replay).toEqual({ messageId: 'om_upgrade', replayed: true, matchedLegacy: true });
+
+      const execReplay = await ledger.execute(
+        key, 'final', newIdentityA, vi.fn(async () => 'om_dup'),
+        { legacyRenderedContent: legacyIdentity },
+      );
+      expect(execReplay).toMatchObject({ messageId: 'om_upgrade', replayed: true, matchedLegacy: true });
+
+      // The bridge is identity-shape specific: a different plugin's NEW identity
+      // still cannot collide through the current fingerprint, and the legacy
+      // string is the same for both (the bridge only restores dedupe; callers
+      // gate provenance writes on matchedLegacy).
+      const cross = await ledger.replayOrThrow(key, 'final', newIdentityB, legacyIdentity);
+      expect(cross?.matchedLegacy).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps current-identity collision rejection for records written by the new build', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ledger-new-fp-'));
+    try {
+      const ledger = new TurnSendLedger(root);
+      // New-build identities carry the plugin dimension; the legacy variant a
+      // retry derives is the stripped base (no plugin key), identical for all
+      // plugins.
+      const legacyBase = JSON.stringify({ version: 1, content: 'card' });
+      const identityA = JSON.stringify({ version: 1, content: 'card', pluginCardActionId: 'plugin-a' });
+      const identityB = JSON.stringify({ version: 1, content: 'card', pluginCardActionId: 'plugin-b' });
+      await ledger.execute(key, 'final', identityA, async () => 'om_a');
+
+      // B's retry offers current identity B plus the stripped legacy base;
+      // neither equals the stored A-new fingerprint, so the R10 A/B separation
+      // holds even with the legacy bridge wired.
+      await expect(ledger.replayOrThrow(key, 'final', identityB, legacyBase))
+        .rejects.toThrow(/与已投递请求不同/);
+      const dispatch = vi.fn(async () => 'om_b');
+      await expect(
+        ledger.execute(key, 'final', identityB, dispatch, { legacyRenderedContent: legacyBase }),
+      ).rejects.toThrow(/与已投递请求不同/);
+      expect(dispatch).not.toHaveBeenCalled();
+
+      // Same-plugin A retry matches the current fingerprint without legacy flag.
+      const replay = await ledger.replayOrThrow(key, 'final', identityA, legacyBase);
+      expect(replay).toEqual({ messageId: 'om_a', replayed: true });
+      expect(replay?.matchedLegacy).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('accepts a legacy fingerprint for an upgrade-era in-flight publication and reuses its provider UUID', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ledger-legacy-publication-'));
+    try {
+      const ledger = new TurnSendLedger(root);
+      const legacyIdentity = JSON.stringify({ version: 1, content: 'in-flight card' });
+      const newIdentity = JSON.stringify({ version: 2, content: 'in-flight card', pluginCardActionId: 'plugin-a' });
+
+      // A fenced dispatch that fails after the publication checkpoint is written.
+      await expect(ledger.execute(key, 'final', legacyIdentity, async () => {
+        throw new Error('response lost');
+      }, { fenced: true })).rejects.toThrow('response lost');
+      const providerUuid = ledger.read(key)?.publication?.providerUuid;
+      expect(providerUuid).toBeTruthy();
+
+      // The early gate with the new identity + legacy base must not reject on
+      // the publication fingerprint (R13 publication gap); publication-only
+      // records replay as undefined so execute performs the recovery dispatch.
+      await expect(ledger.replayOrThrow(key, 'final', newIdentity, legacyIdentity))
+        .resolves.toBeUndefined();
+
+      const dispatch = vi.fn(async () => 'om_recovered');
+      const result = await ledger.execute(key, 'final', newIdentity, dispatch, {
+        fenced: true,
+        legacyRenderedContent: legacyIdentity,
+      });
+      expect(result).toMatchObject({ messageId: 'om_recovered', replayed: false });
+      // R16: a recovery grounded in a legacy publication must signal
+      // matchedLegacy so the CLI does not claim the old card's owner from the
+      // retry plugin argument (LEGACY_PUBLICATION_OWNER_TAKEOVER).
+      expect(result.matchedLegacy).toBe(true);
+      expect(dispatch).toHaveBeenCalledOnce();
+      // The persisted provider UUID (idempotency key) is reused, not minted anew.
+      expect(dispatch.mock.calls[0]?.[0]).toBe(providerUuid);
+      expect(ledger.read(key)?.final?.messageId).toBe('om_recovered');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('resumes a partial document-comment sequence across the identity upgrade via legacy fingerprint', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ledger-seq-legacy-'));
+    try {
+      const ledger = new TurnSendLedger(root);
+      const legacyIdentity = JSON.stringify({ version: 1, content: 'doc comment chunks' });
+      const newIdentity = JSON.stringify({ version: 2, content: 'doc comment chunks' });
+      const seqKey = { ...key, turnId: 'turn_doc_seq_legacy' };
+      const recordPath = ledger.recordPath(seqKey);
+      // The session directory is normally created by an execute call; create it
+      // directly so the hand-crafted upgrade-era partial record can be written.
+      mkdirSync(join(root, 'turn-send-ledger', seqKey.sessionId), { recursive: true });
+      // Upgrade-era durable state: chunk 1 (index 0) completed, chunk 2 pending
+      // with no in-flight marker (the response was lost after acceptance).
+      const legacyFp = createHash('sha256').update(legacyIdentity).digest('hex');
+      writeFileSync(recordPath, JSON.stringify({
+        ...seqKey,
+        version: 1,
+        nonIdempotentSequence: {
+          fingerprint: legacyFp,
+          target: 'doc:comment-1',
+          stepCount: 2,
+          completedSteps: 1,
+          sentAtMs: Date.now(),
+        },
+      }), { mode: 0o600 });
+
+      // Without the legacy serialization the v2 identity is rejected as a
+      // different sequence (R15 documentSequenceResumeRejected).
+      const freshLedger = new TurnSendLedger(root);
+      await expect(freshLedger.executeNonIdempotentSequence(
+        seqKey, 'final', newIdentity, 2, async () => {}, 'doc:comment-1',
+      )).rejects.toThrow(/另一组文档评论分块/);
+
+      // With the legacy base the resume continues at chunk 2 only and completes.
+      const called: number[] = [];
+      const result = await ledger.executeNonIdempotentSequence(
+        seqKey, 'final', newIdentity, 2,
+        async (index) => { called.push(index); },
+        'doc:comment-1',
+        { legacyRenderedContent: legacyIdentity },
+      );
+      expect(called).toEqual([1]);
+      expect(result).toMatchObject({ messageId: 'doc:comment-1', replayed: false });
+      expect(ledger.read(seqKey)?.final?.messageId).toBe('doc:comment-1');
+      // The completed sequence checkpoint is retained (existing behavior); a
+      // subsequent replay is served from the final, not re-running chunks.
+      expect(ledger.read(seqKey)?.nonIdempotentSequence?.completedSteps).toBe(2);
+      const replay = await ledger.executeNonIdempotentSequence(
+        seqKey, 'final', newIdentity, 2, async () => { throw new Error('must not re-run'); },
+        'doc:comment-1',
+        { legacyRenderedContent: legacyIdentity },
+      );
+      expect(replay).toMatchObject({ messageId: 'doc:comment-1', replayed: true });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps matchedLegacy across repeated replays after a legacy publication recovery', async () => {
+    // R17 (R16 second-replay takeover): the first legacy-publication recovery
+    // must anchor the recovered final to the legacy fingerprint so every later
+    // identical retry keeps returning matchedLegacy; the CLI then never writes
+    // a provenance owner for the upgrade-era old card on any retry.
+    const root = mkdtempSync(join(tmpdir(), 'ledger-legacy-sticky-'));
+    try {
+      const ledger = new TurnSendLedger(root);
+      const legacyIdentity = JSON.stringify({ version: 1, content: 'old plugin card' });
+      const newIdentity = JSON.stringify({ version: 2, content: 'old plugin card', pluginCardActionId: 'plugin-b' });
+      const legacyFp = createHash('sha256').update(legacyIdentity).digest('hex');
+
+      // Upgrade-era in-flight publication with a lost response.
+      await expect(ledger.execute(key, 'final', legacyIdentity, async () => {
+        throw new Error('response lost');
+      }, { fenced: true })).rejects.toThrow('response lost');
+
+      // First recovery (the R16 path): reuses the provider UUID, returns the
+      // old message and flags legacy grounding.
+      const firstDispatch = vi.fn(async () => 'om_old_card');
+      const first = await ledger.execute(key, 'final', newIdentity, firstDispatch, {
+        fenced: true,
+        legacyRenderedContent: legacyIdentity,
+      });
+      expect(first).toMatchObject({ messageId: 'om_old_card', replayed: false, matchedLegacy: true });
+      expect(firstDispatch).toHaveBeenCalledOnce();
+      // The recovered final is anchored to the legacy fingerprint.
+      expect(ledger.read(key)?.final?.fingerprint).toBe(legacyFp);
+
+      // Second identical retry through the early replay gate must still be a
+      // legacy match (not a current match that drops the flag).
+      const secondReplay = await ledger.replayOrThrow(key, 'final', newIdentity, legacyIdentity);
+      expect(secondReplay).toMatchObject({ messageId: 'om_old_card', replayed: true, matchedLegacy: true });
+
+      // And through execute's final-replay branch no dispatch runs and the
+      // legacy flag persists.
+      const secondDispatch = vi.fn(async () => 'om_should_not');
+      const second = await ledger.execute(key, 'final', newIdentity, secondDispatch, {
+        legacyRenderedContent: legacyIdentity,
+      });
+      expect(second).toMatchObject({ messageId: 'om_old_card', replayed: true, matchedLegacy: true });
+      expect(secondDispatch).not.toHaveBeenCalled();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps distinct provider UUIDs for different plugin requests even with the legacy base supplied', async () => {
+    // R20 (R19 providerUuidCollision): deriving the fallback Feishu UUID from
+    // the plugin-stripped v1 legacy base for EVERY send collapsed A/B requests
+    // to one idempotency key. New requests keep the current plugin-aware
+    // identity; legacy UUID reuse is only via a persisted publication UUID
+    // (covered by the legacy publication recovery test).
+    const root = mkdtempSync(join(tmpdir(), 'ledger-uuid-ab-'));
+    try {
+      const ledger = new TurnSendLedger(root);
+      const uuidKey = { ...key, turnId: 'turn_uuid_ab' };
+      const identityBase = {
+        content: 'same card',
+        destination: { mode: 'lark-im', larkAppId: 'cli_test', sessionId: 'session_test', chatId: 'oc_1' },
+        addressing: { mentions: [] },
+        presentation: { customCard: true },
+        controls: {},
+        attachments: { images: [], files: [], videos: [] },
+      };
+      const idA = buildTurnRequestIdentity({ ...identityBase, pluginCardActionId: 'plugin-a' });
+      const idB = buildTurnRequestIdentity({ ...identityBase, pluginCardActionId: 'plugin-b' });
+      const legacyBase = buildLegacyTurnRequestIdentity({ ...identityBase, pluginCardActionId: 'plugin-a' });
+
+      const dispatchA = vi.fn(async () => 'om_a');
+      await ledger.execute(uuidKey, 'final', idA, dispatchA, { fenced: true, legacyRenderedContent: legacyBase });
+      const uuidA = dispatchA.mock.calls[0]?.[0] as string;
+      expect(uuidA).toMatch(/^bts_[0-9a-f]{32}$/);
+
+      // Receipt loss removes the fence record; B is a fresh execute.
+      rmSync(ledger.recordPath(uuidKey), { force: true });
+      const dispatchB = vi.fn(async () => 'om_b');
+      await ledger.execute(uuidKey, 'final', idB, dispatchB, { fenced: true, legacyRenderedContent: legacyBase });
+      const uuidB = dispatchB.mock.calls[0]?.[0] as string;
+      expect(uuidB).toMatch(/^bts_[0-9a-f]{32}$/);
+      expect(uuidB).not.toBe(uuidA);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

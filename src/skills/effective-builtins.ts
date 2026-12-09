@@ -83,6 +83,24 @@ export function resolveConditionalLine(key: string, shippedDefault: boolean): bo
   return typeof forced === 'boolean' ? forced : shippedDefault;
 }
 
+// ─── Response-style contract ────────────────────────────────────────────────
+
+/**
+ * The operator's extra response-style contract for `locale`, or `''` when none
+ * is set. Unlike a prompt-key override this has no shipped default: it is an
+ * opt-in ADDITIONAL block, so the baseline prompt carries nothing and stays
+ * byte-identical. Master off ⇒ no contract, same as every other override.
+ *
+ * Read live (short TTL cache in the store) so a Dashboard/CLI edit reaches the
+ * next turn without a daemon restart, matching the other override kinds.
+ */
+export function resolveResponseStyleContract(locale: Locale): string {
+  const root = runtimeStoreRoot();
+  if (!enabledAt(root)) return '';
+  const text = runtimeState(root).responseStyle?.[locale];
+  return typeof text === 'string' ? text.trim() : '';
+}
+
 // ─── Built-in skill overrides ────────────────────────────────────────────────
 
 /**
