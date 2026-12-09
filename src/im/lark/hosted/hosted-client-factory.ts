@@ -1,5 +1,5 @@
 /** Construct a real Lark SDK Client whose only network destination is the hosted proxy. */
-import { Domain, LoggerLevel, type Client as LarkClient, type Logger } from '@larksuiteoapi/node-sdk';
+import type { Client as LarkClient, Logger } from '@larksuiteoapi/node-sdk';
 import { createLarkUploadHttpPool } from '../../../utils/lark-http-pool.js';
 import { larkSdk } from '../lark-sdk.js';
 import { normalizeOpenApiBaseUrl } from '../open-api-base-url.js';
@@ -119,7 +119,7 @@ export function createHostedLarkClient(options: CreateHostedLarkClientOptions): 
   } else {
     httpInstance = createHostedHttpInstance(adapter, { timeoutMs });
   }
-  const { Client, DefaultCache } = larkSdk();
+  const { Client, DefaultCache, Domain, LoggerLevel } = larkSdk();
   return new Client({
     appId: options.appId,
     clientAssertionProvider: syntheticHostedAssertionProvider,
