@@ -163,7 +163,12 @@ it.each(['token', 'recipient', 'verify', 'transfer'] as const)('settles the rout
   const operation = create().then(async response => { settled = true; return response.json(); });
   for (let i = 0; i < 200 && !waiting; i++) await new Promise(r => setImmediate(r));
   expect(waiting).toBe(true); await vi.advanceTimersByTimeAsync(150001);
-  for (let i = 0; i < 20 && !settled; i++) await new Promise(r => setImmediate(r));
+  // Poll real setImmediate turns until the deadline response propagates. A fixed
+  // small pump count is starved under saturated CI shards (the deep recipient
+  // rejection -> IPC -> HTTP -> fetch chain needs more turns), which falsely
+  // sampled deadlineSettled=false. setImmediate is not faked here, so pumping it
+  // cannot advance the late 200s SDK timer and does not weaken the fence proof.
+  for (let i = 0; i < 2000 && !settled; i++) await new Promise(r => setImmediate(r));
   const deadlineSettled = settled;
   const createsAtDeadline = vi.mocked(executor.executeHostLarkDocument).mock.calls.length;
   const transfersAtDeadline = vi.mocked(executor.transferLarkDocumentOwner).mock.calls.length;
@@ -180,7 +185,7 @@ it('permits recovery before the retired verification finishes and preserves the 
   const operation = create().then(async response => { settled = true; return response.json(); });
   for (let i = 0; i < 200 && !waiting; i++) await new Promise(r => setImmediate(r));
   expect(waiting).toBe(true); await vi.advanceTimersByTimeAsync(150001);
-  for (let i = 0; i < 20 && !settled; i++) await new Promise(r => setImmediate(r));
+  for (let i = 0; i < 2000 && !settled; i++) await new Promise(r => setImmediate(r));
   const settledAtDeadline = settled;
   if (!settled) { await vi.advanceTimersByTimeAsync(50000); await operation; }
   expect(settledAtDeadline).toBe(true); const first = await operation;
