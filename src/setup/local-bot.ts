@@ -5,6 +5,7 @@ import { normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } fr
 import { CLIENT_ASSERTION_CUSTOM_BASE_UNSUPPORTED_MESSAGE, isUnsupportedClientAssertionBaseCombo } from '../im/lark/open-api-base-url.js';
 import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import { parseLarkTransportConfig } from '../im/lark/hosted/transport-config.js';
+import { assertHostedCredentialFileReady } from '../im/lark/hosted/hosted-credential.js';
 import type { BotConfig } from '../bot-registry.js';
 
 /**
@@ -208,6 +209,20 @@ export async function findInvalidFleetCredentials(
     if (hostedTransport && parsedTransport?.mode === 'hosted' && !parsedTransport.credentialRef) {
       invalid.push({ appId: rawAppId.trim(), reason: 'larkTransport.credentialRef 缺失' });
       continue;
+    }
+    // A persisted file ref must be locally readable/valid before any network
+    // probe: a missing/unreadable/0600-bad file fails identically on every
+    // request and is a deterministic config error, not a transient network one.
+    if (hostedTransport && parsedTransport?.mode === 'hosted' && parsedTransport.credentialRef) {
+      try {
+        assertHostedCredentialFileReady(parsedTransport.credentialRef);
+      } catch (error) {
+        invalid.push({
+          appId: rawAppId.trim(),
+          reason: error instanceof Error ? error.message : 'hosted credential file is not ready',
+        });
+        continue;
+      }
     }
     if (!hostedTransport && !rawAppSecret.trim()) {
       invalid.push({ appId: rawAppId.trim(), reason: 'larkAppId/larkAppSecret 缺失' });

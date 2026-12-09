@@ -126,9 +126,9 @@ describe('hosted larkTransport config schema', () => {
     }
   });
 
-  it('write validator reaches the same strict transport verdict as the parser (P2)', () => {
-    // Kimi R1 probe: a hosted row missing platformUrl passed write validation
-    // but parseBotConfigsFromText threw. The two entry points must agree.
+  it('write validator reaches the same strict transport verdict as the parser', () => {
+    // A hosted row missing platformUrl passed write validation but
+    // parseBotConfigsFromText threw; the two entry points must agree.
     expect(validateBotConfigEntries([entry({
       larkAppId: 'cli_review',
       larkTransport: { mode: 'hosted' },
@@ -159,7 +159,7 @@ describe('hosted larkTransport config schema', () => {
     })])).toEqual({ ok: true, count: 1 });
   });
 
-  it('ignores a residual malformed clientAssertion only for a valid hosted row (P3)', () => {
+  it('ignores a residual malformed clientAssertion only for a valid hosted row', () => {
     // The daemon parser discards residual direct assertion on hosted rows; the
     // write validator must not reverse that verdict.
     expect(validateBotConfigEntries([entry({

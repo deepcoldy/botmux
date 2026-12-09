@@ -45,7 +45,7 @@ describe('lark request executor path boundary (direct mode)', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('rejects dot-segment normalization that escapes /open-apis (Kimi P3)', async () => {
+  it('rejects dot-segment normalization that escapes /open-apis', async () => {
     const fetchMock = vi.fn(async () => jsonResponse({ code: 0, tenant_access_token: 'tok', expire: 7200 }));
     vi.stubGlobal('fetch', fetchMock);
     const executor = createLarkRequestExecutor({ appId: 'cli_x', appSecret: 'secret', brand: 'feishu' });
@@ -94,7 +94,7 @@ describe('lark request executor path boundary (direct mode)', () => {
   });
 });
 
-describe('credentialPreparationError (dashboard scope wording, Kimi P3)', () => {
+describe('credentialPreparationError (dashboard scope wording)', () => {
   it('labels a code:0 token-less envelope as unavailable for every direct source', () => {
     expect(credentialPreparationError({ ok: false, code: 0 })).toBe('tenant_access_token unavailable');
     expect(credentialPreparationError({ ok: false, code: 0, msg: '' })).toBe('tenant_access_token unavailable');
