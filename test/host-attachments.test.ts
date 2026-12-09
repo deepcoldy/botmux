@@ -1,10 +1,16 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { buildFsPolicy, compileToBwrap } from '../src/adapters/cli/fs-policy.js';
 import { getAttachmentsDir, getHostAttachmentsDir, hostAttachmentsRoot, ATTACHMENTS_ROOT_ENV } from '../src/core/attachment-path.js';
 
 const previous = process.env[ATTACHMENTS_ROOT_ENV];
+const roots: string[] = [];
 afterEach(() => {
   if (previous === undefined) delete process.env[ATTACHMENTS_ROOT_ENV];
   else process.env[ATTACHMENTS_ROOT_ENV] = previous;
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
 describe('host-only attachment storage roots', () => {
@@ -26,5 +32,27 @@ describe('host-only attachment storage roots', () => {
     process.env[ATTACHMENTS_ROOT_ENV] = '/tmp/relay-attachments';
     const owner = 'ou_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
     expect(getHostAttachmentsDir('app', 'om_host', owner)).toBe(`/tmp/relay-attachments/app/u/${owner}/om_host`);
+  });
+
+  it('emits a read-only bwrap mount for an existing host attachment bucket', () => {
+    const root = mkdtempSync(join(tmpdir(), 'host-attachments-bwrap-'));
+    roots.push(root);
+    const dataDir = join(root, 'data');
+    const workingDir = join(root, 'proj');
+    const bucket = join(dataDir, 'host-attachments', 'cli_self');
+    mkdirSync(bucket, { recursive: true });
+    mkdirSync(workingDir, { recursive: true });
+    const policy = buildFsPolicy({
+      platform: 'linux', homeDir: '/Users/u', botmuxHome: '/Users/u/.botmux', sessionDataDir: dataDir,
+      workingDir, currentAppId: 'cli_self', botHome: '/Users/u/.botmux/bots/cli_self',
+      redirectedCliData: true, larkTransportEnabled: false,
+    });
+    const { args } = compileToBwrap(policy, {
+      emptyDir: join(root, 'empty'), emptiesDir: root, chdir: workingDir,
+    });
+    const index = args.indexOf(bucket);
+    expect(index).toBeGreaterThan(0);
+    expect(args[index - 1]).toBe('--ro-bind');
+    expect(args[index + 1]).toBe(bucket);
   });
 });
