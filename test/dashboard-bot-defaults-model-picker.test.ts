@@ -748,6 +748,125 @@ describe('BotOnboardingDialog 模型选择器', () => {
   });
 });
 
+describe('TTADK Dashboard model pickers', () => {
+  const codex = { id: 'ttadk-x-codex', label: 'TTADK × Codex', gateway: 'ttadk', acceptsModel: true } as const;
+  const coco = { id: 'ttadk-x-coco', label: 'TTADK × CoCo', gateway: 'ttadk', acceptsModel: false } as const;
+  const catalog = { ...cliState, options: [codex, coco] };
+  const liveModels = ['gateway/live-model'];
+  let renderer: TestRenderer.ReactTestRenderer | undefined;
+  let modelRequests: string[];
+
+  afterEach(() => {
+    if (renderer) act(() => renderer!.unmount());
+    renderer = undefined;
+    vi.unstubAllGlobals();
+  });
+
+  function stubCatalog() {
+    modelRequests = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/cli-options') return Response.json(catalog);
+      if (url.startsWith('/api/cli-options/availability?')) return Response.json({ status: 'available' });
+      if (url.startsWith('/api/cli-options/models?')) {
+        modelRequests.push(url);
+        return Response.json({ models: liveModels, source: 'live' });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    }));
+  }
+
+  function modelMenuValues(id: string) {
+    return (renderer!.root.findByProps({ id }).props.options as MenuOption[]).map(option => option.value);
+  }
+
+  it('BotAgentSection offers live Codex models and skips discovery for CoCo', async () => {
+    stubCatalog();
+    const appId = 'ttadk_dashboard_models';
+    const section = React.createElement(BotAgentSection, {
+      bot: { larkAppId: appId, cliId: 'codex', wrapperCli: 'ttadk codex', agentSelectionKey: codex.id, model: '' },
+      sessionFallback: 'codex',
+      cliState: catalog,
+      patchBot: () => undefined,
+    });
+    await act(async () => {
+      renderer = TestRenderer.create(section);
+    });
+    expect(modelRequests).toEqual([`/api/cli-options/models?key=ttadk-x-codex&bot=${appId}`]);
+    expect(modelMenuValues('bd-menu-agentModel')).toContain(liveModels[0]);
+    expect(modelMenuValues('bd-menu-agentModel')).not.toContain(cliState.ttadkModelSuggestions[0]);
+
+    await act(async () => renderer!.root.findByProps({ dataInput: 'agentCliId' }).props.onChange(coco.id));
+    expect(modelRequests).toHaveLength(1);
+    expect(renderer!.root.findByType(ModelPickerField).props.disabled).toBe(true);
+  });
+
+  it('BotAgentSection upgrades auto-filled static TTADK default to live defaultModel without altering saved choices', async () => {
+    const claude = { id: 'claude-code', label: 'Claude', modelChoices: ['sonnet'] } as const;
+    const withClaude = { ...cliState, options: [claude, codex, coco] };
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/api/cli-options/availability?')) return Response.json({ status: 'available' });
+      if (url.startsWith('/api/cli-options/models?')) {
+        return Response.json({ models: ['gateway-default', 'gateway-alt'], defaultModel: 'gateway-default', source: 'live' });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    }));
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(BotAgentSection, {
+        bot: { larkAppId: 'ttadk_auto_default', cliId: 'claude-code', agentSelectionKey: claude.id, model: '' },
+        sessionFallback: 'claude-code',
+        cliState: withClaude,
+        patchBot: () => undefined,
+      }));
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ dataInput: 'agentCliId' }).props.onChange(codex.id);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer!.root.findByType(ModelPickerField).props.value).toBe('gateway-default');
+
+    // Switching away clears the auto-filled live default back to empty.
+    await act(async () => {
+      renderer!.root.findByProps({ dataInput: 'agentCliId' }).props.onChange(claude.id);
+    });
+    expect(renderer!.root.findByType(ModelPickerField).props.value).toBe('');
+  });
+
+  it('BotOnboardingDialog offers live Codex models and hides the picker for CoCo', async () => {
+    stubCatalog();
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(BotOnboardingDialog, { open: true, onClose: () => undefined }));
+    });
+    const chooseCli = (key: string) => renderer!.root.findByProps({ id: 'ob-cli' }).props.onChange(key);
+    await act(async () => chooseCli(codex.id));
+    expect(modelRequests.filter(url => url.includes('ttadk-x-'))).toEqual([
+      '/api/cli-options/models?key=ttadk-x-codex',
+    ]);
+    expect(modelMenuValues('bd-menu-ob-model')).toContain(liveModels[0]);
+    expect(modelMenuValues('bd-menu-ob-model')).not.toContain(cliState.ttadkModelSuggestions[0]);
+
+    await act(async () => chooseCli(coco.id));
+    expect(modelRequests.some(url => url.includes('ttadk-x-coco'))).toBe(false);
+    expect(renderer!.root.findAllByType(ModelPickerField)).toHaveLength(0);
+  });
+  it('BotOnboardingDialog upgrades auto-filled static TTADK default to live defaultModel', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/cli-options') return Response.json(catalog);
+      if (url.startsWith('/api/cli-options/availability?')) return Response.json({ status: 'available' });
+      if (url.startsWith('/api/cli-options/models?')) {
+        return Response.json({ models: ['gateway-default', 'gateway-alt'], defaultModel: 'gateway-default', source: 'live' });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    }));
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(BotOnboardingDialog, { open: true, onClose: () => undefined }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer!.root.findByType(ModelPickerField).props.value).toBe('gateway-default');
+  });
+});
+
 describe('mergeModelCandidates', () => {
   it('detected 非空时使用 runtime 权威目录', () => {
     expect(mergeModelCandidates(['a', 'b'], ['b', 'c', 'd'])).toEqual(['b', 'c', 'd']);

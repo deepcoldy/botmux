@@ -113,9 +113,13 @@ export async function loadCodexServiceTierCatalog(
         resolved = result.inconclusive ? null : locateExecutable(result.resolved, env);
       }
       if (!resolved) return null;
+      const { detectTtadkSupportsDefaultModel } = await import('./ttadk-model-catalog.js');
+      const ttadkUseDefaultModelFlag = isTtadkWrapper(input.wrapperCli) && !(input.model ?? '').trim()
+        ? await detectTtadkSupportsDefaultModel(resolved!, env)
+        : false;
       const launch = buildWrappedLaunch(input.wrapperCli,
         [...(input.model && !isTtadkWrapper(input.wrapperCli) ? ['--model', input.model] : []), 'debug', 'models'],
-        () => resolved!, { ttadkModel: input.model });
+        () => resolved!, { ttadkModel: input.model, ttadkUseDefaultModelFlag });
       bin = launch.bin; args = launch.args;
       Object.assign(env, wrapperLaunchEnv(input.wrapperCli));
     }

@@ -856,25 +856,43 @@ function OnboardingForm(props: {
     props.cliRecheckSeq > 0 ? { refresh: true } : undefined,
   );
   const modelDisabled = selectedCli?.gateway === 'ttadk' && selectedCli.acceptsModel === false;
-  // live 探测当前 CLI 的可用模型（ttadk 网关项保持现状，只用静态建议列表）。
+  const formRef = useRef(props.form);
+  formRef.current = props.form;
+  const onFormChangeRef = useRef(props.onFormChange);
+  onFormChangeRef.current = props.onFormChange;
+  const ttadkAutoDefaultRef = useRef(
+    selectedCli?.gateway === 'ttadk' && selectedCli.acceptsModel !== false
+      && (!props.form.model.trim() || props.form.model.trim() === props.cliState.ttadkModelDefault),
+  );
+  // live 探测当前支持模型选择的 CLI。
   const [detectedModels, setDetectedModels] = useState<{
     models: string[];
     source: 'live' | 'static';
+    defaultModel?: string;
     modelCapabilities?: ModelCapabilities[];
     claudePickerReplace?: boolean;
   } | null>(null);
   const cliId = props.form.cliId;
   useEffect(() => {
-    if (selectedCli?.gateway === 'ttadk') {
-      setDetectedModels(null);
-      return;
-    }
+    setDetectedModels(null);
+    const isTtadkWithModel = selectedCli?.gateway === 'ttadk' && selectedCli.acceptsModel !== false;
+    ttadkAutoDefaultRef.current = isTtadkWithModel
+      && (!formRef.current.model.trim() || formRef.current.model.trim() === props.cliState.ttadkModelDefault);
+    if (modelDisabled) return;
     // stale 标志防卸载/竞态：cliId 快速切换时旧响应不得覆盖新 CLI 的候选。
     let stale = false;
-    fetchDetectedModels(cliId).then(result => { if (!stale) setDetectedModels(result); });
+    fetchDetectedModels(cliId).then(result => {
+      if (stale) return;
+      setDetectedModels(result);
+      if (isTtadkWithModel && result?.source === 'live' && result.defaultModel && ttadkAutoDefaultRef.current) {
+        const latest = formRef.current;
+        if (latest.cliId === cliId && (!latest.model.trim() || latest.model.trim() === props.cliState.ttadkModelDefault)) {
+          onFormChangeRef.current({ ...latest, model: result.defaultModel });
+        }
+      }
+    });
     return () => { stale = true; };
-    // 只按 cliId 重新探测；cliState 刷新的静态候选经 modelSuggestionsForOption 合入。
-  }, [cliId]);
+  }, [cliId, modelDisabled, selectedCli?.gateway, selectedCli?.acceptsModel, props.cliState.ttadkModelDefault]);
   const modelCandidates = mergeModelCandidates(
     modelSuggestionsForOption(selectedCli, props.cliState),
     detectedModels?.models ?? null,
@@ -1107,7 +1125,10 @@ function OnboardingForm(props: {
           <ModelPickerField
             key={props.form.cliId}
             value={props.form.model}
-            onChange={model => props.onFormChange({ ...props.form, model })}
+            onChange={model => {
+              ttadkAutoDefaultRef.current = false;
+              props.onFormChange({ ...props.form, model });
+            }}
             options={modelCandidates}
             modelLabels={catalogModelLabels(modelCandidates, detectedModels?.modelCapabilities, props.form.cliId)}
             dataInput="ob-model"
