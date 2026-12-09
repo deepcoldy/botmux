@@ -102,7 +102,7 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
   pendingCreate?: { content: string; atMs: number; /** Owner of the create whose acceptance is uncertain; reused on replay (Kimi 6252876691 P2-2). */ senderPluginId?: string };
   lastCard?: string;
   /** Exact PATCH awaiting provider acknowledgement; replay never creates a card. */
-  pendingPatch?: { content: string; final: boolean };
+  pendingPatch?: { content: string; final: boolean; /** Target owner of the patch content, snapshotted before the uncertain PATCH (Kimi 6253156567). */ senderPluginId?: string };
   /** The published card must be re-PATCHed once even when the rendered body is
    *  unchanged: a forcePatch attempt (provider ACK can restore the pre-click
    *  view) failed and its same-content pendingPatch was invalidated by a later
@@ -420,8 +420,8 @@ export class TurnReplyCardStore {
         // Re-render instead of replaying a body cached before that state changed.
         const pendingAsk = (record.asks ?? []).some(entry => !entry.result && !entry.ask.settled);
         if (replyCardIsTerminal(record) && record.pendingPatch && !pendingAsk && !reconciledAsk) {
-          await this.retryPendingPatchLocked(key, record, io);
-          return { messageId: record.messageId, delivered: true, card: record.lastCard, record };
+          const delivery = await this.retryPendingPatchLocked(key, record, io);
+          return { messageId: record.messageId, delivered: true, card: record.lastCard, record, delivery };
         }
         if (cleanTerminal && !pendingAsk) {
           // A confirmed terminal phase was already acknowledged. Reconcile only
@@ -794,20 +794,24 @@ export class TurnReplyCardStore {
         const contentChanged = record.lastCard !== card;
         if (contentChanged || io.forcePatch || record.forceRepublish) {
           const messageId = record.messageId;
-          record.pendingPatch = { content: card, final: !!record.finalCard && !(event.kind === 'terminal' && event.disconnected) };
+          const patchEventOwner = (event as { senderPluginId?: unknown }).senderPluginId;
+          const patchOwner = typeof patchEventOwner === 'string' && patchEventOwner.trim()
+            ? patchEventOwner.trim()
+            : undefined;
+          record.pendingPatch = {
+            content: card,
+            final: !!record.finalCard && !(event.kind === 'terminal' && event.disconnected),
+            ...(patchOwner ? { senderPluginId: patchOwner } : {}),
+          };
           this.write(key, record);
           await publish(card, body => io.patch(messageId, body));
           record.lastCard = card;
           if (contentChanged) {
             // A genuinely different card was successfully PATCHed by this
             // event's sender: ownership follows the new visible content.
-            const eventOwner = (event as { senderPluginId?: unknown }).senderPluginId;
-            const nextOwner = typeof eventOwner === 'string' && eventOwner.trim()
-              ? eventOwner.trim()
-              : undefined;
-            record.senderPluginId = nextOwner;
+            record.senderPluginId = patchOwner;
             delivery.action = 'patched';
-            delivery.senderPluginId = nextOwner;
+            delivery.senderPluginId = patchOwner;
             delete delivery.legacyReplayWithoutOwner;
           } else {
             // Force/republish of the same content: keep the durable owner.
@@ -920,8 +924,12 @@ export class TurnReplyCardStore {
   }
 
   /** The caller holds the publication lock; replay never uploads or creates. */
-  private async retryPendingPatchLocked(key: TurnReplyCardKey, record: TurnReplyCardRecord, io: Pick<TurnReplyCardTransport, 'beforeEffect' | 'patch' | 'isWithdrawn'>): Promise<void> {
+  private async retryPendingPatchLocked(key: TurnReplyCardKey, record: TurnReplyCardRecord, io: Pick<TurnReplyCardTransport, 'beforeEffect' | 'patch' | 'isWithdrawn'>): Promise<ReplyCardDeliveryEvidence> {
     const pending = record.pendingPatch!;
+    // Compare against the pre-replay lastCard (the failed PATCH never updated
+    // it) to decide whether this replay publishes a genuinely different card.
+    const contentChanged = record.lastCard !== pending.content;
+    const evidence: ReplyCardDeliveryEvidence = { action: 'patched' };
     const imageFallback = { omitImages: record.omitImages === true };
     try {
       await replyWithImageFallback(pending.content, 'interactive', async content => {
@@ -935,6 +943,21 @@ export class TurnReplyCardStore {
         await io.patch(record.messageId!, content);
       }, imageFallback);
       record.lastCard = pending.content;
+      if (contentChanged) {
+        // The recovered PATCH publishes the replacement card; commit the owner
+        // snapshotted with the pendingPatch (symmetric to pendingCreate). A
+        // legacy pendingPatch without an owner commits undefined so later
+        // finalDelivered recovery fails closed (Kimi 6253156567).
+        const targetOwner = typeof pending.senderPluginId === 'string' && pending.senderPluginId.trim()
+          ? pending.senderPluginId.trim()
+          : undefined;
+        record.senderPluginId = targetOwner;
+        evidence.senderPluginId = targetOwner;
+        if (!targetOwner) evidence.legacyReplayWithoutOwner = true;
+      } else {
+        // Same-content/force replay: preserve the existing durable owner.
+        evidence.senderPluginId = record.senderPluginId;
+      }
       if (pending.final) {
         record.finalDelivered = true;
         if (record.displayRetired && record.phase === 'ambiguous') {
@@ -956,5 +979,6 @@ export class TurnReplyCardStore {
       }
       throw error;
     }
+    return evidence;
   }
 }

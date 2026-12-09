@@ -8,7 +8,7 @@
  * still-visible old card to the retry party.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TurnReplyCardStore, type TurnReplyCardKey } from '../src/services/turn-reply-card.js';
@@ -217,5 +217,103 @@ describe('TurnReplyCardStore durable senderPluginId', () => {
     expect(result.delivery.senderPluginId).toBeUndefined();
     expect(result.record.senderPluginId).toBeUndefined();
     expect(selectUnifiedTransportProvenanceOwner(result, 'plugin-b')).toBeUndefined();
+  });
+
+  it('commits the snapshotted owner when a lost pendingPatch is replayed by the recover sweep', async () => {
+    // Kimi 6253156567 new P2: B's replacement PATCH (card-B, owner B) is
+    // accepted but its response is lost, leaving pendingPatch with the target
+    // owner; the daemon recover sweep later replays it. The recovery must
+    // commit owner B (matching the now-visible card-B) and return patched
+    // delivery evidence.
+    const cardA = '{"marker":"card-A"}';
+    const cardB = '{"marker":"card-B"}';
+
+    // U1: A's create is accepted but the response is lost -> pendingCreate A.
+    const storeA = preparedStore();
+    await expect(storeA.update(
+      key,
+      { kind: 'final', text: 'same answer', card: 'card-A', source: 'explicit', senderPluginId: 'plugin-a' },
+      {
+        render: () => cardA,
+        beforeEffect: vi.fn(async () => undefined),
+        isWithdrawn: () => false,
+        send: vi.fn(async () => { throw new Error('create response lost'); }),
+        patch: vi.fn(async () => undefined),
+      },
+    )).rejects.toThrow(/create response lost/);
+
+    // U2 (new store instance, retry as B): create replay ok, then the card-B
+    // PATCH is accepted but its response is lost -> pendingPatch card-B/owner B.
+    const storeB = new TurnReplyCardStore(dir);
+    const patchLost = vi.fn(async () => { throw new Error('patch response lost'); });
+    await expect(storeB.update(
+      key,
+      { kind: 'final', text: 'same answer', card: 'card-B', source: 'explicit', senderPluginId: 'plugin-b' },
+      {
+        render: () => cardB,
+        beforeEffect: vi.fn(async () => undefined),
+        isWithdrawn: () => false,
+        send: vi.fn(async () => 'om_A'),
+        patch: patchLost,
+      },
+    )).rejects.toThrow(/patch response lost/);
+
+    const stuck = new TurnReplyCardStore(dir).read(key)!;
+    expect(stuck.pendingPatch?.content).toBe(cardB);
+    expect(stuck.pendingPatch?.senderPluginId).toBe('plugin-b');
+    expect(stuck.lastCard).toBe(cardA);
+
+    // The daemon recovery sweep sees a terminal record and replays the patch.
+    const storeC = new TurnReplyCardStore(dir);
+    const terminal = storeC.read(key)!;
+    terminal.phase = 'completed';
+    writeFileSync(join(storeC.directory, `${storeC.id(key)}.json`), JSON.stringify(terminal));
+    const patchRecovered = vi.fn(async () => undefined);
+    const recovered = await storeC.update(
+      key,
+      { kind: 'recover' },
+      {
+        beforeEffect: vi.fn(async () => undefined),
+        isWithdrawn: () => false,
+        patch: patchRecovered,
+      } as any,
+    );
+
+    expect(patchRecovered).toHaveBeenCalledOnce();
+    expect(String(patchRecovered.mock.calls[0]![1])).toContain('card-B');
+    expect(recovered.delivery?.action).toBe('patched');
+    expect(recovered.delivery?.senderPluginId).toBe('plugin-b');
+    expect(recovered.record.senderPluginId).toBe('plugin-b');
+    expect(recovered.record.pendingPatch).toBeUndefined();
+    expect(recovered.record.finalDelivered).toBe(true);
+    expect(selectUnifiedTransportProvenanceOwner(recovered, 'plugin-b')).toBe('plugin-b');
+  });
+
+  it('fails closed when a legacy ownerless pendingPatch is replayed', async () => {
+    // Symmetric legacy case: pendingPatch without a target owner and a record
+    // without senderPluginId -> recovery marks legacyReplayWithoutOwner and
+    // leaves the durable owner absent (later provenance recovery skips).
+    const legacyCard = '{"marker":"legacy-patch"}';
+    const store = preparedStore();
+    const record = store.read(key)!;
+    record.phase = 'completed';
+    record.messageId = 'om_legacy';
+    record.lastCard = '{"marker":"old"}';
+    record.finalCard = legacyCard;
+    record.finalDelivered = true;
+    record.pendingPatch = { content: legacyCard, final: true };
+    writeFileSync(join(store.directory, `${store.id(key)}.json`), JSON.stringify(record));
+
+    const patch = vi.fn(async () => undefined);
+    const recovered = await store.update(
+      key,
+      { kind: 'recover' },
+      { beforeEffect: vi.fn(async () => undefined), isWithdrawn: () => false, patch } as any,
+    );
+    expect(patch).toHaveBeenCalledOnce();
+    expect(recovered.delivery?.action).toBe('patched');
+    expect(recovered.delivery?.legacyReplayWithoutOwner).toBe(true);
+    expect(recovered.record.senderPluginId).toBeUndefined();
+    expect(selectUnifiedTransportProvenanceOwner(recovered, 'plugin-b')).toBeUndefined();
   });
 });

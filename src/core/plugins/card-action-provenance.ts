@@ -416,7 +416,10 @@ export function selectUnifiedTransportProvenanceOwner(
     delivery?: { action?: string; senderPluginId?: string; legacyReplayWithoutOwner?: boolean };
   } | null | undefined;
   const delivery = d?.delivery;
-  if (delivery?.action === 'create-replayed' && delivery.legacyReplayWithoutOwner === true) {
+  // A legacy ownerless create/patch replay has no trustworthy original owner;
+  // never fall back to the retry invocation's plugin (Kimi 6252876691 P2-B
+  // and 6253156567 pendingPatch legacy case).
+  if (delivery?.legacyReplayWithoutOwner === true) {
     return undefined;
   }
   if (typeof delivery?.senderPluginId === 'string' && delivery.senderPluginId.trim()) {
