@@ -275,6 +275,7 @@ import {
   currentTurnPeerAttestationStable,
   resolveDaemonCurrentActor,
   resolveLoopbackPeerProcesses,
+  type LoopbackPeerResolution,
 } from './current-actor-attestation.js';
 import {
   PROTECTED_LOOPBACK_ATTESTATION_HEADER,
@@ -2193,6 +2194,29 @@ ipcRoute('POST', CURRENT_EXECUTION_ROUTE, async (req, res) => {
 const ORIGIN_AUTH_REFUSAL_LOG_INTERVAL_MS = 60_000;
 const ORIGIN_AUTH_REFUSAL_LOG_KEYS_MAX = 1_000;
 const originAuthRefusalLoggedAt = new Map<string, number>();
+/** 区分 loopback peer 校验失败的两类根因（仅用于服务端诊断日志，不改变对外 403 契约）：
+ *  - `peer_unresolved`：未能从内核 socket/fd 表解析出唯一持有进程（如 setuid bwrap 下 /proc/<pid>/fd EACCES）
+ *  - `peer_lineage_unproven`：已拿到 peer PID，但进程树血缘回溯失败或沙箱叶进程尚未完成证明 */
+function describeLoopbackPeerRefusal(input: {
+  peer: LoopbackPeerResolution | undefined;
+  peerResolveDetail?: string;
+  proofRefusal?: string;
+}): { reason: 'peer_unresolved' | 'peer_lineage_unproven'; detail?: string } {
+  if (!input.peer) {
+    return { reason: 'peer_unresolved', detail: input.peerResolveDetail ?? 'peer_not_resolved' };
+  }
+  if (!input.peer.ok) {
+    const detail = input.peerResolveDetail && input.peerResolveDetail !== input.peer.reason
+      ? `${input.peer.reason}: ${input.peerResolveDetail}`
+      : input.peer.reason;
+    return { reason: 'peer_unresolved', detail };
+  }
+  const detail = input.proofRefusal
+    ? `peerPid=${input.peer.peer.pid}; ${input.proofRefusal}`
+    : `peerPid=${input.peer.peer.pid}`;
+  return { reason: 'peer_lineage_unproven', detail };
+}
+
 /** Bounded, rate-limited diagnostic logging for managed-origin / --as user 403
  *  refusals. Never prints unknown caller-supplied sessionIds or capability
  *  tokens, mirroring {@link logIdentityRouteRefusal}. */
@@ -2201,6 +2225,7 @@ function logOriginAuthRefusal(
   route: string,
   reason: string,
   ds?: DaemonSession,
+  detail?: string,
 ): void {
   const live = ds ?? findActiveBySessionId(requestedSessionId);
   const liveSid = live?.session.sessionId;
@@ -2213,9 +2238,16 @@ function logOriginAuthRefusal(
   }
   originAuthRefusalLoggedAt.set(key, now);
   logger.warn(
-    `[origin-auth] refused ${route} for ${liveSid ? liveSid.slice(0, 8) : 'an unknown session'}: ${reason} `
+    `[origin-auth] refused ${route} for ${liveSid ? liveSid.slice(0, 8) : 'an unknown session'}: ${reason}`
+    + `${detail ? ` (${detail})` : ''} `
     + `(hasOrigin=${!!live?.managedTurnOrigin?.turnId} bgTasks=${live?.backgroundTaskCount ?? 0} screen=${live?.lastScreenStatus ?? '-'})`,
   );
+}
+
+/** 仅供测试清理 refusal 日志限流缓存。 */
+export function resetOriginAuthRefusalLogCache(): void {
+  originAuthRefusalLoggedAt.clear();
+  identityRefusalLoggedAt.clear();
 }
 
 const IDENTITY_REFUSAL_LOG_INTERVAL_MS = 60_000;
@@ -2282,9 +2314,17 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
   const requestedAs = record?.as as string | undefined;
   const strictExport = () => tool !== 'lark-cli' && strictBytecloudExportRefused(sessionId);
   if (strictExport()) return jsonRes(res, 403, blocked('broker_export_disabled'));
-  const peer = await resolveProtectedExecutionPeer(req, rawBody, sessionId, 'current-execution-identity', findActiveBySessionId);
+  let peerResolveDetail: string | undefined;
+  const peer = await resolveProtectedExecutionPeer(req, rawBody, sessionId, 'current-execution-identity', findActiveBySessionId, {
+    onRefusal: detail => { peerResolveDetail = detail; },
+  });
   if (!peer.ok || peer.current?.() === false) {
-    logIdentityRouteRefusal(sessionId, tool, 'peer_unresolved', peer.ok ? 'relay_stale' : peer.reason);
+    const detail = peer.ok
+      ? 'relay_stale'
+      : peerResolveDetail && peerResolveDetail !== peer.reason
+        ? `${peer.reason}: ${peerResolveDetail}`
+        : peer.reason;
+    logIdentityRouteRefusal(sessionId, tool, 'peer_unresolved', detail);
     return jsonRes(res, 403, blocked('peer_unresolved'));
   }
   let proofRefusal: string | undefined;
@@ -5852,9 +5892,13 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
         })
       : null;
     if (!proxyPeer) {
+      if (typeof logOriginAuthRefusal === 'function') {
+        logOriginAuthRefusal(params.sessionId, 'lark_tool_identity', 'proxy_peer_unverified', ds);
+      }
       return jsonRes(res, 403, { ok: false, error: 'current_execution_unverified' });
     }
   }
+  let peerResolveDetail: string | undefined;
   const peer = process.platform === 'linux'
     ? (proxyPeer
       ? { ok: true as const, peer: proxyPeer }
@@ -5862,6 +5906,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
           remoteAddress: req.socket.remoteAddress,
           remotePort: req.socket.remotePort,
           localPort: req.socket.localPort,
+          onRefusal: detail => { peerResolveDetail = detail; },
         }))
     : undefined;
   const backgroundInput = peer?.ok ? { sessionDataDir: config.session.dataDir,
@@ -5900,11 +5945,19 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   if (body.mode === 'user' && larkUserNative(bot.triggerUserAuth)) {
     if (body.as !== undefined) return jsonRes(res, 403, { ok: false, error: AS_UNAVAILABLE_NATIVE });
     if (body.machineCredential === true) {
+      let machineProofRefusal: string | undefined;
       const machineExecutionInput = ds && peer?.ok
-        ? { sessionId: params.sessionId, peer: peer.peer, findSession: findActiveBySessionId, allowScheduledToolActor: true }
+        ? { sessionId: params.sessionId, peer: peer.peer, findSession: findActiveBySessionId,
+          allowScheduledToolActor: true, onRefusal: (reason: string) => { machineProofRefusal = reason; } }
         : undefined;
       const machineExecution = machineExecutionInput ? attestCurrentExecutionLoopbackPeer(machineExecutionInput) : null;
-      if (ds && !machineExecution) return jsonRes(res, 403, { ok: false, error: 'current_execution_unverified' });
+      if (ds && !machineExecution) {
+        if (typeof logOriginAuthRefusal === 'function') {
+          const diag = describeLoopbackPeerRefusal({ peer, peerResolveDetail, proofRefusal: machineProofRefusal });
+          logOriginAuthRefusal(params.sessionId, 'lark_tool_machine_user', diag.reason, ds, diag.detail);
+        }
+        return jsonRes(res, 403, { ok: false, error: 'current_execution_unverified' });
+      }
       const identityTurnId = ds?.managedTurnOrigin?.identityTurnId;
       const headlessShape = JSON.stringify(ds?.session.headless);
       const machineTargetSessionChatId = ds?.session.chatId ?? detachedScheduled?.session.chatId;
@@ -6007,12 +6060,14 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       ok: true, appId: bot.larkAppId, mode: 'bot', credentialType: 'tenant_access_token', credential: token,
     });
   }
+  let peerProofRefusal: string | undefined;
   const executionInput = (ds && peer?.ok)
     ? { sessionId: params.sessionId, peer: peer.peer, findSession: findActiveBySessionId,
       // This route is the narrow consumer of an ownerless schedule child's
       // exact-turn tool actor. Workflow/current-execution callers do not set
       // this option and therefore remain callerless.
-      allowScheduledToolActor: true } : undefined;
+      allowScheduledToolActor: true,
+      onRefusal: (reason: string) => { peerProofRefusal = reason; } } : undefined;
   const execution = executionInput ? attestCurrentExecutionLoopbackPeer(executionInput) : undefined;
   const liveOrigin = (ds && (process.platform !== 'linux' || execution)) ? ds.managedTurnOrigin : undefined;
   const detachedForUser = !liveOrigin?.turnId ? detachedScheduled : null;
@@ -6040,7 +6095,12 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   if (!turnId) {
     const peerUnverified = process.platform === 'linux' && !!ds?.managedTurnOrigin?.turnId && !execution;
     if (typeof logOriginAuthRefusal === 'function') {
-      logOriginAuthRefusal(params.sessionId, 'lark_tool_user', peerUnverified ? 'peer_unverified' : 'no_live_origin', ds);
+      if (peerUnverified) {
+        const diag = describeLoopbackPeerRefusal({ peer, peerResolveDetail, proofRefusal: peerProofRefusal });
+        logOriginAuthRefusal(params.sessionId, 'lark_tool_user', diag.reason, ds, diag.detail);
+      } else {
+        logOriginAuthRefusal(params.sessionId, 'lark_tool_user', 'no_live_origin', ds);
+      }
     }
     return jsonRes(res, 403, {
       ok: false,
@@ -6800,8 +6860,8 @@ for (const action of ['auth-request', 'auth-status']) {
       return jsonRes(res, 400, { ok: false, error: 'invalid_auth_request' });
     }
     const origin = ds?.managedTurnOrigin;
-    const denyCurrentActor = (reason: string) => {
-      logger.warn(`[session-auth] session=${params.sessionId} action=${action} reason=${reason}`);
+    const denyCurrentActor = (reason: string, detail?: string) => {
+      logger.warn(`[session-auth] session=${params.sessionId} action=${action} reason=${reason}${detail ? ` (${detail})` : ''}`);
       return jsonRes(res, 403, { ok: false, error: 'current_actor_unverified' });
     };
     if (!ds || ds.session.status !== 'active' || sessionTransportDisabled(ds)
@@ -6824,15 +6884,23 @@ for (const action of ['auth-request', 'auth-status']) {
         return denyCurrentActor('origin_tuple_mismatch');
       }
     } else if (!boundTool) {
+      let peerResolveDetail: string | undefined;
       const peer = await resolveLoopbackPeerProcesses({
         remoteAddress: req.socket.remoteAddress,
         remotePort: req.socket.remotePort,
         localPort: req.socket.localPort,
+        onRefusal: detail => { peerResolveDetail = detail; },
       });
-      if (!peer.ok || !attestCurrentExecutionLoopbackPeer({
-        sessionId: params.sessionId, peer: peer.peer, findSession: findActiveBySessionId,
-      })) {
-        return denyCurrentActor('execution_peer_unverified');
+      let proofRefusal: string | undefined;
+      const attested = peer.ok
+        ? attestCurrentExecutionLoopbackPeer({
+            sessionId: params.sessionId, peer: peer.peer, findSession: findActiveBySessionId,
+            onRefusal: reason => { proofRefusal = reason; },
+          })
+        : null;
+      if (!peer.ok || !attested) {
+        const diag = describeLoopbackPeerRefusal({ peer, peerResolveDetail, proofRefusal });
+        return denyCurrentActor(`execution_${diag.reason}`, diag.detail);
       }
     }
     const cfg = getBot(ds.larkAppId).config;
