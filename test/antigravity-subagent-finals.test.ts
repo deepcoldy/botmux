@@ -27,6 +27,9 @@ function drain(records: any[] = []) {
   state = result.state;
   return result.events;
 }
+function finalsOf(events: ReturnType<typeof drain>) {
+  return events.filter(e => !e.antigravityBackgroundProgress);
+}
 function planner(content: string) {
   return { type: 'PLANNER_RESPONSE', content };
 }
@@ -124,7 +127,7 @@ describe('Antigravity subagent final delivery', () => {
     drain([created('agent-1'), reply('unknown'), reply('agent-1'), reply('agent-1'), planner('Still waiting')]);
     expect(state.pendingSubagentIds).toEqual(['agent-2']);
     expect(drain()).toEqual([]);
-    expect(drain([reply('agent-2'), planner('Done')]).map(e => e.text)).toEqual(['Done']);
+    expect(finalsOf(drain([reply('agent-2'), planner('Done')])).map(e => e.text)).toEqual(['Done']);
   });
 
   it('does not treat sender strings inside a report body as notification provenance', () => {
@@ -298,7 +301,7 @@ describe('Antigravity subagent final delivery', () => {
       : { name: 'manage_subagents', args };
     expect(drain([tools(call), planner('Waiting for agent-2')])).toEqual([]);
     expect(state.pendingSubagentIds).toEqual(['agent-2']);
-    expect(drain([reply('agent-2'), planner('Done')]).map(e => e.text)).toEqual(['Done']);
+    expect(finalsOf(drain([reply('agent-2'), planner('Done')])).map(e => e.text)).toEqual(['Done']);
   });
 
   it.each([
@@ -309,7 +312,7 @@ describe('Antigravity subagent final delivery', () => {
     launch('agent-1', 'agent-2');
     expect(drain([tools({ name: 'manage_subagents', args }), planner('Still waiting')])).toEqual([]);
     expect(state.pendingSubagentIds).toEqual(['agent-2']);
-    expect(drain([reply('agent-2'), planner('Done')]).map(e => e.text)).toEqual(['Done']);
+    expect(finalsOf(drain([reply('agent-2'), planner('Done')])).map(e => e.text)).toEqual(['Done']);
   });
 
   it('decodes compact-log kill_all and cancels stale narration', () => {
@@ -346,7 +349,7 @@ describe('Antigravity subagent final delivery', () => {
     expect(drain([tools({ name: 'manage_subagents', args: { Action: 'kill_all' } }), planner('Command still running')])).toEqual([]);
     expect(state.pendingSubagentIds).toBeUndefined();
     expect(state.hasPendingTask).toBe(true);
-    expect(drain([reply('parent/task-1', 'Task id "parent/task-1" finished with result: code 0'), planner('Done')]).map(e => e.text)).toEqual(['Done']);
+    expect(finalsOf(drain([reply('parent/task-1', 'Task id "parent/task-1" finished with result: code 0'), planner('Done')])).map(e => e.text)).toEqual(['Done']);
   });
 
   it('reminders and subagent reports cannot clear command waits; command results cannot clear subagents', () => {
@@ -357,7 +360,7 @@ describe('Antigravity subagent final delivery', () => {
       expect(state.hasPendingTask).toBe(true);
     }
     expect(state.pendingSubagentIds).toEqual(['agent-2']);
-    expect(drain([reply('parent/task-1', 'Task id "parent/task-1" was canceled with result: canceled'), planner('Waiting')])).toEqual([]);
+    expect(finalsOf(drain([reply('parent/task-1', 'Task id "parent/task-1" was canceled with result: canceled'), planner('Waiting')]))).toEqual([]);
     expect(state.hasPendingTask).toBeUndefined();
     expect(state.pendingSubagentIds).toEqual(['agent-2']);
   });
@@ -376,7 +379,7 @@ describe('Antigravity subagent final delivery', () => {
       planner('Waiting for a scheduled wakeup'),
     ]);
     expect(state.hasPendingTask).toBe(true);
-    expect(drain([reply('parent/task-1', content)])).toEqual([]);
+    expect(finalsOf(drain([reply('parent/task-1', content)]))).toEqual([]);
     expect(state.hasPendingTask).toBeUndefined();
     expect(state.provisionalFinal).toBeUndefined();
     // No foreground tool call is needed to unlatch the wait.
@@ -393,7 +396,7 @@ describe('Antigravity subagent final delivery', () => {
       { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task' },
       planner('Waiting'),
     ]);
-    expect(drain([result])).toEqual([]);
+    expect(finalsOf(drain([result]))).toEqual([]);
     expect(state.hasPendingTask).toBeUndefined();
     expect(state.provisionalFinal).toBeUndefined();
     expect(drain([planner('Done')]).map(e => e.text)).toEqual(['Done']);
@@ -466,7 +469,7 @@ describe('Antigravity subagent final delivery', () => {
     expect(drain([created('agent-1'), planner('Waiting for the reviewer')])).toEqual([]);
     expect(state.pendingSubagentIds).toEqual(['agent-1']);
     expect(state.hasPendingTask).toBeUndefined();
-    expect(drain([reply('agent-1'), planner('Combined final report')]).map(e => e.text))
+    expect(finalsOf(drain([reply('agent-1'), planner('Combined final report')])).map(e => e.text))
       .toEqual(['Combined final report']);
     expectTurnStateCleared();
   });
@@ -489,10 +492,10 @@ describe('Antigravity subagent final delivery', () => {
 
     // The agent's reply clears only its own wait. In particular, a prior list
     // call must not have made this interim report flushable.
-    expect(drain([reply('agent-1'), planner('Review returned; command still running')])).toEqual([]);
+    expect(finalsOf(drain([reply('agent-1'), planner('Review returned; command still running')]))).toEqual([]);
     expect(state.hasPendingTask).toBe(true);
     expect(state.pendingSubagentIds).toBeUndefined();
-    expect(drain([reply('parent/task-1'), planner('Combined final report')]).map(e => e.text))
+    expect(finalsOf(drain([reply('parent/task-1'), planner('Combined final report')])).map(e => e.text))
       .toEqual(['Combined final report']);
     expectTurnStateCleared();
   });
@@ -515,11 +518,11 @@ describe('Antigravity subagent final delivery', () => {
       created('agent-2'),
       planner('Waiting for reviewers; command still running'),
     ])).toEqual([]);
-    expect(drain([reply('agent-1'), planner('Waiting for second review; command still running')])).toEqual([]);
-    expect(drain([reply('agent-2'), planner('Review returned; command still running')])).toEqual([]);
+    expect(finalsOf(drain([reply('agent-1'), planner('Waiting for second review; command still running')]))).toEqual([]);
+    expect(finalsOf(drain([reply('agent-2'), planner('Review returned; command still running')]))).toEqual([]);
     expect(state.hasPendingTask).toBe(true);
 
-    expect(drain([reply('parent/task-1'), planner('Combined build and review report')]).map(e => e.text))
+    expect(finalsOf(drain([reply('parent/task-1'), planner('Combined build and review report')])).map(e => e.text))
       .toEqual(['Combined build and review report']);
     expectTurnStateCleared();
   });
@@ -538,8 +541,8 @@ describe('Antigravity subagent final delivery', () => {
     expect(state.hasPendingTaskResult).toBeUndefined();
 
     expect(drain([created('agent-1'), planner('Waiting for reviewer; command still running')])).toEqual([]);
-    expect(drain([reply('agent-1'), planner('Review returned; command still running')])).toEqual([]);
-    expect(drain([reply('parent/task-1'), planner('Combined build and review report')]).map(e => e.text))
+    expect(finalsOf(drain([reply('agent-1'), planner('Review returned; command still running')]))).toEqual([]);
+    expect(finalsOf(drain([reply('parent/task-1'), planner('Combined build and review report')])).map(e => e.text))
       .toEqual(['Combined build and review report']);
     expectTurnStateCleared();
   });
@@ -556,9 +559,9 @@ describe('Antigravity subagent final delivery', () => {
       created('agent-1'),
       planner('Waiting for reviewer; command still running'),
     ]);
-    expect(drain([reply('agent-1'), planner('Review returned; command still running')])).toEqual([]);
+    expect(finalsOf(drain([reply('agent-1'), planner('Review returned; command still running')]))).toEqual([]);
     expect(state.hasPendingTask).toBe(true);
-    expect(drain([reply('parent/task-1'), planner('Combined build and review report')]).map(e => e.text))
+    expect(finalsOf(drain([reply('parent/task-1'), planner('Combined build and review report')])).map(e => e.text))
       .toEqual(['Combined build and review report']);
     expectTurnStateCleared();
   });
@@ -577,7 +580,7 @@ describe('Antigravity subagent final delivery', () => {
     expect(state.hasPendingTask).toBeUndefined();
 
     expect(drain([created('agent-1'), planner('Waiting for the reviewer')])).toEqual([]);
-    expect(drain([reply('agent-1'), planner('Combined final report')]).map(e => e.text))
+    expect(finalsOf(drain([reply('agent-1'), planner('Combined final report')])).map(e => e.text))
       .toEqual(['Combined final report']);
     expectTurnStateCleared();
   });

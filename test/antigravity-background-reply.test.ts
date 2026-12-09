@@ -11,6 +11,23 @@ import {
 import { drainAntigravityTranscript, hasAntigravityPendingTasks } from '../src/services/antigravity-transcript.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { createAntigravityAdapter, isAntigravityInterruptedScreen, parseAntigravityFooterCounts, parseAntigravityFooterEvidence, parseAntigravityFooterSubagents } from '../src/adapters/cli/antigravity.js';
+import { shouldDeferAntigravityQuietFinalForProgramStatus } from '../src/core/program-status-gate.js';
+import { STALE_PROGRAM_STATUS_QUIET_MS } from '../src/utils/stale-program-status.js';
+import {
+  antigravitySupersededHostDeferIndex,
+  attributableBridgeReplyMarkers,
+  attributableSupersededFinalMarkers,
+  bridgeGateInputForTurn,
+  bridgePostText,
+  composeFailedBridgeFallbackContent,
+  isBridgeNothingToSendFinal,
+  isFinalBridgeSendMarker,
+  resolveAntigravityFoldedHostDeliveredFinalMarkers,
+  shouldDeferAntigravitySupersededHostEmit,
+  shouldSuppressStructuredFallback,
+  structuredFallbackKind,
+  type BridgeSendMarker,
+} from '../src/services/bridge-fallback-gate.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 afterEach(() => vi.useRealTimers());
@@ -294,6 +311,109 @@ describe('Antigravity replies while background work is still running', () => {
     expect(previews.take(owner, candidate)).toBeUndefined();
     expect(previews.take({ ...owner, isLocal: true }, candidate)).toBeUndefined();
     expect(previews.take(owner, { ...candidate, uuid: 'file:200', text: 'BOTMUX_NOTHING_TO_SEND' })).toBeUndefined();
+  });
+
+  it('deduplicates the same answer across path-qualified uuids after an authoritative rebind replay', () => {
+    // The SYSTEM_MESSAGE preservation event re-emits the held answer under a
+    // uuid qualified by the transcript path. An authoritative rebind that
+    // replays the live interval from the corrected path (or a compact→full
+    // upgrade) therefore produces a NEW uuid for the identical text; uuid-only
+    // dedup would post a second progress card (and re-upload a long-text file).
+    vi.useFakeTimers({ now: 1_796_000_000_000 });
+    const previews = new AntigravityBackgroundReplyPreview();
+    const owner = { turnId: 'om_rebind', dispatchAttempt: 0 };
+    const body = '完整排查结论：根因、复现步骤与修复建议。'.repeat(10);
+    const oldUuid = '/brain/old-conv/transcript.jsonl:120';
+    const realUuid = '/brain/real-conv/transcript.jsonl:240';
+    const candidate = (uuid: string, text = body) =>
+      ({ kind: 'assistant_final' as const, uuid, timestampMs: Date.now(), text });
+
+    const first = previews.take(owner, candidate(oldUuid));
+    expect(first).toBeDefined();
+    expect(first).toMatchObject({ turnId: 'om_rebind', answer: body, backgroundProgress: true });
+    // Delivery receipt for the old-path uuid (daemon acks after the card/file).
+    previews.acknowledge(owner.turnId, owner.dispatchAttempt, oldUuid);
+    // Rebind replay from the corrected path: same text, new path-qualified uuid.
+    expect(previews.take(owner, candidate(realUuid))).toBeUndefined();
+    // A genuinely different answer for the same turn is still published.
+    expect(previews.take(owner, candidate('/brain/real-conv/transcript.jsonl:300', '另一条不同的进度正文'))).toBeDefined();
+    // Dedup is per owner: a new Lark turn with the same text must deliver.
+    const nextOwner = { turnId: 'om_rebind_next', dispatchAttempt: 0 };
+    expect(previews.take(nextOwner, candidate('/brain/real-conv/transcript.jsonl:400'))).toBeDefined();
+  });
+
+  it('bounds cross-uuid text dedup to the one-hour idempotency window', () => {
+    vi.useFakeTimers({ now: 1_796_000_000_000 });
+    const previews = new AntigravityBackgroundReplyPreview();
+    const owner = { turnId: 'om_rebind_ttl', dispatchAttempt: 0 };
+    const body = '跨路径重放去重窗口正文。'.repeat(8);
+    const candidate = (uuid: string) =>
+      ({ kind: 'assistant_final' as const, uuid, timestampMs: Date.now(), text: body });
+    const oldUuid = '/brain/old/transcript.jsonl:10';
+    expect(previews.take(owner, candidate(oldUuid))).toBeDefined();
+    previews.acknowledge(owner.turnId, owner.dispatchAttempt, oldUuid);
+    // Inside the window a new path-qualified uuid with the same text is suppressed.
+    vi.advanceTimersByTime(59 * 60_000);
+    expect(previews.take(owner, candidate('/brain/real/transcript.jsonl:20'))).toBeUndefined();
+    // Past the 1h window the fingerprint expires and the cross-uuid emit is allowed.
+    vi.advanceTimersByTime(2 * 60_000);
+    expect(previews.take(owner, candidate('/brain/real/transcript.jsonl:30'))).toBeDefined();
+  });
+
+  it('retries an unacknowledged cross-uuid rebind replay after the 5s window while throttling within 5s', () => {
+    vi.useFakeTimers({ now: 1_796_000_000_000 });
+    const root = mkdtempSync(join(tmpdir(), 'agy-rebind-unacked-'));
+    try {
+      const oldPath = join(root, 'old-transcript.jsonl');
+      const realPath = join(root, 'real-transcript.jsonl');
+      const body = '未确认投递的排查结论，rebind 后必须允许超时重试。'.repeat(6);
+      const records = [
+        { step_index: 0, created_at: new Date().toISOString(), ...user('排查一下') },
+        { step_index: 1, created_at: new Date().toISOString(), ...running },
+        { step_index: 2, created_at: new Date().toISOString(), ...answer(body) },
+        {
+          step_index: 3,
+          created_at: new Date().toISOString(),
+          type: 'SYSTEM_MESSAGE',
+          content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>',
+        },
+      ].map(r => JSON.stringify(r) + '\n').join('');
+      writeFileSync(oldPath, records);
+      writeFileSync(realPath, records);
+
+      const oldPreserved = drainAntigravityTranscript(oldPath, 0).events.find(e => e.antigravityBackgroundProgress);
+      const realPreserved = drainAntigravityTranscript(realPath, 0).events.find(e => e.antigravityBackgroundProgress);
+      expect(oldPreserved?.assistantMessage).toBe(body);
+      expect(realPreserved?.assistantMessage).toBe(body);
+      expect(oldPreserved!.uuid).not.toBe(realPreserved!.uuid);
+
+      const previews = new AntigravityBackgroundReplyPreview();
+      const owner = { turnId: 'om_rebind_unacked', dispatchAttempt: 1 };
+      const oldCandidate = { ...oldPreserved!, text: oldPreserved!.assistantMessage! };
+      const realCandidate = { ...realPreserved!, text: realPreserved!.assistantMessage! };
+
+      // First attempt on old path is handed to IPC but NEVER acknowledged.
+      const first = previews.take(owner, oldCandidate);
+      expect(first).toMatchObject({ turnId: 'om_rebind_unacked', answer: body, replyUuid: oldCandidate.uuid });
+
+      // Immediate rebind inside the 5s in-flight window stays throttled to
+      // avoid racing a concurrent duplicate card.
+      vi.advanceTimersByTime(2_000);
+      expect(previews.take(owner, realCandidate)).toBeUndefined();
+
+      // Past the 5s unacked retry window, rebind replay under the new path uuid
+      // MUST be allowed to recover delivery.
+      vi.advanceTimersByTime(4_000);
+      const retried = previews.take(owner, realCandidate);
+      expect(retried).toMatchObject({ turnId: 'om_rebind_unacked', answer: body, replyUuid: realCandidate.uuid });
+
+      // Once the retried uuid is acknowledged, both the older pre-rebind uuid
+      // and any subsequent path replay are suppressed within the 1h window.
+      previews.acknowledge(owner.turnId, owner.dispatchAttempt, realCandidate.uuid);
+      vi.advanceTimersByTime(10_000);
+      expect(previews.take(owner, oldCandidate)).toBeUndefined();
+      expect(previews.take(owner, { ...realCandidate, uuid: '/brain/third/transcript.jsonl:99' })).toBeUndefined();
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
   it('does not preview on screen-only footer evidence; the held answer flushes once after the footer clears', () => {
@@ -739,5 +859,626 @@ describe('Antigravity replies while background work is still running', () => {
     expect(previews.take(owner, candidate)).toBeUndefined();
   });
 
+  it('publishes background reply preview under OSC heldWorking and deduplicates when SYSTEM_MESSAGE later wakes the turn', () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const h = rig();
+    try {
+      let blocked: { kind: string } | null = null;
+      h.scope.shouldDeferAntigravityQuietFinalForProgramStatus = shouldDeferAntigravityQuietFinalForProgramStatus;
+      h.scope.STALE_PROGRAM_STATUS_QUIET_MS = STALE_PROGRAM_STATUS_QUIET_MS;
+      h.scope.idleDetector = {
+        programStatusBlock: () => blocked,
+        programStatusHeldWorking: () => true,
+        programStatusQuietMs: () => 5_000,
+      };
+      const fullConclusion = '排查完了：完整根因分析与复现步骤。'.repeat(20);
+      h.queue.mark('om_case1', '看下这个问题', Date.now());
+      h.append(user('看下这个问题'), running, answer(fullConclusion));
+
+      // Explicit block (e.g. permission/auth dialog) still suppresses preview.
+      blocked = { kind: 'permission' };
+      h.tick();
+      vi.advanceTimersByTime(1_000);
+      h.tick();
+      expect(h.scope.send).not.toHaveBeenCalled();
+
+      // Unblocked OSC `working` (expected while a background task is running)
+      // must NOT block preview behind the 60s stale-OSC timer.
+      blocked = null;
+      h.tick();
+      expect(h.scope.send).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1_000);
+      h.tick();
+      expect(h.scope.send).toHaveBeenCalledTimes(1);
+      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+        turnId: 'om_case1',
+        answer: fullConclusion,
+        progress: true,
+        backgroundProgress: true,
+      }));
+      const previewUuid = h.scope.send.mock.calls[0][0].replyUuid;
+      h.scope.antigravityBackgroundReplyPreview.acknowledge('om_case1', 0, previewUuid);
+
+      // 7 minutes later, the background task times out and wakes the model,
+      // which only writes a short cleanup note. The SYSTEM_MESSAGE preservation
+      // event carries the same uuid and is deduplicated; the cleanup note
+      // flushes as the turn's assistant_final.
+      vi.advanceTimersByTime(7 * 60_000);
+      h.append(
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task timed out\n</SYSTEM_MESSAGE>' },
+        answer('顺手清理了残留后台命令，不影响以上结论。'),
+      );
+      expect(h.scope.send).toHaveBeenCalledTimes(1);
+      h.scope.screen = '? for shortcuts';
+      h.scope.idleDetector.programStatusHeldWorking = () => false;
+      h.tick();
+      vi.advanceTimersByTime(1_000);
+      h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_case1', finalText: '顺手清理了残留后台命令，不影响以上结论。' },
+      ]);
+    } finally { h.close(); }
+  });
+
+  it('preserves a held answer when SYSTEM_MESSAGE wakes the turn before any quiet-tick preview fires', () => {
+    const h = rig();
+    try {
+      const idsConclusion = '找到了，日会群 ID: 7698972091995687935，反馈群 ID: 7698972091995687936。';
+      const wakeupFollowup = '其余 3 个存量群也核验完毕，确认就是上面两个 ID。';
+      h.queue.mark('om_case2', '找到这两个群 id', Date.now());
+      // Model outputs the full answer while task-8392 is still running, and the
+      // task completes before two quiet ticks can elapse (same-batch or <2s).
+      h.append(
+        user('找到这两个群 id'),
+        running,
+        answer(idsConclusion),
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
+        answer(wakeupFollowup),
+      );
+      expect(h.scope.send).toHaveBeenCalledTimes(1);
+      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+        turnId: 'om_case2',
+        answer: idsConclusion,
+        progress: true,
+        backgroundProgress: true,
+      }));
+      h.scope.screen = '? for shortcuts';
+      h.tick();
+      h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_case2', finalText: wakeupFollowup },
+      ]);
+    } finally { h.close(); }
+  });
+
+  it('accumulates candidateAgeMs across OSC heldWorking deferrals instead of resetting to 0 every tick', () => {
+    vi.useFakeTimers({ now: 2_000_000 });
+    const h = rig();
+    try {
+      let lastOscAt = Date.now() - STALE_PROGRAM_STATUS_QUIET_MS;
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      h.scope.shouldDeferAntigravityQuietFinalForProgramStatus = shouldDeferAntigravityQuietFinalForProgramStatus;
+      h.scope.STALE_PROGRAM_STATUS_QUIET_MS = STALE_PROGRAM_STATUS_QUIET_MS;
+      h.scope.idleDetector = {
+        programStatusBlock: () => null,
+        programStatusHeldWorking: () => true,
+        programStatusQuietMs: (now = Date.now()) => now - lastOscAt,
+      };
+      h.queue.mark('om_stale_osc', 'Done?', Date.now());
+      h.append(user('Done?'), answer('Final without OSC idle'));
+
+      // Defers across the 60s window without resetting FirstSeenAtMs.
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      vi.advanceTimersByTime(30_000);
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      vi.advanceTimersByTime(29_000);
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+
+      // At 60s, candidateAgeMs reaches STALE_PROGRAM_STATUS_QUIET_MS: arms a
+      // fresh quiet tick first (no premature flush on the boundary tick), then
+      // flushes cleanly on the confirming tick.
+      vi.advanceTimersByTime(1_000);
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+      vi.advanceTimersByTime(1_000);
+      h.tick();
+      expect(h.queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_stale_osc', finalText: 'Final without OSC idle' },
+      ]);
+
+      // Sanity check: changing the candidate resets age tracking so a newer
+      // candidate cannot inherit an older candidate's elapsed wait.
+      lastOscAt = Date.now() - STALE_PROGRAM_STATUS_QUIET_MS;
+      h.queue.mark('om_stale_osc_2', 'Second?', Date.now());
+      h.append(user('Second?'), answer('Draft 1'));
+      h.tick();
+      vi.advanceTimersByTime(55_000);
+      h.tick();
+      h.append(answer('Draft 2'));
+      vi.advanceTimersByTime(10_000);
+      h.tick();
+      vi.advanceTimersByTime(1_000);
+      h.tick();
+      expect(h.queue.drainEmittable()).toEqual([]);
+    } finally { h.close(); }
+  });
+
+  it('emits an Antigravity predecessor confirmed by a successor USER_INPUT without waiting for prompt_ready', () => {
+    const root = mkdtempSync(join(tmpdir(), 'agy-predecessor-emit-'));
+    const path = join(root, 'transcript.jsonl');
+    const queue = new CodexBridgeQueue();
+    const emitReadyCodexTurns = vi.fn();
+    let step = 0;
+    const scope: Record<string, any> = {
+      structuredBridgeIs: (id: string) => id === 'antigravity',
+      bridgeSpecFor: (id?: string) => (id === 'antigravity' ? { stateCommit: 'ingest' } : undefined),
+      codexBridgeFallbackActive: () => true,
+      codexBridgeBaselineDone: true,
+      codexBridgeRolloutPath: path,
+      codexBridgeOffset: 0,
+      codexBridgePendingTail: '',
+      structuredBridgeDriverState: {},
+      codexBridgeQueue: queue,
+      rpcTurnsAwaitingActivation: new Map(),
+      rpcTranscriptIngestBlockedByAwaitingActivation: () => false,
+      lastInitConfig: { cliId: 'antigravity', adoptMode: false },
+      cliAdapter: { id: 'antigravity', postTerminalPromptFence: false },
+      emitReadyCodexTurns,
+      structuredBridgeIngestPath: (p: string, offset: number, opts?: { flushAntigravityTrailingFinal?: boolean }) =>
+        drainAntigravityTranscript(p, offset, scope.structuredBridgeDriverState ?? {}, {
+          flushTrailingFinal: opts?.flushAntigravityTrailingFinal,
+          adoptMode: scope.lastInitConfig?.adoptMode === true,
+        }),
+      checkpointStructuredBridgeRecovery: () => {},
+      observeStructuredBackgroundTasks: () => {},
+      noteSpawnArgvTurnStartTranscriptEvidence: () => {},
+      pruneExpiredStructuredHeadsAndEmit: () => {},
+      refreshBackgroundWait: () => {},
+      idleDetector: undefined,
+      OrcaBackend: class {},
+      backend: null,
+      isPromptReady: false,
+      log: () => {},
+    };
+    try {
+      const ingest = loadWorkerFunction<(opts?: any) => void>('codexBridgeIngest', scope);
+      queue.mark('om_turn_1', '贴一段排查报告', Date.now());
+      queue.mark('om_turn_2', '看下这个问题', Date.now());
+      appendFileSync(path, [
+        { step_index: step++, created_at: new Date().toISOString(), ...user('贴一段排查报告') },
+        { step_index: step++, created_at: new Date().toISOString(), ...answer('收到这段排查结论，请问你想让我做什么？') },
+        { step_index: step++, created_at: new Date().toISOString(), ...user('看下这个问题') },
+        { step_index: step++, created_at: new Date().toISOString(), ...running },
+      ].map(r => JSON.stringify(r) + '\n').join(''));
+
+      ingest();
+      // Turn 1's assistant_final was confirmed by Turn 2's USER_INPUT while
+      // Turn 2 is live and running — emitReadyCodexTurns must fire immediately.
+      expect(emitReadyCodexTurns).toHaveBeenCalledTimes(1);
+      expect(queue.drainEmittable()).toMatchObject([
+        { turnId: 'om_turn_1', finalText: '收到这段排查结论，请问你想让我做什么？' },
+      ]);
+      expect(queue.peek()).toMatchObject([{ turnId: 'om_turn_2', started: true }]);
+      expect(queue.peek()[0]?.finalText).toBeUndefined();
+
+      // Single-turn trailing flush (no live successor) keeps its existing
+      // prompt_ready / subagent-idle delivery path instead of emitting inside ingest.
+      emitReadyCodexTurns.mockClear();
+      appendFileSync(path, [
+        { step_index: step++, created_at: new Date().toISOString(), type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
+        { step_index: step++, created_at: new Date().toISOString(), ...answer('排查完成。') },
+      ].map(r => JSON.stringify(r) + '\n').join(''));
+      ingest({ flushAntigravityTrailingFinal: true });
+      expect(emitReadyCodexTurns).not.toHaveBeenCalled();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('eager predecessor emit delivers A while keeping a trailing superseded host B deferred behind active C', () => {
+    const root = mkdtempSync(join(tmpdir(), 'agy-eager-abc-'));
+    const path = join(root, 'transcript.jsonl');
+    const queue = new CodexBridgeQueue();
+    const markers: BridgeSendMarker[] = [];
+    const sentFinals: Array<{ turnId: string; content: string }> = [];
+    const terminals: Array<{ turnId: string; status: string; errorCode?: string }> = [];
+    let step = 0;
+    const baseMs = 1_796_000_000_000;
+    const scope: Record<string, any> = {
+      sessionId: 'sid-eager-abc',
+      cliSpawnGeneration: 1,
+      structuredBridgeIs: (id: string) => id === 'antigravity',
+      bridgeSpecFor: (id?: string) => (id === 'antigravity' ? { stateCommit: 'ingest' } : undefined),
+      codexBridgeFallbackActive: () => true,
+      codexBridgeBaselineDone: true,
+      codexBridgeRolloutPath: path,
+      codexBridgeOffset: 0,
+      codexBridgePendingTail: '',
+      structuredBridgeDriverState: {},
+      antigravityBridgeState: () => scope.structuredBridgeDriverState,
+      codexBridgeQueue: queue,
+      rpcTurnsAwaitingActivation: new Map(),
+      rpcTranscriptIngestBlockedByAwaitingActivation: () => false,
+      lastInitConfig: { cliId: 'antigravity', adoptMode: false, chatId: 'oc_test', rootMessageId: 'om_root' },
+      cliAdapter: { id: 'antigravity', postTerminalPromptFence: false },
+      replyDeliveryMode: () => 'send',
+      zeroPromptTerminalSync: () => false,
+      isExistingAppServerSharedBridge: () => false,
+      universalOutputHandoff: false,
+      workerSessionEventScope: undefined,
+      recoverTraexQuotaTurn: () => false,
+      traexNativeContinuation: { hasTranscriptContinuation: () => false },
+      modelRemovalReceipts: new Map(),
+      deliveredFinalFailureNoticeSuppressed: () => false,
+      usageLimitTracker: { noteTurnCompleted: () => {} },
+      ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE: 'antigravity_turn_superseded',
+      frozenImReplyTurn: () => false,
+      readSendMarkers: () => markers,
+      bridgeGateInputForTurn,
+      structuredFallbackKind,
+      attributableBridgeReplyMarkers,
+      attributableSupersededFinalMarkers,
+      composeFailedBridgeFallbackContent,
+      failedBridgeFailureText: (code?: string, summary?: string) => summary ?? code ?? 'failed',
+      emptyCompletedBridgeFallbackContent: () => 'empty',
+      bridgeTurnOutcome: (turn: { terminalStatus?: string }) =>
+        !turn.terminalStatus || turn.terminalStatus === 'completed' ? 'answered' : 'none',
+      isFinalBridgeSendMarker,
+      resolveAntigravityFoldedHostDeliveredFinalMarkers,
+      antigravitySupersededHostDeferIndex,
+      shouldDeferAntigravitySupersededHostEmit,
+      shouldSuppressStructuredFallback,
+      isBridgeNothingToSendFinal,
+      bridgePostText,
+      formatLocalTurnFields: (u: string, c: string) => ({ userText: u, content: c }),
+      attributableExplicitReplyMarkersForTurnWindow: loadWorkerFunction('attributableExplicitReplyMarkersForTurnWindow', {}),
+      notifyExplicitRepliesObserved: () => {},
+      armPostTerminalInputFence: vi.fn(),
+      checkpointCodexAdoptRecovery: vi.fn(),
+      checkpointStructuredBridgeRecovery: vi.fn(),
+      releaseInputDeliveryQuarantineForStructuredTerminal: vi.fn(),
+      retireRpcLifecycleFromStructuredTerminal: vi.fn(),
+      retireStructuredTurnAttribution: vi.fn(),
+      emitTurnTerminal: (turnId: string, status: string, errorCode?: string) => {
+        terminals.push({ turnId, status, ...(errorCode ? { errorCode } : {}) });
+      },
+      send: (msg: any) => {
+        if (msg?.type === 'final_output') sentFinals.push({ turnId: msg.turnId, content: msg.content });
+      },
+      structuredBridgeIngestPath: (p: string, offset: number, opts?: { flushAntigravityTrailingFinal?: boolean }) =>
+        drainAntigravityTranscript(p, offset, scope.structuredBridgeDriverState ?? {}, {
+          flushTrailingFinal: opts?.flushAntigravityTrailingFinal,
+          adoptMode: scope.lastInitConfig?.adoptMode === true,
+        }),
+      observeStructuredBackgroundTasks: () => {},
+      noteSpawnArgvTurnStartTranscriptEvidence: () => {},
+      pruneExpiredStructuredHeadsAndEmit: () => {},
+      refreshBackgroundWait: () => {},
+      idleDetector: undefined,
+      OrcaBackend: class {},
+      backend: null,
+      isPromptReady: false,
+      log: () => {},
+    };
+    try {
+      scope.emitReadyCodexTurns = loadWorkerFunction('emitReadyCodexTurns', scope);
+      const ingest = loadWorkerFunction<(opts?: any) => void>('codexBridgeIngest', scope);
+
+      queue.mark('om_A', '第一轮问题', baseMs);
+      queue.mark('om_B', '第二轮后台任务', baseMs + 1_000);
+      queue.mark('om_C', '第三轮追问', baseMs + 2_000);
+
+      // Single batch: A answered cleanly, B launched a background task and was
+      // superseded by C (no exact final receipt for B yet), while C is running.
+      appendFileSync(path, [
+        { step_index: step++, created_at: new Date(baseMs + 100).toISOString(), ...user('第一轮问题') },
+        { step_index: step++, created_at: new Date(baseMs + 200).toISOString(), ...answer('A 的完整回复') },
+        { step_index: step++, created_at: new Date(baseMs + 1_100).toISOString(), ...user('第二轮后台任务') },
+        { step_index: step++, created_at: new Date(baseMs + 1_200).toISOString(), ...running },
+        { step_index: step++, created_at: new Date(baseMs + 1_300).toISOString(), ...answer('B 的后台等待正文') },
+        { step_index: step++, created_at: new Date(baseMs + 2_100).toISOString(), ...user('第三轮追问') },
+      ].map(r => JSON.stringify(r) + '\n').join(''));
+
+      ingest();
+
+      // A must be emitted immediately, while B must NOT settle prematurely as
+      // `ambiguous / antigravity_turn_superseded` while C is still live.
+      expect(sentFinals).toEqual([{ turnId: 'om_A', content: 'A 的完整回复' }]);
+      expect(terminals).toEqual([{ turnId: 'om_A', status: 'completed' }]);
+      expect(queue.peek().map(t => ({
+        turnId: t.turnId,
+        started: t.started,
+        terminalStatus: t.terminalStatus,
+        terminalErrorCode: t.terminalErrorCode,
+      }))).toEqual([
+        { turnId: 'om_B', started: true, terminalStatus: 'ambiguous', terminalErrorCode: 'antigravity_turn_superseded' },
+        { turnId: 'om_C', started: true, terminalStatus: undefined, terminalErrorCode: undefined },
+      ]);
+
+      // Once B's exact final send receipt arrives, B settles cleanly as
+      // completed without emitting an ambiguous terminal or duplicate text.
+      markers.push({
+        sessionId: 'sid-eager-abc',
+        chatId: 'oc_test',
+        rootMessageId: 'om_root',
+        turnId: 'om_B',
+        messageId: 'om_reply_B',
+        responseKind: 'final',
+        sentAtMs: baseMs + 2_500,
+      });
+      scope.emitReadyCodexTurns();
+      expect(sentFinals).toEqual([{ turnId: 'om_A', content: 'A 的完整回复' }]);
+      expect(terminals).toEqual([
+        { turnId: 'om_A', status: 'completed' },
+        { turnId: 'om_B', status: 'completed' },
+      ]);
+      expect(queue.peek().map(t => t.turnId)).toEqual(['om_C']);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('suppresses a verbatim repeated final after an acknowledged wakeup preview (general wake branch)', () => {
+    // R3 P2: the wakeup preservation event delivers the held conclusion as an
+    // acknowledged background progress card; when the post-wakeup planner step
+    // restates the SAME text (new uuid) it becomes an independent assistant_final.
+    // The identical text must not be posted again as final_output.
+    const root = mkdtempSync(join(tmpdir(), 'agy-same-text-'));
+    const path = join(root, 'transcript.jsonl');
+    const queue = new CodexBridgeQueue();
+    const preview = new AntigravityBackgroundReplyPreview();
+    const markers: BridgeSendMarker[] = [];
+    const sentFinals: Array<{ turnId: string; content: string }> = [];
+    const absorbed: Array<{ turnId: string; answer: string; replyUuid?: string }> = [];
+    const terminals: Array<{ turnId: string; status: string }> = [];
+    const BODY = '同一份完整结论：根因、复现步骤与修复建议，逐字一致。';
+    const baseMs = 1_796_000_000_000;
+    let step = 0;
+    const rec = (r: object) => JSON.stringify({ step_index: step++, created_at: new Date(baseMs + step * 100).toISOString(), ...r }) + '\n';
+    const scope: Record<string, any> = {
+      sessionId: 'sid-same-text',
+      cliSpawnGeneration: 1,
+      structuredBridgeIs: (id: string) => id === 'antigravity',
+      bridgeSpecFor: (id?: string) => (id === 'antigravity' ? { stateCommit: 'ingest' } : undefined),
+      codexBridgeFallbackActive: () => true,
+      codexBridgeBaselineDone: true,
+      codexBridgeRolloutPath: path,
+      codexBridgeOffset: 0,
+      codexBridgePendingTail: '',
+      structuredBridgeDriverState: {},
+      antigravityBridgeState: () => scope.structuredBridgeDriverState,
+      codexBridgeQueue: queue,
+      antigravityBackgroundReplyPreview: preview,
+      rpcTurnsAwaitingActivation: new Map(),
+      rpcTranscriptIngestBlockedByAwaitingActivation: () => false,
+      lastInitConfig: { cliId: 'antigravity', adoptMode: false, chatId: 'oc_test', rootMessageId: 'om_root' },
+      cliAdapter: { id: 'antigravity', postTerminalPromptFence: false },
+      replyDeliveryMode: () => 'send',
+      zeroPromptTerminalSync: () => false,
+      isExistingAppServerSharedBridge: () => false,
+      universalOutputHandoff: false,
+      workerSessionEventScope: undefined,
+      recoverTraexQuotaTurn: () => false,
+      traexNativeContinuation: { hasTranscriptContinuation: () => false },
+      modelRemovalReceipts: new Map(),
+      deliveredFinalFailureNoticeSuppressed: () => false,
+      usageLimitTracker: { noteTurnCompleted: () => {} },
+      ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE: 'antigravity_turn_superseded',
+      frozenImReplyTurn: () => false,
+      readSendMarkers: () => markers,
+      bridgeGateInputForTurn,
+      structuredFallbackKind,
+      attributableBridgeReplyMarkers,
+      attributableSupersededFinalMarkers,
+      composeFailedBridgeFallbackContent,
+      failedBridgeFailureText: (code?: string, summary?: string) => summary ?? code ?? 'failed',
+      emptyCompletedBridgeFallbackContent: () => 'empty',
+      bridgeTurnOutcome: (turn: { terminalStatus?: string }) =>
+        !turn.terminalStatus || turn.terminalStatus === 'completed' ? 'answered' : 'none',
+      isFinalBridgeSendMarker,
+      resolveAntigravityFoldedHostDeliveredFinalMarkers,
+      antigravitySupersededHostDeferIndex,
+      shouldDeferAntigravitySupersededHostEmit,
+      shouldSuppressStructuredFallback,
+      isBridgeNothingToSendFinal,
+      bridgePostText,
+      formatLocalTurnFields: (u: string, c: string) => ({ userText: u, content: c }),
+      attributableExplicitReplyMarkersForTurnWindow: loadWorkerFunction('attributableExplicitReplyMarkersForTurnWindow', {}),
+      notifyExplicitRepliesObserved: () => {},
+      armPostTerminalInputFence: vi.fn(),
+      checkpointCodexAdoptRecovery: vi.fn(),
+      checkpointStructuredBridgeRecovery: vi.fn(),
+      releaseInputDeliveryQuarantineForStructuredTerminal: vi.fn(),
+      retireRpcLifecycleFromStructuredTerminal: vi.fn(),
+      retireStructuredTurnAttribution: vi.fn(),
+      emitTurnTerminal: (turnId: string, status: string) => { terminals.push({ turnId, status }); },
+      send: (msg: any) => {
+        if (msg?.type === 'final_output') sentFinals.push({ turnId: msg.turnId, content: msg.content });
+        if (msg?.type === 'absorbed_reply') absorbed.push({ turnId: msg.turnId, answer: msg.answer, replyUuid: msg.replyUuid });
+      },
+      structuredBridgeIngestPath: (p: string, offset: number, opts?: { flushAntigravityTrailingFinal?: boolean }) =>
+        drainAntigravityTranscript(p, offset, scope.structuredBridgeDriverState ?? {}, {
+          flushTrailingFinal: opts?.flushAntigravityTrailingFinal,
+          adoptMode: scope.lastInitConfig?.adoptMode === true,
+        }),
+      observeStructuredBackgroundTasks: () => {},
+      noteSpawnArgvTurnStartTranscriptEvidence: () => {},
+      pruneExpiredStructuredHeadsAndEmit: () => {},
+      refreshBackgroundWait: () => {},
+      idleDetector: undefined,
+      OrcaBackend: class {},
+      backend: null,
+      isPromptReady: false,
+      log: () => {},
+    };
+    try {
+      scope.publishAntigravityBackgroundReply = loadWorkerFunction('publishAntigravityBackgroundReply', scope);
+      const observe = loadWorkerFunction('observeCodexMidTurnReply', scope);
+      queue.setMidTurnReplyObserver(observe);
+      scope.emitReadyCodexTurns = loadWorkerFunction('emitReadyCodexTurns', scope);
+      const ingest = loadWorkerFunction<(opts?: any) => void>('codexBridgeIngest', scope);
+      queue.mark('om_same_text', '同文重复场景', baseMs);
+      appendFileSync(path, [
+        rec(user('同文重复场景')),
+        rec(running),
+        rec(answer(BODY)),
+        rec({ type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' }),
+        rec(answer(BODY)),
+      ].join(''));
+
+      ingest();
+      expect(absorbed).toHaveLength(1);
+      expect(absorbed[0]!.answer).toBe(BODY);
+      // Daemon confirms the background card delivery (the real IPC ack path).
+      preview.acknowledge('om_same_text', 0, absorbed[0]!.replyUuid!);
+
+      // The verbatim restatement is released as the turn's trailing final.
+      ingest({ flushAntigravityTrailingFinal: true });
+      scope.emitReadyCodexTurns();
+
+      expect(sentFinals).toEqual([]);
+      expect(terminals.some(t => t.turnId === 'om_same_text' && t.status === 'completed')).toBe(true);
+      // The fingerprint is text-specific: a different final text still matches nothing.
+      expect(preview.hasAcknowledgedText({ turnId: 'om_same_text', dispatchAttempt: 0 }, BODY)).toBe(true);
+      expect(preview.hasAcknowledgedText({ turnId: 'om_same_text', dispatchAttempt: 0 }, `${BODY}补充`)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('covers the same-text final dedup through the ignored-daemon preemption preservation branch', () => {
+    // Site A (ignoredDaemonCompletion + preempted timer) emits the same
+    // preservation event shape; the acked-text fingerprint must dedup the
+    // verbatim repeated final there too.
+    const root = mkdtempSync(join(tmpdir(), 'agy-same-text-daemon-'));
+    const path = join(root, 'transcript.jsonl');
+    const queue = new CodexBridgeQueue();
+    const preview = new AntigravityBackgroundReplyPreview();
+    const markers: BridgeSendMarker[] = [];
+    const sentFinals: Array<{ turnId: string; content: string }> = [];
+    const absorbed: Array<{ turnId: string; answer: string; replyUuid?: string }> = [];
+    const terminals: Array<{ turnId: string; status: string }> = [];
+    const BODY = 'daemon 抢占回调前后逐字相同的完整结论。';
+    const baseMs = 1_796_000_000_000;
+    let step = 0;
+    const rec = (r: object) => JSON.stringify({ step_index: step++, created_at: new Date(baseMs + step * 100).toISOString(), ...r }) + '\n';
+    const scope: Record<string, any> = {
+      sessionId: 'sid-same-text-daemon',
+      cliSpawnGeneration: 1,
+      structuredBridgeIs: (id: string) => id === 'antigravity',
+      bridgeSpecFor: (id?: string) => (id === 'antigravity' ? { stateCommit: 'ingest' } : undefined),
+      codexBridgeFallbackActive: () => true,
+      codexBridgeBaselineDone: true,
+      codexBridgeRolloutPath: path,
+      codexBridgeOffset: 0,
+      codexBridgePendingTail: '',
+      structuredBridgeDriverState: {},
+      antigravityBridgeState: () => scope.structuredBridgeDriverState,
+      codexBridgeQueue: queue,
+      antigravityBackgroundReplyPreview: preview,
+      rpcTurnsAwaitingActivation: new Map(),
+      rpcTranscriptIngestBlockedByAwaitingActivation: () => false,
+      lastInitConfig: { cliId: 'antigravity', adoptMode: false, chatId: 'oc_test', rootMessageId: 'om_root' },
+      cliAdapter: { id: 'antigravity', postTerminalPromptFence: false },
+      replyDeliveryMode: () => 'send',
+      zeroPromptTerminalSync: () => false,
+      isExistingAppServerSharedBridge: () => false,
+      universalOutputHandoff: false,
+      workerSessionEventScope: undefined,
+      recoverTraexQuotaTurn: () => false,
+      traexNativeContinuation: { hasTranscriptContinuation: () => false },
+      modelRemovalReceipts: new Map(),
+      deliveredFinalFailureNoticeSuppressed: () => false,
+      usageLimitTracker: { noteTurnCompleted: () => {} },
+      ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE: 'antigravity_turn_superseded',
+      frozenImReplyTurn: () => false,
+      readSendMarkers: () => markers,
+      bridgeGateInputForTurn,
+      structuredFallbackKind,
+      attributableBridgeReplyMarkers,
+      attributableSupersededFinalMarkers,
+      composeFailedBridgeFallbackContent,
+      failedBridgeFailureText: (code?: string, summary?: string) => summary ?? code ?? 'failed',
+      emptyCompletedBridgeFallbackContent: () => 'empty',
+      bridgeTurnOutcome: (turn: { terminalStatus?: string }) =>
+        !turn.terminalStatus || turn.terminalStatus === 'completed' ? 'answered' : 'none',
+      isFinalBridgeSendMarker,
+      resolveAntigravityFoldedHostDeliveredFinalMarkers,
+      antigravitySupersededHostDeferIndex,
+      shouldDeferAntigravitySupersededHostEmit,
+      shouldSuppressStructuredFallback,
+      isBridgeNothingToSendFinal,
+      bridgePostText,
+      formatLocalTurnFields: (u: string, c: string) => ({ userText: u, content: c }),
+      attributableExplicitReplyMarkersForTurnWindow: loadWorkerFunction('attributableExplicitReplyMarkersForTurnWindow', {}),
+      notifyExplicitRepliesObserved: () => {},
+      armPostTerminalInputFence: vi.fn(),
+      checkpointCodexAdoptRecovery: vi.fn(),
+      checkpointStructuredBridgeRecovery: vi.fn(),
+      releaseInputDeliveryQuarantineForStructuredTerminal: vi.fn(),
+      retireRpcLifecycleFromStructuredTerminal: vi.fn(),
+      retireStructuredTurnAttribution: vi.fn(),
+      emitTurnTerminal: (turnId: string, status: string) => { terminals.push({ turnId, status }); },
+      send: (msg: any) => {
+        if (msg?.type === 'final_output') sentFinals.push({ turnId: msg.turnId, content: msg.content });
+        if (msg?.type === 'absorbed_reply') absorbed.push({ turnId: msg.turnId, answer: msg.answer, replyUuid: msg.replyUuid });
+      },
+      structuredBridgeIngestPath: (p: string, offset: number, opts?: { flushAntigravityTrailingFinal?: boolean }) =>
+        drainAntigravityTranscript(p, offset, scope.structuredBridgeDriverState ?? {}, {
+          flushTrailingFinal: opts?.flushAntigravityTrailingFinal,
+          adoptMode: scope.lastInitConfig?.adoptMode === true,
+        }),
+      observeStructuredBackgroundTasks: () => {},
+      noteSpawnArgvTurnStartTranscriptEvidence: () => {},
+      pruneExpiredStructuredHeadsAndEmit: () => {},
+      refreshBackgroundWait: () => {},
+      idleDetector: undefined,
+      OrcaBackend: class {},
+      backend: null,
+      isPromptReady: false,
+      log: () => {},
+    };
+    try {
+      scope.publishAntigravityBackgroundReply = loadWorkerFunction('publishAntigravityBackgroundReply', scope);
+      const observe = loadWorkerFunction('observeCodexMidTurnReply', scope);
+      queue.setMidTurnReplyObserver(observe);
+      scope.emitReadyCodexTurns = loadWorkerFunction('emitReadyCodexTurns', scope);
+      const ingest = loadWorkerFunction<(opts?: any) => void>('codexBridgeIngest', scope);
+      queue.mark('om_daemon_same', 'daemon 同文场景', baseMs);
+
+      // Phase 0: the explicit user input starts the queue turn.
+      appendFileSync(path, rec(user('daemon 同文场景')));
+      ingest();
+
+      // Phase 1: mid-turn folded state with an ignored-daemon completion that
+      // preempts a scheduled timer; the held conclusion is written at step 197,
+      // the daemon wake at 198 emits the site-A preservation event, and the
+      // post-wakeup planner restates the identical text at 199.
+      Object.assign(scope.structuredBridgeDriverState, {
+        ignoredDaemonTaskIds: ['conv-d/task-daemon7'],
+        pendingTaskIds: ['conv-d/task-timer196'],
+        taskRuns: [{ taskId: 'conv-d/task-timer196', runningStep: 196, timerCondition: { kind: 'any' } }],
+      });
+      step = 197;
+      appendFileSync(path, [
+        rec(answer(BODY)),
+        rec({ type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T12:00:10Z sender=conv-d/task-daemon7 priority=MESSAGE_PRIORITY_HIGH content=daemon callback preempts timer\n</SYSTEM_MESSAGE>' }),
+        rec(answer(BODY)),
+      ].join(''));
+      ingest();
+
+      expect(absorbed).toHaveLength(1);
+      expect(absorbed[0]!.answer).toBe(BODY);
+      preview.acknowledge('om_daemon_same', 0, absorbed[0]!.replyUuid!);
+
+      ingest({ flushAntigravityTrailingFinal: true });
+      scope.emitReadyCodexTurns();
+
+      expect(sentFinals).toEqual([]);
+      expect(terminals.some(t => t.turnId === 'om_daemon_same' && t.status === 'completed')).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
 });

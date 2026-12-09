@@ -2469,6 +2469,12 @@ function foldRecord(
       if (preempted.settledCount === 0) {
         return recordPendingWakeupSignal(state, wakingSender, step);
       }
+      if (state.provisionalFinal && !state.endedWithError) {
+        events.push({
+          ...state.provisionalFinal, kind: 'cot', text: '',
+          assistantMessage: state.provisionalFinal.text, antigravityBackgroundProgress: true,
+        });
+      }
       const nextDaemonState = recordPendingWakeupSignal(preempted.state, wakingSender, step);
       return {
         ...turn,
@@ -2478,6 +2484,19 @@ function foldRecord(
         ...daemonHintState(state),
         ...(adoptMode ? errorLatchState(state, step) : errorLatchState(state)),
       };
+    }
+    // A waking callback clears `provisionalFinal` so the post-wakeup reply can
+    // close the turn cleanly. Preserve a non-errored held answer as a
+    // background-progress event first (same uuid as the quiet-tick preview, so
+    // AntigravityBackgroundReplyPreview deduplicates when the preview already
+    // sent it): when the model already delivered its full conclusion before a
+    // stale/parallel background task finished, the post-wakeup step is often a
+    // one-line cleanup note and would otherwise swallow the substantive answer.
+    if (state.provisionalFinal && !state.endedWithError) {
+      events.push({
+        ...state.provisionalFinal, kind: 'cot', text: '',
+        assistantMessage: state.provisionalFinal.text, antigravityBackgroundProgress: true,
+      });
     }
     let nextState = taskCompletion || legacyTaskResult
       ? removePendingTaskId(state, terminalTaskId)

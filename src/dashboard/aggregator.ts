@@ -27,6 +27,12 @@ function mergeSessionPatch(cur: Row, patch: Record<string, unknown>): Row {
   if (Object.prototype.hasOwnProperty.call(patch, 'contextUsage') && (patch.contextUsage === null || patch.contextUsage === undefined)) {
     delete next.contextUsage;
   }
+  if (Object.prototype.hasOwnProperty.call(patch, 'runtimeMode') && (patch.runtimeMode === null || patch.runtimeMode === undefined)) {
+    delete next.runtimeMode;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'qoderAvailableCommands') && (patch.qoderAvailableCommands === null || patch.qoderAvailableCommands === undefined)) {
+    delete next.qoderAvailableCommands;
+  }
   return next;
 }
 
@@ -71,12 +77,13 @@ export class Aggregator {
       case 'session.exited': {
         const cur = this.sessions.get(ev.body.sessionId);
         if (cur) {
-          this.sessions.set(ev.body.sessionId, {
-            ...cur,
+          this.sessions.set(ev.body.sessionId, mergeSessionPatch(cur, {
             status: 'closed',
             queuedActivationPending: null,
             queuedActivationTailCount: null,
-          });
+            runtimeMode: null,
+            qoderAvailableCommands: null,
+          }));
         }
         break;
       }

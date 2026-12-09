@@ -38,7 +38,7 @@ vi.mock('../src/bot-registry.js', () => ({
   effectiveDefaultWorkingDir: vi.fn(() => '/tmp'),
 }));
 
-vi.mock('../src/services/groups-store.js', () => ({ isInChat: vi.fn(async () => true) }));
+vi.mock('../src/services/groups-store.js', () => ({ botInChat: vi.fn(async () => true) }));
 vi.mock('../src/services/oncall-store.js', () => ({ getOncallStatus: vi.fn(() => undefined) }));
 
 let sessionSeq = 0;
@@ -87,7 +87,11 @@ vi.mock('../src/core/worker-pool.js', async () => ({
   hasQueuedActivationAdmissionGate: () => false,
 }));
 
-import { triggerSessionTurn, convergeIdempotentAsyncTurnOnWorkerExit, buildExternalEventDataContext } from '../src/core/trigger-session.js';
+import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
+import { createDurableSessionFacade } from '../src/services/durable-session-facade.js';
+import { admitDurableLarkSession } from '../src/services/durable-session-primary.js';
+import { sessionContractStore } from '../src/services/session-contract-store.js';
+import { reconcileIdempotencyLeasesOnBoot, triggerSessionTurn, convergeIdempotentAsyncTurnOnWorkerExit, buildExternalEventDataContext } from '../src/core/trigger-session.js';
 import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
 import * as idempotencyStore from '../src/services/idempotency-store.js';
 import { acquireDeviceIsolationFreeze, releaseDeviceIsolationFreeze, resetDeviceIsolationActivationForTest } from '../src/core/device-isolation-activation.js';
@@ -118,6 +122,68 @@ afterEach(() => {
 });
 
 describe('triggerSessionTurn — idempotency dispatch (real stores)', () => {
+  it.each(['turn', 'fresh'] as const)('restores a committed %s result before boot can quarantine it', async kind => {
+    const turnId = 'trg_interrupted_write';
+    const sessionId = 'session-with-output';
+    createdSessions.push({ sessionId, larkAppId: APP, status: 'active' });
+    const ref = { appId: APP, sessionId };
+    const store = sessionContractStore(tempDir, APP);
+    store.ensure(ref);
+    const execution = store.admitExecution(ref, turnId).ref;
+    const lease = idempotencyStore.claim({ kind, ownerLarkAppId: APP, sessionId, triggerId: turnId,
+      requestHash: 'request', ownerBootId: 'old', key: 'key', now: 1000 });
+    idempotencyStore.transition(APP, 'key', lease.record, { state: 'attempting', now: 1001 }, kind);
+    asyncTriggerStore.recordPending(sessionId, turnId, 1000, APP);
+    if (kind === 'turn') asyncTriggerStore.recordFailedStrict(sessionId, turnId, 1010, APP);
+    store.apply(ref, { type: 'execution_output', execution,
+      output: { availability: 'available', completeness: 'final', content: 'saved answer' } });
+    store.apply(ref, { type: 'execution_terminal', execution, status: 'succeeded', evidence: 'native_terminal' });
+
+    expect(await reconcileIdempotencyLeasesOnBoot(APP, 'new')).not.toContain(sessionId);
+    expect(asyncTriggerStore.lookupStrict(sessionId, turnId)?.result).toMatchObject({
+      status: 'completed', content: 'saved answer', createdAt: 1000,
+    });
+    expect(mockCloseSession).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('selects the committed store on primary boot before facade registration (apiOnly=%s)', async apiOnly => {
+    const ref = { appId: APP, sessionId: 'primary-startup' };
+    const turnId = 'trg_checkpoint';
+    const store = sessionContractStore(tempDir, APP);
+    store.ensure(ref);
+    const execution = store.admitExecution(ref, turnId).ref;
+    const publish = (content: string) => store.apply(ref, { type: 'execution_output', execution,
+      output: { availability: 'available', completeness: 'final', content } });
+    publish('checkpoint answer');
+    store.apply(ref, { type: 'execution_terminal', execution, status: 'succeeded', evidence: 'native_terminal' });
+    const session = { sessionId: ref.sessionId, larkAppId: APP, status: 'active', chatId: 'oc_primary', rootMessageId: 'om_primary',
+      scope: 'thread', chatType: 'group', title: 'primary', createdAt: new Date(1000).toISOString() } as const;
+    createdSessions.push(session);
+    const coordinator = new SqliteDurableCoordinationStore(join(tempDir, 'primary.sqlite'));
+    const facade = createDurableSessionFacade({ store: coordinator, ownerId: 'old' });
+    await admitDurableLarkSession({ facade,
+      message: { eventType: 'lark.im.message.receive_v1', eventId: 'im.message.receive_v1:' + APP + ':om_primary',
+        partitionKey: 'lark-message-routing:' + APP + ':oc_primary', larkAppId: APP, messageId: 'om_primary', attempts: 1, data: {} },
+      session: { ...session, sessionRuntimeContract: store.snapshot(ref) } as import('../src/types.js').Session });
+    publish('local answer');
+    const lease = idempotencyStore.claim({ kind: 'fresh', ownerLarkAppId: APP, sessionId: ref.sessionId, triggerId: turnId,
+      requestHash: 'request', ownerBootId: 'old', key: 'primary-key', now: 1000 });
+    idempotencyStore.transition(APP, 'primary-key', lease.record, { state: 'attempting', now: 1001 }, 'fresh');
+    asyncTriggerStore.recordPending(ref.sessionId, turnId, 1000, APP);
+    vi.stubEnv('BOTMUX_COORDINATION_MODE', 'primary');
+    try {
+      await mockGetBot.withImplementation(() => ({ config: { cliId: 'codex-app', apiOnly } }), async () => {
+        expect(await reconcileIdempotencyLeasesOnBoot(APP, 'new', undefined, apiOnly ? undefined : coordinator)).not.toContain(ref.sessionId);
+        expect(asyncTriggerStore.lookupStrict(ref.sessionId, turnId)?.result.content)
+          .toBe(apiOnly ? 'local answer' : 'checkpoint answer');
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      await facade.stop();
+      await coordinator.close();
+    }
+  });
+
   it('first call: forks once, writes a reserved→attempting lease, returns idempotent:false', async () => {
     const res = await triggerSessionTurn(freshAsyncReq('k-1'), { larkAppId: APP, activeSessions: new Map() });
     expect(res.ok).toBe(true);

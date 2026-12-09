@@ -1426,8 +1426,10 @@ import {
   rememberSessionUsage,
 } from './dashboard-usage-patch.js';
 import {
+  boundQoderAvailableCommands,
   mergeQoderLiveUsage,
   mergeQoderLiveUsageWithSnapshot,
+  sanitizeQoderRuntimeMode,
 } from '../services/qoder-live-notifications.js';
 import { formatClockTime } from '../utils/clock-time.js';
 import { botProviderRecoveryPolicy, providerRecoveryPacing } from './provider-recovery-config.js';
@@ -2037,6 +2039,8 @@ export interface WorkerPoolCallbacks {
   loadScheduledTaskForInput?: (larkAppId: string, taskId: string) => ScheduledTask | undefined;
   /** Connector-owned live card for a handoff whose exact input has started. */
   onTriggerTurnStarted?: (ds: DaemonSession, title: string, turnId: string) => void;
+  /** Any worker generation of this session reached ready. */
+  onSessionWorkerReady?: (ds: DaemonSession) => void;
   /** Direct Web Terminal submission observed on this session (human intervention). */
   onTerminalInputSubmitted?: (ds: DaemonSession, at: number) => void;
   /** Close a stale session (message withdrawn, etc.). `false` means the
@@ -4043,6 +4047,30 @@ export function publishLiveSessionUsagePatch(
     },
   });
   return true;
+}
+
+/** Clear live Qoder ACP runtime mode & available commands on lifecycle boundaries
+ *  (worker swap, fresh in-worker spawn, native session episode rotation) and
+ *  broadcast explicit `null` clear markers over Dashboard SSE so clients never
+ *  keep stale metadata across session resets. */
+function clearQoderLiveMetadata(ds: DaemonSession): void {
+  const hadMode = ds.activeRuntimeMode !== undefined;
+  const hadCommands = ds.qoderAvailableCommands !== undefined;
+  ds.activeRuntimeMode = undefined;
+  ds.qoderAvailableCommands = undefined;
+  if (!hadMode && !hadCommands) return;
+  const patch: Record<string, unknown> = {};
+  if (hadMode) patch.runtimeMode = null;
+  if (hadCommands) patch.qoderAvailableCommands = null;
+  try {
+    dashboardEventBus.publish({
+      type: 'session.update',
+      body: {
+        sessionId: ds.session.sessionId,
+        patch,
+      },
+    });
+  } catch { /* best-effort live SSE metadata clear patch */ }
 }
 
 /** Publish fresh Dashboard usage and, when eligible, re-render the streaming
@@ -28783,6 +28811,7 @@ function setupWorkerHandlers(
   ds.activeModelFromSeed = false;
   ds.activeReasoningEffort = undefined;
   ds.qoderLiveUsage = undefined;
+  clearQoderLiveMetadata(ds);
   ds.nativeReasoningObservation = undefined;
   ds.activeModelBackendVariant = undefined;
   // The model-fallback notice is the ONE runtime fact a worker generation does
@@ -32230,6 +32259,9 @@ function setupWorkerHandlers(
           && ds.activeModel.trim() !== freshLaunchModel.trim()) {
           retiredReasoning = true;
         }
+        if (isFreshSpawn && effectiveCliId === 'qodercli') {
+          clearQoderLiveMetadata(ds);
+        }
         if (retiredReasoning) scheduleActiveRuntimePatch(ds);
         break;
       }
@@ -32270,6 +32302,10 @@ function setupWorkerHandlers(
         try { onWorkerReady?.(); }
         catch (error) {
           logger.error(`[${t}] Worker-ready callback failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        try { cb.onSessionWorkerReady?.(ds); }
+        catch (error) {
+          logger.error(`[${t}] Session worker-ready callback failed: ${error instanceof Error ? error.message : String(error)}`);
         }
         resumeCotMessage(ds);
         // A generation reached ready: the transient-startup failing streak is
@@ -33476,6 +33512,7 @@ function setupWorkerHandlers(
         }
         if (nativeEpisodeChanged) {
           ds.qoderLiveUsage = undefined;
+          clearQoderLiveMetadata(ds);
         }
         ds.session.cliSessionId = msg.cliSessionId;
         try {
@@ -33673,6 +33710,10 @@ function setupWorkerHandlers(
         const model = msg.model?.trim() || undefined;
         const reasoningEffort = msg.reasoningEffort?.trim() || undefined;
         const variant = msg.modelBackendVariant;
+        const runtimeMode = effectiveCliId === 'qodercli' && ds.session.cliSessionId && msg.mode !== undefined
+          ? sanitizeQoderRuntimeMode(msg.mode)
+          : undefined;
+        const runtimeModeChanged = runtimeMode !== undefined && ds.activeRuntimeMode !== runtimeMode;
         if (msg.traexAutoModelRuntime
           && effectiveCliId === 'traex'
           && msg.traexAutoModelRuntime.model.toLowerCase() === model?.toLowerCase()
@@ -33685,6 +33726,7 @@ function setupWorkerHandlers(
           ds.activeModel === model
           && ds.activeReasoningEffort === reasoningEffort
           && (variant === undefined || ds.activeModelBackendVariant === variant)
+          && !runtimeModeChanged
         ) {
           if (model) {
             if (msg.seeded) {
@@ -33711,6 +33753,18 @@ function setupWorkerHandlers(
         ds.activeReasoningEffort = reasoningEffort;
         if (ds.codexCliEffortConfirmed?.effort === reasoningEffort) ds.codexCliEffortConfirmed = undefined;
         if (variant !== undefined) ds.activeModelBackendVariant = variant;
+        if (runtimeModeChanged) {
+          ds.activeRuntimeMode = runtimeMode;
+          try {
+            dashboardEventBus.publish({
+              type: 'session.update',
+              body: {
+                sessionId: ds.session.sessionId,
+                patch: { runtimeMode },
+              },
+            });
+          } catch { /* best-effort live SSE runtime mode patch */ }
+        }
         if (ds.session.dispatchLaunchSpec && model) {
           ds.session.dispatchLaunchSpec.effectiveRuntime = {
             model, ...(reasoningEffort ? { reasoningEffort } : {}),
@@ -33786,6 +33840,35 @@ function setupWorkerHandlers(
             if (title) applyNativeTitle(title);
           }
         }
+        break;
+      }
+
+      case 'qoder_available_commands': {
+        if (
+          ds.worker !== worker
+          || ds.workerGeneration !== workerGeneration
+          || ds.session.workerGeneration !== workerGeneration
+        ) {
+          logger.warn(`[${t}] Ignored qoder_available_commands from stale worker generation`);
+          break;
+        }
+        if (effectiveCliId !== 'qodercli') break;
+        if (!ds.session.cliSessionId || ds.session.cliSessionId !== msg.nativeSessionId) break;
+        const bounded = boundQoderAvailableCommands(msg.commands);
+        if (bounded === undefined) break;
+        const prevKey = ds.qoderAvailableCommands !== undefined ? JSON.stringify(ds.qoderAvailableCommands) : undefined;
+        const nextKey = JSON.stringify(bounded);
+        if (prevKey === nextKey) break;
+        ds.qoderAvailableCommands = bounded;
+        try {
+          dashboardEventBus.publish({
+            type: 'session.update',
+            body: {
+              sessionId: ds.session.sessionId,
+              patch: { qoderAvailableCommands: bounded },
+            },
+          });
+        } catch { /* best-effort live SSE available_commands patch */ }
         break;
       }
 

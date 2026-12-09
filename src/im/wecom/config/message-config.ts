@@ -3,6 +3,7 @@ import { normalizeFeedbackPolicy, type FeedbackPolicy } from '../../../services/
 import { normalizeLongTaskReminderConfig } from '../../../services/long-task-reminder-policy.js';
 import { normalizeSessionOwnerReminderConfig } from '../../../core/session-owner-reminder.js';
 import { normalizeNoProgressNotifyPolicy } from '../../../services/no-progress-notify-policy.js';
+import { defaultReplyDeliveryFor, type ReplyDelivery } from '../../../core/reply-delivery-default.js';
 
 /** Gateway-owned presentation. These keys never become synthetic Lark bot authority. */
 export const WECOM_MESSAGE_CONFIG_KEYS = [
@@ -10,6 +11,7 @@ export const WECOM_MESSAGE_CONFIG_KEYS = [
   'replyFooterEnabled', 'replyFooterBrand', 'replyFooterModel', 'replyFooterUsage',
   'replyFooterRecipients', 'brandLabel', 'replyCardActions',
   'longTaskReminder', 'sessionOwnerReminder', 'hiddenStreamingCardButtons', 'cotEnabled', 'replyCardShowTools', 'feedback', 'noProgressNotify',
+  'replyDelivery',
 ] as const;
 export type WecomMessageConfig = Pick<BotConfig, Exclude<typeof WECOM_MESSAGE_CONFIG_KEYS[number], 'feedback' | 'replyCardMode'>> & {
   replyCardMode?: 'legacy' | 'unified' | 'final-only';
@@ -62,6 +64,9 @@ export function validateWecomMessageConfig(raw: unknown): WecomMessageConfig {
     }
     if (key === 'usageDisplay' && !['streaming', 'footer', 'off'].includes(String(value))) {
       throw new Error('invalid_wecom_usageDisplay');
+    }
+    if (key === 'replyDelivery' && value !== 'send' && value !== 'transcript') {
+      throw new Error('invalid_wecom_replyDelivery');
     }
     if (key === 'brandLabel' && (typeof value !== 'string' || value.length > 2000 || value.includes('\0'))) {
       throw new Error('invalid_wecom_brandLabel');
@@ -131,4 +136,16 @@ export function effectiveWecomMessageConfig(raw: WecomMessageConfig | undefined)
 /** Old configurations keep the existing acknowledgement/final-only behavior. */
 export function wecomProgressEnabled(policy: WecomMessageConfig): boolean {
   return policy.disableStreamingCard === false && policy.replyCardMode !== 'final-only';
+}
+
+/**
+ * The final reply delivery a WeCom connection runs with, as in Feishu
+ * (bot-registry `replyDelivery`): the configured value, or the default of its
+ * CLI (core/reply-delivery-default.ts) — `send` but for doubao. `send`: the
+ * model sends its messages itself with `botmux send`, the gateway posts the
+ * turn's output only when the model sent no final answer. `transcript`: the
+ * gateway posts the turn's output.
+ */
+export function wecomReplyDelivery(policy: Pick<WecomMessageConfig, 'replyDelivery'> & { cli?: string }): ReplyDelivery {
+  return policy.replyDelivery ?? defaultReplyDeliveryFor(policy.cli);
 }
