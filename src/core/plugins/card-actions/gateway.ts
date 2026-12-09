@@ -55,6 +55,15 @@ export interface PluginCardActionGatewayOptions {
   recordProvenance?: (input: {
     messageId: string; larkAppId: string; pluginId: string; source: CardActionProvenanceSource; rebind?: boolean;
   }) => void;
+  /**
+   * Two-phase cross-plugin rebind (Kimi P2-4): when provided, a validated
+   * replacement-card response with `rebind=true` is STAGED instead of written
+   * immediately; the returned token is attached to the ack envelope and the
+   * event dispatcher commits it only after the real Lark update succeeds (or
+   * rolls back on failure). When omitted (unit tests / other callers) the
+   * gateway writes the rebind immediately via `recordProvenance`.
+   */
+  stageResponseRebind?: (input: { messageId: string; larkAppId: string; pluginId: string }) => string | undefined;
 }
 
 export type PluginCardActionRoutingRecord = Pick<InstalledPluginRecord, 'id' | 'contributions'>;
@@ -206,6 +215,7 @@ interface ResolvedPluginCardActionGatewayOptions {
   now: () => number;
   readProvenance?: PluginCardActionGatewayOptions['readProvenance'];
   recordProvenance?: PluginCardActionGatewayOptions['recordProvenance'];
+  stageResponseRebind?: PluginCardActionGatewayOptions['stageResponseRebind'];
 }
 
 const resolveGatewayOptions = (
@@ -225,6 +235,7 @@ const resolveGatewayOptions = (
   now: options.now ?? Date.now,
   readProvenance: options.readProvenance,
   recordProvenance: options.recordProvenance,
+  stageResponseRebind: options.stageResponseRebind,
 });
 
 const NO_PRIVILEGES: PluginHostPrivileges = Object.freeze({ canOperate: false, canTalk: false });
@@ -400,9 +411,25 @@ const recordResponseCardProvenance = (
   pluginId: string,
   ack: PluginCardActionAck | undefined,
   rebind: boolean,
-): void => {
-  if (!ack?.card || !isRenderableCardData(ack.card.data)) return;
+): string | undefined => {
+  if (!ack?.card || !isRenderableCardData(ack.card.data)) return undefined;
+  const messageId = pluginCardActionMessageId(data);
+  // Cross-owner replacement rebind with the two-phase hook: stage the move and
+  // let the event dispatcher commit after the real Lark update succeeds. The
+  // committed binding stays on the old owner until then.
+  if (rebind && options.stageResponseRebind && messageId) {
+    try {
+      return options.stageResponseRebind({ messageId, larkAppId, pluginId });
+    } catch (error) {
+      options.log.warn(
+        `[plugin-card-action] app=${safeLogField(larkAppId)} plugin=${safeLogField(pluginId)} `
+        + `stage rebind failed: ${safeErrorCode(error)}`,
+      );
+      return undefined;
+    }
+  }
   recordProvenanceBestEffort(options, data, larkAppId, pluginId, 'plugin-card-response', rebind);
+  return undefined;
 };
 
 const forwardRoutedCardAction = async (
@@ -492,9 +519,15 @@ const dispatchPluginCardAction = async (
     const explicitAck = await forwardRoutedCardAction(
       options, route.record, route.contribution, records, data, larkAppId, explicitAction,
     );
-    recordResponseCardProvenance(
+    const rebindToken = recordResponseCardProvenance(
       options, data, larkAppId, route.record.id, explicitAck, true,
     );
+    if (rebindToken && explicitAck?.card && typeof explicitAck.card === 'object') {
+      // Side-channel token on the raw envelope (NOT part of the Lark card
+      // body): the event dispatcher reads it after the deferred update and
+      // commits/rolls back the staged rebind.
+      (explicitAck.card as Record<string, unknown>).provenanceRebindToken = rebindToken;
+    }
     return explicitAck;
   }
 

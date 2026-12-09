@@ -717,6 +717,54 @@ describe('plugin card action gateway', () => {
     expect(provenance.get('om_template_root')?.pluginId).toBe('plugin-b');
   });
 
+  it('stages a cross-plugin rebind without writing and attaches the commit token to the ack envelope (P2-4)', async () => {
+    const a = makeRecord('plugin-a', { actions: ['a.old'] });
+    const b = makeRecord('plugin-b', { actions: ['shared.next', 'b.next'] });
+    const provenance = new MemoryCardActionProvenanceStore();
+    provenance.record({ messageId: 'om_stage', larkAppId: 'cli_a', pluginId: 'plugin-a', source: 'cli-send' });
+    const staged: Array<{ token: string; input: { messageId: string; pluginId: string } }> = [];
+    const replacementCard = {
+      schema: '2.0',
+      body: { elements: [{ tag: 'button', behaviors: [{ type: 'callback', value: { action: 'b.next' } }] }] },
+    };
+    const request = vi.fn(async () => new Response(JSON.stringify({
+      schemaVersion: 1, ack: { card: replacementCard },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    const gateway = createPluginCardActionGateway({
+      resolvePluginIds: () => ['plugin-a', 'plugin-b'],
+      readRegistry: () => registryOf(a, b),
+      readServiceState: pluginId => onlineState(pluginId, pluginId === 'plugin-b' ? 43211 : 43210),
+      readToken: () => 'secret',
+      request,
+      fallback: vi.fn(async () => ({ fallback: true })),
+      readProvenance: messageId => provenance.get(messageId),
+      recordProvenance: input => provenance.record(input),
+      stageResponseRebind: input => {
+        const token = `tok_${staged.length}`;
+        staged.push({ token, input });
+        return token;
+      },
+    });
+
+    const ack = await gateway.dispatch(
+      { action: { value: { action: 'shared.next' } }, open_message_id: 'om_stage' } as any,
+      'cli_a',
+    );
+
+    // Staging must not move the committed owner before the Lark update succeeds.
+    expect(provenance.get('om_stage')?.pluginId).toBe('plugin-a');
+    expect(staged).toHaveLength(1);
+    expect(staged[0]!.input).toMatchObject({ messageId: 'om_stage', larkAppId: 'cli_a', pluginId: 'plugin-b' });
+    expect((ack as any).card.provenanceRebindToken).toBe('tok_0');
+
+    // The dispatcher commit after a successful update applies the rebind.
+    provenance.record({
+      messageId: 'om_stage', larkAppId: 'cli_a', pluginId: 'plugin-b',
+      source: 'plugin-card-response', rebind: true,
+    });
+    expect(provenance.get('om_stage')?.pluginId).toBe('plugin-b');
+  });
+
   it('does not route form-control name events through the action.name fallback', async () => {
     // Runtime half of the form-control name boundary: input/select/date-picker events carry the control
     // tag and a field `name`; that name is a form field key, not a selector.

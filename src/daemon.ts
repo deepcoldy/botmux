@@ -1090,7 +1090,7 @@ import { resolveBotCodexRpcInput } from './services/codex-rpc-input-policy.js';
 import type { PersistentBackendTarget } from './adapters/backend/types.js';
 import { handleCardAction, resolveCardOperatorUnionId, runAutoWorktreeCommit } from './im/lark/card-handler.js';
 import { createPluginCardActionGateway } from './core/plugins/card-actions/gateway.js';
-import { getCardActionProvenanceStore } from './core/plugins/card-action-provenance.js';
+import { getCardActionProvenanceStore, stageCardResponseRebind } from './core/plugins/card-action-provenance.js';
 import { createInputCaptureStore } from './core/plugins/input-capture/store.js';
 import { createInputCaptureRuntime, setInputCaptureRuntime, stopInputCaptureRuntimes } from './core/plugins/input-capture/runtime.js';
 import { deliverCapturedInput } from './core/plugins/input-capture/gateway.js';
@@ -9625,6 +9625,9 @@ const cardActionPluginGateway = createPluginCardActionGateway({
   // Bind legacy action.name routing to the plugin that sent the card message.
   readProvenance: messageId => cardActionProvenanceStore.get(messageId),
   recordProvenance: input => cardActionProvenanceStore.record(input),
+  // Two-phase cross-plugin rebind: stage at HTTP-ack time; the event
+  // dispatcher commits after the real Lark card update succeeds.
+  stageResponseRebind: input => stageCardResponseRebind(input),
 });
 
 const LEGACY_WORKFLOW_API_RETIRED = {

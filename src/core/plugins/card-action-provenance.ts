@@ -32,6 +32,7 @@
  */
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike, type StatementLike } from '../../services/sqlite-compat.js';
 import { botmuxHome } from './paths.js';
 import { logger } from '../../utils/logger.js';
@@ -471,4 +472,88 @@ export function recordUnifiedReplyCardProvenance(
       && input.responseKind === 'final'
       && input.deliveryReplayed !== true,
   });
+}
+
+/**
+ * Two-phase cross-plugin response rebind (Kimi P2-4, review 6252471190):
+ * the gateway receives a plugin's replacement card over HTTP and validates
+ * it, but the actual Lark message/token update happens later in the
+ * event-dispatcher deferred lane and can fail. Committing the ownership move
+ * at HTTP-ack time left "visible card still A, routing now B" after an update
+ * failure. The gateway therefore STAGES the rebind (the committed store row
+ * keeps the old owner and click routing is unchanged); the dispatcher commits
+ * the stage only after the Lark update resolves, or rolls it back on failure.
+ *
+ * The stage lives in-process: gateway and dispatcher run in the same daemon
+ * process and the gap is one deferred tick plus the update API call. A process
+ * crash before commit simply leaves the old owner authoritative (fail-safe).
+ */
+export interface StagedCardRebind {
+  token: string;
+  messageId: string;
+  larkAppId: string;
+  toPluginId: string;
+  previousPluginId?: string;
+  stagedAtMs: number;
+}
+
+const stagedCardRebinds = new Map<string, StagedCardRebind>();
+
+export function stageCardResponseRebind(input: {
+  messageId: string;
+  larkAppId: string;
+  pluginId: string;
+}): string {
+  const messageId = input.messageId?.trim() ?? '';
+  const pluginId = input.pluginId?.trim() ?? '';
+  if (!messageId || !pluginId) throw new Error('stageCardResponseRebind requires messageId and pluginId');
+  const token = `prb_${createHash('sha256')
+    .update(`${messageId}:${pluginId}:${Date.now()}:${Math.random()}`)
+    .digest('hex')
+    .slice(0, 24)}`;
+  let previousPluginId: string | undefined;
+  try {
+    previousPluginId = getCardActionProvenanceStore().get(messageId)?.pluginId;
+  } catch (err) {
+    logger.warn(`[card-provenance] read previous owner for staged rebind failed: ${(err as Error)?.message ?? String(err)}`);
+  }
+  stagedCardRebinds.set(token, {
+    token,
+    messageId,
+    larkAppId: input.larkAppId ?? '',
+    toPluginId: pluginId,
+    ...(previousPluginId ? { previousPluginId } : {}),
+    stagedAtMs: Date.now(),
+  });
+  return token;
+}
+
+/** Commit a staged rebind after the real Lark card update succeeded. */
+export function commitStagedCardRebind(token: string | undefined): void {
+  if (!token) return;
+  const staged = stagedCardRebinds.get(token);
+  if (!staged) return;
+  stagedCardRebinds.delete(token);
+  try {
+    getCardActionProvenanceStore().record({
+      messageId: staged.messageId,
+      larkAppId: staged.larkAppId,
+      pluginId: staged.toPluginId,
+      source: 'plugin-card-response',
+      rebind: true,
+    });
+  } catch (err) {
+    logger.warn(`[card-provenance] commit staged rebind failed: ${(err as Error)?.message ?? String(err)}`);
+  }
+}
+
+/** Discard a staged rebind after the Lark update failed; the old owner stays. */
+export function rollbackStagedCardRebind(token: string | undefined): void {
+  if (!token) return;
+  stagedCardRebinds.delete(token);
+}
+
+/** Test seam: clear pending stages. */
+export function clearStagedCardRebindsForTest(): void {
+  stagedCardRebinds.clear();
 }

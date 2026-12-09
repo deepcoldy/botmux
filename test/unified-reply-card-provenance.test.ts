@@ -10,12 +10,17 @@
  * extracted here so the wiring is mutation-tested). This file drives the seam
  * with a real Memory store and the real card-action gateway.
  */
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi, afterEach } from 'vitest';
 import {
   MemoryCardActionProvenanceStore,
+  clearStagedCardRebindsForTest,
+  commitStagedCardRebind,
   getPersistedCardSenderPluginId,
   hasPersistedFinalDeliveryEvidence,
   recordUnifiedReplyCardProvenance,
+  rollbackStagedCardRebind,
+  setCardActionProvenanceStoreForTest,
+  stageCardResponseRebind,
 } from '../src/core/plugins/card-action-provenance.js';
 import { createPluginCardActionGateway } from '../src/core/plugins/card-actions/gateway.js';
 
@@ -253,5 +258,35 @@ describe('recordUnifiedReplyCardProvenance (unified reply-card final rebind)', (
     expect(getPersistedCardSenderPluginId({ record: {} })).toBeUndefined();
     expect(getPersistedCardSenderPluginId(undefined)).toBeUndefined();
     expect(getPersistedCardSenderPluginId(null)).toBeUndefined();
+  });
+});
+
+describe('staged card response rebind (P2-4 two-phase commit)', () => {
+  afterEach(() => {
+    clearStagedCardRebindsForTest();
+    setCardActionProvenanceStoreForTest(undefined);
+  });
+
+  it('stages without writing, commits the rebind, and rolls back by dropping the stage', () => {
+    const store = new MemoryCardActionProvenanceStore();
+    setCardActionProvenanceStoreForTest(store);
+    store.record({ messageId: MESSAGE, larkAppId: APP, pluginId: 'plugin-a', source: 'cli-send' });
+
+    const token = stageCardResponseRebind({ messageId: MESSAGE, larkAppId: APP, pluginId: 'plugin-b' });
+    expect(token).toMatch(/^prb_/);
+    // The committed owner is unchanged while the rebind is staged.
+    expect(store.get(MESSAGE)?.pluginId).toBe('plugin-a');
+
+    commitStagedCardRebind(token);
+    expect(store.get(MESSAGE)?.pluginId).toBe('plugin-b');
+    // Commit is idempotent and safe for unknown tokens.
+    expect(() => commitStagedCardRebind(token)).not.toThrow();
+    expect(() => commitStagedCardRebind('prb_does_not_exist')).not.toThrow();
+
+    // A second stage rolled back leaves the committed owner at B.
+    const token2 = stageCardResponseRebind({ messageId: MESSAGE, larkAppId: APP, pluginId: 'plugin-a' });
+    rollbackStagedCardRebind(token2);
+    expect(store.get(MESSAGE)?.pluginId).toBe('plugin-b');
+    expect(() => rollbackStagedCardRebind('prb_does_not_exist')).not.toThrow();
   });
 });
